@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+script_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+exec deno run --node-modules-dir=auto --allow-net --allow-read --allow-write --allow-env --allow-run \
+  "$script_root/test/aicc_test/cloud_update/cli.ts" "$@"

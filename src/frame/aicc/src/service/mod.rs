@@ -2534,3 +2534,6 @@ pub(crate) fn default_logical_tree_for_test(
     let tree = default_logical_tree(catalog).unwrap();
     (tree.definitions, tree.factory)
 }
+
+#[cfg(test)]
+mod cloud_update_tests;

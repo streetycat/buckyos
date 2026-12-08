@@ -1427,6 +1427,7 @@ export function assertT15ResponseMapping(
     "vision.segment": ["masks", "artifacts"],
     "audio.tts": ["audio", "artifacts"],
     "audio.asr": ["text", "segments"],
+    "audio.caption": ["text", "segments", "captions"],
     "audio.music": ["audio", "artifacts"],
     "audio.enhance": ["audio", "artifacts"],
     "video.generate": ["videos", "artifacts"],

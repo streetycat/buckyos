@@ -408,6 +408,8 @@ function discoveryFixture(
 
 function streamFixture(contract: ProviderProtocolContract): string {
   switch (contract.stream_protocol) {
+    case "gemini_generate_content":
+      return `data: ${JSON.stringify(contract.success_fixture)}\n\n`;
     case "openai_responses":
       return [
         'event: response.created\ndata: {"type":"response.created","sequence_number":0,"response":{"id":"resp_mock_1","object":"response","status":"in_progress","output":[]}}',
@@ -462,7 +464,8 @@ function streamFixture(contract: ProviderProtocolContract): string {
 
 export function createT15MockHandler(
   catalog: ProviderProtocolCatalog,
-  options: { artifactPort?: number } = {},
+  options: { artifactPort?: number; initialSelection?: Selection; publicBaseUrl?: string;
+    artifactBytes?: (mime: string) => Promise<Uint8Array> } = {},
 ) {
   const catalogDrivers = new Set(
     catalog.providers.map((provider) => provider.provider_driver),
@@ -483,7 +486,7 @@ export function createT15MockHandler(
       } unknown=${unknownDiscovery.join(",")}`,
     );
   }
-  let selection: Selection | undefined;
+  let selection: Selection | undefined = options.initialSelection;
   let requests: AuditRecord[] = [];
   return async (
     request: IncomingMessage,
@@ -491,6 +494,10 @@ export function createT15MockHandler(
   ): Promise<void> => {
     try {
       const url = new URL(request.url ?? "/", "http://mock.invalid");
+      // Mounted cloud-test handlers retain their prefix in poll/artifact URLs.
+      // Do not change the received Host header: it is part of the wire audit.
+      const responseAuthority = options.publicBaseUrl?.replace(/^http:\/\//, "").replace(/\/$/, "")
+        ?? request.headers.host ?? "127.0.0.1";
       if (url.pathname.startsWith("/artifacts/") && request.method === "GET") {
         if (request.headers.authorization) {
           return json(response, 400, { error: "artifact request leaked Provider authorization" });
@@ -512,6 +519,10 @@ export function createT15MockHandler(
           ? "audio/wav"
           : "video/mp4";
         response.writeHead(200, { "content-type": mime });
+        if (options.artifactBytes) {
+          response.end(await options.artifactBytes(mime));
+          return;
+        }
         response.end(mime === "image/jpeg"
           ? Buffer.from([0xff, 0xd8, 0xff, 0xd9])
           : url.pathname.startsWith("/artifacts/doubao")
@@ -893,9 +904,9 @@ export function createT15MockHandler(
             200,
             rewriteMockUrls(
               contract.async_result_fixture ?? {},
-              request.headers.host ?? "127.0.0.1",
+              responseAuthority,
               url.pathname.replace(/^\//, ""),
-              artifactAuthority(request.headers.host ?? "127.0.0.1", options.artifactPort),
+              artifactAuthority(responseAuthority, options.artifactPort),
               selection.selection_seed,
             ),
           );
@@ -939,9 +950,9 @@ export function createT15MockHandler(
           : "succeeded";
         const result = rewriteMockUrls(
           contract.async_result_fixture ?? {},
-          request.headers.host ?? "127.0.0.1",
+          responseAuthority,
           url.pathname.replace(/^\//, ""),
-          artifactAuthority(request.headers.host ?? "127.0.0.1", options.artifactPort),
+          artifactAuthority(responseAuthority, options.artifactPort),
           selection.selection_seed,
         ) as Record<string, unknown>;
         const task = (result.task ?? {}) as Record<string, unknown>;
@@ -950,7 +961,7 @@ export function createT15MockHandler(
         if (selection.scenario === "async_artifact_unavailable") {
           task.content = {
             url: artifactUrl(
-              request.headers.host ?? "127.0.0.1",
+              responseAuthority,
               options.artifactPort,
               "/artifacts/unavailable.mp4",
               selection.selection_seed,
@@ -1035,9 +1046,9 @@ export function createT15MockHandler(
         }
         const result = rewriteMockUrls(
           contract.async_result_fixture ?? {},
-          request.headers.host ?? "127.0.0.1",
+          responseAuthority,
           "",
-          artifactAuthority(request.headers.host ?? "127.0.0.1", options.artifactPort),
+          artifactAuthority(responseAuthority, options.artifactPort),
           selection.selection_seed,
         ) as Record<string, unknown>;
         return json(response, 200, result);
@@ -1078,13 +1089,13 @@ export function createT15MockHandler(
             duration: 5, usage: { completion_tokens: 100, total_tokens: 100 },
             content: { video_url: selection.scenario === "async_artifact_unavailable"
               ? artifactUrl(
-                request.headers.host ?? "127.0.0.1",
+                responseAuthority,
                 options.artifactPort,
                 "/artifacts/unavailable.mp4",
                 selection.selection_seed,
               )
               : artifactUrl(
-                request.headers.host ?? "127.0.0.1",
+                responseAuthority,
                 options.artifactPort,
                 "/artifacts/doubao.mp4?X-Tos-Algorithm=TOS4-HMAC-SHA256&X-Tos-Credential=t15&X-Tos-Signature=t15-signature",
                 selection.selection_seed,
@@ -1128,15 +1139,15 @@ export function createT15MockHandler(
         }
         const result = rewriteMockUrls(
           contract.async_result_fixture ?? {},
-          request.headers.host ?? "127.0.0.1",
+          responseAuthority,
           url.pathname.replace(/^\//, ""),
-          artifactAuthority(request.headers.host ?? "127.0.0.1", options.artifactPort),
+          artifactAuthority(responseAuthority, options.artifactPort),
           selection.selection_seed,
         ) as Record<string, unknown>;
         if (selection.scenario === "async_artifact_unavailable") {
           result.video_result = [{
             url: artifactUrl(
-              request.headers.host ?? "127.0.0.1",
+              responseAuthority,
               options.artifactPort,
               "/artifacts/unavailable.mp4",
               selection.selection_seed,
@@ -1179,13 +1190,13 @@ export function createT15MockHandler(
                 video: {
                   uri: selection.scenario === "async_artifact_unavailable"
                     ? artifactUrl(
-                      request.headers.host ?? "127.0.0.1",
+                      responseAuthority,
                       options.artifactPort,
                       "/artifacts/unavailable.mp4",
                       selection.selection_seed,
                     )
                     : artifactUrl(
-                      request.headers.host ?? "127.0.0.1",
+                      responseAuthority,
                       options.artifactPort,
                       "/artifacts/result.mp4",
                       selection.selection_seed,
@@ -1241,7 +1252,7 @@ export function createT15MockHandler(
           });
         }
         response.writeHead(200, { "content-type": "video/mp4" });
-        response.end(Buffer.from("mock-video"));
+        response.end(options.artifactBytes ? await options.artifactBytes("video/mp4") : Buffer.from("mock-video"));
         return;
       }
       const openrouterJob = contract.async_protocol === "openrouter_video" &&
@@ -1264,7 +1275,7 @@ export function createT15MockHandler(
             });
           }
           response.writeHead(200, { "content-type": "video/mp4" });
-          response.end(Buffer.from("mock-video"));
+          response.end(options.artifactBytes ? await options.artifactBytes("video/mp4") : Buffer.from("mock-video"));
           return;
         }
         const status = selection.scenario === "async_failed"
@@ -1280,7 +1291,7 @@ export function createT15MockHandler(
           ...(status === "failed" ? { error: "Mock upstream generation failed" } : {}),
           ...(status === "completed"
             ? {
-              unsigned_urls: [`http://${request.headers.host}/api/v1/videos/${jobId}/content?index=0`],
+              unsigned_urls: [`http://${responseAuthority}/api/v1/videos/${jobId}/content?index=0`],
               usage: { cost: 0.65, is_byok: false },
             }
             : {}),
@@ -1300,13 +1311,13 @@ export function createT15MockHandler(
           file: {
             download_url: selection.scenario === "async_artifact_unavailable"
               ? artifactUrl(
-                request.headers.host ?? "127.0.0.1",
+                responseAuthority,
                 options.artifactPort,
                 "/artifacts/unavailable.mp4",
                 selection.selection_seed,
               )
               : artifactUrl(
-                request.headers.host ?? "127.0.0.1",
+                responseAuthority,
                 options.artifactPort,
                 "/artifacts/result.mp4",
                 selection.selection_seed,
@@ -1607,7 +1618,9 @@ export function createT15MockHandler(
       if (
         ["stream_success", "stream_interrupted"].includes(selection.scenario)
       ) {
-        if ((parsedBody as Record<string, unknown>)?.stream !== true) {
+        if (contract.stream_protocol === "gemini_generate_content"
+          ? !url.pathname.endsWith(":streamGenerateContent") || url.searchParams.get("alt") !== "sse"
+          : (parsedBody as Record<string, unknown>)?.stream !== true) {
           return json(response, 400, {
             type: "t15_mock_contract_violation",
             errors: ["stream must equal true"],
@@ -1763,9 +1776,9 @@ export function createT15MockHandler(
       }
       const fixture = rewriteMockUrls(
         rawFixture,
-        request.headers.host ?? "127.0.0.1",
+        responseAuthority,
         url.pathname.replace(/^\//, ""),
-        artifactAuthority(request.headers.host ?? "127.0.0.1", options.artifactPort),
+        artifactAuthority(responseAuthority, options.artifactPort),
         selection.selection_seed,
       );
       return json(response, 200, fixture);

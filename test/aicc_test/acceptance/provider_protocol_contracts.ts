@@ -116,7 +116,10 @@ export type ProviderProtocolContract = {
     | "openai_responses"
     | "openai_chat"
     | "claude_messages"
-    | "gemini_interactions";
+    | "gemini_interactions"
+    | "gemini_generate_content";
+  /** A contract fixture for one specific execution path (e.g. Google's SSE URL). */
+  execution_modes?: Array<"immediate" | "stream" | "background">;
   async_protocol?:
     | "openai_responses"
     | "fal_queue"
