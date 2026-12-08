@@ -62,7 +62,7 @@ def main():
             parser.error(f"invalid {name}")
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chown(path, account.pw_uid, account.pw_gid)
-    repo = Path(__file__).resolve().parent.parent
+    repo = Path(__file__).resolve().parents[2]
     document = yaml.safe_load(args.post_gateway.read_text()) if args.post_gateway.exists() else {}
     updated = yaml.safe_dump(gateway_patch(document, parsed.hostname, port), sort_keys=False)
     args.post_gateway.parent.mkdir(parents=True, exist_ok=True)

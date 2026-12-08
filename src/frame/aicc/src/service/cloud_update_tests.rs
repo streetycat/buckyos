@@ -5,7 +5,7 @@ use super::*;
 use crate::catalog::{CatalogBuildOptions, CatalogKind, CurrentCatalogFile};
 
 #[test]
-#[ignore = "requires AICC_CLOUD_FIXTURE_BUNDLE from tools/mock-cloud-test export-fixtures"]
+#[ignore = "requires AICC_CLOUD_FIXTURE_BUNDLE from test/aicc_test/mock-cloud-test export-fixtures"]
 fn cloud_update_generated_catalogs() {
     let path = std::env::var("AICC_CLOUD_FIXTURE_BUNDLE").expect("fixture bundle path");
     let input: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();

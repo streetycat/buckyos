@@ -9,7 +9,7 @@
 - `fixtures.ts`：从仓库 metadata 生成模拟环境基线，并生成文件、模型、精确规则、pattern、身份映射、variant、Profile 的增删改版本。
 - `publisher.ts`：调用现有 `provider-metadata-cloud lock/validate/publish --allow-delete`，读取真实签名快照，对比客户端生效对象 ID 和发布者。
 - `runner.ts`：串行执行；热更新期间不 reload，之后单独测重建。生成调用、请求、快照、产物证据。
-- `tools/install-mock-cloud-test.py`：安装 systemd unit，向现有 `post_gateway.yaml` 幂等加入 `/mock/*` 转发。
+- `test/aicc_test/install-mock-cloud-test.py`：安装 systemd unit，向现有 `post_gateway.yaml` 幂等加入 `/mock/*` 转发。
 
 协议调用采用独立云端 Profile/Driver/Rules，保留原 Provider 对应的模型语义和匹配规则，明确选择客户端/operation，避免内置回退掩盖测试。基线中原有 Known Provider 的地址、区域地址和 operation 地址也改为 Mock。
 
@@ -30,7 +30,7 @@ Rules / pattern 的 V2 探针将目标模型从 OpenAI Embeddings 切换到已�
 
 ```bash
 sudo "$(command -v uv)" run --no-project --with pyyaml python \
-  tools/install-mock-cloud-test.py \
+  test/aicc_test/install-mock-cloud-test.py \
   --config /etc/aicc-mock-cloud/config.json \
   --user provider-metadata --deno /usr/local/bin/deno --start \
   --restart-command systemctl restart buckyos
@@ -45,7 +45,7 @@ sudo "$(command -v uv)" run --no-project --with pyyaml python \
 read -rsp 'Zone owner password: ' BUCKYOS_TEST_PASSWORD; echo
 export BUCKYOS_TEST_PASSWORD
 export AICC_MOCK_CLOUD_CONFIG=/etc/aicc-mock-cloud/config.json
-./tools/mock-cloud-test setup
+./test/aicc_test/mock-cloud-test setup
 ```
 
 如果以 `sudo -u provider-metadata` 执行，使用 `--preserve-env=BUCKYOS_TEST_PASSWORD,AICC_MOCK_CLOUD_CONFIG` 保留这两个环境变量。也支持 `BUCKYOS_TEST_SESSION_TOKEN` 和 `BUCKYOS_TEST_SUDO_TOKEN`；长时间运行建议提供用户名/密码以自动续期。
@@ -56,27 +56,27 @@ export AICC_MOCK_CLOUD_CONFIG=/etc/aicc-mock-cloud/config.json
 
 ```bash
 # 离线查看覆盖计划，不需要密码或运行中的 BuckyOS
-./tools/mock-cloud-test plan
+./test/aicc_test/mock-cloud-test plan
 
 # 每个 Adapter 一次基本调用，全部生命周期用例的热更新轮
-./tools/mock-cloud-test run --suite smoke
+./test/aicc_test/mock-cloud-test run --suite smoke
 
 # 全协议/API/operation、流式/异步契约，三种实例状态
-./tools/mock-cloud-test run --suite full
+./test/aicc_test/mock-cloud-test run --suite full
 
 # 仅重跑模型条目删除（默认 smoke；full 可执行三个状态）
-./tools/mock-cloud-test run --case model-delete --suite full
+./test/aicc_test/mock-cloud-test run --case model-delete --suite full
 
 # 仅重跑一个状态，或一个协议
-./tools/mock-cloud-test run --case variant-update.hot
-./tools/mock-cloud-test run --adapter bailian-responses --suite full
+./test/aicc_test/mock-cloud-test run --case variant-update.hot
+./test/aicc_test/mock-cloud-test run --adapter bailian-responses --suite full
 
 # 查看 plan.json 的完整 protocol.<cell-id> 后可精确重跑该 ID
-./tools/mock-cloud-test run --case source-fallback
-./tools/mock-cloud-test run --case ingress.openai
+./test/aicc_test/mock-cloud-test run --case source-fallback
+./test/aicc_test/mock-cloud-test run --case ingress.openai
 
 # 发布基线、取消遗留任务、恢复中断前设置、清空 Mock 状态
-./tools/mock-cloud-test reset
+./test/aicc_test/mock-cloud-test reset
 ```
 
 所有命令都可显式传 `--config <path>`。成功退出码为 0；失败、未执行用例或 cleanup 失败为非 0。单例/Adapter 过滤运行在报告里标记为 filtered，不代表全套验收通过。
@@ -84,8 +84,8 @@ export AICC_MOCK_CLOUD_CONFIG=/etc/aicc-mock-cloud/config.json
 Runner 的 `state_dir/run.lock` 防止并行修改同一测试环境。中断后先确认旧进程已退出：
 
 ```bash
-./tools/mock-cloud-test unlock --force
-./tools/mock-cloud-test reset
+./test/aicc_test/mock-cloud-test unlock --force
+./test/aicc_test/mock-cloud-test reset
 ```
 
 锁仍有存活 owner 时不会被删除。`settings-original.json` 是权限 0600 的恢复日志，包含原设置，不能上传；正常恢复后删除。`tasks.json` 保留需要清理的任务。reset 不会停止 systemd Mock 服务。测试结束后恢复原定时发布任务。
@@ -129,7 +129,7 @@ PROVIDER_METADATA_CLOUD_BIN=/absolute/path/provider-metadata-cloud \
   deno test --node-modules-dir=auto --allow-all test/aicc_test/cloud_update/system.test.ts
 
 # 用生产目录编译器校验所有生成版本（不需要网络）
-./tools/mock-cloud-test export-fixtures --config /path/to/local-test-config.json
+./test/aicc_test/mock-cloud-test export-fixtures --config /path/to/local-test-config.json
 cd src
 AICC_CLOUD_FIXTURE_BUNDLE=/absolute/report_dir/fixture-bundle.json \
 AICC_CLOUD_REGISTRY_OUTPUT=/absolute/report_dir/registry.json \

@@ -274,7 +274,7 @@ export function cells(value: ProviderProtocolCatalog, full = true): Cell[] {
 }
 export async function registeredIds(): Promise<string[]> {
   const text = await readFile(
-    join(REPO, "doc/aicc/protocol_clients.md"),
+    join(REPO, "src/frame/aicc/protocol_clients.md"),
     "utf8",
   );
   const section = text.split("<!-- BEGIN GENERATED CLIENTS -->")[1].split(

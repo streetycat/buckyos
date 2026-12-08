@@ -2,7 +2,7 @@ import importlib.util
 from pathlib import Path
 import unittest
 
-path = Path(__file__).resolve().parents[3] / "tools/install-mock-cloud-test.py"
+path = Path(__file__).resolve().parents[1] / "install-mock-cloud-test.py"
 spec = importlib.util.spec_from_file_location("mock_cloud_install", path)
 installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
