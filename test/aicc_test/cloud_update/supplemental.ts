@@ -4,6 +4,7 @@ import type {
   ProviderProtocolCatalog,
   ProviderProtocolContract,
 } from "../acceptance/provider_protocol_contracts.ts";
+import { readFileSync } from "node:fs";
 
 export function supplement(catalog: ProviderProtocolCatalog): void {
   const provider = (name: string) =>
@@ -15,6 +16,48 @@ export function supplement(catalog: ProviderProtocolCatalog): void {
   const png =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
   const openai = provider("openai");
+  const speech = openai.contracts.find((c) => c.operation === "audio.speech")!;
+  openai.contracts.push(clone(speech, {
+    id: "cloud.llama-server.tts",
+    protocol_adapter_id: "llama-server-tts",
+    api_types: ["audio.tts"],
+    test_model_ids: { "audio.tts": "cloud-llama-tts" },
+    required_body_fields: [
+      "model",
+      "input",
+      "speaker_ref_b64",
+      "speaker_ref_text",
+      "response_format",
+    ],
+    allowed_body_fields: [
+      "model",
+      "input",
+      "speaker_ref_b64",
+      "speaker_ref_text",
+      "lang",
+      "seed",
+      "response_format",
+    ],
+    body_field_types: {
+      model: ["string"],
+      input: ["string"],
+      speaker_ref_b64: ["string"],
+      speaker_ref_text: ["string"],
+      response_format: ["string"],
+    },
+    required_body_values: {
+      speaker_ref_b64: readFileSync(
+        new URL("../fixtures/speech_8khz_stereo.wav", import.meta.url),
+      ).toString("base64"),
+      speaker_ref_text: "Mock voice reference",
+      response_format: "wav",
+    },
+    canonical_request_overrides: { output: { media_type: "audio/wav" } },
+    success_fixture_base64: readFileSync(
+      new URL("../fixtures/speech_8khz_stereo.wav", import.meta.url),
+    ).toString("base64"),
+    success_content_type: "audio/wav",
+  }));
   const responses = openai.contracts.find((c) =>
     c.operation === "responses.create"
   )!;

@@ -2,6 +2,15 @@
 
 独立远程 AICC 用例执行器（非 `cargo test`），启动后读取 TOML 配置执行。
 
+## MockProvider 云更新测试
+
+入口为本目录的 `mock-cloud-test`，部署脚本为 `install-mock-cloud-test.py`，配置和操作流程见 [cloud_update/README.md](cloud_update/README.md)。在仓库根目录执行：
+
+```bash
+./test/aicc_test/mock-cloud-test plan --config /path/to/config.json
+./test/aicc_test/mock-cloud-test run --suite smoke --config /path/to/config.json
+```
+
 ## 已迁移用例
 
 - 基础远程链路：

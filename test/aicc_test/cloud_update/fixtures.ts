@@ -649,6 +649,12 @@ export function cellFiles(cell: Cell, root: string): SourceFile[] {
   rule.id = cell.model;
   rule.protocol_adapter_id = cell.adapter;
   rule.operations = { [cell.api]: `${cell.adapter}/${cell.operation}` };
+  if (cell.adapter === "llama-server-tts") {
+    rule.provider_options = {
+      speaker_ref_b64: cell.contract.required_body_values!.speaker_ref_b64,
+      speaker_ref_text: cell.contract.required_body_values!.speaker_ref_text,
+    };
+  }
   return [
     file("model_driver", profile, {
       ...header("model-driver", 2),

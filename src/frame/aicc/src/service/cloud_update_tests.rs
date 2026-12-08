@@ -10,7 +10,7 @@ fn cloud_update_generated_catalogs() {
     let path = std::env::var("AICC_CLOUD_FIXTURE_BUNDLE").expect("fixture bundle path");
     let input: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let base = input["base"].as_array().unwrap();
-    let builtin = CatalogSnapshot::from_current_files(
+    let _builtin = CatalogSnapshot::from_current_files(
         1,
         base.iter().map(current_file).collect::<Vec<_>>(),
         &CatalogBuildOptions::default(),
@@ -18,7 +18,7 @@ fn cloud_update_generated_catalogs() {
     .unwrap();
     let codecs = builtin_provider_codecs().unwrap();
     if let Ok(out) = std::env::var("AICC_CLOUD_REGISTRY_OUTPUT") {
-        let response = protocol_adapter_response(&codecs, &builtin.custom_provider_adapter_ids());
+        let response = protocol_adapter_response(&codecs);
         std::fs::write(out, serde_json::to_vec_pretty(&response).unwrap()).unwrap();
     }
     let mut failures = Vec::new();
@@ -205,6 +205,7 @@ fn lowered_embedding(
         state_namespace: None,
         use_server_defaults: false,
         base_url: url.into(),
+        client_base_urls: BTreeMap::new(),
         operation_base_urls: BTreeMap::new(),
         credential: ResolvedCredential::bearer("secret://cloud-test", "mock-cloud-key").unwrap(),
         credential_reference: "secret://cloud-test".into(),
@@ -216,6 +217,7 @@ fn lowered_embedding(
         },
         pricing: None,
         match_dimensions: BTreeMap::new(),
+        upstream_model_id: None,
         video_contract: None,
         video_facts: crate::video::VideoMaterialFacts::new(),
     };
@@ -256,6 +258,8 @@ fn embedding_decision(exact_model: &str) -> RouteDecision {
         inventory_revision: "inventory-3".into(),
         enabled_capabilities: Vec::new(),
         disabled_capabilities: Vec::new(),
+        input_limits: BTreeMap::new(),
+        input_mime_types: BTreeMap::new(),
         estimated_cost: Some(buckyos_api::Money::new(0.01, "USD")),
         final_score: 1.0,
     };

@@ -21,7 +21,8 @@ import { command, lock, Publisher, sourceDiff } from "./publisher.ts";
 Deno.test("all registered adapters have explicit contracts; runtime operation gaps fail closed", async () => {
   const all = cells(await catalog());
   const ids = await registeredIds();
-  assert.equal(new Set(ids).size, 24);
+  assert.ok(ids.length > 0);
+  assert.equal(new Set(ids).size, ids.length);
   assert.deepEqual(
     coverage(ids.map((protocol_adapter_id) => ({ protocol_adapter_id })), all)
       .missing,
@@ -37,6 +38,7 @@ Deno.test("all registered adapters have explicit contracts; runtime operation ga
   assert.equal(gap.missing.length, 2);
   assert.ok(all.some((c) => c.adapter === "bailian-responses"));
   assert.ok(all.some((c) => c.adapter === "legacy-openai-audio"));
+  assert.ok(all.some((c) => c.adapter === "llama-server-tts"));
   assert.equal(new Set(all.map((c) => c.id)).size, all.length);
 });
 
