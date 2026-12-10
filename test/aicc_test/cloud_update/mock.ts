@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { createT15MockHandler } from "../acceptance/t15_mock_provider.ts";
 import { catalog, type Cell, cells, REPO } from "./catalog.ts";
-import { A, B, C, NS, VARIANT } from "./fixtures.ts";
+import { A, B, C, NS, UPSTREAM_MODEL, VARIANT } from "./fixtures.ts";
 import { check, type Json, redact } from "./core.ts";
 
 function json(res: ServerResponse, code: number, value: unknown): void {
@@ -30,6 +30,14 @@ export async function createCloudMock(root: string) {
   const handlers = new Map<string, ReturnType<typeof createT15MockHandler>>();
   const byId = new Map(all.map((c) => [c.id, c]));
   let audit: Json[] = [];
+  let nativeSelection: { cell?: string; profile?: string } | undefined;
+  let gate: {
+    cell: string;
+    kind: string;
+    blocked: boolean;
+    release: () => void;
+    wait: Promise<void>;
+  } | undefined;
   const fixture = (mime: string): Promise<Buffer> =>
     readFile(
       mime === "video/mp4"
@@ -62,7 +70,54 @@ export async function createCloudMock(root: string) {
     });
   const server = createServer(async (req, res) => {
     try {
-      const url = new URL(req.url ?? "/", root);
+      let url = new URL(req.url ?? "/", root);
+      const wirePath = url.pathname;
+      if (url.pathname === "/mock/__mock/select" && req.method === "POST") {
+        const value = await body(req);
+        check(!value.cell || byId.has(value.cell), "Unknown native cell");
+        check(
+          !value.profile || all.some((c) => c.profile === value.profile),
+          "Unknown native profile",
+        );
+        nativeSelection = value;
+        return json(res, 200, { ok: true });
+      }
+      if (
+        /^\/v[12]\/(t2a_v2|speech_to_text|image_generation|music_generation|video_generation|query\/video_generation|files\/retrieve)(\/.*)?$/
+          .test(url.pathname)
+      ) {
+        check(
+          nativeSelection?.cell || nativeSelection?.profile,
+          "No native endpoint selection",
+        );
+        const prefix = nativeSelection.cell
+          ? `/mock/cell/${encodeURIComponent(nativeSelection.cell)}`
+          : `/mock/provider/${encodeURIComponent(nativeSelection.profile!)}`;
+        url = new URL(`${prefix}${url.pathname}${url.search}`, root);
+      }
+      if (url.pathname === "/mock/__mock/gate") {
+        if (req.method === "POST") {
+          const value = await body(req);
+          gate?.release();
+          gate = undefined;
+          if (value.cell) {
+            let release!: () => void;
+            const wait = new Promise<void>((resolve) => release = resolve);
+            gate = {
+              cell: value.cell,
+              kind: value.kind,
+              blocked: false,
+              release,
+              wait,
+            };
+          }
+        }
+        return json(res, 200, {
+          cell: gate?.cell,
+          kind: gate?.kind,
+          blocked: gate?.blocked ?? false,
+        });
+      }
       if (url.pathname === "/mock/__mock/health") {
         return json(res, 200, {
           ok: true,
@@ -71,6 +126,8 @@ export async function createCloudMock(root: string) {
         });
       }
       if (url.pathname === "/mock/__mock/reset" && req.method === "POST") {
+        gate?.release();
+        gate = undefined;
         audit = [];
         handlers.clear();
         return json(res, 200, { ok: true });
@@ -89,6 +146,7 @@ export async function createCloudMock(root: string) {
           cell: id,
           method: req.method,
           path: url.pathname,
+          wire_path: wirePath,
           kind: /\/artifacts\/|\/artifact\/open/.test(url.pathname)
             ? "artifact"
             : req.method === "POST"
@@ -96,6 +154,30 @@ export async function createCloudMock(root: string) {
             : "poll",
           at: new Date().toISOString(),
         });
+        const active = gate?.cell === id ? gate : undefined;
+        if (
+          active?.kind === "poll" && req.method === "GET" &&
+          !req.url.startsWith("/artifacts/")
+        ) {
+          active.blocked = true;
+          await active.wait;
+        }
+        if (active?.kind === "stream" && req.method === "POST") {
+          const end = res.end.bind(res);
+          res.end = ((chunk: any, ...args: any[]) => {
+            const text = Buffer.isBuffer(chunk)
+              ? chunk.toString()
+              : String(chunk ?? "");
+            if (!text.includes("\n\n") || !/^(event:|data:)/.test(text)) {
+              return end(chunk, ...args);
+            }
+            const split = text.indexOf("\n\n") + 2;
+            res.write(text.slice(0, split));
+            active.blocked = true;
+            void active.wait.then(() => end(text.slice(split), ...args));
+            return res;
+          }) as typeof res.end;
+        }
         if (cell.driver === "aicc") {
           if (
             req.url.startsWith(`${cell.endpoint}/artifact/open`) &&
@@ -228,8 +310,13 @@ export async function createCloudMock(root: string) {
             provider: profile,
             cell: cell.id,
             path: url.pathname,
+            wire_path: wirePath,
             method: req.method,
             kind: "inference",
+            body: req.headers["content-type"]?.includes("application/json")
+              ? redact(JSON.parse(text))
+              : { bytes: bytes.length },
+            headers: redact(req.headers),
           });
         }
         const key = `provider:${profile}:${cell.id}`;
@@ -301,7 +388,8 @@ export async function createCloudMock(root: string) {
         );
         const value = await body(req);
         check(
-          [A, B, C, `${NS}-control`, "wire-v2", VARIANT].includes(value.model),
+          [A, B, C, `${NS}-control`, "wire-v2", VARIANT, UPSTREAM_MODEL]
+            .includes(value.model),
           "Unknown probe model",
         );
         check(

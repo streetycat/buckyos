@@ -15,6 +15,8 @@ export const NS = "cloudtest-802";
 export const A = `upstream/${NS}-a`, B = `${NS}-b`, C = `${NS}-c`;
 export const MAIN = `${NS}-main`, OTHER = `${NS}-other`, EXTRA = `${NS}-extra`;
 export const VARIANT = `${NS}-variant`;
+export const UPSTREAM_MODEL = `${NS}:tag`;
+export const PUBLIC_MODEL = `${NS}-tag`;
 export const instance = (profile: string) => `${profile}-instance`;
 export type Mutation = {
   id: string;
@@ -28,6 +30,8 @@ export type Mutation = {
   version: "v1" | "v2";
   desiredHot?: boolean;
   probe?: "variant";
+  beforeVersion?: number;
+  wirePath?: string;
 };
 export const mutations: Mutation[] = [
   {
@@ -352,6 +356,116 @@ export const mutations: Mutation[] = [
     probe: "variant",
   },
 ];
+mutations.push(
+  {
+    id: "model-family-add",
+    kind: "model_driver",
+    scope: "entry",
+    operation: "add",
+    before: "family-none",
+    after: "family-aicc",
+    targetWorks: true,
+    version: "v2",
+  },
+  {
+    id: "model-family-delete",
+    kind: "model_driver",
+    scope: "entry",
+    operation: "delete",
+    before: "family-aicc",
+    beforeVersion: 2,
+    after: "family-none",
+    targetWorks: true,
+    version: "v1",
+  },
+  {
+    id: "extra-client-add",
+    kind: "known_provider",
+    scope: "entry",
+    operation: "add",
+    before: "family-no-extra",
+    after: "family-aicc",
+    targetWorks: true,
+    version: "v2",
+  },
+  {
+    id: "extra-client-delete",
+    kind: "known_provider",
+    scope: "entry",
+    operation: "delete",
+    before: "family-aicc",
+    beforeVersion: 2,
+    after: "family-no-extra",
+    targetWorks: true,
+    version: "v1",
+  },
+  {
+    id: "rule-client-delete",
+    kind: "provider_rules",
+    scope: "entry",
+    operation: "delete",
+    before: "family-rule",
+    after: "family-aicc",
+    targetWorks: true,
+    version: "v2",
+  },
+  {
+    id: "client-template-update",
+    kind: "known_provider",
+    scope: "entry",
+    operation: "update",
+    before: "baseline",
+    after: "known-client-v2",
+    targetWorks: true,
+    version: "v2",
+    wirePath: "/mock/probe/v2/v1/embeddings",
+  },
+  {
+    id: "instance-address-pinned",
+    kind: "known_provider",
+    scope: "entry",
+    operation: "update",
+    before: "baseline",
+    after: "known-default-v2",
+    targetWorks: true,
+    version: "v1",
+    wirePath: "/mock/probe/v1/v1/embeddings",
+  },
+  {
+    id: "model-family-update",
+    kind: "model_driver",
+    scope: "entry",
+    operation: "update",
+    before: "family-openai",
+    after: "family-aicc",
+    targetWorks: true,
+    version: "v2",
+    wirePath: "/mock/probe/v1/v1",
+  },
+  {
+    id: "rule-client-override",
+    kind: "provider_rules",
+    scope: "entry",
+    operation: "update",
+    before: "family-aicc",
+    beforeVersion: 2,
+    after: "family-rule",
+    targetWorks: true,
+    version: "v1",
+  },
+  {
+    id: "extra-client-template-update",
+    kind: "known_provider",
+    scope: "entry",
+    operation: "update",
+    before: "family-aicc",
+    beforeVersion: 2,
+    after: "known-extra-v2",
+    targetWorks: true,
+    version: "v2",
+    wirePath: "/mock/probe/v2/v1",
+  },
+);
 function file(kind: string, id: string, document: Json): SourceFile {
   const [dir, suffix] = ({
     model_driver: ["models", ".model.json"],
@@ -406,6 +520,14 @@ export function probeFiles(root: string, phase = "baseline"): SourceFile[] {
     file("model_driver", NS, {
       ...header("model-driver", 2),
       model_driver_id: NS,
+      ...((phase.startsWith("family-") || phase === "known-extra-v2")
+        ? {
+          ...(phase === "family-none" ? {} : {
+            protocol_family_id: phase === "family-openai" ? "openai" : "aicc",
+          }),
+          schema_revision: 2,
+        }
+        : {}),
       models,
       patterns: [],
       defaults: {},
@@ -440,6 +562,15 @@ export function probeFiles(root: string, phase = "baseline"): SourceFile[] {
       patterns: [{ match: "*", exclude: true }],
       variants: [],
     };
+    if (
+      profile === MAIN &&
+      (phase.startsWith("family-") || phase === "known-extra-v2")
+    ) {
+      delete rules.models[0].operations;
+      if (phase === "family-rule") {
+        rules.models[0].protocol_adapter_id = "openai-embeddings";
+      }
+    }
     if (profile === MAIN && phase === "no-rule") {
       rules.models = rules.models.filter((x: Json) => x.id !== A);
     }
@@ -461,6 +592,13 @@ export function probeFiles(root: string, phase = "baseline"): SourceFile[] {
     ) {
       rules.model_driver_overrides = {
         [A]: `${NS}/${phase === "mapping-v2" ? C : B}`,
+      };
+    }
+    if (profile === MAIN && phase.startsWith("identity-")) {
+      rules.static_inventory_models[0] = UPSTREAM_MODEL;
+      rules.models[0].id = PUBLIC_MODEL;
+      rules.model_driver_overrides = phase === "identity-none" ? {} : {
+        [PUBLIC_MODEL]: `${NS}/${phase === "identity-v2" ? B : A}`,
       };
     }
     if (variant && profile === MAIN) {
@@ -511,7 +649,7 @@ export function probeFiles(root: string, phase = "baseline"): SourceFile[] {
     discovery_behavior_id: "catalog-only",
     provider_rules_id: profile,
     base_url: `${root}/mock/probe/${
-      profile === MAIN && phase === "known-v2" ? "v2" : "v1"
+      profile === MAIN && phase === "known-default-v2" ? "v2" : "v1"
     }/v1`,
     credential: profile === MAIN && phase === "known-v2"
       ? { kind: "named_header", header_name: "x-cloud-version" }
@@ -522,11 +660,29 @@ export function probeFiles(root: string, phase = "baseline"): SourceFile[] {
       account: { mode: "unsupported" },
     },
   });
+  const configuredKnown = (profile: string): Json => {
+    const provider = known(profile);
+    if (profile === MAIN && phase === "known-client-v2") {
+      provider.protocol_adapter_base_url = `${root}/mock/probe/v2/v1`;
+    }
+    if (profile === MAIN && phase === "known-extra-v2") {
+      provider.extra_protocol_adapters.find((c: Json) => c.id === "aicc-krpc")
+        .base_url = `${root}/mock/probe/v2/v1`;
+    }
+    if (profile === MAIN && phase === "family-no-extra") {
+      provider.extra_protocol_adapters = provider.extra_protocol_adapters
+        .filter((c: Json) => c.id !== "aicc-krpc");
+    }
+    return provider;
+  };
   out.push(
     file("known_provider", MAIN, {
       ...header("known-provider"),
+      ...(["known-client-v2", "known-extra-v2"].includes(phase)
+        ? { schema_revision: 3 }
+        : {}),
       catalog_id: MAIN,
-      providers: [known(MAIN), known(EXTRA)],
+      providers: [configuredKnown(MAIN), known(EXTRA)],
     }),
   );
   out.push(
@@ -573,6 +729,9 @@ export async function baseline(root: string): Promise<SourceFile[]> {
         // Limit replacement to endpoint-bearing fields, retaining labels/help links.
         p.base_url = rewrite(p.base_url);
         p.connection = rewrite(p.connection);
+        p.protocol_adapter_base_url = rewrite(p.protocol_adapter_base_url);
+        p.extra_protocol_adapters = rewrite(p.extra_protocol_adapters);
+        p.software_signature = rewrite(p.software_signature);
         if (p.operation_base_urls) {
           p.operation_base_urls = rewrite(p.operation_base_urls);
         }
@@ -659,6 +818,12 @@ export function cellFiles(cell: Cell, root: string): SourceFile[] {
     file("model_driver", profile, {
       ...header("model-driver", 2),
       model_driver_id: profile,
+      ...(exact?.document.protocol_family_id
+        ? {
+          protocol_family_id: exact.document.protocol_family_id,
+          schema_revision: 2,
+        }
+        : {}),
       models: [model],
       patterns: [],
       defaults: {},
@@ -702,6 +867,88 @@ export function cellFiles(cell: Cell, root: string): SourceFile[] {
           account: { mode: "unsupported" },
         },
       }],
+    }),
+  ];
+}
+export function lifecycleFiles(
+  cell: Cell,
+  root: string,
+  phase: "absent" | "v1" | "excluded",
+): SourceFile[] {
+  const files = cellFiles(cell, root);
+  const driver = files.find((f) => f.kind === "model_driver")!.document;
+  const rules = files.find((f) => f.kind === "provider_rules")!.document;
+  const control = `${cell.model}-control`;
+  const origin = driver.models[0].id;
+  driver.models.push({
+    ...structuredClone(driver.models[0]),
+    id: `${origin}-control`,
+  });
+  rules.static_inventory_models.push(control);
+  rules.model_driver_overrides[control] =
+    `${driver.model_driver_id}/${origin}-control`;
+  rules.models.push({ ...structuredClone(rules.models[0]), id: control });
+  if (phase === "excluded") driver.models[0].exclude = true;
+  if (phase === "absent") {
+    driver.models.shift();
+    rules.static_inventory_models.shift();
+    rules.models.shift();
+    delete rules.model_driver_overrides[cell.model];
+  }
+  return files;
+}
+export function providerCells(all: Cell[]): Cell[] {
+  const wanted = [
+    ["openai", "openai-responses", "llm"],
+    ["openai", "openai-embeddings", "embedding.text"],
+    ["gemini", "gemini-interactions", "llm"],
+    ["gemini", "gemini-generate-content", "embedding.text"],
+    ["minimax", "legacy-claude-messages", "llm"],
+    ["minimax", "minimax-media", "audio.tts"],
+    ["openrouter", "openrouter-responses", "llm"],
+    ["openrouter", "openai-embeddings", "embedding.text"],
+    ["bailian", "bailian-responses", "llm"],
+    ["doubao", "doubao-media", "image.txt2img"],
+  ];
+  return wanted.map(([profile, adapter, api]) => {
+    const cell = all.find((c) =>
+      c.profile === profile && c.adapter === adapter &&
+      c.api === api && c.mode === "immediate"
+    );
+    check(cell, `Missing real provider contract ${profile}/${adapter}/${api}`);
+    return cell;
+  });
+}
+export function providerFiles(base: SourceFile[], cell: Cell): SourceFile[] {
+  const source = base.find((f) =>
+    f.kind === "known_provider" &&
+    f.document.providers.some((p: Json) =>
+      p.provider_profile_id === cell.profile
+    )
+  );
+  check(source, `Missing Known Provider ${cell.profile}`);
+  const provider = structuredClone(
+    source.document.providers.find((p: Json) =>
+      p.provider_profile_id === cell.profile
+    ),
+  );
+  const profile = cellProfile(cell);
+  const rules = base.find((f) =>
+    f.kind === "provider_rules" &&
+    f.id === (provider.provider_rules_id ?? cell.profile)
+  );
+  check(rules, `Missing production Rules ${cell.profile}`);
+  provider.provider_rules_id = profile;
+  provider.provider_profile_id = profile;
+  return [
+    file("known_provider", profile, {
+      ...structuredClone(source.document),
+      catalog_id: profile,
+      providers: [provider],
+    }),
+    file("provider_rules", profile, {
+      ...structuredClone(rules.document),
+      provider_profile_id: profile,
     }),
   ];
 }

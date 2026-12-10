@@ -86,6 +86,7 @@ export async function catalog(): Promise<ProviderProtocolCatalog> {
   templates = await metadataFiles();
   const value = structuredClone(await loadProviderProtocolCatalog());
   for (const p of value.providers) {
+    if (p.provider_profile_id === "qwen") p.provider_profile_id = "bailian";
     for (const c of p.contracts) {
       c.protocol_adapter_id = adapterFor(p.provider_driver, c.operation);
       if (

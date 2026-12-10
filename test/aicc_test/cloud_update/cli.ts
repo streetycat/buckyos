@@ -3,7 +3,16 @@ import { readFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { catalog, cells, coverage, registeredIds } from "./catalog.ts";
-import { baseline, cellFiles, mutations, NS, probeFiles } from "./fixtures.ts";
+import {
+  baseline,
+  cellFiles,
+  lifecycleFiles,
+  mutations,
+  NS,
+  probeFiles,
+  providerCells,
+  providerFiles,
+} from "./fixtures.ts";
 import {
   check,
   http,
@@ -17,6 +26,7 @@ import {
 import { command, lock, Publisher } from "./publisher.ts";
 import { createCloudMock } from "./mock.ts";
 import { Runner } from "./runner.ts";
+import { selectCases } from "./selection.ts";
 
 const args = process.argv.slice(2);
 function option(name: string, fallback?: string): string | undefined {
@@ -71,6 +81,9 @@ async function main(): Promise<void> {
     const phases = [
       ...new Set([
         "baseline",
+        "identity-v1",
+        "identity-v2",
+        "identity-none",
         ...mutations.flatMap((m) => [m.before, m.after]),
       ]),
     ];
@@ -81,7 +94,19 @@ async function main(): Promise<void> {
         rejected: ["bad-model", "bad-rules"].includes(name),
         files: probeFiles(root, name),
       })),
-      cells: all.map((c) => ({ name: c.id, files: cellFiles(c, root) })),
+      cells: [
+        ...all.map((c) => ({ name: c.id, files: cellFiles(c, root) })),
+        ...selectCases(all, { suite: "full" }).lifecycle.flatMap((c) =>
+          (["absent", "v1", "excluded"] as const).map((phase) => ({
+            name: `lifecycle.${c.adapter}.${phase}`,
+            files: lifecycleFiles(c, root, phase),
+          }))
+        ),
+        ...providerCells(all).map((c) => ({
+          name: `provider.${c.id}`,
+          files: providerFiles(base, c),
+        })),
+      ],
     });
     console.log(`${config.report_dir}/fixture-bundle.json`);
     return;
@@ -91,13 +116,15 @@ async function main(): Promise<void> {
     const registry = (await registeredIds()).map((protocol_adapter_id) => ({
       protocol_adapter_id,
     }));
+    const selection = selectCases(all, { suite: "full" });
     await save(join(config.report_dir, "plan.json"), {
       coverage: coverage(registry, all),
       cells: all,
       mutations,
+      cases: selection.ids,
     });
     console.log(
-      `${registry.length} registered adapters, ${all.length} protocol cells, ${mutations.length} mutations × 3 instance states. Plan: ${config.report_dir}/plan.json`,
+      `${registry.length} registered adapters, ${all.length} protocol cells, ${mutations.length} mutations × 3 instance states, ${selection.lifecycle.length} adapter lifecycles, ${selection.providers.length} provider fixtures, ${selection.inflight.length} inflight cases. Full: ${selection.ids.length} cases. Plan: ${config.report_dir}/plan.json`,
     );
     check(
       !coverage(registry, all).missing.length,
@@ -248,38 +275,11 @@ async function main(): Promise<void> {
         elapsed_ms: 0,
         error: String(e),
       });
-      const all = cells(await catalog(), true);
-      let selected = all.filter((c) =>
-        !option("--adapter") || c.adapter === option("--adapter")
-      );
-      if (suite === "smoke" && !option("--case")) {
-        selected = selected.filter((c, i, list) =>
-          list.findIndex((x) => x.adapter === c.adapter) === i
-        );
-      }
-      selected = selected.filter((c) =>
-        !option("--case") || `protocol.${c.id}` === option("--case")
-      );
-      const ids = [
-        ...selected.map((c) => `protocol.${c.id}`),
-        ...(!option("--adapter")
-          ? ["source-fallback", "ingress.openai"].filter((id) =>
-            !option("--case") || option("--case") === id
-          )
-          : []),
-        ...mutations.filter(() =>
-          !option("--adapter") || option("--adapter") === "openai-embeddings"
-        )
-          .flatMap((m) =>
-            (suite === "full" ? ["hot", "disabled", "uncreated"] : ["hot"]).map(
-              (cohort) => `${m.id}.${cohort}`,
-            )
-          )
-          .filter((id) =>
-            !option("--case") || id === option("--case") ||
-            id.startsWith(`${option("--case")}.`)
-          ),
-      ];
+      const ids = selectCases(cells(await catalog(), true), {
+        suite,
+        case: option("--case"),
+        adapter: option("--adapter"),
+      }).ids;
       for (const id of ids) {
         if (!runner.results.some((r) => r.id === id)) {
           runner.results.push({ id, status: "not_run", elapsed_ms: 0 });

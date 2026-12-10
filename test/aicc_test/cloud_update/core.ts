@@ -57,6 +57,75 @@ export async function http(
   );
   return JSON.parse(text);
 }
+export class AiccFailure extends Error {
+  readonly code?: string;
+  constructor(readonly phase: string, readonly detail: Json) {
+    super(`${phase}: ${JSON.stringify(detail)}`);
+    this.code = detail.data?.code ?? detail.code;
+  }
+}
+export function assertUnavailable(error: unknown): Json {
+  check(error instanceof AiccFailure, `Not an AICC rejection: ${error}`);
+  check(
+    [
+      "no_candidate_model",
+      "no_provider_available",
+      "unsupported_operation",
+      "resource_not_permitted",
+    ].includes(error.code ?? "") &&
+      (error.detail.data ?? error.detail).details?.reason !== "unpriced",
+    `Unexpected availability rejection: ${error}`,
+  );
+  return { phase: error.phase, code: error.code, detail: error.detail };
+}
+export function assertMissingProfile(error: unknown, profile: string): Json {
+  check(
+    error instanceof AiccFailure,
+    `Not a provider management rejection: ${error}`,
+  );
+  const message = typeof error.detail === "string"
+    ? error.detail
+    : error.detail.message;
+  check(
+    typeof message === "string" &&
+      message.includes(`provider profile \`${profile}\` is not registered`),
+    `Unexpected activation failure: ${error}`,
+  );
+  return { phase: error.phase, detail: error.detail };
+}
+export async function terminal(
+  client: { taskManager: { call(method: string, params: Json): Promise<any> } },
+  value: any,
+  timeout: number,
+): Promise<any> {
+  check(value && typeof value === "object", "Missing typed AICC response");
+  if (value.status === "failed") {
+    throw new AiccFailure(
+      "inference",
+      value.error ?? value.result?.error ?? value,
+    );
+  }
+  if (value.status === "succeeded") return value;
+  check(
+    value.status === "running" && typeof value.task_id === "string",
+    "Invalid running AICC response",
+  );
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const raw = await client.taskManager.call("get_task", {
+      task_id: value.task_id,
+    });
+    const task = raw.task ?? raw;
+    if (task.phase === "Terminal") {
+      if (task.outcome !== "Succeeded") {
+        throw new AiccFailure("task", task.error ?? {});
+      }
+      return { ...task, provider_task_ref: value.provider_task_ref };
+    }
+    await sleep(200);
+  }
+  throw new Error(`task ${value.task_id} timed out`);
+}
 export class Rpc {
   beforeCall?: () => Promise<void>;
   constructor(
@@ -78,7 +147,7 @@ export class Rpc {
       }),
     }, this.timeout);
     check(result.sys?.[0] === seq, `${method}: mismatched kRPC sequence`);
-    check(!result.error, `${method}: ${JSON.stringify(result.error)}`);
+    if (result.error) throw new AiccFailure(method, result.error);
     check("result" in result, `${method}: missing result`);
     return result.result;
   }

@@ -8,15 +8,29 @@ import {
   A,
   B,
   baseline,
+  cellFiles,
   EXTRA,
+  lifecycleFiles,
   MAIN,
   mutations,
   NS,
   probeFiles,
+  providerCells,
+  providerFiles,
 } from "./fixtures.ts";
 import { createCloudMock } from "./mock.ts";
-import { digest, http, redact, reports } from "./core.ts";
+import {
+  AiccFailure,
+  assertUnavailable,
+  digest,
+  http,
+  redact,
+  reports,
+  terminal,
+  until,
+} from "./core.ts";
 import { command, lock, Publisher, sourceDiff } from "./publisher.ts";
+import { selectCases } from "./selection.ts";
 
 Deno.test("all registered adapters have explicit contracts; runtime operation gaps fail closed", async () => {
   const all = cells(await catalog());
@@ -103,6 +117,9 @@ Deno.test("all published endpoint fields are confined to the mock origin", async
       collect(p.base_url);
       collect(p.connection);
       collect(p.operation_base_urls);
+      collect(p.protocol_adapter_base_url);
+      collect(p.extra_protocol_adapters);
+      collect(p.software_signature);
     }
   }
   assert.ok(urls.length > 20);
@@ -402,5 +419,250 @@ Deno.test("Gemini generateContent SSE uses its native URL/query instead of an Op
     assert.equal(response.status, 200, text);
     assert.equal(response.headers.get("content-type"), "text/event-stream");
     assert.ok(text.startsWith("data: "));
+  });
+});
+
+Deno.test("availability assertions reject quota, authentication, transport and untyped failures", async () => {
+  for (
+    const code of [
+      "no_candidate_model",
+      "no_provider_available",
+      "unsupported_operation",
+      "resource_not_permitted",
+    ]
+  ) {
+    assert.equal(
+      assertUnavailable(new AiccFailure("embedding.text", { code })).code,
+      code,
+    );
+  }
+  for (
+    const code of [
+      "timeout",
+      "quota_unavailable",
+      "quota_exhausted",
+      "credit_insufficient",
+      "internal_error",
+      "provider_error",
+      "invalid_request",
+    ]
+  ) {
+    assert.throws(() =>
+      assertUnavailable(new AiccFailure("embedding.text", { code }))
+    );
+  }
+  assert.throws(() => assertUnavailable(new Error("no_candidate_model")));
+  assert.throws(() =>
+    assertUnavailable(
+      new AiccFailure("embedding.text", {
+        code: "resource_not_permitted",
+        data: { details: { reason: "unpriced" } },
+      }),
+    )
+  );
+  const client = {
+    taskManager: {
+      call: () =>
+        Promise.resolve({
+          phase: "Terminal",
+          outcome: "Failed",
+          error: { code: "quota_unavailable" },
+        }),
+    },
+  };
+  await assert.rejects(
+    () => terminal(client, { status: "running", task_id: "t" }, 1000),
+    (error: unknown) =>
+      error instanceof AiccFailure && error.code === "quota_unavailable",
+  );
+});
+
+Deno.test("full and smoke plans include hot lifecycle for every adapter and exact reruns", async () => {
+  const all = cells(await catalog());
+  const full = selectCases(all, { suite: "full" });
+  const smoke = selectCases(all, { suite: "smoke" });
+  assert.equal(new Set(full.ids).size, full.ids.length);
+  assert.equal(full.lifecycle.length, (await registeredIds()).length);
+  assert.equal(smoke.lifecycle.length, full.lifecycle.length);
+  assert.equal(full.inflight.length, 2);
+  assert.equal(full.providers.length, 10);
+  assert.ok(full.ids.includes("identity.upstream-model"));
+  for (const id of full.ids) {
+    assert.deepEqual(
+      selectCases(all, { suite: "full", case: id }).ids,
+      id === "coverage.registry" ? [id] : ["coverage.registry", id],
+    );
+  }
+  assert.ok(
+    selectCases(all, { suite: "full", adapter: "bailian-responses" }).providers
+      .length,
+  );
+});
+
+Deno.test("real provider fixtures retain discovery, all clients and original rules without forced binding", async () => {
+  const all = cells(await catalog());
+  const base = await baseline("http://mock.test");
+  for (const cell of providerCells(all)) {
+    const files = providerFiles(base, cell);
+    const original = base.find((f) =>
+      f.kind === "known_provider" &&
+      f.document.providers.some((p: any) =>
+        p.provider_profile_id === cell.profile
+      )
+    )!;
+    const known = files[0].document.providers[0];
+    const source = original.document.providers.find((p: any) =>
+      p.provider_profile_id === cell.profile
+    );
+    assert.deepEqual({
+      ...known,
+      provider_profile_id: source.provider_profile_id,
+      provider_rules_id: source.provider_rules_id,
+    }, source);
+    const rules = base.find((f) =>
+      f.kind === "provider_rules" && f.id === source.provider_rules_id
+    )!;
+    assert.deepEqual(
+      { ...files[1].document, provider_profile_id: rules.id },
+      rules.document,
+    );
+  }
+  const minimax = providerFiles(
+    base,
+    providerCells(all).find((c) => c.adapter === "minimax-media")!,
+  )[0].document.providers[0];
+  assert.equal(minimax.credential.header_name, "x-api-key");
+  assert.equal(minimax.extra_protocol_adapters[0].credential.kind, "bearer");
+});
+
+Deno.test("adapter lifecycle versions preserve a callable sibling and model family schema", async () => {
+  const all = cells(await catalog());
+  for (const cell of selectCases(all, { suite: "full" }).lifecycle) {
+    const versions = ["absent", "v1", "excluded"].map((phase) =>
+      lifecycleFiles(
+        cell,
+        "http://mock.test",
+        phase as "absent" | "v1" | "excluded",
+      )
+    );
+    const drivers = versions.map((files) =>
+      files.find((f) => f.kind === "model_driver")!.document
+    );
+    assert.deepEqual(drivers.map((d) => d.models.length), [1, 2, 2]);
+    assert.equal(drivers[2].models[0].exclude, true);
+    assert.deepEqual(drivers[0].models[0], drivers[2].models[1]);
+    const driver = cellFiles(cell, "http://mock.test")[0].document;
+    if (driver.protocol_family_id) assert.equal(driver.schema_revision, 2);
+  }
+  const profile = (phase: string) =>
+    probeFiles("http://mock.test", phase)
+      .find((f) => f.kind === "known_provider" && f.id === MAIN)!.document
+      .providers[0];
+  assert.equal(profile("known-v2").base_url, profile("baseline").base_url);
+  assert.equal(profile("known-client-v2").credential.kind, "bearer");
+  assert.match(
+    profile("known-client-v2").protocol_adapter_base_url,
+    /\/v2\/v1$/,
+  );
+});
+
+Deno.test("Mock gates pause after the first native SSE event and before polling, then release", async () => {
+  const cell = cells(await catalog()).find((c) =>
+    c.driver === "openai" && c.api === "llm" && c.mode === "stream"
+  )!;
+  await withMock(async (origin) => {
+    const gate = `${origin}/mock/__mock/gate`;
+    await http(gate, {
+      method: "POST",
+      body: JSON.stringify({ cell: cell.id, kind: "stream" }),
+    });
+    const response = await fetch(
+      `${origin}/mock/cell/${encodeURIComponent(cell.id)}${
+        cell.contract.path.replace("{model}", cell.model)
+      }`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer fake",
+        },
+        body: JSON.stringify({
+          model: cell.model,
+          input: "hello",
+          stream: true,
+        }),
+      },
+    );
+    assert.equal(response.status, 200);
+    const reader = response.body!.getReader();
+    const first = await reader.read();
+    assert.match(new TextDecoder().decode(first.value), /^(event:|data:)/);
+    assert.equal((await http(gate)).blocked, true);
+    const rest = reader.read();
+    let finished = false;
+    void rest.then(() => finished = true);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(finished, false);
+    await http(gate, { method: "POST", body: "{}" });
+    assert.ok((await rest).value!.length > 0);
+    let next = await reader.read();
+    while (!next.done) {
+      assert.ok(next.value.length);
+      next = await reader.read();
+    }
+    await http(gate, {
+      method: "POST",
+      body: JSON.stringify({ cell: cell.id, kind: "poll" }),
+    });
+    const poll = fetch(
+      `${origin}/mock/cell/${encodeURIComponent(cell.id)}/missing-poll`,
+    );
+    await until(
+      "poll paused",
+      async () => (await http(gate)).blocked ? true : undefined,
+    );
+    await http(gate, { method: "POST", body: "{}" });
+    await (await poll).text();
+    assert.equal((await http(gate)).blocked, false);
+  });
+});
+
+Deno.test("MiniMax origin-relative endpoints keep strict contracts and real wire paths", async () => {
+  const cell = cells(await catalog()).find((c) =>
+    c.adapter === "minimax-media" && c.api === "audio.tts"
+  )!;
+  await withMock(async (origin) => {
+    const request = {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer fake",
+      },
+      body: JSON.stringify({ model: cell.model, text: "hello" }),
+    };
+    assert.equal((await fetch(`${origin}/v1/t2a_v2`, request)).status, 400);
+    await http(`${origin}/mock/__mock/select`, {
+      method: "POST",
+      body: JSON.stringify({ cell: cell.id }),
+    });
+    const result = await http(`${origin}/v1/t2a_v2`, request);
+    assert.equal(result.base_resp.status_code, 0);
+    const records = (await http(`${origin}/mock/__mock/requests`)).requests;
+    assert.equal(records.at(-1).wire_path, "/v1/t2a_v2");
+    assert.equal(records.at(-1).cell, cell.id);
+    const bad = await fetch(`${origin}/v1/t2a_v2`, { ...request, body: "{}" });
+    assert.equal(bad.status, 400);
+    await bad.text();
+    await http(`${origin}/mock/__mock/select`, {
+      method: "POST",
+      body: JSON.stringify({ profile: "minimax" }),
+    });
+    await http(`${origin}/v1/t2a_v2`, request);
+    const provider = (await http(`${origin}/mock/__mock/requests`)).requests.at(
+      -1,
+    );
+    assert.equal(provider.provider, "minimax");
+    assert.equal(provider.body.model, cell.model);
+    assert.equal(provider.headers.authorization, "[REDACTED]");
   });
 });

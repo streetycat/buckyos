@@ -9,16 +9,21 @@ import {
   cellProfile,
   EXTRA,
   instance,
+  lifecycleFiles,
   MAIN,
   type Mutation,
-  mutations,
   NS,
   OTHER,
   probeFiles,
+  providerFiles,
+  PUBLIC_MODEL,
   type SourceFile,
+  UPSTREAM_MODEL,
   VARIANT,
 } from "./fixtures.ts";
 import {
+  assertMissingProfile,
+  assertUnavailable,
   check,
   digest,
   http,
@@ -28,14 +33,16 @@ import {
   type Result,
   save,
   session,
+  terminal,
   until,
 } from "./core.ts";
 import { Publisher, sourceDiff } from "./publisher.ts";
 import {
   assertT15ResponseMapping,
   buildT15TypedParams,
-  terminal,
 } from "../acceptance/run_t15_gateway.ts";
+
+import { selectCases } from "./selection.ts";
 
 export type RunOptions = {
   suite: "smoke" | "full";
@@ -270,7 +277,7 @@ export class Runner {
       llm ? "llm" : "embedding.text",
       llm ? "chat.completions.create" : "embedding.text",
     );
-    let result: any, error: string | undefined;
+    let result: any, error: string | undefined, rejection: Json | undefined;
     try {
       result = await this.client.aicc.call(
         llm ? "chat.completions.create" : "embedding.text",
@@ -290,7 +297,6 @@ export class Runner {
           idempotency_key: `${this.runId}:${++this.counter}`,
         },
       );
-      if (result.status === "failed") throw new Error(JSON.stringify(result));
       await this.track(result);
       result = await terminal(
         this.client,
@@ -298,6 +304,7 @@ export class Runner {
         this.config.timeout_ms ?? 30_000,
       );
     } catch (e) {
+      if (!works) rejection = assertUnavailable(e);
       error = String(e);
     }
     const after = await http(`${this.config.mock_url}/mock/__mock/requests`);
@@ -337,7 +344,16 @@ export class Runner {
           JSON.stringify(requests)
         }`,
       );}
-    return { model, profile, works, version, result, error, requests };
+    return {
+      model,
+      profile,
+      works,
+      version,
+      result,
+      error,
+      rejection,
+      requests,
+    };
   }
   private async record(
     id: string,
@@ -436,7 +452,7 @@ export class Runner {
         ].includes(m.before);
       evidence.before_call = await target(
         cohort === "hot" && initiallyAvailable,
-        m.before === "exact-over-pattern" ? 2 : 1,
+        m.beforeVersion ?? (m.before === "exact-over-pattern" ? 2 : 1),
       );
       evidence.diff = sourceDiff(before, after);
       evidence.update = await this.publish(after, m.rejected);
@@ -452,6 +468,14 @@ export class Runner {
             m.targetWorks,
             m.version === "v2" ? 2 : 1,
           );
+          if (m.wirePath) {
+            check(
+              evidence.after_call.requests[0]?.path === m.wirePath,
+              `Wrong hot client endpoint: ${
+                JSON.stringify(evidence.after_call.requests)
+              }`,
+            );
+          }
         } catch (e) {
           hotErrors.push(String(e));
           evidence.hot_defect = String(e);
@@ -486,12 +510,21 @@ export class Runner {
             !m.targetWorks,
             `Expected provider activation to succeed: ${e}`,
           );
+          evidence.activation_rejection = assertMissingProfile(e, MAIN);
         }
         await this.settle(false);
         evidence.after_enable = await target(
           m.targetWorks,
           m.version === "v2" ? 2 : 1,
         );
+        if (m.wirePath) {
+          check(
+            evidence.after_enable.requests[0]?.path === m.wirePath,
+            `Wrong activated client endpoint: ${
+              JSON.stringify(evidence.after_enable.requests)
+            }`,
+          );
+        }
       }
       const controlModel = m.scope === "entry" && m.kind !== "known_provider"
         ? B
@@ -515,6 +548,14 @@ export class Runner {
         m.targetWorks,
         m.version === "v2" ? 2 : 1,
       );
+      if (m.wirePath) {
+        check(
+          evidence.rebuilt.requests[0]?.path === m.wirePath,
+          `Wrong rebuilt client endpoint: ${
+            JSON.stringify(evidence.rebuilt.requests)
+          }`,
+        );
+      }
       evidence.restored_publish = await this.publish(
         this.phase(m.probe === "variant" ? "variant-v1" : "baseline"),
       );
@@ -626,6 +667,146 @@ export class Runner {
     }
     return out;
   }
+  private async cellParams(cell: Cell, profile: string): Promise<Json> {
+    const native = cell.driver === "aicc" || cell.api === "audio.caption"
+      ? await readJson(
+        join(
+          REPO,
+          `src/frame/aicc/src/protocol/testdata/aicc_contract/v1/requests/${cell.method}.json`,
+        ),
+      )
+      : undefined;
+    const params = native
+      ? {
+        ...native.params,
+        exact_model: `${cell.model}@${instance(profile)}`,
+      }
+      : {
+        ...buildT15TypedParams(
+          cell.api,
+          `${cell.model}@${instance(profile)}`,
+          this.runId,
+          cell.mode as any,
+          cell.id,
+        ),
+        ...(cell.contract.canonical_request_overrides ?? {}),
+      };
+    params.idempotency_key = `${this.runId}:${++this.counter}`;
+    params.execution_mode = cell.mode === "stream" ? "stream" : "immediate";
+    delete params.aicc_contract_version;
+    return params;
+  }
+  private async exercise(
+    cell: Cell,
+    profile = cellProfile(cell),
+    real = false,
+  ): Promise<Json> {
+    await http(`${this.config.mock_url}/mock/__mock/select`, {
+      method: "POST",
+      body: JSON.stringify(
+        real ? { profile: cell.profile } : { cell: cell.id },
+      ),
+    });
+    await this.quota(profile, cell.api, cell.method);
+    const before =
+      (await http(`${this.config.mock_url}/mock/__mock/requests`)).requests
+        .length;
+    const params = await this.cellParams(cell, profile);
+    const route = await this.client.aicc.call("route.resolve", {
+      api_type: cell.api,
+      logical_model: params.exact_model,
+      execution_mode: cell.mode === "stream" ? "stream" : "immediate",
+    });
+    check(
+      route.protocol_adapter_id === cell.adapter &&
+        route.operation === cell.operation,
+      `Unexpected binding: ${JSON.stringify(route)}`,
+    );
+    const submitted = await this.client.aicc.call(cell.method, params);
+    await this.track(submitted);
+    const result = await terminal(
+      this.client,
+      submitted,
+      this.config.timeout_ms ?? 30_000,
+    );
+    if (cell.driver !== "aicc") {
+      assertT15ResponseMapping(cell.api, result, cell.contract);
+    }
+    const artifacts = await this.artifacts(result, cell);
+    const audit = (await http(`${this.config.mock_url}/mock/__mock/requests`))
+      .requests.slice(before);
+    check(
+      audit.some((r: Json) =>
+        r.kind === "inference" &&
+        (real ? r.provider === cell.profile : r.cell === cell.id)
+      ),
+      "No matching upstream inference",
+    );
+    let wire: Json[] = audit;
+    if (!real && cell.driver !== "aicc") {
+      wire = (await http(
+        `${this.config.mock_url}/mock/cell/${
+          encodeURIComponent(cell.id)
+        }/__mock/requests`,
+      )).requests;
+      check(
+        wire.length > 0 && wire.every((r) => !r.validation_errors?.length),
+        `Wire validation failed: ${JSON.stringify(wire)}`,
+      );
+      if (cell.mode === "background" && cell.contract.async_protocol) {
+        check(
+          wire.some((r) =>
+            r.async_step === "poll" || r.async_step === "result"
+          ),
+          "Async case did not exercise task polling/result",
+        );
+      }
+    }
+    return {
+      route,
+      request: { method: cell.method, params },
+      result,
+      artifacts,
+      mock: { requests: wire },
+      audit,
+      coverage: {
+        adapter: cell.adapter,
+        operation: cell.operation,
+        api: cell.api,
+        mode: cell.mode,
+        profile: cell.profile,
+      },
+    };
+  }
+  private async unavailableCell(
+    cell: Cell,
+    profile = cellProfile(cell),
+  ): Promise<Json> {
+    await this.quota(profile, cell.api, cell.method);
+    const before =
+      (await http(`${this.config.mock_url}/mock/__mock/requests`)).requests
+        .length;
+    let failure: unknown;
+    try {
+      const result = await this.client.aicc.call(
+        cell.method,
+        await this.cellParams(cell, profile),
+      );
+      await this.track(result);
+      await terminal(this.client, result, this.config.timeout_ms ?? 30_000);
+    } catch (error) {
+      failure = error;
+    }
+    const rejection = assertUnavailable(failure);
+    const requests =
+      (await http(`${this.config.mock_url}/mock/__mock/requests`)).requests
+        .slice(before);
+    check(
+      !requests.some((r: Json) => r.kind === "inference"),
+      "Unavailable model reached upstream",
+    );
+    return { rejection, requests };
+  }
   private async protocol(cell: Cell): Promise<void> {
     await this.record(`protocol.${cell.id}`, async (evidence) => {
       await this.settingsWith([]);
@@ -646,75 +827,166 @@ export class Runner {
       await http(`${this.config.mock_url}/mock/__mock/reset`, {
         method: "POST",
       });
-      const native = cell.driver === "aicc" || cell.api === "audio.caption"
-        ? await readJson(
-          join(
-            REPO,
-            `src/frame/aicc/src/protocol/testdata/aicc_contract/v1/requests/${cell.method}.json`,
-          ),
-        )
-        : undefined;
-      const params = native
-        ? {
-          ...native.params,
-          exact_model: `${cell.model}@${instance(profile)}`,
-          idempotency_key: `${this.runId}:${cell.id}`,
-        }
-        : {
-          ...buildT15TypedParams(
-            cell.api,
-            `${cell.model}@${instance(profile)}`,
-            this.runId,
-            cell.mode as any,
-            cell.id,
-          ),
-          ...(cell.contract.canonical_request_overrides ?? {}),
-        };
-      delete params.aicc_contract_version;
-      evidence.request = { method: cell.method, params };
-      await this.quota(profile, cell.api, cell.method);
-      const result = await this.client.aicc.call(cell.method, params);
-      await this.track(result);
-      evidence.result = await terminal(
-        this.client,
-        result,
-        this.config.timeout_ms ?? 30_000,
-      );
-      if (cell.driver !== "aicc") {
-        assertT15ResponseMapping(cell.api, evidence.result, cell.contract);
-      }
-      evidence.artifacts = await this.artifacts(evidence.result, cell);
-      const root = `${this.config.mock_url}/mock/cell/${
-        encodeURIComponent(cell.id)
-      }`;
-      evidence.mock = cell.driver === "aicc"
-        ? await http(`${this.config.mock_url}/mock/__mock/requests`)
-        : await http(`${root}/__mock/requests`);
-      const requests = evidence.mock.requests as Json[];
-      check(requests.length > 0, "No upstream request was recorded");
-      check(
-        requests.every((r) => !r.validation_errors?.length),
-        `Wire validation failed: ${JSON.stringify(requests)}`,
-      );
-      const inference = requests.filter((r) =>
-        r.method === "POST" && !r.async_step
-      );
-      check(inference.length > 0, "No inference request was recorded");
-      if (cell.mode === "background" && cell.contract.async_protocol) {
-        check(
-          requests.some((r) =>
-            r.async_step === "poll" || r.async_step === "result"
-          ),
-          "Async case did not exercise task polling/result",
+      Object.assign(evidence, await this.exercise(cell));
+    });
+  }
+  private async lifecycle(cell: Cell): Promise<void> {
+    await this.record(`lifecycle.${cell.adapter}`, async (evidence) => {
+      const files = (
+        phase: "absent" | "v1" | "excluded",
+      ) => [...this.base, ...lifecycleFiles(cell, this.config.mock_url, phase)];
+      await this.settingsWith([]);
+      await this.publish(files("absent"));
+      await this.settingsWith([
+        this.provider(
+          cellProfile(cell),
+          `${this.config.mock_url}/mock/cell/${
+            encodeURIComponent(cell.id)
+          }${cell.endpoint}`,
+        ),
+      ]);
+      await this.settle();
+      const control = { ...cell, model: `${cell.model}-control` };
+      evidence.absent = await this.unavailableCell(cell);
+      evidence.control_before = await this.exercise(control);
+      evidence.add = await this.publish(files("v1"));
+      await this.settle();
+      evidence.v1 = await this.exercise(cell);
+      evidence.update = await this.publish(files("excluded"));
+      await this.settle();
+      evidence.excluded = await this.unavailableCell(cell);
+      evidence.control_updated = await this.exercise(control);
+      evidence.delete = await this.publish(files("absent"));
+      await this.settle();
+      evidence.deleted = await this.unavailableCell(cell);
+      evidence.control_deleted = await this.exercise(control);
+      evidence.restore = await this.publish(files("v1"));
+      await this.settle();
+      evidence.restored = await this.exercise(cell);
+    });
+  }
+  private async realProvider(cell: Cell): Promise<void> {
+    await this.record(
+      `provider.${cell.profile}.${cell.adapter}.${cell.api}`,
+      async (evidence) => {
+        await this.settingsWith([]);
+        const files = providerFiles(this.base, cell);
+        evidence.published = await this.publish([...this.base, ...files]);
+        const known = files[0].document.providers[0];
+        await this.settingsWith([
+          this.provider(cellProfile(cell), known.base_url),
+        ]);
+        await this.settle();
+        Object.assign(
+          evidence,
+          await this.exercise(cell, cellProfile(cell), true),
         );
+        evidence.known_provider = known;
+      },
+    );
+  }
+  private async inflight(cell: Cell): Promise<void> {
+    await this.record(`inflight.${cell.mode}`, async (evidence) => {
+      const files = (
+        phase: "v1" | "excluded" | "absent",
+      ) => [...this.base, ...lifecycleFiles(cell, this.config.mock_url, phase)];
+      await this.settingsWith([]);
+      await this.publish(files("v1"));
+      await this.settingsWith([
+        this.provider(
+          cellProfile(cell),
+          `${this.config.mock_url}/mock/cell/${
+            encodeURIComponent(cell.id)
+          }${cell.endpoint}`,
+        ),
+      ]);
+      await this.settle();
+      await this.quota(cellProfile(cell), cell.api, cell.method);
+      const gate = `${this.config.mock_url}/mock/__mock/gate`;
+      await http(gate, {
+        method: "POST",
+        body: JSON.stringify({
+          cell: cell.id,
+          kind: cell.mode === "stream" ? "stream" : "poll",
+        }),
+      });
+      const pending = this.client.aicc.call(
+        cell.method,
+        await this.cellParams(cell, cellProfile(cell)),
+      ).then(async (result) => {
+        await this.track(result);
+        return await terminal(
+          this.client,
+          result,
+          this.config.timeout_ms ?? 30_000,
+        );
+      });
+      const observed = pending.then(
+        (result) => ({ result }),
+        (error) => ({ error }),
+      );
+      try {
+        evidence.gate = await until("inflight request paused", async () => {
+          const state = await http(gate);
+          return state.blocked ? state : undefined;
+        }, this.config.timeout_ms ?? 30_000);
+        evidence.update = await this.publish(files("excluded"));
+        await this.settle();
+        evidence.new_call = await this.unavailableCell(cell);
+        evidence.delete = await this.publish(files("absent"));
+        await this.settle();
+        evidence.new_call_after_delete = await this.unavailableCell(cell);
+      } finally {
+        await http(gate, { method: "POST", body: "{}" });
       }
-      evidence.coverage = {
-        adapter: cell.adapter,
-        operation: cell.operation,
-        api: cell.api,
-        mode: cell.mode,
-        profile: cell.profile,
-      };
+      const completed = await observed;
+      if ("error" in completed) throw completed.error;
+      evidence.control = await this.exercise({
+        ...cell,
+        mode: "immediate",
+        model: `${cell.model}-control`,
+      });
+      evidence.old_call = completed.result;
+      assertT15ResponseMapping(cell.api, completed.result, cell.contract);
+      evidence.artifacts = await this.artifacts(completed.result, cell);
+      await this.publish(files("v1"));
+      await this.settle();
+      evidence.restored = await this.exercise(cell);
+    });
+  }
+  private async identity(): Promise<void> {
+    await this.record("identity.upstream-model", async (evidence) => {
+      await this.settingsWith([]);
+      await this.publish(this.phase("identity-v1"));
+      await this.settingsWith(this.probes("enabled"));
+      await this.settle();
+      for (const [phase, origin] of [["identity-v1", A], ["identity-v2", B]]) {
+        evidence[phase] = await this.publish(this.phase(phase));
+        await this.settle();
+        const route = await this.client.aicc.call("route.resolve", {
+          api_type: "embedding.text",
+          logical_model: `${PUBLIC_MODEL}@${instance(MAIN)}`,
+        });
+        check(
+          route.origin_model_id === origin,
+          `Wrong origin mapping: ${JSON.stringify(route)}`,
+        );
+        const call = await this.probe(PUBLIC_MODEL, MAIN, true);
+        check(
+          call.requests[0].body.model === UPSTREAM_MODEL,
+          `Normalized public name leaked upstream: ${
+            JSON.stringify(call.requests)
+          }`,
+        );
+        evidence[`${phase}_call`] = { route, call };
+      }
+      await this.publish(this.phase("identity-none"));
+      await this.settle();
+      evidence.deleted = await this.probe(PUBLIC_MODEL, MAIN, false);
+      evidence.control = await this.probe(B, MAIN, true);
+      await this.publish(this.phase("identity-v1"));
+      await this.settle();
+      evidence.restored = await this.probe(PUBLIC_MODEL, MAIN, true);
     });
   }
   private async sourceFallback(): Promise<void> {
@@ -872,65 +1144,31 @@ export class Runner {
         `Protocol coverage gaps: ${JSON.stringify(declared.missing)}`,
       );
     });
-    let selected = all.filter((c) =>
-      !options.adapter || c.adapter === options.adapter
-    );
-    if (options.suite === "smoke" && !options.case) {
-      selected = selected.filter((c, i, list) =>
-        list.findIndex((x) => x.adapter === c.adapter) === i
-      );
-    }
-    if (options.case) {
-      selected = selected.filter((c) => `protocol.${c.id}` === options.case);
-    }
-    const mut = mutations.filter((m) =>
-      (!options.adapter || options.adapter === "openai-embeddings") &&
-      (!options.case || m.id === options.case ||
-        options.case.startsWith(`${m.id}.`))
-    );
+    const selection = selectCases(all, options);
+    const selected = selection.protocol;
+    const planned = selection.ids;
     check(
-      selected.length || mut.length ||
-        ["coverage.registry", "source-fallback", "ingress.openai"].includes(
-          options.case ?? "",
-        ),
+      planned.length > 1 || options.case === "coverage.registry",
       "No case matched the requested filters",
     );
-    const extra = ["source-fallback", "ingress.openai"].filter((id) =>
-      (!options.case || options.case === id) && !options.adapter
-    );
-    const planned = [
-      "coverage.registry",
-      ...selected.map((c) => `protocol.${c.id}`),
-      ...extra,
-      ...mut.flatMap((m) =>
-        (options.suite === "full" ? ["hot", "disabled", "uncreated"] : ["hot"])
-          .map((c) => `${m.id}.${c}`)
-      ).filter((id) =>
-        !options.case || options.case === id ||
-        mut.some((m) => m.id === options.case && id.startsWith(`${m.id}.`))
-      ),
-    ];
     await save(join(this.dir, "manifest.json"), {
       run_id: this.runId,
       cases: planned,
     });
     try {
       for (const cell of selected) await this.protocol(cell);
-      if (extra.includes("source-fallback")) await this.sourceFallback();
-      if (extra.includes("ingress.openai")) await this.ingress();
-      for (const m of mut) {
-        for (
-          const cohort of (options.suite === "full"
-            ? ["hot", "disabled", "uncreated"]
-            : ["hot"]) as Array<"hot" | "disabled" | "uncreated">
-        ) {
-          if (
-            options.case?.includes(".") && options.case !== `${m.id}.${cohort}`
-          ) {
-            continue;
-          }
-          await this.mutation(m, cohort);
-        }
+      for (const cell of selection.lifecycle) await this.lifecycle(cell);
+      for (const cell of selection.providers) await this.realProvider(cell);
+      for (const cell of selection.inflight) await this.inflight(cell);
+      if (selection.extra.includes("source-fallback")) {
+        await this.sourceFallback();
+      }
+      if (selection.extra.includes("ingress.openai")) await this.ingress();
+      if (selection.extra.includes("identity.upstream-model")) {
+        await this.identity();
+      }
+      for (const { mutation, cohort } of selection.changes) {
+        await this.mutation(mutation, cohort);
       }
     } finally {
       for (const id of planned) {

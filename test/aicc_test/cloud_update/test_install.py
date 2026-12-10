@@ -17,6 +17,9 @@ class GatewayPatchTests(unittest.TestCase):
         first = installer.gateway_patch(document, "metadata-cloud.test", 18082)
         text = first["servers"]["node_gateway"]["hook_point"]["main"]["blocks"]["default"]["block"]
         self.assertTrue(text.endswith(original))
+        for path in ["/mock/*", "/v1/t2a_v2", "/v1/speech_to_text", "/v2/query/video_generation/*"]:
+            self.assertIn(f'if match $REQ.path "{path}"', text)
+        self.assertIn('if eq $REQ.host "metadata-cloud.test" then', text)
         second = installer.gateway_patch(first, "metadata-cloud.test", 18082)
         self.assertEqual(text, second["servers"]["node_gateway"]["hook_point"]["main"]["blocks"]["default"]["block"])
         self.assertEqual(second["servers"]["node_gateway"]["hook_point"]["main"]["blocks"]["other"]["block"], "keep;")

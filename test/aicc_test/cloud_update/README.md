@@ -8,14 +8,27 @@
 - `mock.ts`：单进程服务。`/mock/cell/<cell-id>/...` 为不可变协议契约挂载；`/mock/provider/<profile>/...` 服务已发布 Provider 的发现/原生请求；`/mock/probe/v1|v2/...` 服务 metadata 生命周期探针。
 - `fixtures.ts`：从仓库 metadata 生成模拟环境基线，并生成文件、模型、精确规则、pattern、身份映射、variant、Profile 的增删改版本。
 - `publisher.ts`：调用现有 `provider-metadata-cloud lock/validate/publish --allow-delete`，读取真实签名快照，对比客户端生效对象 ID 和发布者。
-- `runner.ts`：串行执行；热更新期间不 reload，之后单独测重建。生成调用、请求、快照、产物证据。
-- `test/aicc_test/install-mock-cloud-test.py`：安装 systemd unit，向现有 `post_gateway.yaml` 幂等加入 `/mock/*` 转发。
+- `runner.ts` / `selection.ts`：统一生成计划、执行清单及初始化失败时的未执行清单；串行执行，热更新期间不 reload，之后单独测重建。生成调用、请求、快照、产物证据。
+- `test/aicc_test/install-mock-cloud-test.py`：安装 systemd unit，向现有 `post_gateway.yaml` 幂等加入 Mock 与必要原生路径的转发。
 
-协议调用采用独立云端 Profile/Driver/Rules，保留原 Provider 对应的模型语义和匹配规则，明确选择客户端/operation，避免内置回退掩盖测试。基线中原有 Known Provider 的地址、区域地址和 operation 地址也改为 Mock。
+协议契约用例 `protocol.*` 使用独立云端 Profile/Driver/Rules，显式选择客户端/operation，保留 Model Driver 的 `protocol_family_id` 及相应 schema revision。它们验证具体协议的编码、传输、解码和产物读取。
 
-增删改集中使用独有的 `cloudtest-802-*` 探针：向量接口用固定 `[1,0,0]` / `[2,0,0]` 验证更新，variant 用 Responses 的 low/high 参数和固定文本验证。文件内始终保留可调用的对照条目。**生命周期测试与全协议调用矩阵分别统计，不宣称执行了每个协议与每项变更的笛卡尔积。** `--adapter` 过滤协议调用；生命周期用例的 Adapter 是 `openai-embeddings`（variant 同时使用 `openai-responses`）。
+真实配置用例 `provider.*` 克隆 OpenAI、Gemini、MiniMax、OpenRouter、百炼、豆包的 Known Provider 和完整 Rules，只调整测试命名空间及 Mock 地址；保留默认/额外客户端、每客户端凭据、发现方式、精确规则、pattern 和 variant，继续使用原始 Model Driver。不会把发现方式换为 catalog-only，也不强制绑定协议。基线的默认地址、区域地址、客户端地址模板、软件签名探测地址及 operation 地址均限制在 Mock。默认/额外客户端是否正确选择，通过 `route.resolve` 和实际原生请求共同验证。
+
+增删改集中使用独有的 `cloudtest-802-*` 探针：向量接口用固定 `[1,0,0]` / `[2,0,0]` 验证更新，variant 用 Responses 的 low/high 参数和固定文本验证。文件内始终保留可调用的对照条目。**文件/条目完整增删改与全协议矩阵分别统计，不执行全部维度的笛卡尔积。** 公共探针仍覆盖三类 metadata 的文件/条目 CRUD × 已启用、已配置禁用、未创建三种状态。每个 adapter 另有 `lifecycle.<adapter>`：实例先在目标模型不存在时启用，再发布添加、修改为 exclude、删除条目、恢复；各阶段执行实际调用，同文件对照模型始终可调用，期间不 reload。修改阶段用“原来可调用，更新后明确不可调用”验证客户端变化；V1→V2 成功返回值和请求参数变化由公共 Rules/variant/客户端模板探针验证。`--adapter` 同时过滤协议、adapter 生命周期、真实 Provider 和在途请求用例。
+
+当前计划包含 25 个 adapter、235 个协议 cell、41 项公共变更、25 组 adapter 热更新、10 个真实 Provider 配置用例、2 个在途请求用例和 3 个其他用例；以 `plan.json` 的实际清单为准。
 
 Mock V1/V2 在进程启动时同时提供，发布过程中不修改响应逻辑。合法删除、悬空引用拒绝、规则兜底、三类关联删除、恢复、重复检查都执行调用断言。另有 `source-fallback` 验证云端 Driver 撤回后回退 preinstalled，以及 `ingress.openai` 验证 OpenAI 对外入口的模型列表、聊天和向量随更新改变。
+
+重构相关用例还包括：
+
+- `model-family-add/update/delete`、`rule-client-override/delete`、`extra-client-add/delete`：不指定 operation 时，修改 Model Driver 的协议家族触发 OpenAI Embeddings → AICC kRPC；再用规则级客户端覆盖家族优先选择。
+- `profile-update` / `known-file-update`：仅改变认证描述，地址保持不变；`client-template-update` 单独修改默认客户端模板；`extra-client-template-update` 单独修改额外客户端模板，检查实际请求路径；`instance-address-pinned` 检查显式实例地址不受 Profile 默认地址更新影响。客户端模板采用 Known Provider schema_revision 3，模型协议家族采用 Model Driver schema_revision 2。
+- `identity.upstream-model`：发现名称为 `cloudtest-802:tag`，客户端使用规范化的 `cloudtest-802-tag`；云端修改/删除身份映射，验证 origin 的变化，并核对实际发送给上游的仍是原始带冒号名称。
+- `inflight.stream` / `inflight.background`：Mock 分别停在第一个 SSE 事件之后、异步轮询响应之前。暂停期间先发布模型 exclude，再删除该模型条目，两次更新后的新调用都必须拒绝；释放后旧调用及其产物必须成功，最后恢复模型验证新调用。暂停控制只控制时序，不修改响应版本。
+
+客户端公开 `execution_mode` 仅发送 `immediate` / `stream`。计划中的 `background` 表示原生异步协议场景，通过对应 operation 发起，不能作为公开 API 的 execution_mode 发送。
 
 Rules / pattern 的 V2 探针将目标模型从 OpenAI Embeddings 切换到已注册的 AICC kRPC `embedding.text`，返回 V2 向量；对照模型仍走 OpenAI。两个协议端点均提前启动，不使用 Embeddings 编码器禁止的任意参数覆盖来制造版本变化。
 
@@ -36,7 +49,7 @@ sudo "$(command -v uv)" run --no-project --with pyyaml python \
   --restart-command systemctl restart buckyos
 ```
 
-安装器只添加带标记的 Mock 路由，保留原 `/aicc/*` 和其他 Gateway 逻辑。重启命令会重启测试 Zone，首次部署时执行即可。Mock 监听 loopback:18082，外部仍通过统一域名访问。
+安装器添加带标记的 `/mock/*` 路由，以及 MiniMax 原生 `/v1/t2a_v2`、`/v1/speech_to_text`、`/v1/image_generation`、`/v1/music_generation`、视频提交/轮询和文件读取路径。MiniMax 编码器以 origin 为基准生成这些路径，不能假定 `/mock/cell/*` 前缀总被保留；Runner 在每轮固定选择该测试契约，Mock 记录实际 `wire_path`。这些路由限定在测试域名内，保留原 `/aicc/*` 和其他 Gateway 逻辑。重启命令会重启测试 Zone，首次部署时执行即可。Mock 监听 loopback:18082，外部仍通过统一域名访问。
 
 5. 在测试期间暂停同一 inbox 的定时发布，防止与文件写入/发布交错。可由操作员暂停 `provider-metadata-publish.timer`；也可在配置中使用 `before_run` / `after_run` 命令数组（每个命令是 argv 数组，不执行 shell）。要使用自动 hook，运行账号需要对应非交互执行权限。
 6. 提供客户端会话凭据，执行 setup。账号为测试 Zone 的 owner；SSH 登录密码和 Zone owner 密码不是同一个概念。
@@ -58,10 +71,10 @@ export AICC_MOCK_CLOUD_CONFIG=/etc/aicc-mock-cloud/config.json
 # 离线查看覆盖计划，不需要密码或运行中的 BuckyOS
 ./test/aicc_test/mock-cloud-test plan
 
-# 每个 Adapter 一次基本调用，全部生命周期用例的热更新轮
+# 每个 Adapter 的基本调用和条目热更新、真实配置、在途调用及公共变更热更新轮
 ./test/aicc_test/mock-cloud-test run --suite smoke
 
-# 全协议/API/operation、流式/异步契约，三种实例状态
+# 全协议/API/operation、流式/异步契约，公共变更覆盖三种实例状态
 ./test/aicc_test/mock-cloud-test run --suite full
 
 # 仅重跑模型条目删除（默认 smoke；full 可执行三个状态）
@@ -72,6 +85,11 @@ export AICC_MOCK_CLOUD_CONFIG=/etc/aicc-mock-cloud/config.json
 ./test/aicc_test/mock-cloud-test run --adapter bailian-responses --suite full
 
 # 查看 plan.json 的完整 protocol.<cell-id> 后可精确重跑该 ID
+./test/aicc_test/mock-cloud-test run --case lifecycle.minimax-media
+./test/aicc_test/mock-cloud-test run --case provider
+./test/aicc_test/mock-cloud-test run --case inflight.stream
+./test/aicc_test/mock-cloud-test run --case identity.upstream-model
+./test/aicc_test/mock-cloud-test run --case client-template-update.hot
 ./test/aicc_test/mock-cloud-test run --case source-fallback
 ./test/aicc_test/mock-cloud-test run --case ingress.openai
 
@@ -112,11 +130,12 @@ cases/<case-id>/
 
 - 真实客户端 source outcome、发布者和对象 ID 必须与刚签发的快照一致；本地覆盖/其他发布者遮蔽会失败。
 - 收敛检查同时要求 runtime `provider.catalog.generation` 追上 feed；允许库存失败的删除场景不强求 applied_seq 追平。
-- 正向调用检查 typed 输出和 Mock 记录；负向调用不能产生目标推理请求。模型发现/轮询单独记录。
+- 协议和真实配置调用同时检查 `route.resolve` 的实际 adapter/operation、typed 输出和 Mock 原生请求；声明的协议覆盖不能代替实际调用覆盖。
+- 负向调用要求结构化 AICC 错误码为 `no_candidate_model`、`no_provider_available`、`unsupported_operation` 或 `resource_not_permitted`（排除 unpriced），且不产生推理请求，并检查对照模型可调用。超时、配额、网络、通用 Provider 错误不能判为删除成功。创建/启用失败只有明确指出当前 Profile 未注册时才可作为预期结果，其他管理接口失败均判失败。模型发现/轮询单独记录。
 - 媒体读取通过 AICC artifact/open（支持 url 和 obj_id），检查非空内容及固定 fixture SHA-256。仓库包含 1 秒、16×16 的蓝色视频 fixture；可用 ffmpeg 重新生成：`ffmpeg -f lavfi -i color=c=blue:s=16x16:r=1 -t 1 -c:v libx264 -pix_fmt yuv420p -movflags +faststart video.mp4`。
 - failed / not_run 分开记录，初始化失败也生成报告及未执行清单。
 - 当前产品可能在 Known Provider 更新/删除后继续保留已有 Profile。相关 hot 用例按预期新行为判失败并保留证据，不通过 reload 把它改判通过；后续重建与恢复结果也记录。
-- 实例显式 base_url 会覆盖 Known Provider 默认地址。Known Provider 修改探针同时修改凭据头，验证 Profile 变化；不会将保留显式实例地址误报成地址热更新缺陷。
+- 实例显式 base_url 覆盖 Known Provider 默认地址。默认地址、客户端模板、认证描述分开修改，避免单个字段生效掩盖另一字段未更新。热更新失败与随后重建结果分开记录。
 
 ## 本地验证
 
@@ -138,4 +157,4 @@ AICC_CLOUD_REGISTRY_OUTPUT=/absolute/report_dir/registry.json \
 
 最后一项为显式 ignored 集成测试，因为需要 TypeScript 生成器先输出 bundle。它校验生成目录与真实 schema/交叉引用，故意悬空引用的版本必须被拒绝。此校验、Mock 自测和发布器自测都不能代替测试服务器上的 full 客户端验收。
 
-还可在本地启动 `serve`，用相同 config（`mock_url` 设为实际可达的本地 Mock 地址）重新 export-fixtures，再运行 `cargo test -p aicc cloud_update_embedding_calls -- --ignored --nocapture`。该测试使用真实运行时收敛、CallResolver、协议编码器、HTTP transport 和解码器，验证 V1 → V2 → 删除模型 → 恢复的调用行为；不依赖完整 Zone。
+还可在本地启动 `serve`，用相同 config（`mock_url` 设为实际可达的本地 Mock 地址）重新 export-fixtures，再运行 `cargo test -p aicc cloud_update_embedding_calls -- --ignored --nocapture`。该测试使用真实运行时收敛、CallResolver、协议编码器、HTTP transport 和解码器，从真实 runtime/inventory 获取 binding、每客户端地址、凭据和 upstream_model_id，验证 V1 → V2、模型家族选择、规则覆盖、规范化模型名与上游身份映射 → 删除模型 → 恢复的调用行为；不依赖完整 Zone。

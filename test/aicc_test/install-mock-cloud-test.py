@@ -25,10 +25,15 @@ def gateway_patch(document, host, port):
         left, rest = text.split(begin, 1)
         _, right = rest.split(end, 1)
         text = left + right.lstrip("\n")
-    route = (f'{begin}\nif eq $REQ.host "{host}" then\n'
-             '  if match $REQ.path "/mock/*" then\n'
-             f'    return --from chain "forward http://127.0.0.1:{port}";\n'
-             f'  end\nend\n{end}\n')
+    paths = ["/mock/*", "/v1/t2a_v2", "/v1/speech_to_text", "/v1/image_generation",
+             "/v1/music_generation", "/v1/video_generation", "/v1/query/video_generation",
+             "/v1/files/retrieve", "/v2/video_generation*", "/v2/query/video_generation/*"]
+    route = f'{begin}\nif eq $REQ.host "{host}" then\n'
+    for path in paths:
+        route += (f'  if match $REQ.path "{path}" then\n'
+                  f'    return --from chain "forward http://127.0.0.1:{port}";\n'
+                  '  end\n')
+    route += f'end\n{end}\n'
     block["block"] = route + text
     return document
 
@@ -85,7 +90,7 @@ def main():
         subprocess.run(["systemctl", "enable", "--now", "aicc-mock-cloud.service"], check=True)
     if args.restart_command:
         subprocess.run(args.restart_command, check=True)
-    print("Installed aicc-mock-cloud.service and /mock/* gateway route.")
+    print("Installed aicc-mock-cloud.service and Mock/native endpoint gateway routes.")
     if not args.restart_command:
         print("Reload the gateway before running mock-cloud-test setup.")
 

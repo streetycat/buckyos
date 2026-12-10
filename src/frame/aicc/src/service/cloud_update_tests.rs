@@ -110,6 +110,12 @@ async fn cloud_update_embedding_calls() {
     for (index, (phase, version)) in [
         ("baseline", Some(1)),
         ("rules-v2", Some(2)),
+        ("family-openai", Some(1)),
+        ("family-aicc", Some(2)),
+        ("family-rule", Some(1)),
+        ("identity-v1", Some(1)),
+        ("identity-v2", Some(1)),
+        ("identity-none", None),
         ("no-model", None),
         ("baseline", Some(1)),
     ]
@@ -126,12 +132,14 @@ async fn cloud_update_embedding_calls() {
             )
             .await
             .unwrap();
+        let exact = if phase.starts_with("identity-") {
+            "cloudtest-802-tag@cloudtest-802-main-instance"
+        } else {
+            "upstream/cloudtest-802-a@cloudtest-802-main-instance"
+        };
         if let Some(version) = version {
-            assert!(state
-                .models
-                .exact_model("upstream/cloudtest-802-a@cloudtest-802-main-instance")
-                .is_some());
-            let call = lowered_embedding(&next, &url).unwrap();
+            assert!(state.models.exact_model(exact).is_some());
+            let call = lowered_embedding(&state, exact).await.unwrap();
             let wire = codecs
                 .encode(
                     &call.protocol_adapter_id,
@@ -141,6 +149,20 @@ async fn cloud_update_embedding_calls() {
                     &call.context,
                 )
                 .unwrap();
+            if phase.starts_with("identity-") {
+                let crate::protocol::HttpBody::Json(body) = &wire.body else {
+                    panic!("embedding body must be JSON")
+                };
+                assert_eq!(body["model"], "cloudtest-802:tag");
+                assert_eq!(
+                    call.context.state_coordinate.origin_model,
+                    if phase == "identity-v2" {
+                        "cloudtest-802-b"
+                    } else {
+                        "upstream/cloudtest-802-a"
+                    }
+                );
+            }
             let response = transport.send(wire).await.unwrap();
             let ProtocolExecution::Immediate(output) = codecs
                 .decode_with_input(
@@ -177,39 +199,65 @@ async fn cloud_update_embedding_calls() {
                 output.value
             );
         } else {
-            assert!(state
-                .models
-                .exact_model("upstream/cloudtest-802-a@cloudtest-802-main-instance")
-                .is_none());
-            assert!(lowered_embedding(&next, &url).is_err());
+            assert!(state.models.exact_model(exact).is_none());
         }
     }
     prepared.backend.shutdown().await;
 }
 
-fn lowered_embedding(
-    catalog: &CatalogSnapshot,
-    url: &str,
+async fn lowered_embedding(
+    state: &crate::runtime::RuntimePreparedState,
+    exact: &str,
 ) -> Result<crate::call::ResolvedProviderCall, crate::error::CallLoweringError> {
     use crate::call::{CallResolver, ProviderCallTarget};
-    use crate::protocol::{CodecLimits, ProtocolClientSet, ResolvedCredential};
-    let request = buckyos_api::AiccCall::EmbeddingText(serde_json::from_value(json!({
-        "exact_model":"upstream/cloudtest-802-a@cloudtest-802-main-instance", "items":[{"type":"text","id":"a","text":"unchanged cloud probe"}]
-    })).unwrap());
+    use crate::protocol::{BindingRef, CodecLimits};
+    let catalog = state.catalog.as_ref();
+    let model = state.models.exact_model(exact).unwrap();
+    let provider = state.providers.get("cloudtest-802-main-instance").unwrap();
+    let binding = BindingRef::parse(
+        model.operations.get("embedding.text").unwrap(),
+        &model.identity.protocol_adapter_id,
+    );
+    let credential = provider
+        .resolve_client_credential(&binding.protocol_adapter_id)
+        .await
+        .unwrap();
+    let mut decision = embedding_decision(exact);
+    decision.selected.protocol_adapter_id = binding.protocol_adapter_id;
+    decision.selected.operation = binding.operation_id;
+    decision.selected.model_uid = model.model_uid.to_string();
+    decision.selected.model_driver_id = model.identity.model_driver_id.clone();
+    decision.selected.origin_model_id = model.identity.origin_model_id.clone();
+    decision.selected.provider_model_id = model.identity.provider_model_id.clone();
+    decision.selected.inventory_revision = model.inventory_revision.clone();
+    let request = buckyos_api::AiccCall::EmbeddingText(
+        serde_json::from_value(json!({
+            "exact_model":exact, "items":[{"type":"text","id":"a","text":"unchanged cloud probe"}]
+        }))
+        .unwrap(),
+    );
     let target = ProviderCallTarget {
-        provider_rules_id: Some("cloudtest-802-main".into()),
-        protocol_clients: ProtocolClientSet {
-            default: "openai-embeddings".into(),
-            extras: vec!["aicc-krpc".into()],
-        },
-        state_namespace: None,
+        provider_rules_id: provider.config.provider_rules_id.clone(),
+        protocol_clients: provider.profile.protocol_clients(),
+        state_namespace: provider.profile.state_namespace.clone(),
         use_server_defaults: false,
-        base_url: url.into(),
-        client_base_urls: BTreeMap::new(),
-        operation_base_urls: BTreeMap::new(),
-        credential: ResolvedCredential::bearer("secret://cloud-test", "mock-cloud-key").unwrap(),
-        credential_reference: "secret://cloud-test".into(),
-        credential_header_name: None,
+        base_url: provider.config.base_url.clone(),
+        client_base_urls: provider
+            .profile
+            .client_base_urls(&provider.config.base_url)
+            .unwrap(),
+        operation_base_urls: provider.config.operation_base_urls.clone(),
+        credential,
+        credential_reference: provider.config.credential.reference.clone(),
+        credential_header_name: provider
+            .profile
+            .credential_for_client(
+                &decision.selected.protocol_adapter_id,
+                provider.config.credential_kind,
+                builtin_provider_codecs().unwrap().as_ref(),
+            )
+            .unwrap()
+            .header_name,
         limits: CodecLimits {
             request_timeout: Duration::from_secs(10),
             max_request_bytes: 1_048_576,
@@ -217,25 +265,15 @@ fn lowered_embedding(
         },
         pricing: None,
         match_dimensions: BTreeMap::new(),
-        upstream_model_id: None,
+        upstream_model_id: provider
+            .inventory
+            .models
+            .iter()
+            .find(|m| m.provider_model_id == model.identity.provider_model_id)
+            .and_then(|m| m.upstream_model_id.clone()),
         video_contract: None,
         video_facts: crate::video::VideoMaterialFacts::new(),
     };
-    let mut decision = embedding_decision("upstream/cloudtest-802-a@cloudtest-802-main-instance");
-    if catalog
-        .provider_rules("cloudtest-802-main")
-        .unwrap()
-        .models
-        .iter()
-        .any(|rule| {
-            rule.id == "upstream/cloudtest-802-a"
-                && rule.protocol_adapter_id.as_deref() == Some("aicc-krpc")
-        })
-    {
-        decision.selected.protocol_adapter_id = "aicc-krpc".into();
-        decision.selected.operation = "embedding.text".into();
-        decision.selected.model_uid = "cloudtest-802:upstream/cloudtest-802-a:aicc-krpc".into();
-    }
     CallResolver::new(catalog, builtin_provider_codecs().unwrap().as_ref())
         .lower(&decision, &request, target)
 }
