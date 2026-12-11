@@ -343,3 +343,155 @@ fn embedding_decision(exact_model: &str) -> RouteDecision {
         },
     }
 }
+
+#[tokio::test]
+#[ignore = "requires exported pricing fixtures and local HTTP Mock"]
+async fn cloud_update_pricing_runtime() {
+    use crate::execution::PinnedPricingSnapshot;
+    use crate::runtime::{ConvergenceTrigger, RuntimeFactory};
+    let input: Value = serde_json::from_slice(
+        &std::fs::read(std::env::var("AICC_CLOUD_FIXTURE_BUNDLE").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let make = |phase: &str, seq| {
+        let entry = input["cells"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == format!("pricing.{phase}"))
+            .unwrap();
+        Arc::new(
+            CatalogSnapshot::from_current_files(
+                seq,
+                input["base"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .chain(entry["files"].as_array().unwrap())
+                    .map(current_file)
+                    .collect::<Vec<_>>(),
+                &CatalogBuildOptions::default(),
+            )
+            .unwrap(),
+        )
+    };
+    let first = make("v1", 1);
+    let profile = "cloudtest-802-pricing";
+    let provider_name = "cloudtest-802-pricing-instance";
+    let model = "cloudtest-802-price-a";
+    let url = first.known_provider(profile).unwrap().base_url.clone();
+    assert!(url.starts_with("https://"));
+    let settings = Arc::new(serde_json::from_value(json!({"providers":[{
+        "provider_instance_name":provider_name,"provider_type":"cloud_api", "provider_profile_id":profile,
+        "base_url":url,"credentials":{"api_token":{"inline_secret":"mock-cloud-key"}},"enabled":true,"auto_sync_models":false
+    }]})).unwrap());
+    let storage = Arc::new(
+        AiccStorage::open("sqlite::memory:", buckyos_api::RdbBackend::Sqlite)
+            .await
+            .unwrap(),
+    );
+    let factory = settings_runtime::ServiceRuntimeFactory::new(
+        storage,
+        Arc::new(events::AiccEventLog::default()),
+    );
+    let prepared = factory.prepare(settings, first, 1).await.unwrap();
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/responses",
+            url.replacen("https://", "http://", 1)
+        ))
+        .bearer_auth("mock-cloud-key")
+        .json(&json!({"model":model,"input":"fixed pricing probe"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let payload: Value = response.json().await.unwrap();
+    let usage: buckyos_api::AiUsage = serde_json::from_value(payload["usage"].clone()).unwrap();
+    assert_eq!(usage.input_tokens, Some(1_000_000));
+    let mut pinned_v1: Option<PinnedPricingSnapshot> = None;
+    for (index, (phase, amount)) in [
+        ("v1", Some(0.01)),
+        ("entry-v2", Some(0.02)),
+        ("file-v2", Some(0.02)),
+        ("no-entry", None),
+        ("no-file", None),
+        ("url-mismatch", None),
+        ("fallback-v1", Some(0.01)),
+        ("fallback-v2", Some(0.07)),
+        ("zero", Some(0.0)),
+        ("v1", Some(0.01)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let next = make(phase, index as u64 + 2);
+        let state = prepared
+            .backend
+            .converge(next, index as u64 + 2, ConvergenceTrigger::MetadataRefresh)
+            .await
+            .unwrap();
+        let provider = state.providers.get(provider_name).unwrap();
+        assert!(state
+            .models
+            .exact_model(&format!("{model}@{provider_name}"))
+            .is_some());
+        let pricing = provider
+            .inventory
+            .models
+            .iter()
+            .find(|m| m.provider_model_id == model)
+            .unwrap()
+            .pricing
+            .as_ref();
+        if let Some(expected) = amount {
+            let pricing = pricing.expect(phase);
+            assert_eq!(
+                pricing.source,
+                crate::provider::PricingSource::ProviderBasis
+            );
+            assert_eq!(pricing.basis.as_ref().unwrap().value, expected);
+            let pinned = PinnedPricingSnapshot::from_pricing(
+                &pricing.value,
+                None,
+                std::time::SystemTime::now(),
+            )
+            .unwrap()
+            .unwrap();
+            let cost = pinned.completion_cost(&usage).unwrap();
+            assert_eq!(cost.currency, "XTS");
+            assert!((cost.amount - expected).abs() < 1e-10, "{phase}");
+            if pinned_v1.is_none() {
+                pinned_v1 =
+                    Some(serde_json::from_value(serde_json::to_value(pinned).unwrap()).unwrap());
+            }
+        } else {
+            assert!(pricing.is_none(), "{phase}: missing price became free");
+        }
+        assert!(
+            (pinned_v1
+                .as_ref()
+                .unwrap()
+                .completion_cost(&usage)
+                .unwrap()
+                .amount
+                - 0.01)
+                .abs()
+                < 1e-10
+        );
+        let sibling = provider
+            .inventory
+            .models
+            .iter()
+            .find(|m| m.provider_model_id == "cloudtest-802-price-b")
+            .unwrap();
+        assert_eq!(sibling.pricing.is_some(), phase != "no-file");
+        if let Some(pricing) = &sibling.pricing {
+            assert_eq!(
+                pricing.basis.as_ref().unwrap().value,
+                if phase == "file-v2" { 0.06 } else { 0.03 }
+            );
+        }
+    }
+    prepared.backend.shutdown().await;
+}

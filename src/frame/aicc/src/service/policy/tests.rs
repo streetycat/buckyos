@@ -1380,3 +1380,67 @@ async fn t2_export_and_import_refuse_what_does_not_fit() {
         .unwrap_err();
     assert_eq!(code(error), AiccErrorCode::InvalidRequest);
 }
+
+#[tokio::test]
+#[ignore = "requires AICC_CLOUD_FIXTURE_BUNDLE with pricing versions"]
+async fn cloud_update_pricing_credit_snapshots() {
+    let f = fixture().await;
+    let input: Value = serde_json::from_slice(&std::fs::read(std::env::var("AICC_CLOUD_FIXTURE_BUNDLE").unwrap()).unwrap()).unwrap();
+    let model = "cloudtest-802-price-a";
+    let profile = "cloudtest-802-pricing";
+    let instance = "cloudtest-802-pricing-instance";
+    let driver = "cloudtest-802-pricing-driver";
+    let priced = |phase: &str| {
+        let entry = input["cells"].as_array().unwrap().iter().find(|e| e["name"] == format!("pricing.{phase}")).unwrap();
+        let files = input["base"].as_array().unwrap().iter().chain(entry["files"].as_array().unwrap()).map(|f| crate::catalog::CurrentCatalogFile {
+            kind: crate::catalog::CatalogKind::from_feed_kind(f["kind"].as_str().unwrap()).unwrap(),
+            contents: serde_json::to_vec(&f["document"]).unwrap(),
+        }).collect::<Vec<_>>();
+        let catalog = crate::catalog::CatalogSnapshot::from_current_files(1, files, &crate::catalog::CatalogBuildOptions::default()).unwrap();
+        let mut call = llm_call(&format!("{model}@{instance}"), driver, model);
+        call.pricing.pricing = None;
+        call.reported_cost_currency = None;
+        if let Some((price, basis)) = catalog.basis_pricing(profile, driver, model,
+            &[catalog.known_provider(profile).unwrap().base_url.clone()], None) {
+            call.pricing.source = crate::call::PricingSource::ProviderBasis;
+            call.pricing.pricing = Some(price);
+            call.pricing.basis = Some(basis);
+        }
+        call
+    };
+    let def: buckyos_api::PolicyDefinition = ok(&f.service, &f.admin, policy_methods::POLICY_DEFINITION_UPSERT,
+        json!({"name":"cloudtest-802-pricing-local","enabled":true,"body":{"price_coefficient":1,
+            "providers":{(instance):{"visible":"all_models"}}}})).await;
+    let created = issue(&f.service, &f.admin, json!({"name":"cloudtest-802-pricing-local", "kind":"group", "policy_id":def.policy_id})).await.unwrap();
+    let who = group_token_caller(&created.token);
+    let _: PriceGetResponse = ok(&f.service, &f.admin, policy_methods::PRICE_UPDATE,
+        json!({"expected_revision":0,"credit_rates":{"XTS":100}})).await;
+    let _: CreditEntryResponse = ok(&f.service, &f.admin, policy_methods::CREDIT_RECHARGE,
+        json!({"user_id":created.token.subject(),"recharge_id":"cloud-pricing-test","amount":"100"})).await;
+    let principal = principal_of(&who).unwrap();
+    let old = priced("v1");
+    let old_plan = f.service.evaluate_call(&principal, who.app_id.as_deref(), None, &old, "price-old", "price-old", "price-old").await.unwrap();
+    let new = priced("entry-v2");
+    let new_plan = f.service.evaluate_call(&principal, who.app_id.as_deref(), None, &new, "price-new", "price-new", "price-new").await.unwrap();
+    let missing = priced("no-file");
+    let error = f.service.evaluate_call(&principal, who.app_id.as_deref(), None, &missing, "price-missing", "price-missing", "price-missing").await.unwrap_err();
+    assert_eq!(error.code, AiccErrorCode::ResourceNotPermitted);
+    assert_eq!(error.details.unwrap()["reason"], "unpriced");
+    let usage = AiUsage {input_tokens:Some(1_000_000),output_tokens:Some(0),..Default::default()};
+    for (plan, call, micro) in [(&new_plan, &new, 2_000_000), (&old_plan, &old, 1_000_000)] {
+        let pinned = crate::execution::PinnedPricingSnapshot::from_pricing(call.pricing.pricing.as_ref().unwrap(), None, std::time::SystemTime::now()).unwrap().unwrap();
+        let cost = pinned.completion_cost(&usage).unwrap();
+        let outcome = f.service.settle(plan, AttemptSettlement::Usage(usage.clone(), ApiType::Llm, Some(cost.clone()))).await;
+        assert_eq!(outcome, Some((micro, CreditChargeStatus::Charged)));
+        let balance: CreditAccount = ok(&f.service, &f.admin, policy_methods::CREDIT_ACCOUNT_GET,
+            json!({"user_id":created.token.subject()})).await;
+        f.service.settle(plan, AttemptSettlement::Usage(usage.clone(), ApiType::Llm, Some(cost))).await;
+        let replayed: CreditAccount = ok(&f.service, &f.admin, policy_methods::CREDIT_ACCOUNT_GET,
+            json!({"user_id":created.token.subject()})).await;
+        assert_eq!(balance.balance, replayed.balance);
+    }
+    let ledger: CreditLedgerListResponse = ok(&f.service, &f.admin, policy_methods::CREDIT_LEDGER_LIST,
+        json!({"user_id":created.token.subject()})).await;
+    assert_eq!(ledger.balance, "97");
+    assert_eq!(ledger.items.iter().filter(|i| matches!(i, buckyos_api::CreditLedgerItem::Charge(_))).count(), 2);
+}

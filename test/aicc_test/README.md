@@ -4,11 +4,12 @@
 
 ## MockProvider 云更新测试
 
-入口为本目录的 `mock-cloud-test`，部署脚本为 `install-mock-cloud-test.py`，覆盖全部 adapter 协议、逐 adapter 模型条目热更新、真实 Provider 多客户端配置、三类 metadata CRUD 和在途调用。配置和操作流程见 [cloud_update/README.md](cloud_update/README.md)。在仓库根目录执行：
+入口为本目录的 `mock-cloud-test`，部署脚本为 `install-mock-cloud-test.py`，覆盖全部 adapter 协议、逐 adapter 模型条目热更新、真实 Provider 多客户端配置、三类 metadata CRUD、pricing 价格/扣费更新和在途调用。配置和操作流程见 [cloud_update/README.md](cloud_update/README.md)。在仓库根目录执行：
 
 ```bash
 ./test/aicc_test/mock-cloud-test plan --config /path/to/config.json
 ./test/aicc_test/mock-cloud-test run --suite smoke --config /path/to/config.json
+./test/aicc_test/mock-cloud-test run --case pricing --suite full --config /path/to/config.json
 ```
 
 ## 已迁移用例

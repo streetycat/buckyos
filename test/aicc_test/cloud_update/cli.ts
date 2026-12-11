@@ -27,6 +27,12 @@ import { command, lock, Publisher } from "./publisher.ts";
 import { createCloudMock } from "./mock.ts";
 import { Runner } from "./runner.ts";
 import { selectCases } from "./selection.ts";
+import {
+  pricingFiles,
+  pricingMutations,
+  pricingRoot,
+} from "./pricing_fixtures.ts";
+import { restorePricingAccount } from "./pricing_account.ts";
 
 const args = process.argv.slice(2);
 function option(name: string, fallback?: string): string | undefined {
@@ -95,6 +101,23 @@ async function main(): Promise<void> {
         files: probeFiles(root, name),
       })),
       cells: [
+        ...[...new Set(pricingMutations.flatMap((m) => [m.before, m.after]))]
+          .map((phase) => ({
+            name: `pricing.${phase}`,
+            rejected: ["negative", "http"].includes(phase),
+            files: pricingFiles(
+              pricingRoot(root, config.pricing_mock_url),
+              phase,
+            ),
+          })),
+        {
+          name: "pricing.background",
+          files: pricingFiles(
+            pricingRoot(root, config.pricing_mock_url),
+            "v1",
+            "background",
+          ),
+        },
         ...all.map((c) => ({ name: c.id, files: cellFiles(c, root) })),
         ...selectCases(all, { suite: "full" }).lifecycle.flatMap((c) =>
           (["absent", "v1", "excluded"] as const).map((phase) => ({
@@ -121,10 +144,13 @@ async function main(): Promise<void> {
       coverage: coverage(registry, all),
       cells: all,
       mutations,
+      pricing_mutations: pricingMutations,
       cases: selection.ids,
     });
     console.log(
-      `${registry.length} registered adapters, ${all.length} protocol cells, ${mutations.length} mutations × 3 instance states, ${selection.lifecycle.length} adapter lifecycles, ${selection.providers.length} provider fixtures, ${selection.inflight.length} inflight cases. Full: ${selection.ids.length} cases. Plan: ${config.report_dir}/plan.json`,
+      `${registry.length} registered adapters, ${all.length} protocol cells, ${mutations.length} mutations × 3 instance states, ${selection.lifecycle.length} adapter lifecycles, ${selection.providers.length} provider fixtures, ${selection.inflight.length} inflight cases, ${
+        selection.pricing.length + selection.pricingExtras.length
+      } pricing cases. Full: ${selection.ids.length} cases. Plan: ${config.report_dir}/plan.json`,
     );
     check(
       !coverage(registry, all).missing.length,
@@ -247,6 +273,7 @@ async function main(): Promise<void> {
         );
         await client.systemConfig.call("sys_config_delete", { key });
       }
+      await restorePricingAccount(client.aicc, config.state_dir);
       await rm(join(config.state_dir, "tasks.json"), { force: true });
       await rm(join(config.state_dir, "quota-keys.json"), { force: true });
       console.log("Baseline restored; settings recovery journal cleared.");

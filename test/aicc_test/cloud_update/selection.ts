@@ -1,6 +1,7 @@
 import { type Cell } from "./catalog.ts";
 import { mutations, providerCells } from "./fixtures.ts";
 import { check } from "./core.ts";
+import { pricingMutations } from "./pricing_fixtures.ts";
 
 export function selectCases(all: Cell[], options: {
   suite: "smoke" | "full";
@@ -49,6 +50,28 @@ export function selectCases(all: Cell[], options: {
     .filter((m) => match(m.id));
   const extra = ["source-fallback", "ingress.openai", "identity.upstream-model"]
     .filter((id) => !options.adapter && match(id));
+  const pricing = pricingMutations.flatMap((mutation) =>
+    (options.suite === "full"
+      ? ["hot", "disabled", "uncreated"] as const
+      : ["hot"] as const)
+      .map((cohort) => ({
+        mutation,
+        cohort,
+        id: `pricing.${mutation.id}.${cohort}`,
+      }))
+  )
+    .filter((item) =>
+      (!options.adapter || options.adapter === "openai-responses") &&
+      match(item.id)
+    );
+  const pricingExtras = [
+    "pricing.credit-override",
+    "pricing.inflight.stream",
+    "pricing.inflight.background",
+  ]
+    .filter((id) =>
+      (!options.adapter || options.adapter === "openai-responses") && match(id)
+    );
   return {
     protocol,
     lifecycle,
@@ -56,6 +79,8 @@ export function selectCases(all: Cell[], options: {
     inflight,
     changes,
     extra,
+    pricing,
+    pricingExtras,
     ids: [
       "coverage.registry",
       ...protocol.map((c) => `protocol.${c.id}`),
@@ -64,6 +89,8 @@ export function selectCases(all: Cell[], options: {
       ...inflight.map((c) => `inflight.${c.mode}`),
       ...extra,
       ...changes.map((m) => m.id),
+      ...pricing.map((item) => item.id),
+      ...pricingExtras,
     ],
   };
 }

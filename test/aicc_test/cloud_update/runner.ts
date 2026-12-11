@@ -43,6 +43,8 @@ import {
 } from "../acceptance/run_t15_gateway.ts";
 
 import { selectCases } from "./selection.ts";
+import { PricingSuite } from "./pricing_suite.ts";
+import { restorePricingAccount } from "./pricing_account.ts";
 
 export type RunOptions = {
   suite: "smoke" | "full";
@@ -62,6 +64,7 @@ export class Runner {
   private tasks = new Set<string>();
   private quotaKeys = new Set<string>();
   private publisher: Publisher;
+  private pricing?: PricingSuite;
   constructor(readonly config: Json) {
     this.dir = join(config.report_dir, this.runId);
     this.publisher = new Publisher({
@@ -84,7 +87,9 @@ export class Runner {
       !existing,
       "Interrupted settings transaction exists; run reset before a new run",
     );
-    for (const name of ["tasks.json", "quota-keys.json"]) {
+    for (
+      const name of ["tasks.json", "quota-keys.json", "pricing-recovery.json"]
+    ) {
       const remaining = await readFile(
         join(this.config.state_dir, name),
         "utf8",
@@ -143,14 +148,16 @@ export class Runner {
     profile: string,
     api: string,
     method: string,
+    user = this.client.userId,
   ): Promise<void> {
-    const user = this.client.userId;
     check(user, "username/user ID is required for isolated Mock quota truth");
     const key = [
       "services/aicc/quota",
       user,
       user,
-      this.config.app_id ?? "control-panel",
+      user === this.client.userId
+        ? this.config.app_id ?? "control-panel"
+        : "system:aicc",
       api.split(".")[0],
       method,
       instance(profile),
@@ -396,8 +403,9 @@ export class Runner {
         join(dir, "client-result.json"),
         evidence.result ??
           {
-            before: evidence.before_call,
-            after: evidence.after_call ?? evidence.after_enable,
+            before: evidence.before_call ?? evidence.before,
+            after: evidence.after_call ?? evidence.after_enable ??
+              evidence.after ?? evidence.new_call,
             rebuilt: evidence.rebuilt,
             restored: evidence.restored,
           },
@@ -1170,6 +1178,41 @@ export class Runner {
       for (const { mutation, cohort } of selection.changes) {
         await this.mutation(mutation, cohort);
       }
+      const pricing = () =>
+        this.pricing ??= new PricingSuite({
+          config: this.config,
+          runId: this.runId,
+          admin: this.client.aicc,
+          taskManager: this.client.taskManager,
+          base: () => this.base,
+          publish: (files, rejected) => this.publish(files, rejected),
+          settings: (providers) => this.settingsWith(providers),
+          settle: () => this.settle(),
+          provider: (profile, url, enabled) =>
+            this.provider(profile, url, enabled),
+          track: (value) => this.track(value),
+          quota: (profile, api, method, user) =>
+            this.quota(profile, api, method, user),
+        });
+      for (const item of selection.pricing) {
+        await this.record(
+          item.id,
+          (evidence) =>
+            pricing().mutation(item.mutation, item.cohort, evidence),
+        );
+      }
+      for (const id of selection.pricingExtras) {
+        await this.record(
+          id,
+          (evidence) =>
+            id === "pricing.credit-override"
+              ? pricing().override(evidence)
+              : pricing().inflight(
+                id.endsWith("stream") ? "stream" : "background",
+                evidence,
+              ),
+        );
+      }
     } finally {
       for (const id of planned) {
         if (!this.results.some((r) => r.id === id)) {
@@ -1183,7 +1226,22 @@ export class Runner {
       );
       await save(
         join(this.dir, "coverage.json"),
-        coverage(registry, all, executed),
+        {
+          ...coverage(registry, all, executed),
+          pricing: {
+            required: selectCases(all, { suite: "full", case: "pricing" }).ids
+              .filter((id) => id.startsWith("pricing.")),
+            selected: planned.filter((id) => id.startsWith("pricing.")),
+            passed: this.results.filter((r) =>
+              r.id.startsWith("pricing.") && r.status === "passed"
+            ).map((r) => r.id),
+            complete: selectCases(all, { suite: "full", case: "pricing" }).ids
+              .filter((id) => id.startsWith("pricing."))
+              .every((id) =>
+                this.results.some((r) => r.id === id && r.status === "passed")
+              ),
+          },
+        },
       );
       await reports(this.dir, this.results, {
         run_id: this.runId,
@@ -1212,6 +1270,13 @@ export class Runner {
       } catch (e) {
         errors.push(e);
       }
+    }
+    try {
+      if (!errors.length) {
+        await restorePricingAccount(this.client.aicc, this.config.state_dir);
+      }
+    } catch (e) {
+      errors.push(e);
     }
     try {
       await this.publish(this.base);

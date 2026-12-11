@@ -3,6 +3,7 @@
   "gateway_url": "http://metadata-cloud.test",
   "source_url": "http://metadata-cloud.test",
   "mock_url": "http://metadata-cloud.test",
+  "pricing_mock_url": "https://metadata-cloud.test",
   "mock_control_url": "http://127.0.0.1:18082",
   "mock_listen_host": "127.0.0.1",
   "mock_port": 18082,

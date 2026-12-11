@@ -10,6 +10,7 @@ import { createT15MockHandler } from "../acceptance/t15_mock_provider.ts";
 import { catalog, type Cell, cells, REPO } from "./catalog.ts";
 import { A, B, C, NS, UPSTREAM_MODEL, VARIANT } from "./fixtures.ts";
 import { check, type Json, redact } from "./core.ts";
+import { PRICE_A, PRICE_B, PRICE_C, PRICE_USAGE } from "./pricing_fixtures.ts";
 
 function json(res: ServerResponse, code: number, value: unknown): void {
   res.writeHead(code, { "content-type": "application/json" });
@@ -30,6 +31,8 @@ export async function createCloudMock(root: string) {
   const handlers = new Map<string, ReturnType<typeof createT15MockHandler>>();
   const byId = new Map(all.map((c) => [c.id, c]));
   let audit: Json[] = [];
+  const pricingTasks = new Map<string, Json>();
+  let pricingSeq = 0;
   let nativeSelection: { cell?: string; profile?: string } | undefined;
   let gate: {
     cell: string;
@@ -121,6 +124,7 @@ export async function createCloudMock(root: string) {
       if (url.pathname === "/mock/__mock/health") {
         return json(res, 200, {
           ok: true,
+          pricing_usage: PRICE_USAGE,
           cells: all.length,
           adapters: [...new Set(all.map((c) => c.adapter))],
         });
@@ -129,11 +133,93 @@ export async function createCloudMock(root: string) {
         gate?.release();
         gate = undefined;
         audit = [];
+        pricingTasks.clear();
         handlers.clear();
         return json(res, 200, { ok: true });
       }
       if (url.pathname === "/mock/__mock/requests") {
         return json(res, 200, { requests: audit });
+      }
+      const pricing = url.pathname.match(
+        /^\/mock\/pricing\/v1\/responses(?:\/([^/]+)(\/cancel)?)?$/,
+      );
+      if (pricing) {
+        check(
+          req.headers.authorization === "Bearer mock-cloud-key",
+          "Invalid pricing Mock credential",
+        );
+        if (pricing[1]) {
+          const result = pricingTasks.get(pricing[1]);
+          check(result, "Unknown pricing task");
+          audit.push({ kind: "poll", path: url.pathname, model: result.model });
+          if (pricing[2]) {
+            return json(res, 200, { ...result, status: "cancelled" });
+          }
+          check(req.method === "GET", "Invalid pricing poll method");
+          if (gate?.cell === "pricing" && gate.kind === "poll") {
+            gate.blocked = true;
+            await gate.wait;
+          }
+          return json(res, 200, result);
+        }
+        check(req.method === "POST", "Invalid pricing method");
+        const value = await body(req);
+        check(
+          [PRICE_A, PRICE_B, PRICE_C].includes(value.model) && value.input,
+          "Invalid pricing model/input",
+        );
+        audit.push({
+          kind: "inference",
+          path: url.pathname,
+          model: value.model,
+          body: redact(value),
+          usage: PRICE_USAGE,
+        });
+        const id = `resp_cloud_price_${++pricingSeq}`;
+        const result = {
+          id,
+          object: "response",
+          model: value.model,
+          status: "completed",
+          output: [{
+            id: `msg_${id}`,
+            type: "message",
+            role: "assistant",
+            status: "completed",
+            content: [{
+              type: "output_text",
+              text: "cloud-pricing-fixed",
+              annotations: [],
+            }],
+          }],
+          usage: PRICE_USAGE,
+        };
+        if (value.background) {
+          pricingTasks.set(id, { ...result, background: true });
+          return json(res, 200, { id, background: true, status: "queued" });
+        }
+        if (value.stream) {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write(
+            `event: response.created\ndata: ${
+              JSON.stringify({
+                type: "response.created",
+                response: { id, status: "in_progress", output: [] },
+              })
+            }\n\n`,
+          );
+          if (gate?.cell === "pricing" && gate.kind === "stream") {
+            gate.blocked = true;
+            await gate.wait;
+          }
+          res.end(
+            `event: response.completed\ndata: ${
+              JSON.stringify({ type: "response.completed", response: result })
+            }\n\n`,
+          );
+          return;
+        }
+        return json(res, 200, result);
       }
       const cellRoute = url.pathname.match(/^\/mock\/cell\/([^/]+)(\/.*)?$/);
       if (cellRoute) {

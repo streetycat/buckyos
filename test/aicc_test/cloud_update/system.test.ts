@@ -31,6 +31,11 @@ import {
 } from "./core.ts";
 import { command, lock, Publisher, sourceDiff } from "./publisher.ts";
 import { selectCases } from "./selection.ts";
+import {
+  PRICE_OTHER,
+  PRICE_PROVIDER,
+  pricingFiles,
+} from "./pricing_fixtures.ts";
 
 Deno.test("all registered adapters have explicit contracts; runtime operation gaps fail closed", async () => {
   const all = cells(await catalog());
@@ -305,6 +310,41 @@ Deno.test({
             x.kind === "model_driver" && x.id === NS
           ),
           phase !== "no-all",
+        );
+      }
+      let pricingControl: string | undefined, originalPrice: string | undefined;
+      for (const phase of ["v1", "no-entry", "entry-v2", "no-file", "v1"]) {
+        const result = await publisher.publish([
+          ...base,
+          ...pricingFiles("https://mock.test", phase),
+        ]);
+        assert.ok(result.claims.iat > previous);
+        previous = result.claims.iat;
+        const other = result.claims.items.find((x: any) =>
+          x.kind === "provider_pricing" && x.id === PRICE_OTHER
+        );
+        assert.ok(other);
+        if (pricingControl) assert.equal(other.obj_id, pricingControl);
+        pricingControl = other.obj_id;
+        const target = result.claims.items.find((x: any) =>
+          x.kind === "provider_pricing" && x.id === PRICE_PROVIDER
+        );
+        assert.equal(!!target, phase !== "no-file");
+        if (phase === "v1") {
+          if (originalPrice) assert.notEqual(target.obj_id, originalPrice);
+          originalPrice = target.obj_id;
+        } else if (target) assert.notEqual(target.obj_id, originalPrice);
+        const jwt = (await readFile(
+          join(dir, "data/public/aicc/stable/snapshot.jwt"),
+          "utf8",
+        )).trim().split(".");
+        assert.ok(
+          verify(
+            null,
+            Buffer.from(`${jwt[0]}.${jwt[1]}`),
+            keys.publicKey,
+            Buffer.from(jwt[2], "base64url"),
+          ),
         );
       }
     } finally {
