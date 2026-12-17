@@ -17,17 +17,17 @@ use buckyos_api::{
     AiccCall, AiccErrorCode, AiccExecutionMode, ApiType, CanonicalFieldRequirement, Money,
     ResourceRef,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum PricingSource {
     Discovery,
-    ProviderRules,
+    ProviderBasis,
     RouteEstimate,
 }
 
@@ -37,13 +37,39 @@ pub(crate) struct ResolvedPricing {
     pub pricing: Option<Pricing>,
     pub matched_amount: Option<f64>,
     pub estimated_cost: Option<Money>,
+    /// The basis entry of a `ProviderBasis` price.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basis: Option<crate::catalog::PricingBasisRef>,
+}
+
+/// Where a pinned Provider price came from, kept with the usage it prices
+/// and the Credit charged from it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PricingOrigin {
+    pub source: PricingSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<crate::catalog::PricingBasisRef>,
+}
+
+impl ResolvedPricing {
+    pub(crate) fn origin(&self) -> Option<PricingOrigin> {
+        self.pricing.as_ref().map(|_| PricingOrigin {
+            source: self.source,
+            basis: self.basis.clone(),
+        })
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct ProviderCallTarget {
     pub provider_rules_id: Option<String>,
+    /// The instance's protocol clients; rules may bind any of them.
+    pub protocol_clients: crate::protocol::ProtocolClientSet,
+    pub state_namespace: Option<String>,
     pub use_server_defaults: bool,
     pub base_url: String,
+    /// Each protocol client's base URL, rendered from its template.
+    pub client_base_urls: BTreeMap<String, String>,
     pub operation_base_urls: BTreeMap<String, String>,
     pub credential: ResolvedCredential,
     pub credential_reference: String,
@@ -51,6 +77,8 @@ pub(crate) struct ProviderCallTarget {
     pub limits: CodecLimits,
     pub pricing: Option<ResolvedPricing>,
     pub match_dimensions: MatchContext,
+    /// The model ID the endpoint takes, when it differs from the AICC one.
+    pub upstream_model_id: Option<String>,
     /// The selected inventory model's video contract (`video.generate` only).
     pub video_contract: Option<VideoGenerationContract>,
     /// Facts measured for the request's conditions before the final route.
@@ -63,6 +91,7 @@ impl fmt::Debug for ProviderCallTarget {
             .debug_struct("ProviderCallTarget")
             .field("provider_rules_id", &self.provider_rules_id)
             .field("base_url", &self.base_url)
+            .field("client_base_urls", &self.client_base_urls)
             .field("operation_base_urls", &self.operation_base_urls)
             .field("credential", &self.credential.audit())
             .field("limits", &self.limits)
@@ -84,8 +113,9 @@ pub(crate) struct ResourceRequirement {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub(crate) struct LoweringRevisions {
     pub catalog_target_seq: u64,
-    pub model_driver_revision_seq: u64,
-    pub provider_rules_revision_seq: Option<u64>,
+    /// `iat` of the Model Driver and Provider Rules items the call used.
+    pub model_driver_iat: Option<u64>,
+    pub provider_rules_iat: Option<u64>,
     pub inventory_revision: String,
 }
 
@@ -111,11 +141,18 @@ pub(crate) struct ResolvedProviderCall {
     pub resource_requirements: Vec<ResourceRequirement>,
     pub resource_access_context: Option<ResourceAccessContext>,
     pub resource_leases: Vec<crate::resource::ResourceLease>,
+    /// The selected model's capabilities and input ceilings, from the route:
+    /// what its inputs are checked against before the Provider is called.
+    pub enabled_capabilities: Vec<String>,
+    pub input_limits: BTreeMap<String, u64>,
     pub pricing: ResolvedPricing,
     pub reported_cost_currency: Option<String>,
-    /// Model metadata output cap: the quota budget when the call sets none.
-    pub model_max_output_tokens: Option<u64>,
+    /// Request dimensions Credit price rules match against.
+    pub pricing_context: MatchContext,
     pub revisions: LoweringRevisions,
+    /// The exact model this call replaces under the usecase's
+    /// "when unavailable" policy.
+    pub fallback_from: Option<String>,
 }
 
 impl fmt::Debug for ResolvedProviderCall {
@@ -341,9 +378,9 @@ impl<'a> CallResolver<'a> {
             .flatten();
         let operation = self.resolve_operation(
             &decision.selected,
+            &target.protocol_clients,
             provider_rule.as_ref(),
             api_type,
-            &method,
         )?;
         let mut canonical_json = serialize_call(canonical_request)?;
         let option_keys = canonical_option_keys(canonical_request)?;
@@ -356,6 +393,7 @@ impl<'a> CallResolver<'a> {
         }
         let variant_options = self.resolve_variant(
             target.provider_rules_id.as_deref(),
+            &target.protocol_clients.default,
             &decision.selected,
             parsed_exact.variant(),
             &identity_context,
@@ -368,11 +406,24 @@ impl<'a> CallResolver<'a> {
             &decision.selected.model_driver_id,
             &decision.selected.origin_model_id,
         )?;
-        let model_max_output_tokens = model
-            .semantics
-            .capabilities
-            .as_ref()
-            .and_then(|capabilities| capabilities.get("max_output_tokens"))
+        let capabilities = model.semantics.capabilities.clone().unwrap_or_default();
+        let capabilities = provider_rule.as_ref().map_or(capabilities.clone(), |rule| {
+            rule.action.narrow(&BTreeSet::new(), &capabilities).capabilities
+        });
+        if let AiccCall::ImagesGenerate(request) = canonical_request {
+            if request
+                .n
+                .map(u64::from)
+                .zip(capabilities.get("max_images").and_then(Value::as_u64))
+                .is_some_and(|(requested, limit)| requested > limit)
+            {
+                return Err(CallLoweringError::InvalidCanonicalRequest(
+                    "image count exceeds the selected model or channel max_images limit".into(),
+                ));
+            }
+        }
+        let model_max_output_tokens = capabilities
+            .get("max_output_tokens")
             .and_then(Value::as_u64);
         let mut canonical_fields = model.semantics.canonical_fields.unwrap_or_default();
         if let Some(rule) = &provider_rule {
@@ -479,6 +530,16 @@ impl<'a> CallResolver<'a> {
         let binding = descriptor
             .binding(api_type)
             .map_err(|error| CallLoweringError::UnsupportedOperation(error.to_string()))?;
+        if normalized
+            .get("max_output_tokens")
+            .and_then(Value::as_u64)
+            .zip(model_max_output_tokens)
+            .is_some_and(|(requested, limit)| requested > limit)
+        {
+            return Err(CallLoweringError::InvalidCanonicalRequest(
+                "max_output_tokens exceeds the selected channel limit".into(),
+            ));
+        }
         if let Some(default) = binding.default_max_output_tokens {
             fill_default_max_output_tokens(
                 &mut normalized,
@@ -496,7 +557,12 @@ impl<'a> CallResolver<'a> {
             provider_parameters(&normalized, option_keys, &canonical_provider_options);
         resolved_parameters.insert(
             "provider_model_id".into(),
-            Value::String(decision.selected.provider_model_id.clone()),
+            Value::String(
+                target
+                    .upstream_model_id
+                    .clone()
+                    .unwrap_or_else(|| decision.selected.provider_model_id.clone()),
+            ),
         );
         // Any binding that declares `web_search` can act on it. Gemini grounds
         // image generation through the same `google_search` tool, so gating the
@@ -555,23 +621,28 @@ impl<'a> CallResolver<'a> {
         } else {
             collect_resource_requirements(&rewritten_json)
         };
-        let model_revision = self
-            .catalog
+        self.catalog
             .model_driver(&decision.selected.model_driver_id)
             .ok_or_else(|| {
                 CallLoweringError::RouteMismatch(format!(
                     "model driver `{}` is absent from the catalog snapshot",
                     decision.selected.model_driver_id
                 ))
-            })?
-            .revision_seq;
+            })?;
+        let model_revision = self.catalog.item_iat(
+            crate::catalog::CatalogKind::ModelDriver,
+            &decision.selected.model_driver_id,
+        );
         let provider_revision = target
             .provider_rules_id
             .as_deref()
             .map(|rules_id| {
                 self.catalog
                     .provider_rules(rules_id)
-                    .map(|rules| rules.revision_seq)
+                    .map(|_| {
+                        self.catalog
+                            .item_iat(crate::catalog::CatalogKind::ProviderRules, rules_id)
+                    })
                     .ok_or_else(|| {
                         CallLoweringError::RouteMismatch(format!(
                             "provider rules `{rules_id}` are absent from the catalog snapshot"
@@ -581,6 +652,7 @@ impl<'a> CallResolver<'a> {
             .transpose()?;
         let mut pricing_context = request_match_context(api_name, &operation, &normalized);
         pricing_context.extend(video_dimensions);
+        let pricing_context = pricing_context;
         let mut target_pricing = target.pricing;
         if let Some(target) = target_pricing.as_mut() {
             if target.matched_amount.is_none() {
@@ -590,34 +662,22 @@ impl<'a> CallResolver<'a> {
                     .and_then(|pricing| matched_rule_amount(pricing, &pricing_context));
             }
         }
-        let mut pricing = resolve_pricing(
-            target_pricing,
-            provider_rule
-                .as_ref()
-                .and_then(|rule| rule.action.pricing.clone()),
-            provider_rule
-                .as_ref()
-                .and_then(|rule| rule.price_for(&pricing_context)),
-            decision.selected.estimated_cost.clone(),
-        );
+        let pricing = resolve_pricing(target_pricing, decision.selected.estimated_cost.clone());
         let credential = target.credential.audit().clone();
         let credential_reference = target.credential_reference;
         let credential_header_name = target.credential_header_name;
         let base_url = target
             .operation_base_urls
             .get(&operation)
+            .or_else(|| {
+                target
+                    .client_base_urls
+                    .get(&decision.selected.protocol_adapter_id)
+            })
             .cloned()
             .unwrap_or(target.base_url);
-        if decision.selected.provider_profile_id == "doubao"
-            && reqwest::Url::parse(&base_url)
-                .ok()
-                .is_some_and(|url| url.path().split('/').any(|part| part == "plan"))
-        {
-            pricing.pricing = None;
-            pricing.matched_amount = None;
-            pricing.estimated_cost = None;
-        }
         let context = CodecContext {
+            state_namespace: target.state_namespace,
             base_url,
             state_coordinate: buckyos_api::ProviderStateCoordinate {
                 provider_profile_id: decision.selected.provider_profile_id.clone(),
@@ -632,6 +692,19 @@ impl<'a> CallResolver<'a> {
         context
             .validate()
             .map_err(|error| CallLoweringError::InvalidCanonicalRequest(error.to_string()))?;
+        let reported_cost_currency = target
+            .provider_rules_id
+            .as_deref()
+            .and_then(|id| self.catalog.provider_rules(id))
+            .and_then(|rules| rules.reported_cost.as_ref())
+            .and_then(|policy| policy.currency_for(&context.base_url));
+        let mut input = input;
+        if decision.selected.protocol_adapter_id == crate::protocol::AICC_KRPC_ADAPTER_ID {
+            input.resolved_parameters.insert(
+                crate::protocol::AICC_UPSTREAM_BASE_URL_PARAMETER.into(),
+                Value::String(context.base_url.clone()),
+            );
+        }
         Ok(ResolvedProviderCall {
             exact_model: exact_model.into(),
             provider_model_id: decision.selected.provider_model_id.clone(),
@@ -653,50 +726,53 @@ impl<'a> CallResolver<'a> {
             resource_requirements: resources,
             resource_access_context: None,
             resource_leases: Vec::new(),
+            enabled_capabilities: decision.selected.enabled_capabilities.clone(),
+            input_limits: decision.selected.input_limits.clone(),
             pricing,
-            model_max_output_tokens,
-            reported_cost_currency: target
-                .provider_rules_id
-                .as_deref()
-                .and_then(|id| self.catalog.provider_rules(id))
-                .and_then(|rules| rules.reported_cost.as_ref())
-                .map(|policy| policy.currency.clone()),
+            pricing_context,
+            reported_cost_currency,
             revisions: LoweringRevisions {
                 catalog_target_seq: self.catalog.target_revision_seq(),
-                model_driver_revision_seq: model_revision,
-                provider_rules_revision_seq: provider_revision,
+                model_driver_iat: model_revision,
+                provider_rules_iat: provider_revision.flatten(),
                 inventory_revision: decision.selected.inventory_revision.clone(),
             },
+            fallback_from: None,
         })
     }
 
     fn resolve_operation(
         &self,
         selected: &SelectedRoute,
+        clients: &crate::protocol::ProtocolClientSet,
         rule: Option<&ResolvedProviderRule>,
         api_type: ApiType,
-        method: &str,
     ) -> Result<String, CallLoweringError> {
         let empty = BTreeMap::new();
         let mappings = rule.map_or(&empty, |rule| &rule.action.operations);
-        let operation = if mappings.is_empty() {
+        let routed = crate::protocol::BindingRef::new(
+            selected.protocol_adapter_id.clone(),
+            selected.operation.clone(),
+        );
+        let lowered = if mappings.is_empty() {
             self.codecs
-                .operation_descriptor(&selected.protocol_adapter_id, &selected.operation, api_type)
+                .operation_descriptor(&routed.protocol_adapter_id, &routed.operation_id, api_type)
                 .map_err(|error| CallLoweringError::UnsupportedOperation(error.to_string()))?;
-            selected.operation.clone()
+            routed.clone()
         } else {
             select_operation(
                 self.codecs,
-                &selected.protocol_adapter_id,
+                clients,
+                rule.and_then(|rule| rule.action.protocol_adapter_id.as_deref()),
                 mappings,
                 api_type,
-                method,
+                self.catalog.model_protocol_family(&selected.model_driver_id),
             )?
         };
-        if selected.operation != operation {
+        if routed != lowered {
             return Err(CallLoweringError::RouteOperationMismatch {
-                routed: selected.operation.clone(),
-                lowered: operation,
+                routed: routed.qualified(),
+                lowered: lowered.qualified(),
             });
         }
         Ok(selected.operation.clone())
@@ -705,6 +781,7 @@ impl<'a> CallResolver<'a> {
     fn resolve_variant(
         &self,
         rules_id: Option<&str>,
+        default_adapter_id: &str,
         selected: &SelectedRoute,
         variant: Option<&str>,
         context: &MatchContext,
@@ -712,6 +789,12 @@ impl<'a> CallResolver<'a> {
         let Some(variant) = variant else {
             return Ok(BTreeMap::new());
         };
+        if rules_id
+            .and_then(|rules_id| self.catalog.provider_rules(rules_id))
+            .is_some_and(|rules| rules.discovered_variants)
+        {
+            return Ok(BTreeMap::new());
+        }
         let rules_id = rules_id
             .or_else(|| {
                 if selected.provider_profile_id == "custom" || !variant.starts_with("reasoning-") {
@@ -719,7 +802,7 @@ impl<'a> CallResolver<'a> {
                 }
                 self.catalog
                     .llm_model(&selected.model_driver_id, &selected.origin_model_id)?;
-                let adapter = self.codecs.adapter(&selected.protocol_adapter_id)?;
+                let adapter = self.codecs.adapter(default_adapter_id)?;
                 self.catalog.protocol_default_rules_id(
                     &adapter.protocol_family_id,
                     &adapter.protocol_adapter_id,
@@ -759,68 +842,43 @@ impl<'a> CallResolver<'a> {
 
 fn select_operation(
     codecs: &CodecRegistry,
-    adapter_id: &str,
+    clients: &crate::protocol::ProtocolClientSet,
+    rule_adapter_id: Option<&str>,
     mappings: &BTreeMap<String, String>,
     api_type: ApiType,
-    method: &str,
-) -> Result<String, CallLoweringError> {
-    let api_name = api_type_name(api_type);
-    let configured = mappings
-        .get(method)
-        .or_else(|| mappings.get(api_name))
-        .cloned();
-    let operation = match configured {
-        Some(operation) => operation,
-        None => {
-            let adapter = codecs
-                .adapter(adapter_id)
-                .ok_or_else(|| CallLoweringError::UnknownAdapter(adapter_id.into()))?;
-            let matching = adapter
-                .operations
-                .values()
-                .filter(|operation| {
-                    operation
-                        .bindings
-                        .iter()
-                        .any(|binding| binding.api_type == api_type)
-                })
-                .map(|operation| {
-                    let priority = operation
-                        .bindings
-                        .iter()
-                        .filter(|binding| binding.api_type == api_type)
-                        .map(|binding| binding.default_priority)
-                        .max()
-                        .unwrap_or_default();
-                    (operation.operation_id.clone(), priority)
-                })
-                .collect::<Vec<_>>();
-            let highest_priority = matching.iter().map(|(_, priority)| *priority).max();
-            let matching = matching
-                .into_iter()
-                .filter(|(_, priority)| Some(*priority) == highest_priority)
-                .collect::<Vec<_>>();
-            match matching.as_slice() {
-                [] => {
-                    return Err(CallLoweringError::MissingDefaultOperation {
-                        adapter_id: adapter_id.into(),
-                        api_type: api_name.into(),
-                    });
-                }
-                [(operation, _)] => operation.clone(),
-                _ => {
-                    return Err(CallLoweringError::AmbiguousDefaultOperation {
-                        adapter_id: adapter_id.into(),
-                        api_type: api_name.into(),
-                    });
+    model_protocol_family: Option<&str>,
+) -> Result<crate::protocol::BindingRef, CallLoweringError> {
+    let query = crate::protocol::BindingQuery {
+        clients,
+        rule_adapter_id,
+        overrides: mappings,
+        remote_methods: None,
+        api_type,
+        default_operation: None,
+        model_protocol_family,
+    };
+    let adapter_id = query.primary_adapter_id().to_owned();
+    let binding = crate::protocol::resolve_binding(codecs, &query)
+        .map_err(|error| match error {
+            crate::protocol::BindingResolveError::UnknownAdapter(adapter) => {
+                CallLoweringError::UnknownAdapter(adapter)
+            }
+            crate::protocol::BindingResolveError::Ambiguous { .. } => {
+                CallLoweringError::AmbiguousDefaultOperation {
+                    adapter_id: adapter_id.clone(),
+                    api_type: api_type_name(api_type).into(),
                 }
             }
-        }
-    };
+            error => CallLoweringError::UnsupportedOperation(error.to_string()),
+        })?
+        .ok_or_else(|| CallLoweringError::MissingDefaultOperation {
+            adapter_id: adapter_id.clone(),
+            api_type: api_type_name(api_type).into(),
+        })?;
     codecs
-        .operation_descriptor(adapter_id, &operation, api_type)
+        .operation_descriptor(&binding.protocol_adapter_id, &binding.operation_id, api_type)
         .map_err(|error| CallLoweringError::UnsupportedOperation(error.to_string()))?;
-    Ok(operation)
+    Ok(binding)
 }
 
 fn validate_route(
@@ -940,7 +998,14 @@ fn canonical_option_keys(call: &AiccCall) -> Result<&'static [&'static str], Cal
         AiccCall::EmbeddingMultimodal(_) => &["dimensions", "normalize"],
         AiccCall::DecisionEvaluate(_) => &[],
         AiccCall::Rerank(_) => &["n", "return_documents"],
-        AiccCall::ImageToImage(_) => &["strength", "output"],
+        AiccCall::ImageToImage(_) => &[
+            "negative_prompt",
+            "aspect_ratio",
+            "quality",
+            "seed",
+            "strength",
+            "output",
+        ],
         AiccCall::ImageInpaint(_) => &["mask_semantics", "output"],
         AiccCall::ImageUpscale(_) => &[
             "scale",
@@ -963,6 +1028,7 @@ fn canonical_option_keys(call: &AiccCall) -> Result<&'static [&'static str], Cal
         AiccCall::AudioSpeechRecognition(_) => {
             &["language", "timestamps", "diarization", "output_formats"]
         }
+        AiccCall::AudioCaption(_) => &["time_range", "style", "language", "n", "return_segments"],
         AiccCall::AudioMusic(_) => &[
             "duration_seconds",
             "instrumental",
@@ -1006,6 +1072,7 @@ fn api_type_name(api_type: ApiType) -> &'static str {
         ApiType::VisionSegment => "vision.segment",
         ApiType::AudioTextToSpeech => "audio.tts",
         ApiType::AudioSpeechRecognition => "audio.asr",
+        ApiType::AudioCaption => "audio.caption",
         ApiType::AudioMusic => "audio.music",
         ApiType::AudioEnhance => "audio.enhance",
         ApiType::VideoGenerate => "video.generate",
@@ -1366,9 +1433,8 @@ pub(crate) fn collect_resource_requirements(value: &Value) -> Vec<ResourceRequir
     output
 }
 
-/// The first price rule of an inventory (discovery) price that matches the
-/// request; provider-rule prices are matched by the catalog itself.
-fn matched_rule_amount(pricing: &Pricing, context: &MatchContext) -> Option<f64> {
+/// The first price rule of an inventory price that matches the request.
+pub(crate) fn matched_rule_amount(pricing: &Pricing, context: &MatchContext) -> Option<f64> {
     pricing.rules.iter().find_map(|rule| {
         crate::matching::CompiledMatchRule::compile(
             rule.when.clone(),
@@ -1380,1633 +1446,16 @@ fn matched_rule_amount(pricing: &Pricing, context: &MatchContext) -> Option<f64>
     })
 }
 
-fn resolve_pricing(
-    target: Option<ResolvedPricing>,
-    provider_pricing: Option<Pricing>,
-    matched_amount: Option<f64>,
-    estimated_cost: Option<Money>,
-) -> ResolvedPricing {
-    if let Some(mut target) = target {
-        // A caller-supplied target (usually the provider inventory snapshot) still wins,
-        // but a conditional rule may refine it. The bare `return target` here used to
-        // discard `matched_amount` outright, which made `pricing.rules` dead code.
-        if target.matched_amount.is_none() {
-            target.matched_amount = matched_amount;
-        }
-        return target;
-    }
-    if let Some(pricing) = provider_pricing {
-        return ResolvedPricing {
-            source: PricingSource::ProviderRules,
-            pricing: Some(pricing),
-            matched_amount,
-            estimated_cost,
-        };
-    }
-    ResolvedPricing {
+/// The inventory price the caller pinned, else only the route's estimate.
+fn resolve_pricing(target: Option<ResolvedPricing>, estimated_cost: Option<Money>) -> ResolvedPricing {
+    target.unwrap_or(ResolvedPricing {
         source: PricingSource::RouteEstimate,
         pricing: None,
         matched_amount: None,
         estimated_cost,
-    }
+        basis: None,
+    })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::canonical::{CanonicalFallback, CanonicalFieldConverter};
-    use crate::catalog::{
-        CatalogBuildOptions, CatalogDocuments, CatalogKind, CurrentCatalogFile, ModelDriverCatalog,
-        ProviderRulesCatalog, ResolvedProviderConfiguration,
-    };
-    use crate::protocol::{openai_responses_adapter, CodecRegistry};
-    use crate::provider::claude_messages_adapter;
-    use crate::routing::{RouteModelKind, RoutingTrace, ScoreBreakdown, UserFacingRouteSummary};
-    use buckyos_api::{
-        AiMessage, AiRole, EmbeddingTextRequest, LlmChatInvokeRequest, VideoGenerateRequest,
-        VideoOutputSpec,
-    };
-    use serde_json::json;
-    use std::time::Duration;
-
-    fn catalog() -> CatalogSnapshot {
-        catalog_with_provider_variant(true)
-    }
-
-    fn catalog_with_provider_variant(include_provider_variant: bool) -> CatalogSnapshot {
-        let model: ModelDriverCatalog = serde_json::from_value(json!({
-            "format": "buckyos.aicc.model-driver-catalog",
-            "schema_version": 2,
-            "schema_revision": 0,
-            "model_driver_id": "openai",
-            "revision_seq": 7,
-            "specs": [{"id":"gpt-test","direct_only":true}],
-            "models": [{
-                "id": "gpt-5.2", "api_types": ["llm", "embedding.text"],
-                "llm": {"spec":"gpt-test","effort":"high","default_effort":"high","supported_efforts":["high"],"stability":"stable","weight":1.0},
-                "canonical_fields": {"/temperature": {"converter": "openai_tts_voice_v1", "fallback": {"action": "reject"}}}
-            }]
-        })).unwrap();
-        let mut rules_json = json!({
-            "format": "buckyos.aicc.provider-rules-catalog",
-            "schema_version": 1,
-            "schema_revision": 0,
-            "revision_seq": 9,
-            "provider_profile_id": "openai",
-            "models": [{
-                "id": "gpt-5.2",
-                "operations": {
-                    "llm": "responses.create",
-                    "chat.completions.create": "responses.create",
-                    "embedding.text": "embeddings.create"
-                },
-                "provider_options": {
-                    "reasoning": {"effort": "minimal"},
-                    "service_tier": "auto",
-                    "stream": false
-                },
-                "canonical_fields": {
-                    "/temperature": {
-                        "converter": "passthrough",
-                        "fallback": {"action": "omit"}
-                    }
-                },
-                "request_rules": [
-                    {"defaults": {"temperature": 0.2, "top_p": 0.8, "max_output_tokens": 100}},
-                    {
-                        "when": {"/reasoning/effort": {"not": "none"}},
-                        "set": {"service_tier": "priority"},
-                        "remove": ["/temperature", "/top_p"]
-                    }
-                ]
-            }],
-            "model_pricing": [{
-                "id": "gpt-5.2",
-                "pricing": {"currency": "USD", "unit": "request", "amount": 0.01}
-            }],
-            "patterns": [],
-            "variants": [{
-                "model_driver": "openai",
-                "variant": "reasoning-high",
-                "match": {"provider_model_id": "gpt-*", "variant": "reasoning-high"},
-                "provider_options": {"reasoning": {"effort": "high"}}
-            }]
-        });
-        if !include_provider_variant {
-            rules_json["variants"] = json!([]);
-        }
-        let rules: ProviderRulesCatalog = serde_json::from_value(rules_json).unwrap();
-        CatalogSnapshot::build(
-            11,
-            CatalogDocuments {
-                model_drivers: vec![model],
-                provider_rules: vec![rules],
-                known_providers: Vec::new(),
-            },
-            &CatalogBuildOptions::default(),
-        )
-        .unwrap()
-    }
-
-    fn codecs() -> CodecRegistry {
-        let mut registry = CodecRegistry::default();
-        let (descriptor, codecs) = openai_responses_adapter();
-        registry.register_codecs(descriptor, codecs).unwrap();
-        registry
-    }
-
-    fn all_codecs() -> CodecRegistry {
-        use crate::protocol::{
-            doubao_media_adapter, doubao_speech_adapter, fal_queue_adapter,
-            gemini_interactions_adapter, glm_chat_adapter, glm_media_adapter, kimi_chat_adapter,
-            minimax_media_adapter, minimax_messages_adapter, openai_chat_completions_adapter,
-            openai_responses_compatible_adapters, openrouter_responses_adapter, qwen_media_adapter,
-        };
-        use crate::provider::register_sn_openai_adapter;
-
-        let mut registry = CodecRegistry::default();
-        let (responses, registration) = openai_responses_adapter();
-        registry.register_codecs(responses, registration).unwrap();
-        for (descriptor, registration) in [doubao_media_adapter(), qwen_media_adapter()] {
-            registry.register_codecs(descriptor, registration).unwrap();
-        }
-        let (speech, registration) = doubao_speech_adapter();
-        registry.register_codecs(speech, registration).unwrap();
-        for (descriptor, registration) in openai_responses_compatible_adapters().unwrap() {
-            registry.register_derived(descriptor, registration).unwrap();
-        }
-        register_sn_openai_adapter(&mut registry).unwrap();
-
-        let (claude, registration) = claude_messages_adapter();
-        registry.register_codecs(claude, registration).unwrap();
-        let (media, registration) = minimax_media_adapter();
-        registry.register_codecs(media, registration).unwrap();
-        let (minimax, registration) = minimax_messages_adapter();
-        registry.register_derived(minimax, registration).unwrap();
-
-        let (gemini, registration) = gemini_interactions_adapter();
-        registry.register_codecs(gemini, registration).unwrap();
-        let (chat, registration) = openai_chat_completions_adapter();
-        registry.register_codecs(chat, registration).unwrap();
-        let (media, registration) = glm_media_adapter();
-        registry.register_codecs(media, registration).unwrap();
-        for (descriptor, registration) in [
-            openrouter_responses_adapter(),
-            kimi_chat_adapter(),
-            glm_chat_adapter(),
-        ] {
-            registry.register_derived(descriptor, registration).unwrap();
-        }
-        let (typesafe, registration) = crate::protocol::typesafe::typesafe_adapter();
-        registry.register_codecs(typesafe, registration).unwrap();
-        let (fal, registration) = fal_queue_adapter();
-        registry.register_codecs(fal, registration).unwrap();
-        registry
-    }
-
-    fn metadata_snapshot() -> CatalogSnapshot {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("driver_metadata");
-        let mut files = Vec::new();
-        for (directory, kind) in [
-            ("models", CatalogKind::ModelDriver),
-            ("providers", CatalogKind::ProviderRules),
-            ("known-providers", CatalogKind::KnownProvider),
-        ] {
-            let mut paths = std::fs::read_dir(root.join(directory))
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .filter(|path| {
-                    path.extension()
-                        .is_some_and(|extension| extension == "json")
-                })
-                .collect::<Vec<_>>();
-            paths.sort();
-            files.extend(paths.into_iter().map(|path| CurrentCatalogFile {
-                kind,
-                contents: std::fs::read(path).unwrap(),
-            }));
-        }
-        CatalogSnapshot::from_current_files(
-            crate::settings::BUILTIN_CATALOG_REVISION_SEQ,
-            files,
-            &CatalogBuildOptions::default(),
-        )
-        .unwrap()
-    }
-
-    fn built_in_rules() -> Vec<(ResolvedProviderConfiguration, ProviderRulesCatalog)> {
-        let catalog = metadata_snapshot();
-        catalog
-            .known_providers()
-            .map(|known_provider| {
-                let configuration = catalog
-                    .resolve_provider_configuration(&known_provider.provider_profile_id)
-                    .unwrap();
-                let rules = catalog
-                    .provider_rules(&configuration.provider_rules_id)
-                    .unwrap()
-                    .clone();
-                (configuration, rules)
-            })
-            .collect()
-    }
-
-    #[test]
-    fn vendor_models_that_reject_sampling_parameters_declare_remove_rules() {
-        // Claude 5.5 rejects `temperature`, `top_p` and `top_k` with a 400
-        // ("`temperature` is deprecated for this model"). Only the provider rules can express
-        // that: the values have to be removed from the normalized options so the lowering step
-        // drops them from the canonical request. Every channel that exposes the model has to
-        // declare it, so both the direct and the aggregate profile are asserted here.
-        let catalog = metadata_snapshot();
-        let context = MatchContext::from([
-            ("api_type".into(), Value::String("llm".into())),
-            ("operation".into(), Value::String("messages.create".into())),
-        ]);
-        for (profile, model) in [
-            ("claude", "claude-sonnet-5-5"),
-            ("claude", "claude-haiku-5-5"),
-            ("claude", "claude-opus-5-5"),
-            ("openrouter", "anthropic/claude-sonnet-5.5"),
-            ("openrouter", "anthropic/claude-haiku-5.5"),
-            ("openrouter", "anthropic/claude-opus-5.5"),
-        ] {
-            let rule = catalog
-                .resolve_provider_rule(profile, model, &context)
-                .unwrap()
-                .unwrap_or_else(|| panic!("{profile}/{model} must resolve a provider rule"));
-            let removed = rule
-                .matching_request_rules(&context)
-                .iter()
-                .flat_map(|rule| rule.remove.iter().map(String::as_str))
-                .collect::<Vec<_>>();
-            for pointer in ["/temperature", "/top_p", "/top_k"] {
-                assert!(
-                    removed.contains(&pointer),
-                    "{profile}/{model} must remove {pointer}, got {removed:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn models_without_the_constraint_keep_their_sampling_parameters() {
-        let catalog = metadata_snapshot();
-        let context = MatchContext::from([
-            ("api_type".into(), Value::String("llm".into())),
-            ("operation".into(), Value::String("messages.create".into())),
-        ]);
-        for (profile, model) in [
-            ("claude", "claude-opus-4-6"),
-            ("openrouter", "anthropic/claude-opus-4.6"),
-        ] {
-            let rule = catalog
-                .resolve_provider_rule(profile, model, &context)
-                .unwrap()
-                .unwrap_or_else(|| panic!("{profile}/{model} must resolve a provider rule"));
-            let removed = rule
-                .matching_request_rules(&context)
-                .iter()
-                .flat_map(|rule| rule.remove.iter())
-                .collect::<Vec<_>>();
-            assert!(
-                !removed
-                    .iter()
-                    .any(|pointer| pointer.starts_with("/temperature")
-                        || pointer.starts_with("/top_p")
-                        || pointer.starts_with("/top_k")),
-                "{profile}/{model} must keep sampling parameters, got {removed:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn removed_normalized_keys_are_dropped_from_the_canonical_request() {
-        // A remove rule edits the normalized options only. The lowering step has to carry that
-        // deletion over to the canonical request, otherwise the typed request keeps the value
-        // and the codec sends a parameter the provider refuses.
-        let canonical = json!({"temperature": 0.4, "top_p": 0.9, "max_output_tokens": 64});
-        let normalized = json!({"max_output_tokens": 64});
-        let rewritten =
-            rewrite_canonical_options(&canonical, &normalized, &["temperature", "top_p"]).unwrap();
-        assert!(rewritten.get("temperature").is_none());
-        assert!(rewritten.get("top_p").is_none());
-        assert_eq!(rewritten["max_output_tokens"], json!(64));
-    }
-
-    fn api_type_from_mapping_key(key: &str) -> ApiType {
-        match key {
-            "chat.completions.create" => ApiType::Llm,
-            "images.generate" => ApiType::ImageTextToImage,
-            key => serde_json::from_value(Value::String(key.into())).unwrap(),
-        }
-    }
-
-    fn decision(exact_model: &str) -> RouteDecision {
-        let selected = SelectedRoute {
-            exact_model: exact_model.into(),
-            model_uid: "openai:gpt-5.2:openai-responses:reasoning-high".into(),
-            provider_instance_name: "openai-primary".into(),
-            provider_profile_id: "openai".into(),
-            protocol_adapter_id: "openai-responses".into(),
-            model_driver_id: "openai".into(),
-            origin_model_id: "gpt-5.2".into(),
-            provider_model_id: "gpt-5.2".into(),
-            operation: "responses.create".into(),
-            inventory_revision: "inventory-3".into(),
-            enabled_capabilities: vec!["reasoning".into()],
-            disabled_capabilities: Vec::new(),
-            estimated_cost: Some(Money::new(0.01, "USD")),
-            final_score: 1.0,
-        };
-        RouteDecision {
-            selected,
-            fallback_candidates: Vec::new(),
-            trace: RoutingTrace {
-                trace_id: "trace-1".into(),
-                request_id: "request-1".into(),
-                api_type: "llm".into(),
-                requested_model: exact_model.into(),
-                requested_model_type: RouteModelKind::Exact,
-                resolved_logical_path: None,
-                selected_exact_model: exact_model.into(),
-                selected_provider_instance_name: "openai-primary".into(),
-                candidate_count_before_filter: 1,
-                candidate_count_after_filter: 1,
-                filtered_candidates: Vec::new(),
-                ranked_candidates: Vec::new(),
-                fallback_applied: false,
-                fallback_chain: Vec::new(),
-                scheduler_profile: "balanced".into(),
-                score_breakdown: ScoreBreakdown {
-                    cost: 0.0,
-                    quality: 0.0,
-                    preference: 0.0,
-                    cache: 0.0,
-                    local: 0.0,
-                    final_score: 1.0,
-                },
-                estimated_cost: Some(Money::new(0.01, "USD")),
-                runtime_failover_count: 0,
-                warnings: Vec::new(),
-                logical_item_sources: Vec::new(),
-                logical_admission: Vec::new(),
-                logical_expansion: Vec::new(),
-                disabled_capabilities: Vec::new(),
-                user_summary: UserFacingRouteSummary {
-                    display_name: "gpt-5.2".into(),
-                    model_family: "openai".into(),
-                    provider_origin: "openai".into(),
-                    reason_short: "selected".into(),
-                    was_fallback: false,
-                    was_failover: false,
-                },
-            },
-        }
-    }
-
-    fn video_decision() -> RouteDecision {
-        let mut route = decision("sora-2-pro@openai-main");
-        route.selected.exact_model = "sora-2-pro@openai-main".into();
-        route.selected.model_uid = "openai:sora-2-pro:openai-responses".into();
-        route.selected.provider_instance_name = "openai-main".into();
-        route.selected.provider_model_id = "sora-2-pro".into();
-        route.selected.origin_model_id = "sora-2-pro".into();
-        route.selected.operation = "videos.create".into();
-        route.selected.enabled_capabilities = Vec::new();
-        route.trace.api_type = "video.generate".into();
-        route.trace.requested_model = "sora-2-pro@openai-main".into();
-        route.trace.selected_exact_model = "sora-2-pro@openai-main".into();
-        route.trace.selected_provider_instance_name = "openai-main".into();
-        route.trace.user_summary.display_name = "sora-2-pro@openai-main".into();
-        route
-    }
-
-    fn target(secret: &str) -> ProviderCallTarget {
-        ProviderCallTarget {
-            provider_rules_id: Some("openai".into()),
-            use_server_defaults: false,
-            base_url: "https://api.openai.test/v1".into(),
-            operation_base_urls: BTreeMap::new(),
-            credential: ResolvedCredential::bearer("secret://openai/main", secret).unwrap(),
-            credential_reference: "secret://openai/main".into(),
-            credential_header_name: None,
-            limits: CodecLimits {
-                request_timeout: Duration::from_secs(30),
-                max_request_bytes: 1024 * 1024,
-                max_response_bytes: 1024 * 1024,
-            },
-            pricing: None,
-            match_dimensions: MatchContext::new(),
-            video_contract: None,
-            video_facts: VideoMaterialFacts::new(),
-        }
-    }
-
-    fn call() -> AiccCall {
-        let mut request = LlmChatInvokeRequest::new(
-            "gpt-5.2:reasoning-high@openai-primary",
-            vec![AiMessage::text(AiRole::User, "hello")],
-        );
-        request.temperature = Some(0.7);
-        request.top_p = Some(0.9);
-        request.max_output_tokens = Some(200);
-        AiccCall::ChatCompletionsCreate(request)
-    }
-
-    #[test]
-    fn issue666_server_default_base_call_does_not_inject_reasoning() {
-        let catalog = catalog();
-        let codecs = codecs();
-        let mut call = call();
-        let AiccCall::ChatCompletionsCreate(request) = &mut call else {
-            unreachable!()
-        };
-        request.exact_model = "gpt-5.2@openai-primary".into();
-        let mut route = decision("gpt-5.2@openai-primary");
-        route.selected.model_uid = "openai:gpt-5.2:openai-responses".into();
-        let mut destination = target("test-secret");
-        destination.use_server_defaults = true;
-        let lowered = CallResolver::new(&catalog, &codecs)
-            .lower(&route, &call, destination)
-            .unwrap();
-        assert!(lowered.variant.is_none());
-        assert!(!lowered.input.resolved_parameters.contains_key("reasoning"));
-        assert!(!lowered.input.resolved_parameters.contains_key("thinking"));
-        assert!(!lowered
-            .input
-            .resolved_parameters
-            .contains_key("reasoning_effort"));
-        let wire = codecs
-            .encode(
-                "openai-responses",
-                &lowered.operation,
-                lowered.api_type,
-                &lowered.input,
-                &lowered.context,
-            )
-            .unwrap();
-        let crate::protocol::HttpBody::Json(body) = wire.body else {
-            panic!("expected JSON")
-        };
-        for key in ["reasoning", "thinking", "reasoning_effort"] {
-            assert!(body.get(key).is_none(), "{body}");
-        }
-    }
-
-    #[test]
-    fn golden_variant_lowering_obeys_operation_and_parameter_precedence() {
-        let catalog = catalog();
-        let codecs = codecs();
-        let resolver = CallResolver::new(&catalog, &codecs);
-        let call = call();
-        let lowered = resolver
-            .lower(
-                &decision(call_exact_model(&call).unwrap()),
-                &call,
-                target("credential-secret"),
-            )
-            .unwrap();
-
-        assert_eq!(lowered.operation, "responses.create");
-        assert_eq!(lowered.execution_mode, ExecutionMode::Immediate);
-        assert_eq!(lowered.variant.as_deref(), Some("reasoning-high"));
-        assert_eq!(lowered.credential_reference, "secret://openai/main");
-        assert_eq!(lowered.credential_header_name, None);
-        assert_eq!(
-            lowered.input.resolved_parameters,
-            BTreeMap::from([
-                ("provider_model_id".into(), json!("gpt-5.2")),
-                ("reasoning".into(), json!({"effort": "high"})),
-                ("service_tier".into(), json!("priority")),
-                ("web_search".into(), json!(false)),
-            ])
-        );
-        let AiccCall::ChatCompletionsCreate(rewritten) = &lowered.input.canonical_request else {
-            panic!("expected chat request")
-        };
-        assert_eq!(rewritten.temperature, None);
-        assert_eq!(rewritten.top_p, None);
-        assert_eq!(rewritten.max_output_tokens, Some(200));
-        assert_eq!(lowered.pricing.source, PricingSource::ProviderRules);
-        assert_eq!(lowered.pricing.matched_amount, Some(0.01));
-        assert_eq!(lowered.revisions.catalog_target_seq, 11);
-        assert_eq!(
-            lowered.context.limits.request_timeout,
-            Duration::from_secs(30)
-        );
-        assert_eq!(
-            lowered.context.state_coordinate,
-            buckyos_api::ProviderStateCoordinate {
-                provider_profile_id: "openai".to_string(),
-                adapter_type: "openai-responses".to_string(),
-                origin_provider: "openai".to_string(),
-                origin_model: "gpt-5.2".to_string(),
-            }
-        );
-        let golden = serde_json::to_value(lowered.deterministic_view()).unwrap();
-        assert_eq!(golden["operation"], "responses.create");
-        assert_eq!(golden["execution_mode"], "immediate");
-        assert_eq!(golden["credential_kind"], "bearer");
-        assert!(!golden.to_string().contains("credential-secret"));
-    }
-
-    #[test]
-    fn custom_provider_reasoning_variants_lower_to_protocol_options() {
-        let catalog = metadata_snapshot();
-        let codecs = all_codecs();
-        let resolver = CallResolver::new(&catalog, &codecs);
-        for (model_id, origin, effort) in [
-            ("gpt-6.1-sol", "gpt-6.1-sol", "medium"),
-            ("ep-custom", "gpt-6-sol", "medium"),
-            ("gpt-6-luna", "gpt-6-luna", "none"),
-        ] {
-            let exact = format!("{model_id}:reasoning-{effort}@custom-provider");
-            let mut route = decision(&exact);
-            route.selected.provider_instance_name = "custom-provider".into();
-            route.selected.provider_profile_id = "custom".into();
-            route.selected.provider_model_id = model_id.into();
-            route.selected.origin_model_id = origin.into();
-            let mut target = target("test-secret");
-            assert!(matches!(
-                resolver.resolve_variant(None, &route.selected, Some(&format!("reasoning-{effort}")), &MatchContext::new()),
-                Err(CallLoweringError::MissingProviderVariant { .. })
-            ));
-            target.provider_rules_id = Some("openai".into());
-            let mut request =
-                LlmChatInvokeRequest::new(exact, vec![AiMessage::text(AiRole::User, "hello")]);
-            request.temperature = Some(0.7);
-            let lowered = resolver
-                .lower(&route, &AiccCall::ChatCompletionsCreate(request), target)
-                .unwrap();
-            assert_eq!(lowered.provider_model_id, model_id);
-            assert_eq!(
-                lowered.input.resolved_parameters["reasoning"],
-                json!({"effort": effort})
-            );
-            assert!(lowered.revisions.provider_rules_revision_seq.is_some());
-            let AiccCall::ChatCompletionsCreate(request) = &lowered.input.canonical_request else {
-                panic!("expected chat request");
-            };
-            assert_eq!(request.temperature, if effort == "none" { Some(0.7) } else { None });
-            let encoded = codecs
-                .encode(
-                    "openai-responses",
-                    "responses.create",
-                    ApiType::Llm,
-                    &lowered.input,
-                    &lowered.context,
-                )
-                .unwrap();
-            let crate::protocol::HttpBody::Json(body) = encoded.body else {
-                panic!("expected JSON body");
-            };
-            assert_eq!(body["model"], model_id);
-            assert_eq!(body["reasoning"]["effort"], effort);
-        }
-    }
-
-    #[test]
-    fn provider_canonical_mapping_overrides_model_default_during_lowering() {
-        let catalog = catalog();
-        let codecs = codecs();
-        let resolver = CallResolver::new(&catalog, &codecs);
-        let mut call = call();
-        let AiccCall::ChatCompletionsCreate(request) = &mut call else {
-            unreachable!()
-        };
-        request.temperature = Some(0.5);
-        let lowered = resolver
-            .lower(
-                &decision(call_exact_model(&call).unwrap()),
-                &call,
-                target("credential-secret"),
-            )
-            .unwrap();
-        assert_eq!(
-            lowered.input.resolved_parameters.get("provider_model_id"),
-            Some(&json!("gpt-5.2"))
-        );
-    }
-
-    #[test]
-    fn default_output_cap_is_clamped_to_model_and_never_overrides() {
-        let keys = &["max_output_tokens"];
-        let mut normalized = json!({});
-        fill_default_max_output_tokens(&mut normalized, keys, 32_000, Some(8_192));
-        assert_eq!(normalized["max_output_tokens"], 8_192);
-
-        let mut normalized = json!({});
-        fill_default_max_output_tokens(&mut normalized, keys, 32_000, None);
-        assert_eq!(normalized["max_output_tokens"], 32_000);
-
-        let mut normalized = json!({"max_output_tokens": 100});
-        fill_default_max_output_tokens(&mut normalized, keys, 32_000, Some(8_192));
-        assert_eq!(normalized["max_output_tokens"], 100);
-
-        let mut normalized = json!({});
-        fill_default_max_output_tokens(&mut normalized, &["temperature"], 32_000, None);
-        assert_eq!(normalized, json!({}));
-    }
-
-    #[test]
-    fn video_lowering_plans_exact_sora_size_and_rejects_unsupported_fps() {
-        let catalog = metadata_snapshot();
-        let codecs = codecs();
-        let resolver = CallResolver::new(&catalog, &codecs);
-        let mut request = VideoGenerateRequest::new(
-            "sora-2-pro@openai-main",
-            Some("stick figure exercise".to_string()),
-        );
-        request.output = Some(VideoOutputSpec {
-            duration_seconds: Some(8.0),
-            aspect_ratio: Some("16:9".to_string()),
-            ..Default::default()
-        });
-        let mut video_target = target("credential-secret");
-        video_target.video_contract = Some(crate::video::test_support::model_contract(
-            "openai",
-            "sora-2-pro",
-        ));
-        let lowered = resolver
-            .lower(
-                &video_decision(),
-                &AiccCall::VideoGenerate(request.clone()),
-                video_target.clone(),
-            )
-            .unwrap();
-        assert_eq!(lowered.operation, "videos.create");
-        assert_eq!(lowered.execution_mode, ExecutionMode::NativeTask);
-        let plan =
-            crate::video::VideoPlan::from_parameters(&lowered.input.resolved_parameters).unwrap();
-        assert_eq!(plan.duration_seconds, Some(8.0));
-        assert_eq!(
-            plan.size,
-            Some(buckyos_api::VideoExactSize {
-                width: 1280,
-                height: 720
-            })
-        );
-        assert!(lowered.input.resolved_parameters.get("seconds").is_none());
-
-        // The old converter rounded 1s up to 4s and dropped fps; both are now refused.
-        request.output = Some(VideoOutputSpec {
-            duration_seconds: Some(1.0),
-            ..Default::default()
-        });
-        let error = resolver
-            .lower(
-                &video_decision(),
-                &AiccCall::VideoGenerate(request.clone()),
-                video_target.clone(),
-            )
-            .unwrap_err();
-        assert!(
-            matches!(&error, CallLoweringError::Video(error) if error.code == AiccErrorCode::UnsupportedOperation)
-        );
-        request.output = Some(VideoOutputSpec {
-            fps: Some(24.0),
-            ..Default::default()
-        });
-        assert!(resolver
-            .lower(
-                &video_decision(),
-                &AiccCall::VideoGenerate(request.clone()),
-                video_target,
-            )
-            .is_err());
-        assert!(resolver
-            .lower(
-                &video_decision(),
-                &AiccCall::VideoGenerate(request),
-                target("credential-secret"),
-            )
-            .is_err());
-    }
-
-    fn openrouter_video_call(model: &str, origin: &str) -> (RouteDecision, ProviderCallTarget) {
-        let exact = format!("{model}@openrouter-main");
-        let mut route = decision(&exact);
-        route.selected.model_uid = format!("minimax:{origin}:openrouter-responses");
-        route.selected.provider_instance_name = "openrouter-main".into();
-        route.selected.provider_profile_id = "openrouter".into();
-        route.selected.protocol_adapter_id = "openrouter-responses".into();
-        route.selected.model_driver_id = "minimax".into();
-        route.selected.origin_model_id = origin.into();
-        route.selected.provider_model_id = model.into();
-        route.selected.operation = "videos.create".into();
-        route.selected.enabled_capabilities = Vec::new();
-        route.trace.api_type = "video.generate".into();
-        route.trace.selected_provider_instance_name = "openrouter-main".into();
-        let mut target = target("sk-or");
-        target.provider_rules_id = Some("openrouter".into());
-        target.base_url = "https://openrouter.ai/api/v1".into();
-        target.video_contract = Some(crate::video::test_support::openrouter_contract(model));
-        (route, target)
-    }
-
-    /// OpenRouter's `pricing_skus` as discovery turns them into a price.
-    fn openrouter_video_pricing(
-        base: f64,
-        resolutions: &[(&str, f64)],
-        reference_image: Option<f64>,
-    ) -> ResolvedPricing {
-        let rule = |resolution: &str, amount: f64| {
-            serde_json::from_value::<crate::catalog::PricingRule>(json!({
-                "when": {"/video/resolution": resolution},
-                "amount": amount,
-                "unit": "video_second"
-            }))
-            .unwrap()
-        };
-        let mut pricing = serde_json::from_value::<Pricing>(json!({
-            "currency": "USD",
-            "unit": "video_second",
-            "amount": base
-        }))
-        .unwrap();
-        pricing.rules = resolutions
-            .iter()
-            .map(|(resolution, amount)| rule(resolution, *amount))
-            .collect();
-        pricing.addons = reference_image
-            .map(|amount| crate::catalog::PricingAddon {
-                unit: crate::catalog::PricingUnit::ReferenceImage,
-                amount,
-            })
-            .into_iter()
-            .collect();
-        ResolvedPricing {
-            source: PricingSource::Discovery,
-            pricing: Some(pricing),
-            matched_amount: None,
-            estimated_cost: None,
-        }
-    }
-
-    #[test]
-    fn openrouter_h3_lowering_plans_the_channel_contract_and_prices_by_resolution() {
-        let catalog = metadata_snapshot();
-        let codecs = all_codecs();
-        let resolver = CallResolver::new(&catalog, &codecs);
-
-        // H3-Max at 480p: the per-resolution SKU wins over the base price.
-        let (route, mut target) = openrouter_video_call("minimax/hailuo-3-max", "MiniMax-H3-Max");
-        target.pricing = Some(openrouter_video_pricing(
-            0.08,
-            &[("480p", 0.05), ("768p", 0.08)],
-            None,
-        ));
-        let mut request = VideoGenerateRequest::new(
-            "minimax/hailuo-3-max@openrouter-main",
-            Some("a paper boat drifting down a gutter".to_string()),
-        );
-        request.output = Some(VideoOutputSpec {
-            duration_seconds: Some(5.0),
-            size: Some(buckyos_api::VideoSize::short_edge(480)),
-            ..Default::default()
-        });
-        let lowered = resolver
-            .lower(
-                &route,
-                &AiccCall::VideoGenerate(request.clone()),
-                target.clone(),
-            )
-            .unwrap();
-        assert_eq!(lowered.operation, "videos.create");
-        assert_eq!(lowered.execution_mode, ExecutionMode::NativeTask);
-        let plan =
-            crate::video::VideoPlan::from_parameters(&lowered.input.resolved_parameters).unwrap();
-        assert_eq!(plan.resolution.as_deref(), Some("480p"));
-        assert_eq!(plan.duration_seconds, Some(5.0));
-        assert_eq!(lowered.pricing.matched_amount, Some(0.05));
-        let pinned = crate::execution::PinnedPricingSnapshot::from_pricing(
-            lowered.pricing.pricing.as_ref().unwrap(),
-            lowered.pricing.matched_amount,
-            std::time::SystemTime::now(),
-        )
-        .unwrap()
-        .unwrap();
-        let usage = buckyos_api::AiUsage {
-            video_seconds: Some(5.0),
-            reference_images: Some(0),
-            ..Default::default()
-        };
-        assert!((pinned.completion_cost(&usage).unwrap().amount - 0.25).abs() < 1e-9);
-
-        // H3-Max cannot generate sound and has no 1080p tier.
-        request.output = Some(VideoOutputSpec {
-            audio: Some(buckyos_api::VideoAudioMode::Generate),
-            ..Default::default()
-        });
-        assert!(resolver
-            .lower(
-                &route,
-                &AiccCall::VideoGenerate(request.clone()),
-                target.clone()
-            )
-            .is_err());
-        request.output = Some(VideoOutputSpec {
-            size: Some(buckyos_api::VideoSize::short_edge(1080)),
-            ..Default::default()
-        });
-        assert!(resolver
-            .lower(&route, &AiccCall::VideoGenerate(request), target)
-            .is_err());
-
-        // H3 at 2K with one reference image: 0.13/s for 6s plus 0.04 per image.
-        let (route, mut target) = openrouter_video_call("minimax/hailuo-3", "MiniMax-H3");
-        target.pricing = Some(openrouter_video_pricing(0.13, &[], Some(0.04)));
-        let mut request = VideoGenerateRequest::new(
-            "minimax/hailuo-3@openrouter-main",
-            Some("the cat from @{cat} jumps onto the sofa".to_string()),
-        );
-        request.conditions = vec![buckyos_api::VideoCondition::ReferenceImage {
-            id: "cat".into(),
-            resource: ResourceRef::url("https://example.test/cat.png".to_string(), None),
-        }];
-        request.output = Some(VideoOutputSpec {
-            duration_seconds: Some(6.0),
-            ..Default::default()
-        });
-        let mut target_with_facts = target.clone();
-        target_with_facts.video_facts = VideoMaterialFacts::from([(
-            "cat".to_string(),
-            crate::video::test_support::image_facts(1024, 1024),
-        )]);
-        let lowered = resolver
-            .lower(&route, &AiccCall::VideoGenerate(request), target_with_facts)
-            .unwrap();
-        let plan =
-            crate::video::VideoPlan::from_parameters(&lowered.input.resolved_parameters).unwrap();
-        assert_eq!(plan.resolution.as_deref(), Some("2K"));
-        assert_eq!(
-            plan.submitted_prompt.as_deref(),
-            Some("the cat from reference image 1 jumps onto the sofa")
-        );
-        assert_eq!(lowered.pricing.matched_amount, None);
-        let pinned = crate::execution::PinnedPricingSnapshot::from_pricing(
-            lowered.pricing.pricing.as_ref().unwrap(),
-            lowered.pricing.matched_amount,
-            std::time::SystemTime::now(),
-        )
-        .unwrap()
-        .unwrap();
-        let usage = buckyos_api::AiUsage {
-            video_seconds: Some(6.0),
-            reference_images: Some(1),
-            ..Default::default()
-        };
-        assert!((pinned.completion_cost(&usage).unwrap().amount - 0.82).abs() < 1e-9);
-    }
-
-    #[test]
-    fn canonical_provider_options_survive_canonical_key_filtering() {
-        let mut canonical = json!({
-            "text": "hello",
-            "voice": {"language": "zh-CN"}
-        });
-        let mut normalized = json!({});
-        let mappings = BTreeMap::from([(
-            "/voice".to_owned(),
-            CanonicalFieldMapping {
-                converter: CanonicalFieldConverter::GlmTtsVoiceV1,
-                fallback: CanonicalFallback::Default { value: json!({}) },
-            },
-        )]);
-        let provider_options =
-            apply_canonical_mappings(&mut canonical, &mut normalized, &mappings).unwrap();
-        merge_user_options(&mut normalized, &canonical, &["voice", "speed", "output"]);
-
-        let parameters = provider_parameters(
-            &normalized,
-            &["voice", "speed", "output"],
-            &provider_options,
-        );
-
-        assert_eq!(parameters.get("voice"), Some(&json!("tongtong")));
-    }
-
-    #[test]
-    fn minimax_voice_hint_it_cannot_honor_falls_back_to_default_voice() {
-        let mut canonical = json!({"text": "hello", "voice": {"gender": "female"}});
-        let mut normalized = json!({});
-        let mappings = BTreeMap::from([(
-            "/voice".to_owned(),
-            CanonicalFieldMapping {
-                converter: CanonicalFieldConverter::MinimaxTtsVoiceV1,
-                fallback: CanonicalFallback::Default { value: json!({}) },
-            },
-        )]);
-        let provider_options =
-            apply_canonical_mappings(&mut canonical, &mut normalized, &mappings).unwrap();
-        assert_eq!(
-            provider_options.get("voice_setting"),
-            Some(&json!({"voice_id": "male-qn-qingse"}))
-        );
-    }
-
-    #[test]
-    fn stream_mode_is_lowered_to_internal_wire_parameter() {
-        let catalog = catalog();
-        let codecs = codecs();
-        let resolver = CallResolver::new(&catalog, &codecs);
-        let mut call = call();
-        let AiccCall::ChatCompletionsCreate(request) = &mut call else {
-            unreachable!()
-        };
-        request.execution_mode = AiccExecutionMode::Stream;
-
-        let lowered = resolver
-            .lower(
-                &decision(call_exact_model(&call).unwrap()),
-                &call,
-                target("secret"),
-            )
-            .unwrap();
-
-        assert_eq!(lowered.execution_mode, ExecutionMode::Stream);
-        assert_eq!(
-            lowered.input.resolved_parameters.get("stream"),
-            Some(&Value::Bool(true))
-        );
-        let canonical = serialize_call(&lowered.input.canonical_request).unwrap();
-        assert_eq!(canonical["execution_mode"], "stream");
-        assert!(canonical.get("stream").is_none());
-        assert_eq!(
-            serde_json::to_value(lowered.deterministic_view()).unwrap()["execution_mode"],
-            "stream"
-        );
-    }
-
-    #[test]
-    fn provider_wire_stream_parameter_is_not_a_canonical_input() {
-        let mut canonical = serialize_call(&call()).unwrap();
-        canonical["stream"] = Value::Bool(true);
-        let error =
-            AiccCall::from_method_and_params("chat.completions.create", canonical).unwrap_err();
-        assert!(error.to_string().contains("unknown field `stream`"));
-    }
-
-    #[test]
-    fn unsupported_execution_mode_fails_during_lowering() {
-        let catalog = catalog();
-        let codecs = codecs();
-        let resolver = CallResolver::new(&catalog, &codecs);
-        let mut request =
-            EmbeddingTextRequest::new("gpt-5.2:reasoning-high@openai-primary", Vec::new());
-        request.execution_mode = AiccExecutionMode::Stream;
-        let call = AiccCall::EmbeddingText(request);
-        let mut route = decision(call_exact_model(&call).unwrap());
-        route.selected.operation = "embeddings.create".into();
-
-        let error = resolver.lower(&route, &call, target("secret")).unwrap_err();
-        assert_eq!(error.code(), AiccErrorCode::UnsupportedExecutionMode);
-        assert!(matches!(
-            error,
-            CallLoweringError::UnsupportedExecutionMode {
-                ref adapter_id,
-                ref operation,
-                ref api_type,
-                ref execution_mode,
-            } if adapter_id == "openai-responses"
-                && operation == "embeddings.create"
-                && api_type == "embedding.text"
-                && execution_mode == "stream"
-        ));
-    }
-
-    #[test]
-    fn public_immediate_mode_uses_an_internal_native_task_for_native_only_operations() {
-        assert_eq!(
-            internal_execution_mode(
-                ExecutionMode::Immediate,
-                &BTreeSet::from([ExecutionMode::NativeTask]),
-            ),
-            Some(ExecutionMode::NativeTask)
-        );
-        assert_eq!(
-            internal_execution_mode(
-                ExecutionMode::Stream,
-                &BTreeSet::from([ExecutionMode::NativeTask]),
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn identical_inputs_produce_identical_safe_golden_output() {
-        let catalog = catalog();
-        let codecs = codecs();
-        let resolver = CallResolver::new(&catalog, &codecs);
-        let call = call();
-        let route = decision(call_exact_model(&call).unwrap());
-        let first = resolver
-            .lower(&route, &call, target("same-secret"))
-            .unwrap();
-        let second = resolver
-            .lower(&route, &call, target("same-secret"))
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(first.deterministic_view()).unwrap(),
-            serde_json::to_value(second.deterministic_view()).unwrap()
-        );
-    }
-
-    #[test]
-    fn missing_provider_variant_fails_before_protocol_execution() {
-        let catalog = catalog();
-        let codecs = codecs();
-        let resolver = CallResolver::new(&catalog, &codecs);
-        let call = AiccCall::ChatCompletionsCreate(LlmChatInvokeRequest::new(
-            "gpt-5.2:unknown@openai-primary",
-            Vec::new(),
-        ));
-        let error = resolver
-            .lower(
-                &decision(call_exact_model(&call).unwrap()),
-                &call,
-                target("secret"),
-            )
-            .unwrap_err();
-        assert!(matches!(
-            error,
-            CallLoweringError::MissingProviderVariant { .. }
-        ));
-    }
-
-    #[test]
-    fn missing_provider_variant_cannot_fall_back_to_model_parameters() {
-        let catalog = catalog_with_provider_variant(false);
-        let codecs = codecs();
-        let resolver = CallResolver::new(&catalog, &codecs);
-        let call = call();
-        let error = resolver
-            .lower(
-                &decision(call_exact_model(&call).unwrap()),
-                &call,
-                target("secret"),
-            )
-            .unwrap_err();
-        assert!(matches!(
-            error,
-            CallLoweringError::MissingProviderVariant { .. }
-        ));
-    }
-
-    #[test]
-    fn provider_variant_is_used_without_a_model_metadata_variant() {
-        let catalog = catalog_with_provider_variant(true);
-        let codecs = codecs();
-        let resolver = CallResolver::new(&catalog, &codecs);
-        let call = call();
-        let lowered = resolver
-            .lower(
-                &decision(call_exact_model(&call).unwrap()),
-                &call,
-                target("secret"),
-            )
-            .unwrap();
-        assert_eq!(lowered.variant.as_deref(), Some("reasoning-high"));
-        assert_eq!(
-            lowered.input.resolved_parameters.get("reasoning"),
-            Some(&json!({"effort": "high"}))
-        );
-    }
-
-    #[test]
-    fn resource_discovery_is_pointer_stable_and_debug_is_redacted() {
-        let value = json!({
-            "images": [
-                {"kind": "url", "url": "https://example.test/input.png"},
-                {"kind": "base64", "mime": "image/png", "data_base64": "sensitive-bytes"}
-            ]
-        });
-        let requirements = collect_resource_requirements(&value);
-        assert_eq!(
-            requirements
-                .iter()
-                .map(|requirement| requirement.request_pointer.as_str())
-                .collect::<Vec<_>>(),
-            vec!["/images/0", "/images/1"]
-        );
-        let rendered = format!("{:?}", target("credential-secret"));
-        assert!(!rendered.contains("credential-secret"));
-    }
-
-    #[test]
-    fn operation_precedence_is_method_then_api_type_then_preferred_adapter_default() {
-        let codecs = codecs();
-        let mappings = BTreeMap::from([
-            ("images.generate".into(), "images.generate".into()),
-            ("image.txt2img".into(), "responses.create".into()),
-        ]);
-        assert_eq!(
-            select_operation(
-                &codecs,
-                "openai-responses",
-                &mappings,
-                ApiType::ImageTextToImage,
-                "images.generate",
-            )
-            .unwrap(),
-            "images.generate"
-        );
-        let api_only = BTreeMap::from([("image.txt2img".into(), "responses.create".into())]);
-        assert_eq!(
-            select_operation(
-                &codecs,
-                "openai-responses",
-                &api_only,
-                ApiType::ImageTextToImage,
-                "images.generate",
-            )
-            .unwrap(),
-            "responses.create"
-        );
-        for (api_type, method, expected) in [
-            (
-                ApiType::ImageTextToImage,
-                "images.generate",
-                "images.generate",
-            ),
-            (ApiType::ImageImageToImage, "images.edit", "images.edit"),
-        ] {
-            assert_eq!(
-                select_operation(
-                    &codecs,
-                    "openai-responses",
-                    &BTreeMap::new(),
-                    api_type,
-                    method
-                )
-                .unwrap(),
-                expected
-            );
-        }
-        assert_eq!(
-            select_operation(
-                &codecs,
-                "openai-responses",
-                &BTreeMap::new(),
-                ApiType::Llm,
-                "chat.completions.create",
-            )
-            .unwrap(),
-            "responses.create"
-        );
-    }
-
-    #[test]
-    fn custom_provider_lowering_has_a_default_for_every_selectable_binding() {
-        let catalog = metadata_snapshot();
-        let registry = crate::provider::builtin_provider_registry(&catalog).unwrap();
-        let codecs = registry.codecs();
-        for adapter_id in registry.custom_provider_adapter_ids() {
-            let adapter = codecs.adapter(adapter_id).unwrap();
-            for binding in adapter
-                .operations
-                .values()
-                .flat_map(|operation| &operation.bindings)
-            {
-                select_operation(
-                    &codecs,
-                    adapter_id,
-                    &BTreeMap::new(),
-                    binding.api_type,
-                    binding.api_type.typed_method(),
-                )
-                .unwrap_or_else(|error| panic!("{adapter_id}/{:?}: {error}", binding.api_type));
-            }
-        }
-    }
-
-    #[test]
-    fn custom_multi_operation_lowering_preserves_defaults_and_overrides() {
-        let codecs = all_codecs();
-        for (adapter, api_type, expected, alternate) in [
-            (
-                "gemini-interactions",
-                ApiType::Llm,
-                "interactions.background",
-                "interactions.create",
-            ),
-            (
-                "gemini-interactions",
-                ApiType::VisionOcr,
-                "interactions.background",
-                "interactions.create",
-            ),
-            (
-                "gemini-interactions",
-                ApiType::VisionCaption,
-                "interactions.background",
-                "interactions.create",
-            ),
-            (
-                "gemini-interactions",
-                ApiType::VisionDetect,
-                "interactions.background",
-                "interactions.create",
-            ),
-            (
-                "gemini-interactions",
-                ApiType::VisionSegment,
-                "interactions.background",
-                "interactions.create",
-            ),
-            (
-                "gemini-interactions",
-                ApiType::AudioSpeechRecognition,
-                "interactions.background",
-                "interactions.create",
-            ),
-            (
-                "gemini-interactions",
-                ApiType::VideoGenerate,
-                "models.predictLongRunning",
-                "interactions.create",
-            ),
-            (
-                "gemini-interactions",
-                ApiType::VideoExtend,
-                "models.predictLongRunning",
-                "interactions.create",
-            ),
-            (
-                "openai-responses",
-                ApiType::ImageTextToImage,
-                "images.generate",
-                "responses.create",
-            ),
-            (
-                "openai-responses",
-                ApiType::ImageImageToImage,
-                "images.edit",
-                "responses.create",
-            ),
-        ] {
-            let method = api_type.typed_method();
-            assert_eq!(
-                select_operation(&codecs, adapter, &BTreeMap::new(), api_type, method).unwrap(),
-                expected
-            );
-            let mappings = BTreeMap::from([(api_type_name(api_type).into(), alternate.into())]);
-            assert_eq!(
-                select_operation(&codecs, adapter, &mappings, api_type, method).unwrap(),
-                alternate
-            );
-        }
-    }
-
-    #[test]
-    fn web_search_lowering_preserves_function_tools_and_route_disables() {
-        let catalog = metadata_snapshot();
-        let codecs = all_codecs();
-        let resolver = CallResolver::new(&catalog, &codecs);
-        for (profile, adapter, model, operation, tool_type) in [
-            (
-                "openai",
-                "openai-responses",
-                "gpt-5.4",
-                "responses.create",
-                "web_search",
-            ),
-            (
-                "sn",
-                "sn-openai",
-                "gpt-5.4",
-                "responses.create",
-                "web_search",
-            ),
-            (
-                "openrouter",
-                "openrouter-responses",
-                "openai/gpt-5.4",
-                "responses.create",
-                "openrouter:web_search",
-            ),
-            (
-                "gemini",
-                "gemini-interactions",
-                "gemini-3.6-flash",
-                "interactions.create",
-                "google_search",
-            ),
-            (
-                "claude",
-                "claude-messages",
-                "claude-sonnet-5",
-                "messages.create",
-                "web_search_20250305",
-            ),
-        ] {
-            for (supported, disabled) in [(true, false), (true, true), (false, false)] {
-                for stream in [false, true] {
-                    let exact = format!("{model}@primary");
-                    let mut route = decision(&exact);
-                    route.trace.requested_model = "llm.chat".into();
-                    route.trace.requested_model_type = RouteModelKind::Logical;
-                    route.trace.resolved_logical_path = Some("llm.chat".into());
-                    route.selected.provider_instance_name = "primary".into();
-                    route.selected.provider_profile_id = profile.into();
-                    route.selected.protocol_adapter_id = adapter.into();
-                    route.selected.model_driver_id = match profile {
-                        "gemini" => "gemini",
-                        "claude" => "claude",
-                        _ => "openai",
-                    }
-                    .into();
-                    route.selected.origin_model_id = model.trim_start_matches("openai/").into();
-                    route.selected.provider_model_id = model.into();
-                    route.selected.operation = operation.into();
-                    route.selected.enabled_capabilities = if supported {
-                        vec!["web_search".into()]
-                    } else {
-                        vec![]
-                    };
-                    route.selected.disabled_capabilities = if disabled {
-                        vec!["web_search".into()]
-                    } else {
-                        vec![]
-                    };
-                    let mut request = LlmChatInvokeRequest::new(
-                        exact,
-                        vec![AiMessage::text(AiRole::User, "San Jose今天的天气如何？")],
-                    );
-                    request.max_output_tokens = Some(128);
-                    request.web_search = supported && !disabled;
-                    request.execution_mode = if stream {
-                        AiccExecutionMode::Stream
-                    } else {
-                        AiccExecutionMode::Immediate
-                    };
-                    request.tools.push(buckyos_api::AiToolSpec {
-                        tool_type: "function".into(),
-                        name: "shell".into(),
-                        description: "Execute a command".into(),
-                        args_json_schema: json!({"type": "object", "properties": {"command": {"type": "string"}}}),
-                        output_schema: None,
-                    });
-                    let mut target = target("test-secret");
-                    target.provider_rules_id = Some(profile.into());
-                    if profile == "gemini" {
-                        target.credential =
-                            crate::protocol::gemini_api_key("secret://gemini", "test-secret")
-                                .unwrap();
-                    } else if profile == "claude" {
-                        target.credential = crate::protocol::ResolvedCredential::named_header(
-                            "secret://claude",
-                            "x-api-key",
-                            "test-secret",
-                        )
-                        .unwrap();
-                    }
-                    let lowered = resolver
-                        .lower(&route, &AiccCall::ChatCompletionsCreate(request), target)
-                        .unwrap();
-                    let wire = codecs
-                        .encode(
-                            adapter,
-                            operation,
-                            ApiType::Llm,
-                            &lowered.input,
-                            &lowered.context,
-                        )
-                        .unwrap();
-                    let crate::protocol::HttpBody::Json(body) = wire.body else {
-                        panic!("expected JSON")
-                    };
-                    let tools = body["tools"].as_array().unwrap();
-                    if profile != "claude" {
-                        assert_eq!(tools[0]["type"], "function", "{adapter}");
-                    }
-                    assert_eq!(tools[0]["name"], "shell", "{adapter}");
-                    assert_eq!(
-                        tools.len(),
-                        if supported && !disabled { 2 } else { 1 },
-                        "{adapter}"
-                    );
-                    if supported && !disabled {
-                        assert_eq!(tools[1]["type"], tool_type, "{adapter}");
-                    }
-                    assert!(body.get("web_search").is_none());
-                    assert_eq!(
-                        body.get("stream").and_then(Value::as_bool).unwrap_or(false),
-                        stream
-                    );
-                }
-            }
-        }
-    }
-
-    /// Gemini grounds image generation through the same `google_search` tool it
-    /// uses for chat, but lowering only injected the resolved parameter for
-    /// `llm`, so `enabled_capabilities = ["web_search"]` never reached the codec.
-    #[test]
-    fn image_generation_lowering_honours_the_web_search_capability() {
-        let catalog = metadata_snapshot();
-        let codecs = all_codecs();
-        let resolver = CallResolver::new(&catalog, &codecs);
-        for (enabled, expected_tools) in [(true, 1), (false, 0)] {
-            let exact = "gemini-3.1-flash-image@primary".to_string();
-            let mut route = decision(&exact);
-            route.trace.requested_model = "images.generate".into();
-            route.trace.requested_model_type = RouteModelKind::Logical;
-            route.trace.resolved_logical_path = None;
-            route.selected.provider_instance_name = "primary".into();
-            route.selected.provider_profile_id = "gemini".into();
-            route.selected.protocol_adapter_id = "gemini-interactions".into();
-            route.selected.model_driver_id = "gemini".into();
-            route.selected.origin_model_id = "gemini-3.1-flash-image".into();
-            route.selected.provider_model_id = "gemini-3.1-flash-image".into();
-            route.selected.operation = "interactions.create".into();
-            route.selected.enabled_capabilities = if enabled {
-                vec!["web_search".into()]
-            } else {
-                Vec::new()
-            };
-            route.selected.disabled_capabilities = Vec::new();
-            let request = buckyos_api::TextToImageInvokeRequest::new(exact, "上海外滩今天的日出");
-            let mut target = target("test-secret");
-            target.provider_rules_id = Some("gemini".into());
-            target.credential =
-                crate::protocol::gemini_api_key("secret://gemini", "test-secret").unwrap();
-            let lowered = resolver
-                .lower(&route, &AiccCall::ImagesGenerate(request), target)
-                .unwrap();
-            let wire = codecs
-                .encode(
-                    "gemini-interactions",
-                    "interactions.create",
-                    ApiType::ImageTextToImage,
-                    &lowered.input,
-                    &lowered.context,
-                )
-                .unwrap();
-            let crate::protocol::HttpBody::Json(body) = wire.body else {
-                panic!("expected JSON")
-            };
-            let google = body
-                .get("tools")
-                .and_then(Value::as_array)
-                .map(|tools| {
-                    tools
-                        .iter()
-                        .filter(|tool| {
-                            tool.get("type").and_then(Value::as_str) == Some("google_search")
-                        })
-                        .count()
-                })
-                .unwrap_or_default();
-            assert_eq!(google, expected_tools, "web_search={enabled}");
-        }
-    }
-
-    #[test]
-    fn every_builtin_provider_operation_has_a_golden_lowering_binding() {
-        let codecs = all_codecs();
-        let providers = built_in_rules();
-        let actual_profiles = providers
-            .iter()
-            .map(|(profile, _)| profile.provider_profile_id.as_str())
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(
-            actual_profiles,
-            std::collections::BTreeSet::from([
-                "claude",
-                "deepseek",
-                "doubao",
-                "doubao-agent-plan",
-                "doubao-speech",
-                "fal",
-                "gemini",
-                "glm",
-                "kimi",
-                "minimax",
-                "openai",
-                "openrouter",
-                "qwen",
-                "sn",
-                "typesafe",
-            ])
-        );
-
-        let mut golden = Vec::new();
-        for (profile, rules) in providers {
-            let mappings = rules
-                .models
-                .iter()
-                .map(|rule| &rule.operations)
-                .chain(rules.patterns.iter().map(|rule| &rule.operations));
-            for mappings in mappings {
-                for (key, expected_operation) in mappings {
-                    let api_type = api_type_from_mapping_key(key);
-                    let actual = select_operation(
-                        &codecs,
-                        &profile.protocol_adapter_id,
-                        mappings,
-                        api_type,
-                        api_type.typed_method(),
-                    )
-                    .unwrap();
-                    assert_eq!(&actual, expected_operation);
-                    golden.push(format!(
-                        "{}|{}|{}|{}",
-                        profile.provider_profile_id,
-                        profile.protocol_adapter_id,
-                        api_type_name(api_type),
-                        actual
-                    ));
-                }
-            }
-        }
-        golden.sort();
-        golden.dedup();
-        let document = include_str!("../../../../../doc/aicc/provider_operation_bindings.md");
-        let documented = document
-            .split("<!-- BEGIN GENERATED BINDINGS -->")
-            .nth(1)
-            .and_then(|section| section.split("<!-- END GENERATED BINDINGS -->").next())
-            .unwrap()
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        assert_eq!(golden, documented);
-        assert_eq!(golden.len(), 131);
-        assert!(golden.contains(&"typesafe|typesafe-systemone|decision|systemone.evaluate".into()));
-        assert!(golden.contains(&"openai|openai-responses|llm|responses.create".into()));
-        assert!(
-            golden.contains(&"openai|openai-responses|agent.computer_use|responses.create".into())
-        );
-        assert!(golden.contains(&"claude|claude-messages|llm|messages.create".into()));
-        assert!(golden.contains(&"glm|glm-chat|vision.ocr|chat.completions.create".into()));
-        assert!(golden.contains(&"kimi|kimi-chat|vision.caption|chat.completions.create".into()));
-        assert!(golden.contains(&"deepseek|deepseek-responses|vision.ocr|responses.create".into()));
-        assert!(golden.contains(&"doubao|doubao-responses|vision.caption|responses.create".into()));
-        assert!(
-            golden.contains(&"doubao-speech|doubao-responses|audio.tts|tts.unidirectional".into())
-        );
-        assert!(
-            golden.contains(&"doubao-speech|doubao-responses|audio.asr|asr.recognize.flash".into())
-        );
-        assert!(golden
-            .contains(&"doubao-speech|doubao-responses|audio.asr|asr.recognize.submit".into()));
-        assert!(golden.contains(
-            &"doubao-agent-plan|doubao-responses|image.txt2img|ark.images.generate".into()
-        ));
-        assert!(golden
-            .contains(&"gemini|gemini-interactions|video.extend|models.predictLongRunning".into()));
-        assert!(golden.contains(&"fal|fal-queue|image.upscale|queue.submit".into()));
-        assert!(golden.contains(&"openrouter|openrouter-responses|rerank|rerank.create".into()));
-        assert!(golden
-            .contains(&"openrouter|openrouter-responses|embedding.text|embeddings.create".into()));
-        assert!(golden
-            .contains(&"minimax|minimax-messages|video.generate|video_generation.create".into()));
-        assert!(golden.contains(&"qwen|qwen-responses|llm|responses.create".into()));
-        assert!(golden.contains(&"qwen|qwen-responses|llm|chat.completions.create".into()));
-        assert!(golden.contains(&"sn|sn-openai|llm|responses.create".into()));
-        assert!(golden.contains(&"sn|sn-openai|embedding.text|embeddings.create".into()));
-        assert!(golden.contains(&"sn|sn-openai|image.txt2img|images.generate".into()));
-    }
-    #[test]
-    fn request_rewrites_cannot_override_a_selected_effort() {
-        let original = catalog();
-        let mut rules = original.provider_rules("openai").unwrap().clone();
-        rules.models[0].request_rules[1]
-            .set
-            .insert("reasoning".into(), json!({"effort":"medium"}));
-        rules.models[0].request_rules[1]
-            .set
-            .insert("enable_thinking".into(), json!(false));
-        let catalog = CatalogSnapshot::build(
-            12,
-            CatalogDocuments {
-                model_drivers: original.model_drivers().cloned().collect(),
-                provider_rules: vec![rules],
-                known_providers: vec![],
-            },
-            &Default::default(),
-        )
-        .unwrap();
-        let codecs = codecs();
-        let call = call();
-        let lowered = CallResolver::new(&catalog, &codecs)
-            .lower(
-                &decision(call_exact_model(&call).unwrap()),
-                &call,
-                target("secret"),
-            )
-            .unwrap();
-        assert_eq!(
-            lowered.input.resolved_parameters["reasoning"],
-            json!({"effort":"high"})
-        );
-        assert!(!lowered
-            .input
-            .resolved_parameters
-            .contains_key("enable_thinking"));
-    }
-}
+mod tests;

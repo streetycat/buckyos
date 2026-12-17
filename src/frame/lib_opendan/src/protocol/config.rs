@@ -15,7 +15,7 @@ use serde_json::Value;
 /// catalog) and `prompt.initial_inputs` (bootstrap material of a session
 /// without an input queue). 4: input templates, `input.mode / media`,
 /// `session.timezone`, event sources of subscriptions. Earlier versions are
-/// read-only until migrated.
+/// refused.
 pub const SESSION_CONFIG_SCHEMA: &str = "opendan.session_config/7";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -23,7 +23,6 @@ pub const SESSION_CONFIG_SCHEMA: &str = "opendan.session_config/7";
 pub enum SessionKind {
     Ui,
     Work,
-    SelfCheck,
     /// The context of a Goal (`state/goals/<goal_id>`): one per `(goal,
     /// epoch)`, created by the host, never a sub session.
     Goal,
@@ -34,7 +33,6 @@ impl SessionKind {
         match self {
             SessionKind::Ui => "ui",
             SessionKind::Work => "work",
-            SessionKind::SelfCheck => "self_check",
             SessionKind::Goal => "goal",
         }
     }
@@ -44,7 +42,6 @@ impl SessionKind {
         match self {
             SessionKind::Ui => "ui",
             SessionKind::Work => "work",
-            SessionKind::SelfCheck => "sc",
             SessionKind::Goal => "goal",
         }
     }
@@ -165,15 +162,6 @@ fn default_sub_sessions() -> u8 {
 fn default_session_depth() -> u8 {
     2
 }
-fn default_ask_user_timeout() -> u64 {
-    DEFAULT_ASK_USER_TIMEOUT_SECS
-}
-
-/// How long a Work waits for the answer to a question it asked through a
-/// notification (`[session.work] ask_user_timeout_secs`; 0: Works do not
-/// ask).
-pub const DEFAULT_ASK_USER_TIMEOUT_SECS: u64 = 10_800;
-
 /// `session.policy`: the session template resolved at creation (xAgent
 /// §4.7) and frozen with the session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -195,10 +183,84 @@ pub struct SessionPolicy {
     /// Nesting depth of sub sessions below this session's root.
     #[serde(default = "default_session_depth")]
     pub max_session_depth: u8,
-    /// A session without a user reading it (a Work) asks through a
-    /// notification and waits at most this long for the answer.
-    #[serde(default = "default_ask_user_timeout")]
-    pub ask_user_timeout_secs: u64,
+    /// While the session waits for the work it started, its `timer:`
+    /// subscriptions tick this long after its last reply (0: never). Every
+    /// tick in a row doubles the interval, up to `tick_max_secs`; any other
+    /// input starts it over.
+    #[serde(default = "default_tick_secs")]
+    pub tick_secs: u64,
+    #[serde(default = "default_tick_max_secs")]
+    pub tick_max_secs: u64,
+    /// A Work that may wait for something outside: once corrected, a reply
+    /// while nothing it started runs is a wait its timer ends, not a failure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits_idle: bool,
+    /// How long after its creation a Work goes on at most (0: no limit):
+    /// from then on it only wraps up, and waits for nothing any more.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub max_life_secs: u64,
+    /// Which runtimes the session's prompt knows (runtime lifecycle TODO
+    /// §0.3, three levels).
+    #[serde(default)]
+    pub runtime_view: RuntimeView,
+    /// A Work whose messages come in while it works: they are read before
+    /// the next inference, and it does not end with one unread.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_messages: bool,
+    /// What the session takes from and leaves in Memory; the work it starts
+    /// has the same.
+    #[serde(default, skip_serializing_if = "MemoryMode::is_normal")]
+    pub memory: MemoryMode,
+}
+
+/// How a session uses the Agent's Memory, chosen when the conversation was
+/// created (`SessionMemoryMode` of its msg-center session).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryMode {
+    #[default]
+    Normal,
+    /// Reads it and leaves nothing: no perception is recorded.
+    NoWrite,
+    /// Neither: no recall, no perception.
+    NoReadWrite,
+}
+
+impl MemoryMode {
+    pub fn is_normal(&self) -> bool {
+        *self == Self::Normal
+    }
+
+    pub fn writes(self) -> bool {
+        self == Self::Normal
+    }
+
+    pub fn reads(self) -> bool {
+        self != Self::NoReadWrite
+    }
+}
+
+impl From<buckyos_api::SessionMemoryMode> for MemoryMode {
+    fn from(mode: buckyos_api::SessionMemoryMode) -> Self {
+        use buckyos_api::SessionMemoryMode as M;
+        match mode {
+            M::Normal => Self::Normal,
+            M::NoWrite => Self::NoWrite,
+            M::NoReadWrite => Self::NoReadWrite,
+        }
+    }
+}
+
+/// What a session is told about the agent's runtimes: a chat knows two
+/// (its private runtime and the owner's default), work knows its working
+/// runtime and the private one, a plan sees the whole table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeView {
+    Chat,
+    #[default]
+    Work,
+    All,
 }
 
 impl Default for SessionPolicy {
@@ -211,14 +273,46 @@ impl Default for SessionPolicy {
             max_process_depth: default_process_depth(),
             max_sub_sessions: default_sub_sessions(),
             max_session_depth: default_session_depth(),
-            ask_user_timeout_secs: default_ask_user_timeout(),
+            tick_secs: default_tick_secs(),
+            tick_max_secs: default_tick_max_secs(),
+            waits_idle: false,
+            max_life_secs: 0,
+            runtime_view: RuntimeView::default(),
+            reads_messages: false,
+            memory: MemoryMode::Normal,
         }
     }
+}
+
+/// Default [`SessionPolicy::tick_secs`].
+pub const DEFAULT_TICK_SECS: u64 = 30;
+
+fn default_tick_secs() -> u64 {
+    DEFAULT_TICK_SECS
+}
+
+/// Default [`SessionPolicy::tick_max_secs`].
+pub const DEFAULT_TICK_MAX_SECS: u64 = 600;
+
+fn default_tick_max_secs() -> u64 {
+    DEFAULT_TICK_MAX_SECS
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 impl SessionPolicy {
     pub fn is_default(&self) -> bool {
         self == &SessionPolicy::default()
+    }
+
+    /// The interval before the next tick, `ticks` in a row after another
+    /// input.
+    pub fn tick_interval_ms(&self, ticks: u32) -> u64 {
+        let first = self.tick_secs.saturating_mul(1000);
+        let max = self.tick_max_secs.saturating_mul(1000).max(first);
+        first.saturating_mul(1u64 << ticks.min(32)).min(max)
     }
 }
 
@@ -286,6 +380,23 @@ pub struct Acl {
     pub agent_access: AgentAccess,
 }
 
+/// Longest session title (chars).
+pub const TITLE_MAX_CHARS: usize = 60;
+
+/// A title on one line, cut to [`TITLE_MAX_CHARS`]; `None` when empty.
+pub fn clip_title(title: &str) -> Option<String> {
+    let one = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.is_empty() {
+        return None;
+    }
+    if one.chars().count() <= TITLE_MAX_CHARS {
+        return Some(one);
+    }
+    let mut out: String = one.chars().take(TITLE_MAX_CHARS - 1).collect();
+    out.push('…');
+    Some(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionSection {
     pub session_id: String,
@@ -306,6 +417,14 @@ pub struct SessionSection {
     pub origin: Option<Origin>,
     #[serde(default)]
     pub objective: String,
+    /// A short name of the work (Work sessions created by another session).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The LLM usecase its creator chose for it (`create-worksession
+    /// --model`): every run of the session uses it over its behavior's
+    /// `[model] preferred`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default)]
     pub end_condition: EndCondition,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -337,35 +456,19 @@ fn default_class() -> String {
     "work".to_string()
 }
 
-/// Mechanical compression parameters for rendering worklog history (§4.4).
+/// How worklog history is rebuilt into messages (§4.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct MechanicalCompress {
-    /// Model responses rendered in full, counted from the newest: the unit
-    /// is one recorded response, i.e. a behavior `step` or a function call
-    /// `assistant_message` (with the entries after it). Older entries are
-    /// cut to `summary_chars`.
-    #[serde(default = "default_recent_full_responses")]
-    pub recent_full_responses: u32,
-    #[serde(default = "default_summary_chars")]
-    pub summary_chars: u32,
-    #[serde(default = "default_max_result_chars")]
-    pub max_result_chars: u32,
+pub struct HistoryRender {
+    /// Entry kinds that never enter the history (audit only).
     #[serde(default = "default_drop_kinds")]
     pub drop_kinds: Vec<String>,
 }
 
-fn default_recent_full_responses() -> u32 {
-    2
-}
-fn default_summary_chars() -> u32 {
-    280
-}
-fn default_max_result_chars() -> u32 {
-    4096
-}
 pub fn default_drop_kinds() -> Vec<String> {
     vec![
         "created".to_string(),
+        "turn_started".to_string(),
+        "input_batch".to_string(),
         "decide".to_string(),
         "compaction".to_string(),
         "input_rejected".to_string(),
@@ -374,12 +477,9 @@ pub fn default_drop_kinds() -> Vec<String> {
     ]
 }
 
-impl Default for MechanicalCompress {
+impl Default for HistoryRender {
     fn default() -> Self {
         Self {
-            recent_full_responses: default_recent_full_responses(),
-            summary_chars: default_summary_chars(),
-            max_result_chars: default_max_result_chars(),
             drop_kinds: default_drop_kinds(),
         }
     }
@@ -399,7 +499,7 @@ pub struct PromptSection {
     /// Behaviors and identity frozen from the agent's catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen: Option<super::behavior::FrozenPrompt>,
-    /// The cmd_skills of the session (`<agent_root>/cmd_skills/<name>.md`,
+    /// The cmd_skills of the session (`<agent_root>/cmd_skills/<name>/SKILL.md`,
     /// at most [`super::behavior::MAX_CMD_SKILLS`]): chosen when the session
     /// is created (`agent.toml [session.<class>] default_cmd_skills`,
     /// `create-worksession --cmd-skill`), frozen with the behaviors
@@ -427,7 +527,7 @@ pub struct PromptSection {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context: Vec<String>,
     #[serde(default)]
-    pub mechanical_compress: MechanicalCompress,
+    pub history_render: HistoryRender,
     /// Context budget (tokens) available to the history section when the
     /// next llm_context is assembled. `None` → runner default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -436,6 +536,34 @@ pub struct PromptSection {
     /// budget (`maybe_compact`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_ratio: Option<f32>,
+    /// A mid-run rewrite at the context limit brings the request back to
+    /// this share of the model's window (system prefix included;
+    /// `history_budget_tokens` is the floor of its history). `None` →
+    /// runner default (0.30).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_target_ratio: Option<f32>,
+    /// A conversation's history between Turns (UI sessions): compressed once
+    /// it passes this many tokens, down to `history_target_tokens`, however
+    /// large the model's window (`agent.toml [session.ui]`; 0: up to the
+    /// window). `None` → runner default ([`crate::runner::RunnerOptions`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_trigger_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_target_tokens: Option<u32>,
+}
+
+impl PromptSection {
+    /// The entry behavior only chooses manuals for the work it plans: the ones named for it are candidates
+    /// (`frozen.skill_candidates`), not its own.
+    pub fn entry_takes_candidates(&self) -> bool {
+        match (&self.behavior, &self.frozen) {
+            (Some(entry), Some(frozen)) => frozen
+                .behaviors
+                .get(entry)
+                .is_some_and(|b| b.capabilities.cmd_skills == super::behavior::CmdSkillsUse::Candidates),
+            _ => false,
+        }
+    }
 }
 
 /// How a behavior is entered when a hand-over (`next_behavior`) or a
@@ -499,9 +627,6 @@ pub struct InputTemplates {
     /// Hand-over into the target context (switch, sub context, its return).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_context_switch: Option<String>,
-    /// The snapshot message placed before a controlled input.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub semi_subscription_snapshot: Option<String>,
     /// Goal Sessions: the Goal header placed before the first batch of an
     /// Activation (variable `goal`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -518,10 +643,6 @@ impl InputTemplates {
                 .on_context_switch
                 .clone()
                 .or_else(|| base.on_context_switch.clone()),
-            semi_subscription_snapshot: self
-                .semi_subscription_snapshot
-                .clone()
-                .or_else(|| base.semi_subscription_snapshot.clone()),
             goal_activation: self
                 .goal_activation
                 .clone()
@@ -544,8 +665,6 @@ pub struct BehaviorPrompt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_context_switch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub semi_subscription_snapshot: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_activation: Option<String>,
 }
 
@@ -559,7 +678,6 @@ impl BehaviorPrompt {
             on_init: self.on_init.clone(),
             on_input: self.on_input.clone(),
             on_context_switch: self.on_context_switch.clone(),
-            semi_subscription_snapshot: self.semi_subscription_snapshot.clone(),
             goal_activation: self.goal_activation.clone(),
         }
     }
@@ -592,20 +710,6 @@ pub enum InputMedia {
 /// Image / document blocks one batch may carry (`input.media = inline`).
 pub const MAX_INLINE_MEDIA: usize = 8;
 
-/// What the host shows a context besides its inputs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum InputBackground {
-    /// Only what an input batch carries (the chat format's background).
-    #[default]
-    Batch,
-    /// Also after every batch of tool results (behavior loop: every step
-    /// with action results): the TodoList and sub session lines that
-    /// changed since they were last shown, as a `<<background_context>>`
-    /// message before the next inference.
-    AfterTools,
-}
-
 /// Input consumption policy of a context (separate from its templates).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -614,8 +718,6 @@ pub struct InputSection {
     pub mode: InputMode,
     #[serde(default)]
     pub media: InputMedia,
-    #[serde(default)]
-    pub background: InputBackground,
 }
 
 impl InputSection {
@@ -646,10 +748,6 @@ pub struct BehaviorEntry {
     /// `behavior:<name>` as a named function running this sub context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<super::behavior::BehaviorToolConfig>,
-    /// The behavior executes the session's serial Todos: a `next_behavior`
-    /// hand-over to it admits the next one (TodoList, `[entry] todo`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub todo: bool,
     /// `[reply]`: the context's final reply is a JSON value of this
     /// contract (function call loop only). A fork may declare its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -678,11 +776,6 @@ impl BehaviorEntry {
     }
 
     pub fn validate(&self, name: &str) -> std::result::Result<(), String> {
-        if self.todo && self.mode != ContextMode::CreateSubContext {
-            return Err(format!(
-                "behavior `{name}`: a Todo executor (`[entry] todo = true`) is entered as create_sub_context"
-            ));
-        }
         if let Some(t) = &self.tool {
             if !self.mode.is_sub_context() {
                 return Err(format!(
@@ -743,17 +836,14 @@ pub const TOOL_CALL_BEHAVIOR: &str = "call_behavior";
 pub struct RuntimeRequirement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_id: Option<String>,
-    /// Executables that must be reachable on PATH.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tools: Vec<String>,
     /// Tools that only exist inside the runner process; verified on every
     /// drive (§7.1).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub app_tools: Vec<String>,
 }
 
-/// How a session's session-runtime was chosen (primary-runtime TODO §3):
-/// the workspace never chooses it.
+/// How a session's working runtime was chosen (runtime lifecycle TODO
+/// §0.3): the workspace never chooses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeSelection {
@@ -761,32 +851,40 @@ pub enum RuntimeSelection {
     Explicit,
     /// The parent session's frozen runtime.
     Inherited,
-    /// The agent's default runtime.
-    Default,
+    /// The agent's private runtime: every chat, and any session nobody
+    /// placed elsewhere.
+    Private,
 }
 
-/// The session-runtime a session was frozen to at creation: the
-/// registration it resolved to and how that runtime is reached, so a
-/// restart or a changed default never moves the session to another target.
+/// The working runtime a session was frozen to at creation (where `shell`
+/// runs): the registration it resolved to and how that runtime is reached,
+/// so a restart or a changed default never moves the session to another
+/// target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FrozenRuntime {
     pub runtime_id: String,
-    pub kind: super::RuntimeKind,
-    /// The registration's `exec` (`agent_tool` RuntimeConfig) at selection.
-    #[serde(default)]
-    pub exec: Option<serde_json::Value>,
+    pub connector: super::RuntimeConnector,
     /// `RuntimeRecord.revision` the selection was read from.
     pub revision: u64,
     pub selected_by: RuntimeSelection,
+    /// What the runtime is at selection (its platform as far as learned):
+    /// a manual for other platforms is not frozen.
     #[serde(default)]
-    pub computer: buckyos_api::ComputerAccess,
-    /// The registration's declared baseline: which cmd_skills the session
-    /// takes.
-    pub baseline: buckyos_api::RuntimeBaseline,
-    /// What is known of its platform at selection (empty fields: not yet
-    /// learned from the runtime).
+    pub caps: super::RuntimeCaps,
+    /// What the agent may do there at selection.
     #[serde(default)]
-    pub platform: super::RuntimePlatform,
+    pub grant: super::RuntimeGrant,
+}
+
+impl FrozenRuntime {
+    /// The `agent_tool` RuntimeConfig the session executes through.
+    pub fn exec(&self) -> serde_json::Value {
+        self.connector.exec()
+    }
+
+    pub fn is_node(&self) -> bool {
+        self.connector.is_node()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -804,18 +902,24 @@ pub struct RuntimeSection {
 }
 
 impl RuntimeSection {
-    /// The runtime the session is frozen to (`container` when none).
+    /// The runtime the session is frozen to (`private` when none).
     pub fn runtime_id(&self) -> &str {
         self.frozen
             .as_ref()
             .map(|f| f.runtime_id.as_str())
             .or(self.requirement.runtime_id.as_deref())
-            .unwrap_or(super::CONTAINER_RUNTIME)
+            .unwrap_or(super::PRIVATE_RUNTIME)
     }
 
     /// Whether the session executes through a Node Executor.
     pub fn is_node(&self) -> bool {
-        self.frozen.as_ref().is_some_and(|f| f.kind.is_node())
+        self.frozen.as_ref().is_some_and(|f| f.is_node())
+    }
+
+    /// A session whose working runtime is the private one: it has
+    /// `agent-session` and reaches other runtimes with `run` / `copy`.
+    pub fn is_private(&self) -> bool {
+        self.frozen.as_ref().is_none_or(|f| f.connector.is_native())
     }
 }
 
@@ -919,9 +1023,24 @@ pub const USER_TIMEZONE_SOURCE_ID: &str = "user_timezone";
 /// shown in their conversation (`source = system:notify:<notify_id>`; a
 /// `system:<id>` subscription also takes the sub ids `<id>:<sub>`).
 pub const NOTIFY_SUBSCRIPTION: &str = "_notify";
+
+/// Id of the implicit semi subscription every session has on what the user
+/// does to the agent's browser in its conversation
+/// (`source = system:browser:<group_id>`: taken over, handed back).
+pub const BROWSER_SUBSCRIPTION: &str = "_browser";
+pub const BROWSER_SOURCE_ID: &str = "browser";
+
+/// Id of a Work Session's implicit timer subscription: while the session
+/// waits, the runner ticks it (`policy.tick_secs`, backing off) and the tick
+/// opens a Turn.
+pub const TASK_WATCH_SUBSCRIPTION: &str = "_task_watch_timer";
+/// Name of that timer (`timer:task_watch`).
+pub const TASK_WATCH_TIMER: &str = "task_watch";
 pub const NOTIFY_SOURCE_ID: &str = "notify";
 /// Event of a notification that reached the session's conversation.
 pub const NOTIFY_EVENT_DELIVERED: &str = "delivered";
+/// A question shown in the conversation is closed: answered, or not.
+pub const NOTIFY_EVENT_CLOSED: &str = "closed";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Subscription {
@@ -941,14 +1060,6 @@ pub enum InputSourceConfig {
         queue: String,
         subscriber: String,
     },
-}
-
-impl InputSourceConfig {
-    pub fn id(&self) -> &str {
-        match self {
-            InputSourceConfig::Kmsg { id, .. } => id,
-        }
-    }
 }
 
 /// Reply coordinates of a session bound to one conversation.
@@ -1006,6 +1117,12 @@ pub struct SessionConfig {
     pub artifact_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subscriptions: Vec<Subscription>,
+    /// The AICC routing group of the session's owner its inferences use,
+    /// and those of its sub sessions without one of their own (looked up
+    /// along `origin.parent_session` at every call). Changed with the
+    /// control `route_group`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_group: Option<String>,
     #[serde(default)]
     pub channels: Channels,
     /// Application extension items, preserved verbatim.
@@ -1022,16 +1139,28 @@ impl SessionConfig {
         &self.session.session_id
     }
 
+    /// The session is a Work past its lifetime (`policy.max_life_secs`).
+    pub fn life_over(&self, now_ms: u64) -> bool {
+        let life = self.session.policy.max_life_secs.saturating_mul(1000);
+        life > 0
+            && self.session.kind == SessionKind::Work
+            && now_ms >= self.session.created_at_ms.saturating_add(life)
+    }
+
     /// Subscriptions every session has without declaring them.
     pub fn implicit_subscriptions(&self) -> Vec<Subscription> {
-        vec![Subscription {
-            id: USER_TIMEZONE_SUBSCRIPTION.to_string(),
+        [
+            (USER_TIMEZONE_SUBSCRIPTION, USER_TIMEZONE_SOURCE_ID),
+            (BROWSER_SUBSCRIPTION, BROWSER_SOURCE_ID),
+        ]
+        .into_iter()
+        .map(|(id, source)| Subscription {
+            id: id.to_string(),
             mode: SubscriptionMode::Semi,
-            source: SubscriptionSource::System {
-                id: USER_TIMEZONE_SOURCE_ID.to_string(),
-            },
+            source: SubscriptionSource::System { id: source.to_string() },
             watch: Vec::new(),
-        }]
+        })
+        .collect()
     }
 
     /// The valid subscription an event belongs to: the one named by
@@ -1128,7 +1257,6 @@ impl SessionConfig {
                 llm_context: Value::Null,
                 inherit: InheritMode::RecentDialogue,
                 tool: None,
-                todo: false,
                 reply: None,
                 call_intent: false,
             });

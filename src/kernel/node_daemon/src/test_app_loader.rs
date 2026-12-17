@@ -1,9 +1,9 @@
 use crate::app_loader::{
-    buckyos_tool_mounts, command_matches_agent_process, command_matches_exact_agent_process,
-    container_list_contains_name, docker_deployment_health, docker_desc_requires_exact_match,
+    buckyos_tool_mounts, container_list_contains_name, docker_deployment_health,
     docker_image_tar_candidates_for_arch, docker_runtime_matches_deployment,
     docker_runtime_matches_target, inspect_docker_image_layout, normalize_digest,
-    parse_docker_container_inspect, primary_service_port, validate_app_launch_config, AppLoader,
+    parse_docker_container_inspect, primary_service_port, validate_app_launch_config,
+    windows_bind_mount_source, AppLoader, NodePackageUse,
     CommandSpec,
     ControlOperation, DockerCommandRunner,
     DockerExecOutcome, DockerRuntimeIdentity, PlatformArch, PlatformOs, PlatformTarget,
@@ -24,9 +24,8 @@ use package_lib::PackageId;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tempfile::tempdir;
 
 fn assert_programs(commands: &[CommandSpec], expected: &[&str]) {
@@ -310,6 +309,7 @@ fn agent_permission_mount_boundaries() {
     let pkg = root.join("test-package");
     fs::create_dir_all(&pkg).unwrap();
     fs::create_dir_all(home.join("Documents")).unwrap();
+    fs::write(home.join("Documents/readable"), "user file").unwrap();
     for (actions, expected_access) in [
         (vec!["read".into()], "ro"),
         (vec!["read".into(), "write".into()], "rw"),
@@ -325,42 +325,42 @@ fn agent_permission_mount_boundaries() {
         config.data_mount_point.insert(
             "/opt/buckyos/data/home/alice".into(),
             MountPointConfig {
-                target_path: "data/home/alice".into(),
+                target_path: "cyfs:///home/alice".into(),
                 access: "read_write".into(),
             },
         );
         config.data_mount_point.insert(
             "/home-alias".into(),
             MountPointConfig {
-                target_path: "data/home/alice/Documents".into(),
+                target_path: "cyfs:///home/alice/Documents".into(),
                 access: "read_write".into(),
             },
         );
         config.external_mount_point.insert(
             "/external-home-alias".into(),
             MountPointConfig {
-                target_path: "data/home/alice/Documents".into(),
+                target_path: "cyfs:///home/alice/Documents".into(),
                 access: "read_write".into(),
             },
         );
         config.external_mount_point.insert(
             "/other-agent".into(),
             MountPointConfig {
-                target_path: "data/home/alice/agents/other-agent.example".into(),
+                target_path: "cyfs:///home/alice/agents/other-agent.example".into(),
                 access: "read_write".into(),
             },
         );
         config.external_mount_point.insert(
             "/opt/buckyos/data/home/alice/agents/jarvis-agent.example".into(),
             MountPointConfig {
-                target_path: "data/home/alice/Documents".into(),
+                target_path: "cyfs:///home/alice/Documents".into(),
                 access: "read_only".into(),
             },
         );
         config.external_mount_point.insert(
             "/opt/buckyos/data/home/alice/agents/jarvis-agent.example/subdir".into(),
             MountPointConfig {
-                target_path: "data/home/alice/Documents".into(),
+                target_path: "cyfs:///home/alice/Documents".into(),
                 access: "read_only".into(),
             },
         );
@@ -393,14 +393,42 @@ fn agent_permission_mount_boundaries() {
         assert_eq!(*access, "rw");
         assert!(storage.starts_with(fs::canonicalize(root.join("storage/apps")).unwrap()));
         assert_ne!(storage, &root.join("storage"));
+        // #834: under SELinux the Agent's own directories, and the home when
+        // it may write there, take Docker's shared label; nothing else does.
+        let plain = loader.test_bind_volumes(&mounts, false).unwrap();
+        assert!(plain.iter().all(|volume| !volume.ends_with(",z")), "{plain:?}");
+        let labelled = loader.test_bind_volumes(&mounts, true).unwrap();
+        let mode = |target: &str| volume_mode(&labelled, target);
+        for target in [
+            "/opt/buckyos/data/home/alice/agents/jarvis-agent.example",
+            "/opt/buckyos/logs",
+            "/opt/buckyos/storage",
+        ] {
+            assert_eq!(mode(target), "rw,z", "{target}");
+        }
+        let granted = if expected_access == "rw" {
+            "rw,z"
+        } else {
+            "ro"
+        };
+        for target in [
+            "/opt/buckyos/data/home/alice",
+            "/home-alias",
+            "/external-home-alias",
+            "/other-agent",
+        ] {
+            assert_eq!(mode(target), granted, "{target}");
+        }
+        assert_eq!(mode("/mnt/buckyos/pkg"), "ro");
         if let Ok(image) = std::env::var("BUCKYOS_AGENT_MOUNTS_DOCKER_IMAGE") {
             let mut command = std::process::Command::new("docker");
             command.args([
                 "run", "--rm", "--network", "none", "--user", "0", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "--entrypoint", "sh",
             ]);
-            for (target, source, access) in &mounts {
-                command.args(["-v", &format!("{}:{target}:{access}", source.display())]);
+            let selinux = crate::app_loader::host_selinux_enabled();
+            for volume in loader.test_bind_volumes(&mounts, selinux).unwrap() {
+                command.args(["-v", &volume]);
             }
             let writes = [
                 "/opt/buckyos/data/home/alice/Documents/agent-permissions-test",
@@ -416,7 +444,7 @@ fn agent_permission_mount_boundaries() {
             })
             .join("\n");
             let script = format!(
-                "set -eu\nmkdir -p /opt/buckyos/data/home/alice/agents/jarvis-agent.example/subdir\nprintf writable > /opt/buckyos/data/home/alice/agents/jarvis-agent.example/subdir/state\n{writes}"
+                "set -eu\nmkdir -p /opt/buckyos/data/home/alice/agents/jarvis-agent.example/subdir\nprintf writable > /opt/buckyos/data/home/alice/agents/jarvis-agent.example/subdir/state\nprintf log > /opt/buckyos/logs/agent-permissions-test\nprintf storage > /opt/buckyos/storage/agent-permissions-test\ncat /opt/buckyos/data/home/alice/Documents/readable >/dev/null\n{writes}"
             );
             let output = command.args([&image, "-c", &script]).output().unwrap();
             assert!(
@@ -433,7 +461,7 @@ fn agent_permission_mount_boundaries() {
     }
     #[cfg(unix)]
     {
-        let alias = root.join("home-link");
+        let alias = root.join("data/home-link");
         std::os::unix::fs::symlink(&home, &alias).unwrap();
         let mut app_doc = build_agent_doc_without_category();
         app_doc.permissions.push(PermissionItem {
@@ -446,7 +474,7 @@ fn agent_permission_mount_boundaries() {
         config.external_mount_point.insert(
             "/symlink-alias".into(),
             MountPointConfig {
-                target_path: "home-link/new-directory".into(),
+                target_path: "cyfs:///home-link/new-directory".into(),
                 access: "read_write".into(),
             },
         );
@@ -461,6 +489,245 @@ fn agent_permission_mount_boundaries() {
         std::os::unix::fs::symlink(home.join("Documents"), &data).unwrap();
         assert!(loader.test_agent_volume_mounts(&pkg).is_err());
     }
+}
+
+#[test]
+fn app_mounts_resolve_zone_folders() {
+    if std::env::var_os("BUCKYOS_APP_MOUNTS_TEST_CHILD").is_none() {
+        let root = tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "test_app_loader::app_mounts_resolve_zone_folders", "--nocapture"])
+            .env("BUCKYOS_ROOT", root.path())
+            .env("BUCKYOS_APP_MOUNTS_TEST_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    let root = buckyos_kit::get_buckyos_root_dir();
+    let home = root.join("data/home/alice");
+    fs::create_dir_all(home.join("照片")).unwrap();
+    fs::create_dir_all(root.join("etc")).unwrap();
+    let mounts_of = |kind: &str, container_path: &str, target_path: &str, access: &str| {
+        let doc = build_appservice_doc();
+        let mut config = build_spec_config(&doc);
+        let mounts = match kind {
+            "data" => &mut config.data_mount_point,
+            "cache" => &mut config.local_cache_mount_point,
+            _ => &mut config.external_mount_point,
+        };
+        mounts.insert(
+            container_path.into(),
+            MountPointConfig {
+                target_path: target_path.into(),
+                access: access.into(),
+            },
+        );
+        let spec = build_test_app_spec(doc, config);
+        let instance = AppServiceInstanceConfig::new("ood1", &spec).unwrap();
+        AppLoader::new_for_service(&spec.app_instance_id.to_string(), instance)
+            .test_docker_volume_mounts()
+    };
+    let host_of = |mounts: Vec<(String, std::path::PathBuf, &'static str)>, container_path: &str| {
+        mounts
+            .into_iter()
+            .find(|(path, _, _)| path == container_path)
+            .map(|(_, host, access)| (host, access))
+            .unwrap()
+    };
+
+    let (host, access) = host_of(
+        mounts_of("external", "/photos/", "cyfs:///home/alice/%E7%85%A7%E7%89%87", "").unwrap(),
+        "/photos",
+    );
+    assert_eq!(host, fs::canonicalize(home.join("照片")).unwrap());
+    assert_eq!(access, "ro");
+
+    let (host, access) = host_of(
+        mounts_of("data", "/library", "cyfs:///home/alice/library/books", "read_write").unwrap(),
+        "/library",
+    );
+    assert_eq!(host, fs::canonicalize(home.join("library/books")).unwrap());
+    assert_eq!(access, "rw");
+
+    let (host, _) = host_of(mounts_of("cache", "/var/cache/app", "", "").unwrap(), "/var/cache/app");
+    assert!(host.ends_with("var/cache/app"), "{}", host.display());
+
+    for (container_path, target_path) in [
+        ("/photos", "data/home/alice/照片"),
+        ("/photos", "/home/alice/照片"),
+        ("/photos", "cyfs:///"),
+        ("/photos", "cyfs:///home/alice/../bob"),
+        ("/photos", "cyfs://other.zone/home/alice"),
+        ("/photos", "file:///home/alice"),
+        ("photos", "cyfs:///home/alice/照片"),
+        ("C:\\photos", "cyfs:///home/alice/照片"),
+        ("/photos/../etc", "cyfs:///home/alice/照片"),
+    ] {
+        assert!(
+            mounts_of("external", container_path, target_path, "read_only").is_err(),
+            "{container_path} -> {target_path}"
+        );
+    }
+    assert!(mounts_of("cache", "/cache", "../other-app", "").is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&home.join("library/books")), 0o777);
+
+        fs::set_permissions(home.join("照片"), fs::Permissions::from_mode(0o750)).unwrap();
+        mounts_of("data", "/photos", "cyfs:///home/alice/照片", "read_write").unwrap();
+        assert_eq!(mode(&home.join("照片")), 0o750);
+
+        let outside = root.join("outside-nas");
+        fs::create_dir_all(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("nas")).unwrap();
+        let (host, access) = host_of(
+            mounts_of("data", "/nas", "cyfs:///home/alice/nas", "read_write").unwrap(),
+            "/nas",
+        );
+        assert_eq!(host, fs::canonicalize(&outside).unwrap());
+        assert_eq!(access, "rw");
+        assert_eq!(mode(&outside), 0o755);
+
+        fs::remove_dir(&outside).unwrap();
+        for target_path in ["cyfs:///home/alice/nas", "cyfs:///home/alice/nas/2026"] {
+            let error = mounts_of("external", "/nas", target_path, "read_only")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("offline") && error.contains(target_path), "{error}");
+            assert!(!outside.exists());
+        }
+    }
+}
+
+/// `host:container:mode` -> the mode of the volume mounted at `target`.
+fn volume_mode(volumes: &[String], target: &str) -> String {
+    volumes
+        .iter()
+        .find_map(|volume| {
+            let mut parts = volume.rsplitn(3, ':');
+            let mode = parts.next()?;
+            (parts.next()? == target).then(|| mode.to_string())
+        })
+        .unwrap_or_else(|| panic!("{target} not in {volumes:?}"))
+}
+
+/// #835: under SELinux a Docker App's /tmp and data, a script App's data,
+/// logs and storage, and Zone folders the user let the App write take
+/// Docker's shared label; read-only mounts and folders linked from outside
+/// the Zone's data do not. A script App's storage is its own, not the
+/// node's `storage/` with the named stores.
+#[test]
+fn app_mounts_take_shared_label_under_selinux() {
+    if std::env::var_os("BUCKYOS_APP_LABEL_TEST_CHILD").is_none() {
+        let root = tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "test_app_loader::app_mounts_take_shared_label_under_selinux",
+                "--nocapture",
+            ])
+            .env("BUCKYOS_ROOT", root.path())
+            .env("BUCKYOS_APP_LABEL_TEST_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    let root = buckyos_kit::get_buckyos_root_dir();
+    let home = root.join("data/home/alice");
+    let pkg = root.join("test-package");
+    fs::create_dir_all(home.join("照片")).unwrap();
+    fs::create_dir_all(&pkg).unwrap();
+    fs::create_dir_all(root.join("etc")).unwrap();
+    let doc = build_appservice_doc();
+    let mut config = build_spec_config(&doc);
+    let mount = |target_path: &str, access: &str| MountPointConfig {
+        target_path: target_path.into(),
+        access: access.into(),
+    };
+    config.data_mount_point.insert(
+        "/library".into(),
+        mount("cyfs:///home/alice/library", "read_write"),
+    );
+    config.external_mount_point.insert(
+        "/photos".into(),
+        mount("cyfs:///home/alice/%E7%85%A7%E7%89%87", "read_only"),
+    );
+    config
+        .local_cache_mount_point
+        .insert("/var/cache/app".into(), mount("", ""));
+    #[cfg(unix)]
+    {
+        let outside = root.join("outside-nas");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("nas")).unwrap();
+        config
+            .data_mount_point
+            .insert("/nas".into(), mount("cyfs:///home/alice/nas", "read_write"));
+    }
+    let spec = build_test_app_spec(doc, config);
+    let instance = AppServiceInstanceConfig::new("ood1", &spec).unwrap();
+    let loader = AppLoader::new_for_service(&spec.app_instance_id.to_string(), instance);
+
+    let docker = loader.test_docker_volume_mounts().unwrap();
+    let script = loader.test_worker_volume_mounts(&pkg, false).unwrap();
+    for mounts in [&docker, &script] {
+        let plain = loader.test_bind_volumes(mounts, false).unwrap();
+        assert!(
+            plain.iter().all(|volume| !volume.ends_with(",z")),
+            "{plain:?}"
+        );
+    }
+
+    let labelled = loader.test_bind_volumes(&docker, true).unwrap();
+    let mode = |target: &str| volume_mode(&labelled, target);
+    for target in [
+        "/tmp",
+        "/opt/buckyos/data/home/alice/.local/share/demo.example",
+        "/library",
+        "/var/cache/app",
+    ] {
+        assert_eq!(mode(target), "rw,z", "{target}");
+    }
+    assert_eq!(mode("/photos"), "ro");
+    assert_eq!(mode("/opt/buckyos/etc"), "ro");
+    #[cfg(unix)]
+    assert_eq!(mode("/nas"), "rw");
+
+    let (_, storage, _) = script
+        .iter()
+        .find(|(path, _, _)| path == "/opt/buckyos/storage")
+        .unwrap();
+    assert!(storage.starts_with(fs::canonicalize(root.join("storage/apps")).unwrap()));
+    let labelled = loader.test_bind_volumes(&script, true).unwrap();
+    let mode = |target: &str| volume_mode(&labelled, target);
+    for target in [
+        "/opt/buckyos/data/home/alice/.local/share/demo.example",
+        "/opt/buckyos/logs",
+        "/opt/buckyos/storage",
+        "/library",
+    ] {
+        assert_eq!(mode(target), "rw,z", "{target}");
+    }
+    assert_eq!(mode("/mnt/buckyos/pkg"), "ro");
+    assert_eq!(mode("/photos"), "ro");
 }
 
 fn build_web_doc() -> AppDoc {
@@ -582,7 +849,7 @@ fn package_matches_platform(key: &str, platform: PlatformTarget) -> bool {
     }
 }
 
-fn build_test_app_spec(app_doc: AppDoc, spec_config: ServiceSpecConfig) -> AppServiceSpec {
+pub(crate) fn build_test_app_spec(app_doc: AppDoc, spec_config: ServiceSpecConfig) -> AppServiceSpec {
     let app_instance_id = AppInstanceId::from_app_did(app_doc.app_did(), "alice").unwrap();
     let app_doc_value = serde_json::to_value(&app_doc).unwrap();
     let (app_doc_object_id, _) =
@@ -628,6 +895,7 @@ fn build_test_app_spec(app_doc: AppDoc, spec_config: ServiceSpecConfig) -> AppSe
         expected_instance_count: 1,
         state: ServiceState::Running,
         spec_config,
+        model: None,
     }
 }
 
@@ -727,14 +995,6 @@ fn build_agent_loader_with_paios_root(platform: PlatformTarget, root: &Path) -> 
 fn local_paios_root() -> &'static Path {
     static ROOT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| tempdir().unwrap()).path()
-}
-
-fn unique_temp_path(prefix: &str) -> std::path::PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()))
 }
 
 #[test]
@@ -862,7 +1122,6 @@ fn docker_runtime_exact_match_uses_pkg_objid_and_digest() {
         .docker_image_digest("demo/service@sha256:deadbeef");
     desc.pkg_objid = Some(test_package_object_id(1));
 
-    assert!(docker_desc_requires_exact_match(&desc));
     assert!(docker_runtime_matches_target(
         &DockerRuntimeIdentity {
             image_id: Some("sha256:anotherhash".to_string()),
@@ -910,7 +1169,6 @@ fn docker_runtime_exact_match_uses_pkg_objid_and_digest() {
 #[test]
 fn docker_runtime_exact_match_rejects_another_pkg_version_without_objid() {
     let desc = SubPkgDesc::new("demo-img#0.2.0");
-    assert!(docker_desc_requires_exact_match(&desc));
     assert!(!docker_runtime_matches_target(
         &DockerRuntimeIdentity {
             labels: HashMap::from([(
@@ -1035,54 +1293,6 @@ fn docker_runtime_exact_match_rejects_another_deployment_generation() {
 }
 
 #[test]
-fn agent_process_matching_distinguishes_wildcard_and_exact_checks() {
-    let agent_env = Path::new("/opt/buckyos/data/home/alice/agents/jarvis-agent.example");
-    let expected_root =
-        Path::new("/opt/buckyos/env/pkgs/agent.jarvis-agent.example#pkg:1234567890");
-    let exact_cmd = vec![
-        "opendan".to_string(),
-        "--app-id".to_string(),
-        "jarvis-agent.example".to_string(),
-        "--agent-bin".to_string(),
-        expected_root.to_string_lossy().to_string(),
-        "--service-port".to_string(),
-        "4060".to_string(),
-    ];
-    let old_cmd = vec![
-        "opendan".to_string(),
-        "--app-id".to_string(),
-        "jarvis-agent.example".to_string(),
-        "--agent-bin".to_string(),
-        "/opt/buckyos/env/pkgs/agent.jarvis-agent.example#pkg:oldversion".to_string(),
-        "--service-port".to_string(),
-        "4060".to_string(),
-    ];
-
-    assert!(command_matches_agent_process(
-        &exact_cmd,
-        "jarvis-agent.example"
-    ));
-    assert!(command_matches_agent_process(
-        &old_cmd,
-        "jarvis-agent.example"
-    ));
-    assert!(command_matches_exact_agent_process(
-        &exact_cmd,
-        "jarvis-agent.example",
-        agent_env,
-        Some(expected_root),
-        Some("pkg:1234567890"),
-    ));
-    assert!(!command_matches_exact_agent_process(
-        &old_cmd,
-        "jarvis-agent.example",
-        agent_env,
-        Some(expected_root),
-        Some("pkg:1234567890"),
-    ));
-}
-
-#[test]
 fn appservice_control_commands_match_linux_amd64_docker_runtime() {
     let loader = build_service_loader(
         build_appservice_doc(),
@@ -1106,7 +1316,6 @@ fn appservice_control_commands_match_linux_amd64_docker_runtime() {
     let start = loader.preview_operation(ControlOperation::Start).unwrap();
     assert_eq!(start.runtime, RuntimeType::Docker);
     assert_programs(&start.commands, &["docker", "docker"]);
-    let runtime_key = test_runtime_key("demo.example");
     let container_name = test_container_name("test-app");
     assert_eq!(
         start.commands[0].args,
@@ -1246,12 +1455,12 @@ fn agent_control_commands_match_expected_process_flow_on_linux() {
     );
     assert_eq!(
         deploy.commands[4].args,
-        vec!["volume", "create", "buckyos-exttool-<image id 12>"]
+        vec!["volume", "create", "buckyos-tools"]
     );
     assert!(deploy.commands[5]
         .args
         .iter()
-        .any(|arg| arg == "buckyos-exttool-<image id 12>:/opt/buckyos/tools"));
+        .any(|arg| arg == "buckyos-tools:/mnt/buckyos-tools"));
     assert!(!deploy
         .commands
         .iter()
@@ -1320,7 +1529,7 @@ fn agent_control_commands_match_expected_process_flow_on_linux() {
     assert!(start.commands[1]
         .args
         .iter()
-        .any(|arg| arg == "buckyos-exttool-<image id 12>:/opt/buckyos/tools:ro"));
+        .any(|arg| arg == "buckyos-tools:/opt/buckyos/tools:ro"));
     assert!(start.commands[1]
         .args
         .contains(&"BUCKYOS_EXTTOOL_DIR=/opt/buckyos/tools".to_string()));
@@ -1344,7 +1553,7 @@ fn agent_control_commands_match_expected_process_flow_on_linux() {
         .contains(&"<agent-bootstrap-script>".to_string()));
     // Host Tool scripts are mounted read-only for the image's `buckyos`
     // launcher; the host Deno runtime is not.
-    for entry in ["cli", "dist", "package.json", "distribution.json"] {
+    for entry in ["cli", "dist", "src", "package.json", "distribution.json"] {
         let mount = format!("<buckyos_tool>/{entry}:/opt/buckyos/libexec/buckyos-tool/{entry}:ro");
         assert!(start.commands[1].args.contains(&mount), "missing {mount}");
     }
@@ -1483,7 +1692,7 @@ fn host_script_start_preview_uses_docker_with_script_service_image() {
     assert!(preview.commands[1]
         .args
         .iter()
-        .any(|a| a == "buckyos-exttool-<image id 12>:/opt/buckyos/tools:ro"));
+        .any(|a| a == "buckyos-tools:/opt/buckyos/tools:ro"));
     assert!(preview.commands[1]
         .args
         .iter()
@@ -1500,7 +1709,7 @@ fn host_script_start_preview_uses_docker_with_script_service_image() {
     assert!(!preview.commands[1]
         .args
         .iter()
-        .any(|a| a.contains("buckyos-tool") || a.contains("agent_skills")));
+        .any(|a| (a.contains("buckyos-tool") && !a.contains("buckyos-tools")) || a.contains("agent_skills")));
     assert!(!preview.commands[1]
         .args
         .iter()
@@ -1580,7 +1789,7 @@ fn host_script_deploy_preview_checks_local_images_without_pulling() {
     assert_eq!(preview.commands[2].args[3], "paios/exttool:latest-amd64");
     assert_eq!(
         preview.commands[3].args,
-        vec!["volume", "create", "buckyos-exttool-<image id 12>"]
+        vec!["volume", "create", "buckyos-tools"]
     );
 }
 
@@ -1612,7 +1821,7 @@ fn pinned_deploy_preview_loads_bundled_tarballs() {
     assert_eq!(docker[1], vec!["load", "-i", exttool_tar.to_str().unwrap()]);
     assert_eq!(
         docker[2],
-        vec!["volume", "create", "buckyos-exttool-444444444444"]
+        vec!["volume", "create", "buckyos-tools"]
     );
     assert!(docker[3].contains(&"paios/exttool:0.7.0-07787a750c1e-amd64".to_string()));
 
@@ -1622,7 +1831,7 @@ fn pinned_deploy_preview_loads_bundled_tarballs() {
         .contains(&"paios/aios:0.7.0-835b5bd44125-amd64".to_string()));
     assert!(start.commands[1]
         .args
-        .contains(&"buckyos-exttool-444444444444:/opt/buckyos/tools:ro".to_string()));
+        .contains(&"buckyos-tools:/opt/buckyos/tools:ro".to_string()));
 }
 
 #[test]
@@ -1766,7 +1975,7 @@ async fn fake_docker_outcome(args: &[String], state: &FakeDockerState) -> Docker
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     match args.as_slice() {
         ["volume", "ls", ..] => ok_outcome(state.volumes.lock().unwrap().join("\n")),
-        ["volume", "create", name] => {
+        ["volume", "create", .., name] => {
             state.volumes.lock().unwrap().push(name.to_string());
             ok_outcome(format!("{name}\n"))
         }
@@ -1823,7 +2032,7 @@ async fn concurrent_prepare_exttool_volume_seeds_exactly_once_without_pulling() 
         tokio::time::timeout(Duration::from_secs(5), prepare_both)
             .await
             .expect("both prepares should finish promptly");
-    let volume = "buckyos-exttool-4c1a2e5b6d7f";
+    let volume = "buckyos-tools";
     assert_eq!(agent_result.unwrap().as_deref(), Some(volume));
     assert_eq!(host_script_result.unwrap().as_deref(), Some(volume));
 
@@ -1834,25 +2043,25 @@ async fn concurrent_prepare_exttool_volume_seeds_exactly_once_without_pulling() 
             &entries,
             "image inspect --format={{json .}} paios/exttool:latest-amd64"
         ),
-        2,
-        "both callers must check the local ExtTool image: {entries:?}"
+        1,
+        "the second caller finds the seeded volume and needs no image: {entries:?}"
     );
     assert_eq!(count_entries(&entries, "pull"), 0, "{entries:?}");
     assert_eq!(
-        count_entries(&entries, &format!("volume create {volume}")),
+        count_entries(&entries, "volume create"),
         1,
         "the volume must be created exactly once: {entries:?}"
     );
     assert_eq!(
         count_entries(
             &entries,
-            "touch /opt/buckyos/tools/.buckyos-seeded-4c1a2e5b6d7f"
+            "touch /mnt/buckyos-tools/.buckyos-seeded"
         ),
         1,
         "the volume seeding run must happen exactly once: {entries:?}"
     );
     assert_eq!(
-        count_entries(&entries, "test -f /seed/.buckyos-seeded-4c1a2e5b6d7f"),
+        count_entries(&entries, "test -f /seed/.buckyos-seeded"),
         1,
         "the second caller only checks the seed marker: {entries:?}"
     );
@@ -2401,22 +2610,101 @@ fn a_script_app_in_a_container_is_handed_its_inner_port() {
     assert!(run.args.contains(&"BUCKYOS_SERVICE_PORT=3000".to_string()), "{:?}", run.args);
 }
 
-/// Running natively is only for the product's own script apps.
-#[test]
-fn a_script_app_outside_the_product_manifest_does_not_run_natively() {
-    let state = tempdir().unwrap();
-    let owner = DID::from_str("did:bns:test").unwrap();
-    let other = AppDoc::builder(AppType::AppService, "my-tool", "1.0.0", "did:bns:test", &owner)
+fn build_user_script_doc(owner: &str) -> AppDoc {
+    let owner = DID::from_str(owner).unwrap();
+    AppDoc::builder(AppType::AppService, "my-tool", "1.0.0", "did:bns:test", &owner)
         .app_did(DID::from_str("did:web:my-tool.example").unwrap())
         .script_pkg(SubPkgDesc::new("all.script.my-tool.example#1.0.0").package_meta_object_id(test_package_object_id(32)))
         .service_port("www", 3000)
         .build()
-        .unwrap();
-    let loader = build_native_script_loader(other, state.path());
+        .unwrap()
+}
+
+/// The full edition runs no script app natively but the product's; Lite
+/// runs a user's own with Deno, allowed the network, its env and its own
+/// directories only.
+#[test]
+fn a_script_app_outside_the_product_manifest_runs_natively_only_as_a_users_own_on_lite() {
+    let state = tempdir().unwrap();
+    let full = build_native_script_loader(build_user_script_doc("did:bns:test"), state.path())
+        .with_product(buckyos_api::ProductProfile::full());
     assert!(matches!(
-        loader.preview_operation(ControlOperation::Start),
+        full.preview_operation(ControlOperation::Start),
         Err(ControlRuntItemErrors::NotSupport(_))
     ));
+
+    let lite = build_native_script_loader(build_user_script_doc("did:bns:test"), state.path());
+    let start = lite.preview_operation(ControlOperation::Start).unwrap();
+    assert_eq!(start.runtime, RuntimeType::NativeScript);
+    assert_eq!(start.commands[0].program, "/opt/buckyos/libexec/buckyos-tool/runtime/deno");
+    let args = &start.commands[0].args;
+    assert_eq!(&args[..4], ["run", "--no-prompt", "--allow-net", "--allow-env"]);
+    let read = args.iter().find(|a| a.starts_with("--allow-read=")).unwrap();
+    let write = args.iter().find(|a| a.starts_with("--allow-write=")).unwrap();
+    assert!(read.contains("<script package>") && read.contains("my-tool"), "{read}");
+    assert!(!write.contains("<script package>"), "{write}");
+    for broad in ["--allow-all", "--allow-run", "--allow-ffi", "--allow-sys"] {
+        assert!(!args.iter().any(|a| a.starts_with(broad)), "{args:?}");
+    }
+    for granted in [read, write] {
+        assert!(granted.contains("storage/apps/"), "{granted}");
+        assert!(
+            !granted.split(',').any(|dir| dir.ends_with("storage")),
+            "{granted}"
+        );
+    }
+}
+
+/// The node checks the owner again before it runs a user's script app: the
+/// AppDoc owner must be the user the App is installed for.
+#[test]
+fn a_users_script_app_runs_only_for_its_owner() {
+    let state = tempdir().unwrap();
+    let product = lite_product();
+    let alice = DID::from_str("did:bns:test").unwrap();
+    let own = build_native_script_loader(build_user_script_doc("did:bns:test"), state.path());
+    assert_eq!(
+        own.product_admission(&product, &build_user_script_doc("did:bns:test"), Some(&alice)).unwrap(),
+        buckyos_api::AppAdmission::OwnScript
+    );
+    for installer in [Some(&alice), None] {
+        let refused = own
+            .product_admission(&product, &build_user_script_doc("did:bns:bob"), installer)
+            .unwrap_err();
+        assert!(matches!(refused, ControlRuntItemErrors::NotSupport(_)), "{refused:?}");
+    }
+    let ControlRuntItemErrors::NotSupport(message) = own
+        .product_admission(&product, &build_user_script_doc("did:bns:bob"), Some(&alice))
+        .unwrap_err()
+    else {
+        unreachable!()
+    };
+    assert!(message.contains("product_foreign_script_app"), "{message}");
+}
+
+/// A user's script app runs the entry its package names, found as the
+/// worker image finds it; one Deno does not run is refused with why.
+#[test]
+fn a_users_script_app_runs_only_a_deno_entry() {
+    let state = tempdir().unwrap();
+    let loader = build_native_script_loader(build_user_script_doc("did:bns:test"), state.path());
+    let package = tempdir().unwrap();
+    fs::write(package.path().join("main.py"), "print(1)\n").unwrap();
+    let (code, message) = loader.test_own_script_entry(package.path()).unwrap_err();
+    assert_eq!(code, "not_admitted");
+    assert!(message.contains("product_script_not_deno") && message.contains("not Python"), "{message}");
+
+    fs::write(package.path().join("main.ts"), "Deno.serve(() => new Response());\n").unwrap();
+    assert_eq!(loader.test_own_script_entry(package.path()).unwrap(), "main.ts");
+    fs::create_dir_all(package.path().join("src")).unwrap();
+    fs::write(package.path().join("src/server.js"), "").unwrap();
+    fs::write(package.path().join("buckyos_script.json"), r#"{"entry":"src/server.js"}"#).unwrap();
+    assert_eq!(loader.test_own_script_entry(package.path()).unwrap(), "src/server.js");
+    fs::write(package.path().join("buckyos_script.json"), r#"{"entry":"main.py"}"#).unwrap();
+    assert_eq!(loader.test_own_script_entry(package.path()).unwrap_err().0, "not_admitted");
+
+    let empty = tempdir().unwrap();
+    assert_eq!(loader.test_own_script_entry(empty.path()).unwrap_err().0, "entry_missing");
 }
 
 /// What this edition cannot run does not exist on the node: a stopped
@@ -2429,4 +2717,127 @@ async fn an_unsupported_runtime_is_observed_as_not_existing_with_its_reason() {
     let observed = docker.observe_deployment().await.unwrap();
     assert_eq!(observed.state, ServiceInstanceState::NotExist);
     assert_eq!(observed.deployment_error.unwrap().code, "not_supported");
+}
+
+/// An Agent that ran natively and now has to run in a container this node
+/// does not have (its host runtime was closed) is not left running natively.
+#[tokio::test]
+async fn a_native_process_does_not_outlive_a_switch_to_an_unsupported_runtime() {
+    let state = tempdir().unwrap();
+    let native = build_native_agent_loader(false, state.path(), Path::new("/bin/sleep"));
+    native.test_spawn_native_agent(&["30".to_string()], state.path()).unwrap();
+    let pid = native.test_running_native_agent_pid().expect("the recorded process runs");
+
+    let app_doc = build_agent_doc_without_category();
+    let install_config = build_spec_config(&app_doc);
+    let app_spec = build_test_app_spec(app_doc, install_config);
+    let mut config = AppServiceInstanceConfig::new("ood1", &app_spec).unwrap();
+    config.run_mode = buckyos_api::AppRunMode::Container;
+    let container = AppLoader::new_for_service(&app_spec.app_instance_id.to_string(), config)
+        .with_platform(PlatformTarget::new(PlatformOs::Linux, PlatformArch::Amd64))
+        .with_container_support_override(false)
+        .with_product(lite_product())
+        .with_native_agent("/bin/sleep", state.path());
+    let observed = container.observe_deployment().await.unwrap();
+    assert_eq!(observed.state, ServiceInstanceState::NotExist);
+    assert_eq!(observed.deployment_error.unwrap().code, "not_supported");
+    for _ in 0..50 {
+        crate::service_pkg::reap_detached_children();
+        if crate::service_pkg::read_process_identity(pid).is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(crate::service_pkg::read_process_identity(pid).is_none(), "the process ended");
+    assert_eq!(native.test_running_native_agent_pid(), None);
+}
+
+#[test]
+fn windows_bind_sources_drop_the_verbatim_prefix() {
+    // #763: WSLC reads `\\?\D:\...:/mnt/...:ro` as having too many colons.
+    for (raw, ordinary) in [
+        (r"\\?\D:\BuckyOS\bin\pkgs\agent\h.pkg", r"D:\BuckyOS\bin\pkgs\agent\h.pkg"),
+        (r"\\?\d:\Buckyos\Data", r"d:\Buckyos\Data"),
+        (r"\\?\C:\Program Files\BuckyOS\data\home", r"C:\Program Files\BuckyOS\data\home"),
+        (r"\\?\D:\", r"D:\"),
+        (r"\\?\UNC\nas\share\BuckyOS\data", r"\\nas\share\BuckyOS\data"),
+        (r"D:\BuckyOS\data", r"D:\BuckyOS\data"),
+        (r"\\nas\share\BuckyOS", r"\\nas\share\BuckyOS"),
+        (r"\\?\D:\BuckyOS\CONSOLE\a.b", r"D:\BuckyOS\CONSOLE\a.b"),
+    ] {
+        assert_eq!(windows_bind_mount_source(raw).as_deref(), Ok(ordinary), "{raw}");
+    }
+    // Names the ordinary form reads as another file, and verbatim forms it
+    // has no spelling for.
+    for raw in [
+        r"\\?\D:\BuckyOS\data\x.",
+        r"\\?\D:\BuckyOS\data\x ",
+        r"\\?\D:\BuckyOS\CON",
+        r"\\?\D:\BuckyOS\nul.txt",
+        r"\\?\UNC\nas\share\com1",
+        r"\\?\Volume{0e6f1c4a-0000-0000-0000-100000000000}\BuckyOS",
+        r"\\?\D:",
+    ] {
+        assert!(windows_bind_mount_source(raw).is_err(), "{raw}");
+    }
+}
+
+#[tokio::test]
+async fn a_removal_drops_the_container_and_images_no_other_instance_uses() {
+    let (config, _) = docker_observation_fixture("sha256:removal");
+    let commands = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let recorded = commands.clone();
+    let runner: DockerCommandRunner = Arc::new(move |args| {
+        let recorded = recorded.clone();
+        Box::pin(async move {
+            recorded.lock().unwrap().push(args);
+            DockerExecOutcome {
+                ok: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            }
+        })
+    });
+    let loader = AppLoader::new_for_service(
+        &config.node_execution_spec.app_instance_id.to_string(),
+        config.clone(),
+    )
+    .with_platform(PlatformTarget::new(PlatformOs::Linux, PlatformArch::Amd64))
+    .with_container_support_override(true)
+    .with_docker_command_runner(runner);
+    let request = buckyos_api::AppRemovalRequest {
+        task_id: "uninstall-1".to_string(),
+        data_disposition: buckyos_api::AppDataDisposition::Retain,
+        requested_at: 1,
+    };
+    let image = config.node_execution_spec.packages["amd64_docker_image"]
+        .docker_image_name
+        .clone()
+        .unwrap();
+
+    let mut other = config.clone();
+    other.node_execution_spec.app_instance_id =
+        AppInstanceId::new(AppId::parse("other.alice.bns.did").unwrap(), "alice").unwrap();
+    let in_use = NodePackageUse::of_others(
+        [&config, &other],
+        &config.node_execution_spec.app_instance_id,
+    );
+    let report = loader.remove_instance(&request, "ood1", &in_use).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(report.removed_images.is_empty(), "another instance still uses the image");
+    assert!(report.deleted_paths.is_empty() && report.removed_volumes.is_empty());
+    assert!(report.kept_paths.iter().any(|path| path.starts_with("data/home/")));
+
+    commands.lock().unwrap().clear();
+    let report = loader
+        .remove_instance(&request, "ood1", &NodePackageUse::default())
+        .await;
+    assert_eq!(report.removed_images, vec![image.clone()]);
+    let commands = commands.lock().unwrap().clone();
+    assert!(commands[0].starts_with(&["rm".to_string(), "-f".to_string()]));
+    assert!(commands.contains(&vec!["image".to_string(), "rm".to_string(), image]));
+    assert!(
+        !commands.iter().any(|args| args.first().map(String::as_str) == Some("volume")),
+        "retain keeps the instance volume"
+    );
 }

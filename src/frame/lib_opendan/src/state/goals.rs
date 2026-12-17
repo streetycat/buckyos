@@ -9,9 +9,13 @@
 //! need the AgentRoot and are never served over kRPC.
 //!
 //! Permissions are decided by the caller's kind only (先能力后安全): the
-//! owner side may do everything; a UI Session creates goals and steers
-//! them; a Goal Session reads, archives itself or marks itself achieved;
-//! a Work Session reads.
+//! owner side may do everything; a UI Session creates goals and steers them
+//! (it rewrites those it created; the owner's own conversations any that is
+//! not built in, and the check and jobs of a built-in one); a Work a UI
+//! Session started itself, outside of any Goal, may what that UI may (it
+//! hands over what it built to the Goal that operates it); a Goal Session
+//! reads, changes its own check and jobs, runs any job of the agent's Goals,
+//! archives itself or marks itself achieved; other Work reads.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -23,6 +27,7 @@ use serde_json::{json, Value};
 
 use crate::error::{OpenDanError, Result};
 use crate::fsutil;
+use crate::goal_jobs::{GoalJob, JobFiles, JobPut, JobRequest, JobRun, JobView};
 use crate::lock::Lease;
 use crate::protocol::*;
 
@@ -95,6 +100,72 @@ pub struct GoalCreate {
     /// only the owner side without a session may set it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extensions: BTreeMap<String, Value>,
+    /// Source (TypeScript) of the check script the Goal starts with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_script: Option<String>,
+    /// The package script it is a copy of (owner side only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_package: Option<String>,
+}
+
+/// A change of a Goal's check: its script and its timetable, and what its
+/// Activations read of the earlier ones. The Goal Session may make it for its
+/// own Goal; it is recorded (`changes.jsonl` kind `check`) but is not a
+/// content revision.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalCheckChange {
+    /// New script source (TypeScript).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    /// The script is a copy of this package script (owner side only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    /// Go back to the package script the Goal started from.
+    #[serde(default)]
+    pub restore_package: bool,
+    /// Remove the script (every scheduled check passes).
+    #[serde(default)]
+    pub clear_script: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// What an Activation reads of the earlier ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<GoalContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// `sha256` of a check script's source.
+pub fn script_digest(script: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(script.as_bytes()))
+}
+
+/// Where version `version` of a Goal's check script is on an AgentRoot.
+pub fn check_script_path(agent_root: &Path, goal_id: &str, version: u64) -> PathBuf {
+    super::fs_client::AgentLayout::new(agent_root)
+        .goals_dir()
+        .join(goal_id)
+        .join("checks")
+        .join(format!("{version}.ts"))
+}
+
+fn check_schedule(s: &GoalScheduleSpec) -> Result<()> {
+    if s.every_secs == Some(0) {
+        return Err(OpenDanError::InvalidArgument("schedule.every_secs must be > 0".into()));
+    }
+    if s.guarantee_secs.is_some_and(|g| g > 0 && g < GUARANTEE_MIN_SECS) {
+        return Err(OpenDanError::InvalidArgument(format!(
+            "schedule.guarantee_secs is 0 (off) or at least {GUARANTEE_MIN_SECS}: the hard guarantee overrides the budget"
+        )));
+    }
+    crate::goal_time::validate_timetable(s.every_secs, s.cron.as_deref(), s.timezone.as_deref())
+        .map_err(|e| OpenDanError::InvalidArgument(format!("schedule: {e}")))
 }
 
 /// A content revision: fields left out stay as they are.
@@ -165,6 +236,12 @@ pub struct GoalRestart {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalDeleted {
+    pub goal_id: String,
+    pub sessions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivationQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<u64>,
@@ -195,14 +272,39 @@ pub trait GoalStore: Send + Sync {
     /// achieved / archived → active in a new epoch.
     async fn reopen(&self, goal_id: &str, req: &GoalReopen, caller: &GoalCaller)
         -> Result<GoalDefinition>;
+    async fn delete(&self, goal_id: &str, caller: &GoalCaller) -> Result<GoalDeleted>;
     /// A new epoch with a fresh context (active / paused stay as they are).
     async fn restart(&self, goal_id: &str, req: &GoalRestart, caller: &GoalCaller)
         -> Result<GoalDefinition>;
+    /// Its check script and timetable (the Goal Session may change its own).
+    async fn set_check(&self, goal_id: &str, req: &GoalCheckChange, caller: &GoalCaller)
+        -> Result<GoalDefinition>;
+    /// Source of a version of the check script (`None`: the current one).
+    async fn check_script(&self, goal_id: &str, version: Option<u64>) -> Result<Option<String>>;
     async fn state(&self, goal_id: &str) -> Result<Option<GoalState>>;
     /// The Goal State an ended epoch left.
     async fn epoch_state(&self, goal_id: &str, epoch: u64) -> Result<Option<GoalState>>;
     async fn activations(&self, goal_id: &str, q: &ActivationQuery) -> Result<Vec<GoalActivation>>;
     async fn schedule(&self, goal_id: &str) -> Result<Option<GoalSchedule>>;
+    /// What it did and spent in its last `periods` statistics periods.
+    async fn stats(&self, goal_id: &str, periods: usize) -> Result<crate::goal_stats::GoalStats>;
+
+    // ---- its jobs ----
+    async fn jobs(&self, goal_id: &str) -> Result<Vec<JobView>>;
+    /// The newest `limit` runs of a job, oldest first (`0`: all kept).
+    async fn job_runs(&self, goal_id: &str, job_id: &str, limit: usize) -> Result<Vec<JobRun>>;
+    /// The end of what a run printed (`None`: the newest run).
+    async fn job_log(&self, goal_id: &str, job_id: &str, run_id: Option<&str>) -> Result<Option<String>>;
+    /// Model tokens its jobs used since `since_ms` (read from the AgentRoot).
+    async fn job_usage(&self, goal_id: &str, since_ms: u64) -> Result<Vec<UsageRecord>>;
+    /// Install a job or a new version of one.
+    async fn job_put(&self, goal_id: &str, req: &JobPut, caller: &GoalCaller) -> Result<GoalJob>;
+    /// Ask the host to run it now.
+    async fn job_run(&self, goal_id: &str, job_id: &str, caller: &GoalCaller) -> Result<JobRequest>;
+    async fn job_set_enabled(&self, goal_id: &str, job_id: &str, enabled: bool, caller: &GoalCaller) -> Result<GoalJob>;
+    /// Back to an earlier version (`None`: the one before).
+    async fn job_rollback(&self, goal_id: &str, job_id: &str, to: Option<u64>, caller: &GoalCaller) -> Result<GoalJob>;
+    async fn job_delete(&self, goal_id: &str, job_id: &str, caller: &GoalCaller) -> Result<()>;
 
     // ---- the driver of the epoch's Goal Session (under its lease) ----
     /// Publish the Goal State the session committed (ignored when the file
@@ -227,15 +329,24 @@ pub trait GoalStore: Send + Sync {
     async fn write_schedule(&self, schedule: &GoalSchedule) -> Result<()>;
 }
 
+/// A UI Session, for the rules of a change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiCaller {
+    pub sid: String,
+    /// The agent's owner is who it talks to.
+    pub owner: bool,
+}
+
 /// What the caller is, for the rules of a change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallerKind {
     Owner,
-    Ui(String),
+    Ui(UiCaller),
     /// A Goal Session: its sid and its goal.
     Goal(String, String),
-    Work(String),
-    Other(String),
+    /// A Work: its sid, and the UI Session that started it itself (none: a
+    /// Todo's, a Goal's, a Work's).
+    Work(String, Option<UiCaller>),
 }
 
 impl CallerKind {
@@ -243,11 +354,44 @@ impl CallerKind {
     pub fn via(&self) -> String {
         match self {
             CallerKind::Owner => "owner".into(),
-            CallerKind::Ui(sid) => format!("ui_session:{sid}"),
+            CallerKind::Ui(ui) => format!("ui_session:{}", ui.sid),
             CallerKind::Goal(sid, _) => format!("goal_session:{sid}"),
-            CallerKind::Work(sid) => format!("work_session:{sid}"),
-            CallerKind::Other(sid) => format!("session:{sid}"),
+            CallerKind::Work(sid, _) => format!("work_session:{sid}"),
         }
+    }
+
+    /// The conversation it acts for.
+    fn ui(&self) -> Option<&UiCaller> {
+        match self {
+            CallerKind::Ui(ui) => Some(ui),
+            CallerKind::Work(_, ui) => ui.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// It creates goals and changes their status and epochs.
+    fn steers(&self) -> bool {
+        *self == CallerKind::Owner || self.ui().is_some()
+    }
+
+    /// The owner's conversation, or a Work it started itself.
+    fn speaks_for_owner(&self) -> bool {
+        self.ui().is_some_and(|ui| ui.owner)
+    }
+
+    /// It changes the check and the jobs of `goal` (the definition of a
+    /// built-in one stays the host's, which seeds it by policy version).
+    fn operates(&self, goal: &GoalDefinition) -> bool {
+        self.rewrites(goal) || self.speaks_for_owner()
+    }
+
+    /// It rewrites `goal`: its definition, its check.
+    pub fn rewrites(&self, goal: &GoalDefinition) -> bool {
+        *self == CallerKind::Owner
+            || self.ui().is_some_and(|ui| {
+                goal.created_by.via == format!("ui_session:{}", ui.sid)
+                    || (ui.owner && goal.opendan().and_then(|e| e.builtin).is_none())
+            })
     }
 }
 
@@ -321,23 +465,34 @@ impl FsGoals {
         self.dir(goal_id).join("goal.json")
     }
 
-    fn lock(&self, goal_id: &str) -> Result<GoalLock> {
+    fn lock_new(&self, goal_id: &str) -> Result<GoalLock> {
         let dir = self.dir(goal_id);
         std::fs::create_dir_all(&dir).map_err(|e| OpenDanError::io(&dir, e))?;
-        let path = dir.join(".lock");
-        let f = std::fs::OpenOptions::new()
+        self.lock(goal_id)
+    }
+
+    fn lock(&self, goal_id: &str) -> Result<GoalLock> {
+        check_goal_id(goal_id)?;
+        let path = self.dir(goal_id).join(".lock");
+        let f = match std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(false)
             .open(&path)
-            .map_err(|e| OpenDanError::io(&path, e))?;
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(OpenDanError::NotFound(format!("goal {goal_id}")))
+            }
+            Err(e) => return Err(OpenDanError::io(&path, e)),
+        };
         f.lock_exclusive().map_err(|e| OpenDanError::io(&path, e))?;
         Ok(GoalLock(f))
     }
 
     fn read(&self, goal_id: &str) -> Result<Option<GoalDefinition>> {
         check_goal_id(goal_id)?;
-        fsutil::read_json_opt(&self.goal_file(goal_id))
+        read_goal(&self.goal_file(goal_id))
     }
 
     fn must(&self, goal_id: &str) -> Result<GoalDefinition> {
@@ -376,11 +531,32 @@ impl FsGoals {
             .await?
             .ok_or_else(|| OpenDanError::NotFound(format!("calling session {sid}")))?;
         Ok(match e.kind {
-            SessionKind::Ui => CallerKind::Ui(sid.clone()),
+            SessionKind::Ui => CallerKind::Ui(Self::ui_caller(&e)),
             SessionKind::Goal => CallerKind::Goal(sid.clone(), e.goal_id.unwrap_or_default()),
-            SessionKind::Work => CallerKind::Work(sid.clone()),
-            _ => CallerKind::Other(sid.clone()),
+            SessionKind::Work => {
+                let parent = match &e.origin {
+                    Some(o) if o.goal.is_none() => o.parent_session.clone(),
+                    _ => None,
+                };
+                let parent = match parent {
+                    Some(p) => self.registry.lookup(&p).await?.filter(|p| p.kind == SessionKind::Ui),
+                    None => None,
+                };
+                CallerKind::Work(sid.clone(), parent.as_ref().map(Self::ui_caller))
+            }
         })
+    }
+
+    fn ui_caller(e: &RegistryEntry) -> UiCaller {
+        // Who a conversation speaks for is what Memory binds it to.
+        let owner = crate::session::SessionDir::open(&e.location)
+            .and_then(|d| d.config())
+            .is_ok_and(|cfg| match (&cfg.channels.outbound, &cfg.session.owner) {
+                (Some(o), Some(owner)) => &o.to == owner,
+                (None, owner) => owner.is_some(),
+                _ => false,
+            });
+        UiCaller { sid: e.session_id.clone(), owner }
     }
 
     /// Work of the goal that is not finished.
@@ -442,12 +618,100 @@ impl FsGoals {
         Ok(())
     }
 
+    fn job_files(&self, goal_id: &str) -> JobFiles {
+        JobFiles::new(&self.dir(goal_id), goal_id)
+    }
+
+    /// Who may change a Goal's jobs: who may change its check.
+    fn may_change_jobs(ck: &CallerKind, goal: &GoalDefinition) -> Result<()> {
+        match ck {
+            c if c.operates(goal) => Ok(()),
+            CallerKind::Goal(_, g) if *g == goal.goal_id => Ok(()),
+            _ => Err(forbidden(&format!("change the jobs of goal {}", goal.goal_id), ck)),
+        }
+    }
+
+    async fn change_job(
+        &self,
+        goal_id: &str,
+        job_id: &str,
+        what: &str,
+        caller: &GoalCaller,
+        f: impl FnOnce(&JobFiles, &str, u64) -> Result<GoalJob> + Send,
+    ) -> Result<GoalJob> {
+        let ck = self.caller_kind(caller).await?;
+        let _lock = self.lock(goal_id)?;
+        let mut goal = self.must(goal_id)?;
+        Self::may_change_jobs(&ck, &goal)?;
+        let job = f(&self.job_files(goal_id), &ck.via(), crate::now_ms())?;
+        let mut change = Self::change("job", caller, &ck, None);
+        change.epoch = Some(goal.session.epoch);
+        change.detail = json!({ "job_id": job_id, "what": what, "version": job.version });
+        self.append_change(&mut goal, change)?;
+        self.write_goal(&goal)?;
+        Ok(job)
+    }
+
     fn state_file(&self, goal_id: &str) -> PathBuf {
         self.dir(goal_id).join("state.json")
     }
+
+    /// Write a new version of a Goal's check script (immutable).
+    fn store_script(
+        &self,
+        goal_id: &str,
+        script: &str,
+        source: String,
+        package: Option<String>,
+        now: u64,
+    ) -> Result<GoalCheckScript> {
+        if script.trim().is_empty() {
+            return Err(OpenDanError::InvalidArgument("the check script is empty".into()));
+        }
+        if script.len() > crate::goal_check::CHECK_SCRIPT_MAX {
+            return Err(OpenDanError::InvalidArgument(format!(
+                "the check script is {} bytes, more than {}",
+                script.len(),
+                crate::goal_check::CHECK_SCRIPT_MAX
+            )));
+        }
+        let dir = self.dir(goal_id).join("checks");
+        std::fs::create_dir_all(&dir).map_err(|e| OpenDanError::io(&dir, e))?;
+        let latest = std::fs::read_dir(&dir)
+            .map_err(|e| OpenDanError::io(&dir, e))?
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.strip_suffix(".ts")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        let version = latest + 1;
+        let path = dir.join(format!("{version}.ts"));
+        fsutil::atomic_replace(&path, script.as_bytes())?;
+        Ok(GoalCheckScript {
+            version,
+            sha256: script_digest(script),
+            source,
+            package,
+            updated_at_ms: now,
+        })
+    }
 }
 
-fn last_lines<T: serde::de::DeserializeOwned>(path: &Path, limit: usize) -> Result<Vec<T>> {
+fn read_goal(path: &Path) -> Result<Option<GoalDefinition>> {
+    fsutil::read_schema_json_opt(path, GOAL_SCHEMA, OpenDanError::Other)
+}
+
+fn read_goal_state(path: &Path) -> Result<Option<GoalState>> {
+    fsutil::read_schema_json_opt(path, GOAL_STATE_SCHEMA, OpenDanError::Other)
+}
+
+fn check_activation(path: &Path, a: &GoalActivation) -> Result<()> {
+    if a.schema != GOAL_ACTIVATION_SCHEMA {
+        return Err(OpenDanError::pre_release(path.display(), &a.schema, GOAL_ACTIVATION_SCHEMA));
+    }
+    Ok(())
+}
+
+pub(crate) fn last_lines<T: serde::de::DeserializeOwned>(path: &Path, limit: usize) -> Result<Vec<T>> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -479,10 +743,8 @@ impl GoalStore for FsGoals {
             if name.starts_with('.') || crate::ids::validate_session_id(&name).is_err() {
                 continue;
             }
-            match fsutil::read_json_opt::<GoalDefinition>(&e.path().join("goal.json")) {
-                Ok(Some(g)) => out.push(g),
-                Ok(None) => {}
-                Err(err) => log::warn!("goal {name}: {err}"),
+            if let Some(g) = read_goal(&e.path().join("goal.json"))? {
+                out.push(g);
             }
         }
         out.sort_by(|a, b| (a.created_at_ms, &a.goal_id).cmp(&(b.created_at_ms, &b.goal_id)));
@@ -495,7 +757,7 @@ impl GoalStore for FsGoals {
 
     async fn revision(&self, goal_id: &str, revision: u64) -> Result<Option<GoalDefinition>> {
         check_goal_id(goal_id)?;
-        fsutil::read_json_opt(
+        read_goal(
             &self
                 .dir(goal_id)
                 .join("revisions")
@@ -510,14 +772,20 @@ impl GoalStore for FsGoals {
 
     async fn create(&self, req: &GoalCreate, caller: &GoalCaller) -> Result<GoalDefinition> {
         let ck = self.caller_kind(caller).await?;
-        if !matches!(ck, CallerKind::Owner | CallerKind::Ui(_)) {
+        if !ck.steers() {
             return Err(forbidden("create a goal", &ck));
         }
         if req.objective.trim().is_empty() {
             return Err(OpenDanError::InvalidArgument("a goal needs an objective".into()));
         }
-        if req.schedule.every_secs == Some(0) {
-            return Err(OpenDanError::InvalidArgument("schedule.every_secs must be > 0".into()));
+        check_schedule(&req.schedule)?;
+        if req.schedule.check.is_some() {
+            return Err(OpenDanError::InvalidArgument(
+                "schedule.check is set from check_script, not given".into(),
+            ));
+        }
+        if req.check_package.is_some() && ck != CallerKind::Owner {
+            return Err(forbidden("name a package check script", &ck));
         }
         if req.budget.period.window_secs == Some(0) {
             return Err(OpenDanError::InvalidArgument("budget.period.window_secs must be > 0".into()));
@@ -525,7 +793,7 @@ impl GoalStore for FsGoals {
         check_extensions(&req.extensions, &ck)?;
         let goal_id =
             crate::ids::new_goal_id(&self.agent_did, &caller.principal, req.key.as_deref());
-        let _lock = self.lock(&goal_id)?;
+        let _lock = self.lock_new(&goal_id)?;
         if let Some(existing) = self.read(&goal_id)? {
             // The same key again: the goal it created.
             return Ok(existing);
@@ -537,9 +805,15 @@ impl GoalStore for FsGoals {
             &crate::ids::goal_session_key(&self.agent_did, &goal_id, 1),
             None,
         )?;
-        let via = match &ck {
-            CallerKind::Ui(sid) => format!("ui_session:{sid}"),
-            _ => "owner".to_string(),
+        // The conversation it comes from: where its notifications go, who
+        // may change it later.
+        let via = match ck.ui() {
+            Some(ui) => format!("ui_session:{}", ui.sid),
+            None => "owner".to_string(),
+        };
+        let work = match &ck {
+            CallerKind::Work(sid, _) => Some(sid.clone()),
+            _ => None,
         };
         let mut goal = GoalDefinition {
             schema: GOAL_SCHEMA.to_string(),
@@ -563,6 +837,7 @@ impl GoalStore for FsGoals {
             created_by: GoalCreatedBy {
                 principal: caller.principal.clone(),
                 via,
+                work,
             },
             beneficiaries: req.beneficiaries.clone(),
             budget: req.budget.clone(),
@@ -592,6 +867,13 @@ impl GoalStore for FsGoals {
             updated_at_ms: now,
             extensions: req.extensions.clone(),
         };
+        if let Some(script) = &req.check_script {
+            let source = match &req.check_package {
+                Some(p) => format!("package:{p}"),
+                None => ck.via(),
+            };
+            goal.schedule.check = Some(self.store_script(&goal_id, script, source, req.check_package.clone(), now)?);
+        }
         self.write_revision(&goal)?;
         let mut change = Self::change("created", caller, &ck, None);
         change.revision = Some(1);
@@ -610,11 +892,11 @@ impl GoalStore for FsGoals {
         let ck = self.caller_kind(caller).await?;
         let _lock = self.lock(goal_id)?;
         let mut goal = self.must(goal_id)?;
-        match &ck {
-            CallerKind::Owner => {}
-            CallerKind::Ui(sid) if goal.created_by.via == format!("ui_session:{sid}") => {}
-            CallerKind::Ui(_) => return Err(forbidden("revise a goal another session created", &ck)),
-            _ => return Err(forbidden("revise a goal's definition, budget or schedule", &ck)),
+        if !ck.rewrites(&goal) {
+            return Err(match ck.ui() {
+                Some(_) => forbidden("revise a goal another session created", &ck),
+                None => forbidden("revise a goal's definition, budget or schedule", &ck),
+            });
         }
         if goal.revision != req.expected_revision {
             return Err(OpenDanError::GoalConflict(format!(
@@ -639,7 +921,14 @@ impl GoalStore for FsGoals {
         take!(initial_skills);
         take!(beneficiaries);
         take!(budget);
-        take!(schedule);
+        if let Some(v) = &req.schedule {
+            // The check script and the context change through `set_check`
+            // only.
+            let (check, context) = (goal.schedule.check.clone(), goal.schedule.context);
+            goal.schedule = v.clone();
+            goal.schedule.check = check;
+            goal.schedule.context = context;
+        }
         if req.achieved_when.is_some() {
             goal.achieved_when = req.achieved_when.clone();
         }
@@ -664,9 +953,7 @@ impl GoalStore for FsGoals {
         if goal.objective.trim().is_empty() {
             return Err(OpenDanError::InvalidArgument("a goal needs an objective".into()));
         }
-        if goal.schedule.every_secs == Some(0) {
-            return Err(OpenDanError::InvalidArgument("schedule.every_secs must be > 0".into()));
-        }
+        check_schedule(&goal.schedule)?;
         let mut cmp = goal.clone();
         cmp.revision = before.revision;
         if cmp == before {
@@ -715,7 +1002,7 @@ impl GoalStore for FsGoals {
         let from = goal.status;
         let to = req.status;
         match &ck {
-            CallerKind::Owner | CallerKind::Ui(_) => {}
+            c if c.steers() => {}
             CallerKind::Goal(_, g) if g == goal_id => match to {
                 GoalStatus::Archived if req.reason.as_deref().is_some_and(|r| !r.trim().is_empty()) => {}
                 GoalStatus::Archived => {
@@ -782,7 +1069,7 @@ impl GoalStore for FsGoals {
         caller: &GoalCaller,
     ) -> Result<GoalDefinition> {
         let ck = self.caller_kind(caller).await?;
-        if !matches!(ck, CallerKind::Owner | CallerKind::Ui(_)) {
+        if !ck.steers() {
             return Err(forbidden("reopen a goal", &ck));
         }
         if req.reason.trim().is_empty() {
@@ -817,6 +1104,61 @@ impl GoalStore for FsGoals {
         Ok(goal)
     }
 
+    async fn delete(&self, goal_id: &str, caller: &GoalCaller) -> Result<GoalDeleted> {
+        let ck = self.caller_kind(caller).await?;
+        let lock = self.lock(goal_id)?;
+        let goal = self.must(goal_id)?;
+        if !ck.rewrites(&goal) {
+            return Err(forbidden(&format!("delete goal {goal_id}"), &ck));
+        }
+        if goal.opendan().and_then(|e| e.builtin).is_some() {
+            return Err(OpenDanError::Forbidden(format!(
+                "goal {goal_id} is built in: it is put to sleep, not deleted"
+            )));
+        }
+        if goal.status.is_live() {
+            return Err(OpenDanError::GoalConflict(format!(
+                "goal {goal_id} is {}: archive it first, then delete it",
+                goal.status.as_str()
+            )));
+        }
+        if goal.epochs.iter().any(|e| e.ended_at_ms.is_none()) {
+            return Err(OpenDanError::GoalConflict(format!(
+                "the goal session of goal {goal_id} is still ending: delete it when it has ended"
+            )));
+        }
+        let of_goal = RegistryQuery {
+            goal_id: Some(goal_id.to_string()),
+            ..Default::default()
+        };
+        let sessions = self
+            .registry
+            .with_descendants(self.registry.query(&of_goal).await?)
+            .await?;
+        let unfinished = FsRegistry::unfinished(&sessions);
+        if !unfinished.is_empty() {
+            return Err(OpenDanError::GoalConflict(format!(
+                "goal {goal_id} still has unfinished sessions: {}",
+                unfinished.join(", ")
+            )));
+        }
+        let removed = self.registry.remove(&sessions)?;
+        let dir = self.dir(goal_id);
+        let gone = self
+            .layout
+            .goals_dir()
+            .join(format!(".gone-{goal_id}-{}", crate::now_ms()));
+        if std::fs::rename(&dir, &gone).is_err() {
+            drop(lock);
+            std::fs::rename(&dir, &gone).map_err(|e| OpenDanError::io(&dir, e))?;
+        }
+        std::fs::remove_dir_all(&gone).map_err(|e| OpenDanError::io(&gone, e))?;
+        Ok(GoalDeleted {
+            goal_id: goal_id.to_string(),
+            sessions: removed,
+        })
+    }
+
     async fn restart(
         &self,
         goal_id: &str,
@@ -824,7 +1166,7 @@ impl GoalStore for FsGoals {
         caller: &GoalCaller,
     ) -> Result<GoalDefinition> {
         let ck = self.caller_kind(caller).await?;
-        if !matches!(ck, CallerKind::Owner | CallerKind::Ui(_)) {
+        if !ck.steers() {
             return Err(forbidden("restart a goal", &ck));
         }
         if req.reason.trim().is_empty() {
@@ -860,14 +1202,128 @@ impl GoalStore for FsGoals {
         Ok(goal)
     }
 
+    async fn set_check(
+        &self,
+        goal_id: &str,
+        req: &GoalCheckChange,
+        caller: &GoalCaller,
+    ) -> Result<GoalDefinition> {
+        let ck = self.caller_kind(caller).await?;
+        let _lock = self.lock(goal_id)?;
+        let mut goal = self.must(goal_id)?;
+        match &ck {
+            c if c.operates(&goal) => {}
+            CallerKind::Goal(_, g) if g == goal_id => {}
+            _ => return Err(forbidden(&format!("change the check of goal {goal_id}"), &ck)),
+        }
+        if req.package.is_some() && ck != CallerKind::Owner {
+            return Err(forbidden("name a package check script", &ck));
+        }
+        let given = [req.script.is_some(), req.restore_package, req.clear_script].iter().filter(|x| **x).count();
+        if given > 1 {
+            return Err(OpenDanError::InvalidArgument(
+                "give one of script, restore_package and clear_script".into(),
+            ));
+        }
+        let before = goal.schedule.clone();
+        if req.every_secs.is_some() && req.cron.is_some() {
+            return Err(OpenDanError::InvalidArgument("every_secs or cron, not both".into()));
+        }
+        if let Some(e) = req.every_secs {
+            goal.schedule.every_secs = Some(e);
+            goal.schedule.cron = None;
+        }
+        if let Some(c) = &req.cron {
+            goal.schedule.cron = Some(c.trim().to_string());
+            goal.schedule.every_secs = None;
+        }
+        if let Some(t) = &req.timezone {
+            goal.schedule.timezone = Some(t.trim().to_string()).filter(|t| !t.is_empty());
+        }
+        if req.context.is_some() {
+            goal.schedule.context = req.context;
+        }
+        check_schedule(&goal.schedule)?;
+        let now = crate::now_ms();
+        if req.clear_script {
+            goal.schedule.check = None;
+        }
+        let new_script = if req.restore_package {
+            let pkg = goal
+                .schedule
+                .check
+                .as_ref()
+                .and_then(|c| c.package.clone())
+                .ok_or_else(|| OpenDanError::InvalidArgument(format!("goal {goal_id} has no package check script to restore")))?;
+            let path = self.layout.root.join(&pkg);
+            let text = std::fs::read_to_string(&path).map_err(|e| OpenDanError::io(&path, e))?;
+            Some((text, format!("package:{pkg}"), Some(pkg)))
+        } else if let Some(text) = &req.script {
+            let source = match &req.package {
+                Some(p) => format!("package:{p}"),
+                None => ck.via(),
+            };
+            let package = req
+                .package
+                .clone()
+                .or_else(|| goal.schedule.check.as_ref().and_then(|c| c.package.clone()));
+            Some((text.clone(), source, package))
+        } else {
+            None
+        };
+        if let Some((text, source, package)) = new_script {
+            let unchanged = goal
+                .schedule
+                .check
+                .as_ref()
+                .is_some_and(|c| c.sha256 == script_digest(&text) && c.source == source);
+            if !unchanged {
+                goal.schedule.check = Some(self.store_script(goal_id, &text, source, package, now)?);
+            }
+        }
+        if goal.schedule == before {
+            return Ok(goal);
+        }
+        goal.updated_at_ms = now;
+        let mut change = Self::change("check", caller, &ck, req.reason.clone());
+        change.epoch = Some(goal.session.epoch);
+        change.detail = json!({
+            "every_secs": goal.schedule.every_secs,
+            "cron": goal.schedule.cron,
+            "timezone": goal.schedule.timezone,
+            "context": goal.schedule.context,
+            "script": goal.schedule.check,
+        });
+        self.append_change(&mut goal, change)?;
+        self.write_goal(&goal)?;
+        Ok(goal)
+    }
+
+    async fn check_script(&self, goal_id: &str, version: Option<u64>) -> Result<Option<String>> {
+        check_goal_id(goal_id)?;
+        let version = match version {
+            Some(v) => v,
+            None => match self.read(goal_id)?.and_then(|g| g.schedule.check.map(|c| c.version)) {
+                Some(v) => v,
+                None => return Ok(None),
+            },
+        };
+        let path = self.dir(goal_id).join("checks").join(format!("{version}.ts"));
+        match std::fs::read_to_string(&path) {
+            Ok(t) => Ok(Some(t)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(OpenDanError::io(&path, e)),
+        }
+    }
+
     async fn state(&self, goal_id: &str) -> Result<Option<GoalState>> {
         check_goal_id(goal_id)?;
-        fsutil::read_json_opt(&self.state_file(goal_id))
+        read_goal_state(&self.state_file(goal_id))
     }
 
     async fn epoch_state(&self, goal_id: &str, epoch: u64) -> Result<Option<GoalState>> {
         check_goal_id(goal_id)?;
-        let archived: Option<GoalState> = fsutil::read_json_opt(
+        let archived = read_goal_state(
             &self
                 .dir(goal_id)
                 .join("epochs")
@@ -882,8 +1338,11 @@ impl GoalStore for FsGoals {
 
     async fn activations(&self, goal_id: &str, q: &ActivationQuery) -> Result<Vec<GoalActivation>> {
         check_goal_id(goal_id)?;
-        let mut all: Vec<GoalActivation> =
-            last_lines(&self.dir(goal_id).join("activations.jsonl"), 0)?;
+        let path = self.dir(goal_id).join("activations.jsonl");
+        let mut all: Vec<GoalActivation> = last_lines(&path, 0)?;
+        for a in &all {
+            check_activation(&path, a)?;
+        }
         if let Some(e) = q.epoch {
             all.retain(|a| a.epoch == e);
         }
@@ -895,14 +1354,75 @@ impl GoalStore for FsGoals {
 
     async fn schedule(&self, goal_id: &str) -> Result<Option<GoalSchedule>> {
         check_goal_id(goal_id)?;
-        fsutil::read_json_opt(&self.dir(goal_id).join("schedule.json"))
+        fsutil::read_schema_json_opt(&self.dir(goal_id).join("schedule.json"), GOAL_SCHEDULE_SCHEMA, OpenDanError::Other)
+    }
+
+    async fn stats(&self, goal_id: &str, periods: usize) -> Result<crate::goal_stats::GoalStats> {
+        let d = crate::goal::defaults(Some(&self.layout.root), crate::goal::GOAL_CLASS);
+        crate::goal_stats::stats(self, &self.registry, goal_id, periods, &d, crate::now_ms()).await
+    }
+
+    async fn jobs(&self, goal_id: &str) -> Result<Vec<JobView>> {
+        check_goal_id(goal_id)?;
+        self.job_files(goal_id).views(crate::now_ms())
+    }
+
+    async fn job_runs(&self, goal_id: &str, job_id: &str, limit: usize) -> Result<Vec<JobRun>> {
+        check_goal_id(goal_id)?;
+        self.job_files(goal_id).runs(job_id, limit)
+    }
+
+    async fn job_log(&self, goal_id: &str, job_id: &str, run_id: Option<&str>) -> Result<Option<String>> {
+        check_goal_id(goal_id)?;
+        self.job_files(goal_id).log(job_id, run_id)
+    }
+
+    async fn job_usage(&self, goal_id: &str, since_ms: u64) -> Result<Vec<UsageRecord>> {
+        check_goal_id(goal_id)?;
+        Ok(self.job_files(goal_id).usage_since(since_ms))
+    }
+
+    async fn job_put(&self, goal_id: &str, req: &JobPut, caller: &GoalCaller) -> Result<GoalJob> {
+        self.change_job(goal_id, &req.job_id, "put", caller, |files, by, now| files.put(req, by, now)).await
+    }
+
+    async fn job_run(&self, goal_id: &str, job_id: &str, caller: &GoalCaller) -> Result<JobRequest> {
+        let ck = self.caller_kind(caller).await?;
+        let goal = self.must(goal_id)?;
+        // Any Goal of the agent may run another's job, not change it.
+        if !matches!(ck, CallerKind::Goal(..)) {
+            Self::may_change_jobs(&ck, &goal)?;
+        }
+        if goal.status != GoalStatus::Active {
+            return Err(OpenDanError::GoalConflict(format!("goal {goal_id} is {}: its jobs do not run", goal.status.as_str())));
+        }
+        self.job_files(goal_id).request(job_id, &ck.via(), crate::now_ms())
+    }
+
+    async fn job_set_enabled(&self, goal_id: &str, job_id: &str, enabled: bool, caller: &GoalCaller) -> Result<GoalJob> {
+        let what = if enabled { "enable" } else { "disable" };
+        self.change_job(goal_id, job_id, what, caller, |files, by, now| files.set_enabled(job_id, enabled, by, now)).await
+    }
+
+    async fn job_rollback(&self, goal_id: &str, job_id: &str, to: Option<u64>, caller: &GoalCaller) -> Result<GoalJob> {
+        self.change_job(goal_id, job_id, "rollback", caller, |files, by, now| files.rollback(job_id, to, by, now)).await
+    }
+
+    async fn job_delete(&self, goal_id: &str, job_id: &str, caller: &GoalCaller) -> Result<()> {
+        self.change_job(goal_id, job_id, "delete", caller, |files, _, _| {
+            let job = files.must(job_id)?;
+            files.delete(job_id)?;
+            Ok(job)
+        })
+        .await
+        .map(|_| ())
     }
 
     async fn write_state(&self, lease: &Lease, state: &GoalState) -> Result<()> {
         lease.check()?;
         check_goal_id(&state.goal_id)?;
         let _lock = self.lock(&state.goal_id)?;
-        if let Some(cur) = fsutil::read_json_opt::<GoalState>(&self.state_file(&state.goal_id))? {
+        if let Some(cur) = read_goal_state(&self.state_file(&state.goal_id))? {
             if cur.epoch > state.epoch {
                 return Err(OpenDanError::GoalConflict(format!(
                     "goal {} is in epoch {}; the state of epoch {} is not published",
@@ -930,6 +1450,9 @@ impl GoalStore for FsGoals {
         } else {
             None
         };
+        if let Some(a) = &last {
+            check_activation(&path, a)?;
+        }
         let last_key = last.map(|a| (a.epoch, a.seq));
         let new: Vec<&GoalActivation> = records
             .iter()
@@ -951,7 +1474,7 @@ impl GoalStore for FsGoals {
             .clone();
         let now = crate::now_ms();
         let path = self.state_file(goal_id);
-        let cur: Option<GoalState> = fsutil::read_json_opt(&path)?;
+        let cur = read_goal_state(&path)?;
         let next = match cur {
             Some(s) if s.epoch == epoch => return Ok(s),
             Some(s) if s.epoch > epoch => {

@@ -21,6 +21,13 @@ pub enum FieldType {
     Select,
     MultiSelect,
     ObjectRef,
+    /// A money amount with its ISO 4217 currency (表格导入 TODO §6, format 1.1).
+    Currency,
+    /// A JSON object or array replaced whole (控件机制 TODO G8): extension fields of the standard tables.
+    Json,
+    /// A principal of the Workspace — a member or an Agent (基础控件 TODO B6, format 1.2): its id, or with `multiple`
+    /// a list of ids.
+    Person,
 }
 
 impl FieldType {
@@ -35,10 +42,13 @@ impl FieldType {
             FieldType::Select => "select",
             FieldType::MultiSelect => "multi_select",
             FieldType::ObjectRef => "object_ref",
+            FieldType::Currency => "currency",
+            FieldType::Json => "json",
+            FieldType::Person => "person",
         }
     }
     pub fn sortable(&self) -> bool {
-        !matches!(self, FieldType::MultiSelect | FieldType::ObjectRef)
+        !matches!(self, FieldType::MultiSelect | FieldType::ObjectRef | FieldType::Json | FieldType::Person)
     }
 }
 
@@ -47,6 +57,49 @@ impl FieldType {
 pub struct OptionDef {
     pub option_id: String,
     pub label: String,
+    /// How the option is drawn wherever it shows (基础控件 TODO B22, format 1.2): `#rrggbb` or a theme colour name
+    /// (`accent`, `success`, `warning`, `danger`, `muted`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// A built-in icon name, or `{ "entity_id": <an image asset of the Workspace> }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<Value>,
+}
+
+/// `[a-z][a-z0-9_-]{0,31}`: a theme colour or built-in icon name.
+pub fn is_look_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty() && b.len() <= 32 && b[0].is_ascii_lowercase() && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
+}
+
+impl OptionDef {
+    pub fn plain(option_id: &str, label: &str) -> OptionDef {
+        OptionDef { option_id: option_id.to_string(), label: label.to_string(), color: None, icon: None }
+    }
+
+    /// The shape of `color` and `icon` (the icon's asset is not looked up: like every look, it may dangle).
+    pub fn check_look(&self) -> Result<(), String> {
+        check_option_color(self.color.as_deref())?;
+        check_option_icon(self.icon.as_ref())
+    }
+}
+
+pub fn check_option_color(color: Option<&str>) -> Result<(), String> {
+    match color {
+        None => Ok(()),
+        Some(c) if is_look_name(c) => Ok(()),
+        Some(c) if c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit()) => Ok(()),
+        Some(c) => Err(format!("option color must be #rrggbb or a theme colour name, got {c:?}")),
+    }
+}
+
+pub fn check_option_icon(icon: Option<&Value>) -> Result<(), String> {
+    match icon {
+        None => Ok(()),
+        Some(Value::String(s)) if is_look_name(s) => Ok(()),
+        Some(Value::Object(o)) if o.len() == 1 && o.get("entity_id").and_then(Value::as_str).is_some_and(is_valid_id) => Ok(()),
+        Some(_) => Err("option icon must be a built-in icon name or { entity_id } of an image".into()),
+    }
 }
 
 fn is_false(b: &bool) -> bool {
@@ -77,15 +130,79 @@ pub struct FieldDef {
     pub options: Option<Vec<OptionDef>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_types: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_purpose: Option<ReferencePurpose>,
+    /// The table whose records a `ref_purpose: "record"` field points at (基础控件 TODO B5, format 1.2): its entity id;
+    /// the field's own table for a parent field (树形表格 TODO H1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_table: Option<String>,
+    /// A `person` field holding several people (a list of principal ids).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub multiple: bool,
+    /// The default currency of a `currency` field (ISO 4217 code), given to values written without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    /// A `text` field the service fills with the inserting principal (控件机制 TODO G20): unique, one per table.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub submitter: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub once: Option<bool>,
+    /// At most this many options in one `multi_select` value (1–1000, G20).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<u32>,
+    /// What a new record holds when its insert does not give this field (UI 框架 PRD §7.3): a canonical value of the
+    /// field's type, filled in by `table.insert_records`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferencePurpose {
+    Image,
+    Canvas,
+    /// One record of the table `ref_table` names: `{ entity_id: <ref_table>, selector: { kind: "table_record", record_id } }`.
+    Record,
+}
+
+impl ReferencePurpose {
+    pub fn target_type(self) -> &'static str {
+        match self {
+            Self::Image => "buckyos.asset-ref",
+            Self::Canvas => "buckyos.container",
+            Self::Record => "buckyos.table-source",
+        }
+    }
+}
+
+/// The most people one `person` value names.
+pub const PERSON_MAX_ITEMS: usize = 64;
+
+/// A principal id as a `person` value holds it: 1–256 characters, none of them a control character or white space.
+pub fn is_principal_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && !s.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 pub const TEXT_MAX_UTF16: usize = 65_536;
+/// A `json` value: at most this many canonical bytes and this many nested containers (the object itself is one).
+pub const JSON_MAX_BYTES: usize = 16 * 1024;
+pub const JSON_MAX_DEPTH: usize = 8;
+/// The scale of a `currency` field that does not give one.
+pub const CURRENCY_DEFAULT_SCALE: u8 = 2;
+/// The largest `max_items` a `multi_select` field may declare.
+pub const MAX_ITEMS_LIMIT: u32 = 1000;
+
+/// An ISO 4217 code: three uppercase ASCII letters (the list itself is not checked).
+pub fn is_currency_code(s: &str) -> bool {
+    s.len() == 3 && s.bytes().all(|c| c.is_ascii_uppercase())
+}
 
 impl FieldDef {
     pub fn from_value(v: &Value) -> WsResult<FieldDef> {
         let mut def: FieldDef = serde_json::from_value(v.clone())
             .map_err(|e| WsError::invalid_schema(format!("bad field definition: {e}")))?;
         def.validate()?;
+        def.normalize_default()?;
         if def.maintained_by.as_deref() == Some("human") {
             def.maintained_by = None;
         }
@@ -107,7 +224,9 @@ impl FieldDef {
         match (self.ty, self.scale) {
             (FieldType::Decimal, Some(s)) if s <= 18 => {}
             (FieldType::Decimal, _) => return bad("decimal field needs scale 0-18".into()),
-            (_, Some(_)) => return bad("scale is only valid on decimal fields".into()),
+            (FieldType::Currency, Some(s)) if s > 18 => return bad("currency scale must be 0-18".into()),
+            (FieldType::Currency, _) => {}
+            (_, Some(_)) => return bad("scale is only valid on decimal and currency fields".into()),
             _ => {}
         }
         let is_select = matches!(self.ty, FieldType::Select | FieldType::MultiSelect);
@@ -120,6 +239,9 @@ impl FieldDef {
                     }
                     if o.label.is_empty() {
                         return bad("option label must not be empty".into());
+                    }
+                    if let Err(m) = o.check_look() {
+                        return bad(format!("option {}: {m}", o.option_id));
                     }
                 }
             }
@@ -135,10 +257,73 @@ impl FieldDef {
         if self.target_types.is_some() && self.ty != FieldType::ObjectRef {
             return bad("target_types is only valid on object_ref fields".into());
         }
+        if let Some(purpose) = self.ref_purpose {
+            if self.ty != FieldType::ObjectRef || self.target_types.as_ref().is_some_and(|types| types.as_slice() != [purpose.target_type()]) {
+                return bad("ref_purpose requires an object_ref with a matching target type".into());
+            }
+        }
+        match (&self.ref_table, self.ref_purpose) {
+            (Some(t), Some(ReferencePurpose::Record)) if is_valid_id(t) => {}
+            (Some(_), Some(ReferencePurpose::Record)) => return bad("ref_table must be the entity id of a table".into()),
+            (None, Some(ReferencePurpose::Record)) => return bad("a record reference field needs ref_table".into()),
+            (Some(_), _) => return bad("ref_table is only valid with ref_purpose record".into()),
+            (None, _) => {}
+        }
+        if self.multiple && self.ty != FieldType::Person {
+            return bad("multiple is only valid on person fields".into());
+        }
+        match (&self.currency, self.ty) {
+            (Some(c), FieldType::Currency) if is_currency_code(c) => {}
+            (Some(c), FieldType::Currency) => return bad(format!("currency must be an ISO 4217 code, got {c:?}")),
+            (None, FieldType::Currency) => return bad("currency field needs its default currency".into()),
+            (Some(_), _) => return bad("currency is only valid on currency fields".into()),
+            (None, _) => {}
+        }
         if let Some(m) = &self.maintained_by {
             if m != "human" && m != "program" {
                 return bad("maintained_by must be human or program".into());
             }
+        }
+        if self.once.is_some() && !self.submitter {
+            return bad("once requires submitter".into());
+        }
+        if self.submitter && self.ty != FieldType::Text {
+            return bad("submitter is only valid on text fields".into());
+        }
+        match (self.max_items, self.ty) {
+            (Some(n), FieldType::MultiSelect) if (1..=MAX_ITEMS_LIMIT).contains(&n) => {}
+            (Some(_), FieldType::MultiSelect) => return bad(format!("max_items must be 1-{MAX_ITEMS_LIMIT}")),
+            (Some(_), _) => return bad("max_items is only valid on multi_select fields".into()),
+            (None, _) => {}
+        }
+        if let Some(d) = &self.default {
+            self.default_value(d)?;
+        }
+        Ok(())
+    }
+
+    /// `v` as this field's default, in canonical form; refused on a field no default fits and for `null`.
+    pub fn default_value(&self, v: &Value) -> WsResult<Value> {
+        let bad = |m: &str| Err(WsError::invalid_schema(format!("field {}: {m}", self.field_id)));
+        if self.submitter {
+            return bad("a submitter field has no default (the service fills it with whoever inserts)");
+        }
+        if self.unique {
+            return bad("a unique field has no default (every new record would repeat it)");
+        }
+        if self.ty == FieldType::ObjectRef {
+            return bad("an object_ref field has no default");
+        }
+        if v.is_null() {
+            return bad("a default is never null (remove the default instead)");
+        }
+        self.normalize(v).map_err(|e| WsError { detail: format!("default: {}", e.detail), ..e })
+    }
+
+    /// The default in canonical form (a definition is stored with it so).
+    pub fn normalize_default(&mut self) -> WsResult<()> {
+        if let Some(d) = self.default.take() {
+            self.default = Some(self.default_value(&d)?);
         }
         Ok(())
     }
@@ -152,13 +337,22 @@ impl FieldDef {
     pub fn option_label(&self, id: &str) -> Option<&str> {
         self.options.as_ref()?.iter().find(|x| x.option_id == id).map(|x| x.label.as_str())
     }
+    /// The scale a `currency` field's amounts are written with.
+    pub fn currency_scale(&self) -> u8 {
+        self.scale.unwrap_or(CURRENCY_DEFAULT_SCALE)
+    }
 
     /// Normalize a non-absent value. `null` passes only on nullable fields.
     /// `object_ref` is normalized structurally; target existence is the caller's check.
     pub fn normalize(&self, v: &Value) -> WsResult<Value> {
-        if is_formula(v) {
-            // a formula of this field's return type (D18): saved as given, evaluated by readers, never here
-            return check_formula(v).map(|_| v.clone()).map_err(|m| WsError::invalid_schema(format!("field {}: {m}", self.field_id)));
+        self.normalize_in(v, false)
+    }
+
+    /// [`normalize`](Self::normalize) for a field of a table with a base date when `relative` (待办与日历 TODO R1): its
+    /// date and datetime fields also take the relative forms `D<n>` and `D<n>T<HH:MM>[Z|±HH:MM]`.
+    pub fn normalize_in(&self, v: &Value, relative: bool) -> WsResult<Value> {
+        if self.ty == FieldType::Json {
+            return self.normalize_json(v);
         }
         if v.is_null() {
             return if self.nullable {
@@ -184,13 +378,24 @@ impl FieldDef {
             }
             FieldType::Date => {
                 let s = v.as_str().ok_or_else(|| bad("expected date string"))?;
-                parse_date(s).map(|_| v.clone()).ok_or_else(|| bad("expected YYYY-MM-DD"))
+                if relative && crate::reldate::RelDate::parse(s).is_some() {
+                    return Ok(v.clone());
+                }
+                let expected = match (relative, crate::reldate::RelDate::parse(s)) {
+                    (true, _) => "expected YYYY-MM-DD or D<n> (D0, D-3)",
+                    (false, Some(_)) => crate::reldate::NO_BASE_DATE,
+                    (false, None) => "expected YYYY-MM-DD",
+                };
+                parse_date(s).map(|_| v.clone()).ok_or_else(|| bad(expected))
             }
             FieldType::Datetime => {
                 let s = v.as_str().ok_or_else(|| bad("expected datetime string"))?;
+                if let Some(rel) = crate::reldate::RelTime::parse(s) {
+                    return if relative { Ok(Value::String(rel.to_string())) } else { Err(bad(crate::reldate::NO_BASE_DATE)) };
+                }
                 normalize_datetime(s)
                     .map(Value::String)
-                    .ok_or_else(|| bad("expected RFC 3339 datetime with offset or Z"))
+                    .ok_or_else(|| bad(if relative { "expected RFC 3339 datetime with offset or Z, or D<n>T<HH:MM>" } else { "expected RFC 3339 datetime with offset or Z" }))
             }
             FieldType::Select => {
                 let s = v.as_str().ok_or_else(|| bad("expected option id"))?;
@@ -210,11 +415,112 @@ impl FieldDef {
                     }
                     set.insert(s.to_string());
                 }
+                if let Some(m) = self.max_items.filter(|m| set.len() > *m as usize) {
+                    return Err(bad(&format!("at most {m} options")));
+                }
                 Ok(Value::Array(set.into_iter().map(Value::String).collect()))
             }
-            FieldType::ObjectRef => normalize_reference(v),
+            FieldType::ObjectRef => match (self.ref_purpose, &self.ref_table) {
+                (Some(ReferencePurpose::Record), Some(table)) => normalize_record_reference(table, v).map(|rid| record_reference(table, &rid)).map_err(|m| bad(&m)),
+                _ => normalize_reference(v),
+            },
+            FieldType::Currency => self.normalize_currency(v).map_err(|m| bad(&m)),
+            FieldType::Json => self.normalize_json(v),
+            FieldType::Person => self.normalize_person(v).map_err(|m| bad(&m)),
         }
     }
+
+    /// One principal id, or with `multiple` a list of them (a single id is taken as a list of one): no repeats, the
+    /// order kept — the first is who the control shows first.
+    fn normalize_person(&self, v: &Value) -> Result<Value, String> {
+        let one = |x: &Value| -> Result<String, String> {
+            x.as_str().filter(|s| is_principal_id(s)).map(str::to_string).ok_or_else(|| "expected a principal id".to_string())
+        };
+        if !self.multiple {
+            return one(v).map(Value::String);
+        }
+        let items: Vec<String> = match v {
+            Value::Array(a) => a.iter().map(one).collect::<Result<_, _>>()?,
+            other => vec![one(other)?],
+        };
+        if items.len() > PERSON_MAX_ITEMS {
+            return Err(format!("at most {PERSON_MAX_ITEMS} people"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        Ok(Value::Array(items.into_iter().filter(|s| seen.insert(s.clone())).map(Value::String).collect()))
+    }
+
+    /// An object or array, stored as given.
+    fn normalize_json(&self, v: &Value) -> WsResult<Value> {
+        let bad = |m: &str| WsError::invalid_schema(format!("field {}: {m}", self.field_id));
+        match v {
+            Value::Null if self.nullable => Ok(Value::Null),
+            Value::Null => Err(WsError::invalid_schema(format!("field {} is not nullable", self.field_id))),
+            Value::Object(_) | Value::Array(_) => {
+                check_json_tree(v, 1).map_err(|m| WsError::limit(format!("field {}: {m}", self.field_id)))?;
+                let len = crate::canonical::canonical_json(v).map_err(|e| bad(&e.detail))?.len();
+                if len > JSON_MAX_BYTES {
+                    return Err(WsError::limit(format!("field {}: {len} bytes, over {JSON_MAX_BYTES}", self.field_id)));
+                }
+                Ok(v.clone())
+            }
+            _ => Err(bad("expected a JSON object or array")),
+        }
+    }
+
+    /// `{ amount, currency }` (amount a decimal string or a number), or a bare amount in the field's default
+    /// currency; stored as `{ "amount": "<decimal of the field's scale>", "currency": "<code>" }` — the currency is
+    /// always written out, so changing the field's default never changes a stored value. Symbols and names (`$12`,
+    /// `USD 12`) are the importer's and the editor's to resolve, not the core's.
+    fn normalize_currency(&self, v: &Value) -> Result<Value, String> {
+        let (amount, code) = match v {
+            Value::Object(o) => {
+                if o.keys().any(|k| k != "amount" && k != "currency") {
+                    return Err("currency value takes only amount and currency".into());
+                }
+                let code = o.get("currency").and_then(Value::as_str).ok_or("currency value needs its currency code")?;
+                if !is_currency_code(code) {
+                    return Err("currency must be an ISO 4217 code".into());
+                }
+                (o.get("amount").ok_or("currency value needs its amount")?, code.to_string())
+            }
+            Value::String(_) | Value::Number(_) => (v, self.currency.clone().ok_or("currency field has no default currency")?),
+            _ => return Err("expected { amount, currency } or an amount".into()),
+        };
+        let text = match amount {
+            Value::String(s) => s.clone(),
+            Value::Number(_) => plain_number(amount)?,
+            _ => return Err("amount must be a decimal string or a number".into()),
+        };
+        Ok(json!({ "amount": normalize_decimal(&text, self.currency_scale())?, "currency": code }))
+    }
+}
+
+fn check_json_tree(v: &Value, depth: usize) -> Result<(), String> {
+    let text = |s: &str| if s.encode_utf16().count() > TEXT_MAX_UTF16 { Err("string too long".to_string()) } else { Ok(()) };
+    match v {
+        Value::Object(_) | Value::Array(_) if depth > JSON_MAX_DEPTH => Err(format!("nested deeper than {JSON_MAX_DEPTH} levels")),
+        Value::Object(o) => o.iter().try_for_each(|(k, x)| text(k).and_then(|_| check_json_tree(x, depth + 1))),
+        Value::Array(a) => a.iter().try_for_each(|x| check_json_tree(x, depth + 1)),
+        Value::String(s) => text(s),
+        _ => Ok(()),
+    }
+}
+
+/// A JSON number as plain decimal text (no exponent).
+fn plain_number(v: &Value) -> Result<String, String> {
+    let s = if let Some(i) = v.as_i64() {
+        i.to_string()
+    } else if let Some(u) = v.as_u64() {
+        u.to_string()
+    } else {
+        let f = v.as_f64().filter(|f| f.is_finite()).ok_or("not a finite number")?;
+        format!("{f}")
+    };
+    if s.contains('e') || s.contains('E') {
+        return Err("number not representable as plain decimal".into());
+    }
+    Ok(s)
 }
 
 fn normalize_number(v: &Value) -> Result<Value, String> {
@@ -579,36 +885,53 @@ pub fn reference_from_canonical(v: &Value) -> WsResult<Value> {
     Ok(Value::Object(out))
 }
 
-/// `{ "$formula": { lang, version, expr } }` — the one value shape a typed key may hold instead of a value
-/// of its type (内核架构改进 D18): kept verbatim, not evaluated by the backend, treated as empty by sorting,
-/// filtering and uniqueness.
-pub fn is_formula(v: &Value) -> bool {
-    v.as_object().is_some_and(|o| o.len() == 1 && o.contains_key("$formula"))
-}
-
-pub const FORMULA_EXPR_MAX_CHARS: usize = 4096;
-
-pub fn check_formula(v: &Value) -> Result<(), String> {
-    let f = v.get("$formula").and_then(Value::as_object).ok_or("$formula must be an object")?;
-    for k in f.keys() {
-        if !matches!(k.as_str(), "lang" | "version" | "expr") {
-            return Err(format!("$formula: unknown key {k}"));
-        }
-    }
-    if f.get("lang").and_then(Value::as_str) != Some("aiws") {
-        return Err("$formula.lang must be \"aiws\"".into());
-    }
-    if !f.get("version").and_then(Value::as_str).is_some_and(|s| !s.is_empty() && s.len() <= 16) {
-        return Err("$formula.version must be a short string".into());
-    }
-    match f.get("expr").and_then(Value::as_str) {
-        Some(e) if !e.trim().is_empty() && e.chars().count() <= FORMULA_EXPR_MAX_CHARS => Ok(()),
-        _ => Err(format!("$formula.expr must be a non-empty string of at most {FORMULA_EXPR_MAX_CHARS} characters")),
-    }
+/// `{ "$formula": … }`: a cell formula of the formats before 1.4. Nothing writes one any more; where an older
+/// package or an older Commit is read, the cell is empty (Table 内核与扩展 TODO P0.4).
+pub fn legacy_formula(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| o.len() == 1 && o.get("$formula").is_some_and(Value::is_object))
 }
 
 pub fn reference_entity_id(v: &Value) -> Option<&str> {
     v.get("entity_id").and_then(Value::as_str)
+}
+
+/// The record a record reference names (`selector: { kind: "table_record", record_id }`).
+pub fn reference_record_id(v: &Value) -> Option<&str> {
+    let sel = v.get("selector")?;
+    (sel.get("kind").and_then(Value::as_str) == Some("table_record")).then(|| sel.get("record_id").and_then(Value::as_str)).flatten()
+}
+
+/// A record reference into `table` (基础控件 TODO B5): the stored form `{ entity_id: <table>, version: live_head,
+/// selector: { kind: "table_record", record_id } }`, from that form or from the bare record id.
+pub fn record_reference(table: &str, record_id: &str) -> Value {
+    json!({ "entity_id": table, "version": { "mode": "live_head" }, "selector": { "kind": "table_record", "record_id": record_id } })
+}
+
+pub(crate) fn normalize_record_reference(table: &str, v: &Value) -> Result<String, String> {
+    let record_id = match v {
+        Value::String(s) => s.as_str(),
+        Value::Object(o) => {
+            if o.keys().any(|k| !matches!(k.as_str(), "entity_id" | "version" | "selector")) {
+                return Err("a record reference takes entity_id and selector only (a record of this Workspace)".into());
+            }
+            if o.get("entity_id").and_then(Value::as_str) != Some(table) {
+                return Err(format!("a record reference of this field points into table {table}"));
+            }
+            if o.get("version").is_some_and(|ver| ver.get("mode").and_then(Value::as_str) != Some("live_head")) {
+                return Err("a record reference follows the live record".into());
+            }
+            let sel = o.get("selector").and_then(Value::as_object).ok_or("a record reference needs selector { kind: \"table_record\", record_id }")?;
+            if sel.len() != 2 || sel.get("kind").and_then(Value::as_str) != Some("table_record") {
+                return Err("a record reference needs selector { kind: \"table_record\", record_id }".into());
+            }
+            sel.get("record_id").and_then(Value::as_str).ok_or("selector.record_id required")?
+        }
+        _ => return Err("expected a record reference or a record id".into()),
+    };
+    if !is_valid_id(record_id) {
+        return Err("invalid record_id".into());
+    }
+    Ok(record_id.to_string())
 }
 pub fn reference_is_local(v: &Value) -> bool {
     v.get("workspace_id").is_none()
@@ -633,8 +956,15 @@ pub fn compare(def: &FieldDef, a: &Value, b: &Value) -> Ordering {
             let ib = b.as_str().and_then(|s| def.option_index(s)).unwrap_or(usize::MAX);
             ia.cmp(&ib)
         }
-        FieldType::MultiSelect | FieldType::ObjectRef => Ordering::Equal,
+        FieldType::MultiSelect | FieldType::ObjectRef | FieldType::Json | FieldType::Person => Ordering::Equal,
+        // grouped by code, then by amount (different currencies are never converted)
+        FieldType::Currency => currency_parts(a).0.cmp(currency_parts(b).0).then_with(|| cmp_decimal(currency_parts(a).1, currency_parts(b).1)),
     }
+}
+
+/// `(code, amount)` of a stored currency value.
+pub fn currency_parts(v: &Value) -> (&str, &str) {
+    (v.get("currency").and_then(Value::as_str).unwrap_or(""), v.get("amount").and_then(Value::as_str).unwrap_or("0"))
 }
 
 /// Equality used by `eq`/`ne`/`in` and unique checks.
@@ -644,6 +974,13 @@ pub fn values_equal(def: &FieldDef, a: &Value, b: &Value) -> bool {
         FieldType::Decimal => cmp_decimal(a.as_str().unwrap_or(""), b.as_str().unwrap_or("")) == Ordering::Equal,
         FieldType::ObjectRef => {
             reference_entity_id(a) == reference_entity_id(b) && a.get("workspace_id") == b.get("workspace_id")
+                // two records of one table are two targets
+                && (def.ref_purpose != Some(ReferencePurpose::Record) || reference_record_id(a) == reference_record_id(b))
+        }
+        FieldType::Currency => {
+            let (ca, aa) = currency_parts(a);
+            let (cb, ab) = currency_parts(b);
+            ca == cb && cmp_decimal(aa, ab) == Ordering::Equal
         }
         _ => a == b,
     }
@@ -672,13 +1009,20 @@ pub fn migrate_value(from: &FieldDef, to: &FieldDef, v: &Value) -> Result<Value,
         (FieldType::Text, FieldType::Decimal) => {
             json!(v.as_str().unwrap_or("").trim_matches(|c: char| c.is_ascii_whitespace()))
         }
-        (FieldType::Number, FieldType::Decimal) => {
-            let f = v.as_f64().ok_or("not a number")?;
-            let s = if let Some(i) = v.as_i64() { i.to_string() } else { format!("{f}") };
-            if s.contains('e') || s.contains('E') {
-                return Err("number not representable as plain decimal".into());
-            }
-            json!(s)
+        (FieldType::Number, FieldType::Decimal) => json!(plain_number(v)?),
+        // the amount in the field's default currency
+        (FieldType::Number, FieldType::Currency) => json!(plain_number(v)?),
+        (FieldType::Decimal, FieldType::Currency) => v.clone(),
+        // the currency is dropped (the field manager warns about values not in the default currency first)
+        (FieldType::Currency, FieldType::Decimal) => json!(currency_parts(v).1),
+        (FieldType::Currency, FieldType::Text) => {
+            let (code, amount) = currency_parts(v);
+            json!(format!("{code} {amount}"))
+        }
+        // another scale: as decimal → decimal; the currency stays
+        (FieldType::Currency, FieldType::Currency) => {
+            let (code, amount) = currency_parts(v);
+            json!({ "amount": amount, "currency": code })
         }
         (FieldType::Select, FieldType::Text) => {
             json!(from.option_label(v.as_str().unwrap_or("")).ok_or("unknown option")?)
@@ -699,6 +1043,11 @@ pub fn migration_supported(from: FieldType, to: FieldType) -> bool {
             | (FieldType::Number, FieldType::Decimal)
             | (FieldType::Decimal, FieldType::Decimal)
             | (FieldType::Select, FieldType::Text)
+            | (FieldType::Number, FieldType::Currency)
+            | (FieldType::Decimal, FieldType::Currency)
+            | (FieldType::Currency, FieldType::Decimal)
+            | (FieldType::Currency, FieldType::Text)
+            | (FieldType::Currency, FieldType::Currency)
     )
 }
 
@@ -786,5 +1135,97 @@ mod tests {
         assert!(migrate_value(&numd, &dec, &json!(0.001)).is_err());
         assert_eq!(migrate_value(&text, &numd, &json!("42")).unwrap(), json!(42));
         assert!(migrate_value(&text, &numd, &json!("4e2")).is_err());
+    }
+
+    #[test]
+    fn currency() {
+        let c = def(json!({"field_id":"c","name":"c","type":"currency","currency":"USD"}));
+        assert_eq!(c.currency_scale(), 2);
+        // a bare amount takes the default currency; an object keeps its own
+        assert_eq!(c.normalize(&json!("200")).unwrap(), json!({"amount":"200.00","currency":"USD"}));
+        assert_eq!(c.normalize(&json!(12.5)).unwrap(), json!({"amount":"12.50","currency":"USD"}));
+        assert_eq!(c.normalize(&json!(-3)).unwrap(), json!({"amount":"-3.00","currency":"USD"}));
+        assert_eq!(c.normalize(&json!({"amount":"500","currency":"CNY"})).unwrap(), json!({"amount":"500.00","currency":"CNY"}));
+        assert_eq!(c.normalize(&json!({"amount":10,"currency":"EUR"})).unwrap(), json!({"amount":"10.00","currency":"EUR"}));
+        // symbols, names and loose text are the importer's job
+        for bad in [json!("$12"), json!("USD 12"), json!("12.345"), json!({"amount":"1"}), json!({"currency":"USD"}),
+            json!({"amount":"1","currency":"usd"}), json!({"amount":"1","currency":"US"}), json!({"amount":"1","currency":"USD","x":1}),
+            json!(true), json!(["1"])] {
+            assert!(c.normalize(&bad).is_err(), "{bad} must be refused");
+        }
+        assert!(c.normalize(&Value::Null).is_err());
+        let jpy = def(json!({"field_id":"j","name":"j","type":"currency","currency":"JPY","scale":0}));
+        assert_eq!(jpy.normalize(&json!("300")).unwrap(), json!({"amount":"300","currency":"JPY"}));
+        assert!(jpy.normalize(&json!("300.5")).is_err());
+        // definitions
+        assert!(FieldDef::from_value(&json!({"field_id":"c","name":"c","type":"currency"})).is_err());
+        assert!(FieldDef::from_value(&json!({"field_id":"c","name":"c","type":"currency","currency":"usd"})).is_err());
+        assert!(FieldDef::from_value(&json!({"field_id":"c","name":"c","type":"currency","currency":"USD","scale":19})).is_err());
+        assert!(FieldDef::from_value(&json!({"field_id":"c","name":"c","type":"currency","currency":"USD","unique":true})).is_err());
+        assert!(FieldDef::from_value(&json!({"field_id":"d","name":"d","type":"decimal","scale":2,"currency":"USD"})).is_err());
+        assert!(FieldDef::from_value(&json!({"field_id":"t","name":"t","type":"text","scale":2})).is_err());
+        assert!(FieldType::Currency.sortable());
+        // order: by code, then amount; equality needs the same code
+        let v = |a: &str, k: &str| json!({"amount":a,"currency":k});
+        assert_eq!(compare(&c, &v("500.00", "CNY"), &v("10.00", "USD")), Ordering::Less);
+        assert_eq!(compare(&c, &v("9.50", "USD"), &v("10.00", "USD")), Ordering::Less);
+        assert_eq!(compare(&c, &v("-1.00", "USD"), &v("0.00", "USD")), Ordering::Less);
+        assert!(values_equal(&c, &v("10.00", "USD"), &v("10.0", "USD")));
+        assert!(!values_equal(&c, &v("10.00", "USD"), &v("10.00", "EUR")));
+    }
+
+    #[test]
+    fn currency_migrate() {
+        let usd = def(json!({"field_id":"x","name":"x","type":"currency","currency":"USD"}));
+        let usd0 = def(json!({"field_id":"x","name":"x","type":"currency","currency":"USD","scale":0}));
+        let dec = def(json!({"field_id":"x","name":"x","type":"decimal","scale":2}));
+        let num = def(json!({"field_id":"x","name":"x","type":"number"}));
+        let text = def(json!({"field_id":"x","name":"x","type":"text"}));
+        assert_eq!(migrate_value(&dec, &usd, &json!("12.50")).unwrap(), json!({"amount":"12.50","currency":"USD"}));
+        assert_eq!(migrate_value(&num, &usd, &json!(7)).unwrap(), json!({"amount":"7.00","currency":"USD"}));
+        assert!(migrate_value(&num, &usd, &json!(0.001)).is_err());
+        assert_eq!(migrate_value(&usd, &dec, &json!({"amount":"5.00","currency":"EUR"})).unwrap(), json!("5.00"));
+        assert_eq!(migrate_value(&usd, &text, &json!({"amount":"5.00","currency":"EUR"})).unwrap(), json!("EUR 5.00"));
+        assert_eq!(migrate_value(&usd, &usd0, &json!({"amount":"5.00","currency":"JPY"})).unwrap(), json!({"amount":"5","currency":"JPY"}));
+        assert!(migrate_value(&usd, &usd0, &json!({"amount":"5.50","currency":"USD"})).is_err());
+        assert!(migration_supported(FieldType::Decimal, FieldType::Currency));
+        assert!(!migration_supported(FieldType::Text, FieldType::Currency));
+        assert!(!migration_supported(FieldType::Currency, FieldType::Number));
+    }
+
+    #[test]
+    fn json() {
+        let j = def(json!({"field_id":"ext","name":"ext","type":"json","nullable":true}));
+        let v = json!({"rrule":"FREQ=DAILY","reminders":[{"before_min":10}],"x":{"y":[1,2,{"z":null}]}});
+        assert_eq!(j.normalize(&v).unwrap(), v);
+        assert_eq!(j.normalize(&json!({})).unwrap(), json!({}));
+        assert_eq!(j.normalize(&Value::Null).unwrap(), Value::Null);
+        let strict = def(json!({"field_id":"ext","name":"ext","type":"json"}));
+        assert!(strict.normalize(&Value::Null).is_err());
+        assert_eq!(j.normalize(&json!(["team"])).unwrap(), json!(["team"]));
+        for bad in [json!("{}"), json!(3), json!(true)] {
+            assert_eq!(j.normalize(&bad).unwrap_err().code, Code::InvalidSchema, "{bad} must be refused");
+        }
+        // 16 KiB canonical, 8 levels
+        let big = json!({"s": "x".repeat(JSON_MAX_BYTES)});
+        assert_eq!(j.normalize(&big).unwrap_err().code, Code::LimitExceeded);
+        assert!(j.normalize(&json!({"s": "x".repeat(JSON_MAX_BYTES - 10)})).is_ok());
+        let nest = |n: usize| (1..n).fold(json!({}), |v, _| json!({"a": v}));
+        assert!(j.normalize(&nest(JSON_MAX_DEPTH)).is_ok());
+        assert_eq!(j.normalize(&nest(JSON_MAX_DEPTH + 1)).unwrap_err().code, Code::LimitExceeded);
+        assert_eq!(j.normalize(&json!({"a":[[[[[[[[1]]]]]]]]})).unwrap_err().code, Code::LimitExceeded);
+        assert!(j.normalize(&json!({"n": 9007199254740992u64})).is_err());
+        // no unique, scale, options, currency or target types; not sortable; no migrations
+        for extra in [json!({"unique":true}), json!({"scale":2}), json!({"options":[{"option_id":"a","label":"A"}]}),
+            json!({"currency":"USD"}), json!({"target_types":["x"]})] {
+            let mut d = json!({"field_id":"e","name":"e","type":"json"});
+            d.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            assert!(FieldDef::from_value(&d).is_err(), "{extra}");
+        }
+        assert!(!FieldType::Json.sortable());
+        let text = def(json!({"field_id":"x","name":"x","type":"text"}));
+        assert!(!migration_supported(FieldType::Json, FieldType::Text));
+        assert!(!migration_supported(FieldType::Text, FieldType::Json));
+        assert!(migrate_value(&text, &j, &json!("{}")).is_err());
     }
 }

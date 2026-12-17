@@ -4,6 +4,7 @@ import {
   createBackendAppDefinitionMapper,
 } from '../../src/app/backend-apps.ts'
 import type { AppDefinition } from '../../src/models/ui.ts'
+import { windowDeclarationOf } from '../../src/app/windowDeclaration.ts'
 import { appDisplayText } from '../../src/presentation/appText.ts'
 
 function assertEquals<T>(actual: T, expected: T, message: string) {
@@ -49,8 +50,7 @@ const systestCatalogEntry: AppDefinition = {
     allowMaximize: true,
     allowClose: true,
     allowFullscreen: false,
-    mobileFullscreenBehavior: 'cover_dead_zone',
-    mobileStatusBarMode: 'compact',
+    mobileStatusBarMode: 'immersive',
     titleBarMode: 'system',
     placement: 'inplace',
   },
@@ -113,6 +113,23 @@ Deno.test('unknown Web apps use their AppSpec host and the iframe window contrac
   assertEquals(app.manifest.contentPadding, 'none', 'iframe content padding')
 })
 
+Deno.test('a model App never gets a launcher icon: AI Center manages it', () => {
+  const [model, notes] = buildAuthorizedAppDefinitions([], [
+    summary({
+      app_id: 'qwen3-5-4b-q4-k-m.buckyos.bns.did' as AppSummary['app_id'],
+      app_instance_id: 'qwen3-5-4b-q4-k-m.buckyos.bns.did@alice' as AppSummary['app_instance_id'],
+      app_did: 'did:bns:qwen3-5-4b-q4-k-m.buckyos',
+      runtime_type: 'model',
+      show_name: 'Qwen3.5 4B · Q4_K_M',
+      web_hosts: [],
+    }),
+    summary(),
+  ])
+
+  assertEquals([model.id, model.manifest.showInLauncher], ['qwen3-5-4b-q4-k-m.buckyos.bns.did@alice', false], 'model App is hidden from the launcher')
+  assertEquals(notes.manifest.showInLauncher, undefined, 'a dapp keeps the default')
+})
+
 Deno.test('owner-qualified app instances use a short logical display name', () => {
   const app = buildAuthorizedAppDefinitions([], [
     summary({
@@ -171,6 +188,7 @@ Deno.test('app icons: absolute and data URLs pass, a relative one resolves on th
   assertEquals(icon('https://cdn.example/notes.png'), 'https://cdn.example/notes.png', 'absolute')
   assertEquals(icon('data:image/png;base64,AAAA'), 'data:image/png;base64,AAAA', 'data URL')
   assertEquals(icon('res/icon.png'), 'https://notes.home.example/res/icon.png', 'relative to the app host')
+  assertEquals(icon('/icon.svg?v=2'), 'https://notes.home.example/icon.svg?v=2', 'root-relative to the app host')
   assertEquals(icon('res/icon.png', []), undefined, 'relative without a web host')
   assertEquals(icon('javascript:alert(1)'), undefined, 'scripts')
   assertEquals(icon(null), undefined, 'none')
@@ -193,5 +211,22 @@ Deno.test('backend app mapping remains linear through one million entries', () =
     console.log(
       `[backend app mapping] ${count} entries: ${elapsed.toFixed(1)}ms, 0 extra RPCs`,
     )
+  }
+})
+
+Deno.test('an App window follows its AppDoc declaration, and what it does not declare follows the defaults', () => {
+  const toDefinition = createBackendAppDefinitionMapper([])
+  const declared = toDefinition(summary({ web_hosts: ['notes'], window: { instance: 'multi', resizable: false, allow_maximize: false, width: 480, height: 360, mobile_header: 'standard' } })).manifest
+  assertEquals(
+    [declared.instance, declared.resizable, declared.allowMaximize, declared.allowMinimize, declared.desktopWindow, declared.mobileStatusBarMode, declared.contentPadding],
+    ['multi', false, false, true, { width: 480, height: 360 }, 'standard', 'none'],
+    'declared window',
+  )
+  const undeclared = toDefinition(summary({ web_hosts: ['notes'], window: null })).manifest
+  assertEquals([undeclared.instance, undeclared.resizable, undeclared.allowMaximize], [undefined, undefined, true], 'undeclared window')
+  assertEquals('mobile_browser_open' in windowDeclarationOf(undeclared), false, 'no implicit browser choice')
+  for (const choice of ['desktop', 'tab']) {
+    const { manifest } = toDefinition(summary({ web_hosts: ['notes'], window: { mobile_browser_open: choice } }))
+    assertEquals(windowDeclarationOf(manifest).mobile_browser_open, choice, 'mobile browser choice')
   }
 })

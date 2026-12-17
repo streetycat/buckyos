@@ -39,14 +39,6 @@ fn tool_calls(calls: &[(&str, &str, Value)]) -> AiResponse {
     ))
 }
 
-fn has_tool_use(req: &LlmInferenceRequest, call_id: &str) -> bool {
-    req.messages.iter().any(|m| {
-        m.content
-            .iter()
-            .any(|c| matches!(c, AiContent::ToolUse { call_id: id, .. } if id == call_id))
-    })
-}
-
 /// A function call session whose tool set has `call_behavior`.
 fn fc_spec(obj: &str, behaviors: Value) -> libopendan::api::SessionSpec {
     let mut spec = work_spec(obj);
@@ -78,10 +70,12 @@ fn result_ids(sd: &libopendan::SessionDir) -> Vec<String> {
         .collect()
 }
 
-/// V4 / V5: a fork called from a tool batch. The branch gets the caller's
-/// system and complete paired history before the batch; the batch stays
-/// with the caller, which gets the result for that call id and then
-/// dispatches the rest of the batch — nothing runs twice.
+/// V4 / V5: a fork called from a tool batch. The call returns a placeholder
+/// at once, the rest of the batch runs, and the branch starts right after
+/// the batch (the caller does not infer again): it gets the caller's system
+/// and complete paired history. Its result becomes the result of the call
+/// in the caller's history — nothing runs twice, no hand-over message
+/// (tool-triggered sub call TODO V1, V2, V4).
 #[tokio::test]
 async fn tool_triggered_fork_keeps_full_history_and_returns_to_the_call() {
     let env = Env::new();
@@ -103,21 +97,28 @@ async fn tool_triggered_fork_keeps_full_history_and_returns_to_the_call() {
             ("c2", "shell", json!({ "command": "echo after-fork >> marks.log; echo after-fork" })),
         ]),
         2 => {
-            // The branch: same system, the history before the batch.
+            // The branch: same system, the caller's complete history up to
+            // the batch and its results, then the hand-over.
             assert_eq!(system_of(req), *ps.lock().unwrap());
             assert!(has_tool_result(req, "c1").unwrap().contains("pre-fork"));
-            assert!(!has_tool_use(req, "f1"), "the open batch is not inherited");
+            assert!(has_tool_result(req, "c2").unwrap().contains("after-fork"));
+            assert!(has_tool_result(req, "f1").unwrap().contains("runs as sub context"));
             let last = last_user_text(req);
             assert!(last.contains("<sub_task mode=\"fork\"") && last.contains("find X"), "{last}");
             tool_call("r1", "shell", json!({ "command": "echo in-fork" }))
         }
         3 => text("X is 42"),
         4 => {
-            // The caller: its batch, the result paired with the call.
-            assert_eq!(has_tool_result(req, "f1").as_deref(), Some("X is 42"));
+            // The caller again: the batch's results, the branch's result
+            // as the call's, and nothing after them.
+            assert!(has_tool_result(req, "f1").unwrap().contains("X is 42"));
             assert!(has_tool_result(req, "c2").unwrap().contains("after-fork"));
+            assert_eq!(req.messages.last().unwrap().role, AiRole::Tool);
+            let all = render(&req.messages);
+            for gone in ["runs as sub context", "<process_result", "<context_switch"] {
+                assert!(!all.contains(gone), "{gone}:\n{all}");
+            }
             assert!(has_tool_result(req, "r1").is_none(), "branch history stays in the branch");
-            assert!(!render(&req.messages).contains("sub_task"), "no input batch for a tool return");
             text("final answer")
         }
         _ => panic!("unexpected call {n}"),
@@ -127,11 +128,12 @@ async fn tool_triggered_fork_keeps_full_history_and_returns_to_the_call() {
     assert_eq!(llm.count(), 5);
     assert!(sd.report().unwrap().contains("final answer"));
     assert_eq!(outcomes(&sd), vec!["suspended", "process_done", "done"]);
-    // Every call has exactly one result in the worklog; inherited history
-    // is not written again by the branch.
+    // Every call has one result in the worklog, and the sub call its
+    // placeholder then its answer; inherited history is not written again
+    // by the branch.
     let mut ids = result_ids(&sd);
     ids.sort();
-    assert_eq!(ids, vec!["c1", "c2", "f1", "r1"]);
+    assert_eq!(ids, vec!["c1", "c2", "f1", "f1", "r1"]);
     let marks = std::fs::read_to_string(sd.path().join("marks.log")).unwrap();
     assert_eq!(marks, "pre-fork\nafter-fork\n", "no tool ran twice");
     let st = sd.state().unwrap();
@@ -139,13 +141,13 @@ async fn tool_triggered_fork_keeps_full_history_and_returns_to_the_call() {
     assert_eq!((st.turn_seq, st.turns_completed), (1, 1));
     let k = kinds(&read_worklog(&sd));
     assert_eq!(k.iter().filter(|x| **x == "turn_started").count(), 1);
-    assert_eq!(k.iter().filter(|x| **x == "input_batch").count(), 1, "the call's hand-over batch");
     let stats = sd.statistics().unwrap();
     assert_eq!((stats.rounds, stats.runs, stats.turns), (5, 2, 1));
 }
 
 /// V3 / V5: create_sub_context through the tool — its own system, no caller
-/// history; a failing sub context comes back as the call's error result.
+/// history; it starts right after the call's batch and its result is the
+/// result of the call. A bad call is the model's error to correct.
 #[tokio::test]
 async fn tool_triggered_sub_context_has_its_own_system() {
     let env = Env::new();
@@ -168,7 +170,7 @@ async fn tool_triggered_sub_context_has_its_own_system() {
             text("built")
         }
         3 => {
-            assert_eq!(has_tool_result(req, "d1").as_deref(), Some("built"));
+            assert!(has_tool_result(req, "d1").unwrap().contains("built"));
             // An unknown target is the model's error to correct.
             tool_call("d2", "call_behavior", json!({ "behavior": "nope", "task": "x" }))
         }
@@ -184,8 +186,10 @@ async fn tool_triggered_sub_context_has_its_own_system() {
     assert_eq!(outcomes(&sd), vec!["suspended", "process_done", "done"]);
 }
 
-/// Behavior loop: `call_behavior` as an action of a step. The step stays
-/// in progress with the caller; the fork sees the completed steps only.
+/// Behavior loop: `call_behavior` as an action of a step. The step runs
+/// on; the fork starts at the next Step boundary (the caller does not step
+/// again) and sees its completed steps. Its result is the caller's
+/// `<process_result>` input.
 #[tokio::test]
 async fn action_triggered_fork_returns_into_the_step() {
     let env = Env::new();
@@ -207,13 +211,12 @@ async fn action_triggered_fork_returns_into_the_step() {
             0 => text("<response><actions><shell><![CDATA[echo s0-out]]></shell></actions></response>"),
             1 => text("<response><actions><call_behavior behavior=\"research\" task=\"find Y\"/><shell><![CDATA[echo after-call]]></shell></actions></response>"),
             2 => {
-                assert!(all.contains("s0-out"), "completed steps are inherited:\n{all}");
-                assert!(!all.contains("after-call"), "the step in progress is not:\n{all}");
+                assert!(all.contains("s0-out") && all.contains("after-call"), "completed steps are inherited:\n{all}");
                 assert!(all.contains("find Y"), "{all}");
                 text("<response><report end=\"true\"><![CDATA[Y is 7]]></report></response>")
             }
             3 => {
-                assert!(all.contains("Y is 7") && all.contains("after-call"), "{all}");
+                assert!(all.contains("<process_result") && all.contains("Y is 7"), "{all}");
                 text("<response><report end=\"true\"><![CDATA[final]]></report></response>")
             }
             _ => panic!("unexpected call {n}"),
@@ -243,7 +246,8 @@ async fn action_triggered_fork_returns_into_the_step() {
 }
 
 /// V10: a caller rebuilt from the session history gets the sub context's
-/// result, not its transcript.
+/// result as the result of its call, not its transcript, and no outcome
+/// lines for it (tool-triggered sub call TODO V3).
 #[tokio::test]
 async fn returned_sub_context_transcript_stays_out_of_rebuilt_history() {
     let env = Env::new();
@@ -261,9 +265,12 @@ async fn returned_sub_context_transcript_stays_out_of_rebuilt_history() {
         _ => {
             // A new run of the next Turn, built from the session history.
             let all = render(&req.messages);
-            assert!(all.contains("<session_history>"), "{all}");
-            assert!(all.contains("child result R"), "{all}");
-            assert!(!all.contains("CHILD-ONLY-OUTPUT"), "{all}");
+            assert!(all.contains("turn one answer"), "{all}");
+            assert!(has_tool_result(req, "f1").unwrap().contains("child result R"), "{all}");
+            assert_eq!(all.matches("child result R").count(), 1, "{all}");
+            for gone in ["CHILD-ONLY-OUTPUT", "runs as sub context", "[outcome", "<process_result"] {
+                assert!(!all.contains(gone), "{gone}:\n{all}");
+            }
             text("turn two answer")
         }
     });

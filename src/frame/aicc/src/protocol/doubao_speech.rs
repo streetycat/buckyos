@@ -10,7 +10,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use buckyos_api::{
     AiArtifact, AiUsage, AiccCall, ApiType, AudioSpeechRecognitionRequest, ResourceRef,
 };
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use reqwest::{Method, Url};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -27,6 +27,7 @@ pub(crate) const DOUBAO_TTS_OPERATION_ID: &str = "tts.unidirectional";
 pub(crate) const DOUBAO_ASR_FLASH_OPERATION_ID: &str = "asr.recognize.flash";
 /// 录音文件识别标准版：`submit` + `query` 异步任务，音频只能以 URL 提交。
 pub(crate) const DOUBAO_ASR_TASK_OPERATION_ID: &str = "asr.recognize.submit";
+pub(crate) const DOUBAO_ASR_IDLE_OPERATION_ID: &str = "asr.recognize.idle.submit";
 
 /// `X-Api-Resource-Id` 默认值。标准版对应豆包录音文件识别模型 2.0。
 const DOUBAO_ASR_FLASH_RESOURCE_ID: &str = "volc.bigasr.auc_turbo";
@@ -57,10 +58,10 @@ pub(crate) fn doubao_speech_adapter() -> (AdapterDescriptor, CodecRegistration) 
             protocol_adapter_id: DOUBAO_SPEECH_ADAPTER_ID.to_owned(),
             interface_generation: "openspeech-plan-v3".to_owned(),
             base_adapter_id: None,
-            component_adapter_ids: Vec::new(),
             status: AdapterStatus::Stable,
-            probe_priority: 200,
-            probe_path: None,
+            custom_provider_selectable: false,
+            default_base_url: super::DEFAULT_CLIENT_BASE_URL.to_owned(),
+            probe: None,
             credential: super::AdapterCredentialContract::named_header("x-api-key"),
             operations: operations
                 .into_iter()
@@ -105,6 +106,10 @@ pub(super) fn doubao_speech_registration() -> (Vec<OperationDescriptor>, CodecRe
         max_request_bytes: MAX_REQUEST_BYTES,
         max_response_bytes: MAX_RESPONSE_BYTES,
     };
+    let asr_idle = OperationDescriptor {
+        operation_id: DOUBAO_ASR_IDLE_OPERATION_ID.to_owned(),
+        ..asr_task.clone()
+    };
     let operation_codecs = vec![
         Arc::new(DoubaoTtsCodec {
             descriptor: tts.clone(),
@@ -113,11 +118,16 @@ pub(super) fn doubao_speech_registration() -> (Vec<OperationDescriptor>, CodecRe
             descriptor: asr_flash.clone(),
         }) as Arc<dyn OperationCodec>,
     ];
-    let native_task_codecs = vec![Arc::new(DoubaoAsrTaskCodec {
-        descriptor: asr_task.clone(),
-    }) as Arc<dyn NativeTaskCodec>];
+    let native_task_codecs = vec![
+        Arc::new(DoubaoAsrTaskCodec {
+            descriptor: asr_task.clone(),
+        }) as Arc<dyn NativeTaskCodec>,
+        Arc::new(DoubaoAsrTaskCodec {
+            descriptor: asr_idle.clone(),
+        }) as Arc<dyn NativeTaskCodec>,
+    ];
     (
-        vec![tts, asr_flash, asr_task],
+        vec![tts, asr_flash, asr_task, asr_idle],
         CodecRegistration {
             operation_codecs,
             native_task_codecs,
@@ -1112,39 +1122,16 @@ fn apply_speech_credential(
     headers: &mut HeaderMap,
     context: &CodecContext,
 ) -> ProtocolResultValue<()> {
-    let credential = context.credential.as_ref().ok_or_else(|| {
-        ProtocolError::new(
-            ProtocolErrorKind::Authentication,
-            "Doubao speech requires an API key",
-        )
-    })?;
-    let mut source = HeaderMap::new();
-    credential.apply(&mut source)?;
-    let secret = if let Some(value) = source.get(AUTHORIZATION) {
-        value
-            .to_str()
-            .ok()
-            .and_then(|value| value.strip_prefix("Bearer "))
-    } else {
-        source.values().next().and_then(|value| value.to_str().ok())
-    }
-    .filter(|value| !value.is_empty())
-    .ok_or_else(|| {
-        ProtocolError::new(
-            ProtocolErrorKind::Authentication,
-            "Doubao speech credential is invalid",
-        )
-    })?;
-    headers.insert(
-        HeaderName::from_static("x-api-key"),
-        HeaderValue::from_str(secret).map_err(|_| {
+    context
+        .credential
+        .as_ref()
+        .ok_or_else(|| {
             ProtocolError::new(
                 ProtocolErrorKind::Authentication,
-                "Doubao speech credential is invalid",
+                "Doubao speech requires an API key",
             )
-        })?,
-    );
-    Ok(())
+        })?
+        .apply(headers)
 }
 
 fn audio_format(media_type: &str) -> ProtocolResultValue<&'static str> {
@@ -1240,6 +1227,7 @@ mod tests {
 
     fn context(base_url: &str) -> CodecContext {
         CodecContext {
+            state_namespace: None,
             base_url: base_url.to_owned(),
             state_coordinate: ProviderStateCoordinate {
                 provider_profile_id: "doubao-speech".to_owned(),
@@ -1626,6 +1614,51 @@ mod tests {
         assert_eq!(output.value["segments"][0]["speaker"], "1");
         assert_eq!(output.value["segments"][0]["id"], "0");
         assert_eq!(output.usage.unwrap().audio_seconds, Some(2.663));
+    }
+
+    #[test]
+    fn idle_asr_uses_configured_endpoint_and_resource_for_submit_and_query() {
+        let registry = speech_registry();
+        let mut request = asr_input(
+            json!({
+                "exact_model": "doubao-seed-asr-2.0-idle@doubao-speech",
+                "audio": ResourceRef::url("https://example.com/speech.wav".to_owned(), Some("audio/wav".to_owned()))
+            }),
+            "doubao-seed-asr-2.0-idle",
+        );
+        request.resolved_parameters.insert(
+            "doubao_asr_resource_id".into(),
+            json!("volc.bigasr.auc_idle"),
+        );
+        for (operation, path) in [
+            (NativeTaskOperation::Submit, "submit"),
+            (NativeTaskOperation::Status, "query"),
+            (NativeTaskOperation::Result, "query"),
+        ] {
+            let wire = registry
+                .encode_native(
+                    DOUBAO_SPEECH_ADAPTER_ID,
+                    DOUBAO_ASR_IDLE_OPERATION_ID,
+                    ApiType::AudioSpeechRecognition,
+                    &NativeTaskInput {
+                        operation,
+                        remote_task_id: Some("idle-task-1"),
+                        codec_input: Some(&request),
+                        resolved_parameters: &request.resolved_parameters,
+                        context: &context(&format!("{ASR_BASE_URL}/idle")),
+                    },
+                )
+                .unwrap();
+            assert_eq!(wire.url, format!("{ASR_BASE_URL}/idle/{path}"));
+            assert_eq!(wire.headers["x-api-resource-id"], "volc.bigasr.auc_idle");
+            if operation != NativeTaskOperation::Submit {
+                assert_eq!(wire.headers["x-api-request-id"], "idle-task-1");
+                let HttpBody::Json(body) = wire.body else {
+                    panic!("expected JSON");
+                };
+                assert_eq!(body, json!({}));
+            }
+        }
     }
 
     #[tokio::test]

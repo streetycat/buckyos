@@ -35,9 +35,10 @@ const language = (key = 'language') => select(key, ['en', 'zh', 'ja', 'ko', 'fr'
 const prompt = text('prompt', true)
 const output = object('output', [select('media_type', ['image/png', 'image/jpeg', 'image/webp', 'audio/mpeg', 'audio/wav', 'audio/ogg', 'video/mp4']), select('size', ['512x512', '1024x1024', '1536x1024', '1024x1536']), num('sample_rate', 1), num('fps', 1)])
 const aspect = select('aspect_ratio', ['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3'])
+const quality = select('quality', ['auto', 'standard', 'hd', 'low', 'medium', 'high'])
 const resolution = (key = 'resolution', required = false) => select(key, ['480p', '720p', '1080p', '4k'], required)
 const duration = num('duration_seconds', 0.1, undefined, 0.1)
-// video.generate / video.edit `output` (doc/aicc/video_generation.md): a size is either a short edge or an exact width × height.
+// video.generate / video.edit `output` (design/aicc/video_generation.md): a size is either a short edge or an exact width × height.
 const videoOutput = object('output', [{ ...duration, max: 600 }, select('aspect_ratio', ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9']), object('size', [num('short_edge', 16, 8192), num('width', 16, 8192), num('height', 16, 8192)]), num('fps', 1, 240), select('audio', ['auto', 'generate', 'none']), select('media_type', ['video/mp4', 'video/webm', 'video/quicktime'])])
 const timeRange = object('time_range', [{ ...num('start_seconds', 0, undefined, 0.1), required: true }, { ...num('end_seconds', 0.1, undefined, 0.1), required: true }])
 const conditionId = text('id', true)
@@ -60,13 +61,14 @@ const question = union('', {
 })
 
 export const PLAYGROUND_APIS: Record<ApiType, PlaygroundApi> = {
-  llm: { method: 'chat.completions.create', fields: [bool('web_search'), array('messages', message, true), num('temperature', 0, 2, 0.1), num('top_p', 0, 1, 0.05), num('max_output_tokens', 1), num('seed'), array('stop', text('', true)), object('response_format', [select('type', ['text', 'json', 'json_object', 'json_schema'], true), json('json_schema')]), array('tools', object('', [text('name', true), text('description', true), json('args_json_schema', true), json('output_schema')], true)), output] },
+  llm: { method: 'chat.completions.create', fields: [bool('web_search'), array('messages', message, true), num('temperature', 0, 2, 0.1), num('top_p', 0, 1, 0.05), num('max_output_tokens', 1), num('seed'), array('stop', text('', true)), object('response_format', [select('type', ['text', 'json_schema'], true), json('json_schema')]), array('tools', object('', [text('name', true), text('description', true), json('args_json_schema', true), json('output_schema')], true)), output] },
   'embedding.text': { method: 'embedding.text', fields: [array('items', union('', { text: [text('text', true), text('id')], resource: [resource('resource', 'text/*,application/pdf'), text('id')] }), true), num('dimensions', 1), bool('normalize'), text('embedding_space_id'), object('chunking', [select('strategy', ['none', 'auto', 'fixed']), num('max_tokens', 1), num('overlap_tokens')])] },
   'embedding.multimodal': { method: 'embedding.multimodal', fields: [array('items', object('', [text('id', true), text('text'), resource('image', 'image/*', false)], true), true), num('dimensions', 1), bool('normalize')] },
   decision: { method: 'decision.evaluate', fields: [structuredText('state'), array('questions', question, true)] },
   rerank: { method: 'rerank', fields: [text('query', true), array('documents', object('', [text('id', true), text('text'), resource('resource', 'text/*,application/pdf', false), json('metadata')], true), true), num('n', 1), bool('return_documents')] },
-  'image.txt2img': { method: 'images.generate', fields: [prompt, text('negative_prompt'), num('n', 1), aspect, select('size', ['256x256', '512x512', '1024x1024', '1536x1024', '1024x1536']), select('quality', ['auto', 'standard', 'hd', 'low', 'medium', 'high']), select('style', ['natural', 'vivid']), num('seed'), output] },
-  'image.img2img': { method: 'image.img2img', fields: [array('images', resource(''), true), prompt, num('strength', 0, 1, 0.05), output] },
+  'image.txt2img': { method: 'images.generate', fields: [prompt, text('negative_prompt'), num('n', 1), aspect, select('size', ['256x256', '512x512', '1024x1024', '1536x1024', '1024x1536']), quality, select('style', ['natural', 'vivid']), num('seed'), output] },
+  // Image-to-image takes its size in `output.size` (design/aicc/aicc_api设计.md).
+  'image.img2img': { method: 'image.img2img', fields: [array('images', resource(''), true), prompt, text('negative_prompt'), aspect, quality, num('seed'), num('strength', 0, 1, 0.05), output] },
   'image.inpaint': { method: 'image.inpaint', fields: [resource('image'), resource('mask'), prompt, select('mask_semantics', ['white_area_is_edit_area', 'black_area_is_edit_area', 'alpha_zero_is_edit_area']), output] },
   'image.upscale': { method: 'image.upscale', fields: [resource('image'), num('scale', 1, 16), num('target_width', 1), num('target_height', 1), bool('preserve_faces'), output] },
   'image.bg_remove': { method: 'image.bg_remove', fields: [resource('image'), select('mode', ['auto', 'foreground']), output] },
@@ -76,6 +78,7 @@ export const PLAYGROUND_APIS: Record<ApiType, PlaygroundApi> = {
   'vision.segment': { method: 'vision.segment', fields: [resource('image'), union('prompt', { text: [text('text', true)], point: [{ ...num('x', 0, undefined, 0.01), required: true }, { ...num('y', 0, undefined, 0.01), required: true }, text('label')], box: [bbox] }), select('mask_format', ['rle', 'polygon', 'bitmap_resource']), bool('return_bitmap_mask')] },
   'audio.tts': { method: 'audio.tts', fields: [text('text', true), object('voice', [language(), select('gender', ['female', 'male', 'neutral']), select('style', ['bright', 'upbeat', 'informative', 'firm', 'excitable', 'youthful', 'breezy', 'easy_going', 'breathy', 'clear', 'smooth', 'gravelly', 'soft', 'even', 'mature', 'forward', 'friendly', 'casual', 'gentle', 'lively', 'knowledgeable', 'warm']), text('instructions')], true), num('speed', 0.25, 4, 0.05), output] },
   'audio.asr': { method: 'audio.asr', fields: [resource('audio', 'audio/*'), language(), select('timestamps', ['none', 'segment', 'word']), bool('diarization'), checks('output_formats', ['text', 'json', 'srt', 'vtt'])] },
+  'audio.caption': { method: 'audio.caption', fields: [resource('audio', 'audio/*'), select('style', ['short', 'dense']), language(), num('n', 1), bool('return_segments')] },
   'audio.music': { method: 'audio.music', fields: [prompt, duration, bool('instrumental'), text('lyrics'), num('seed'), output] },
   'audio.enhance': { method: 'audio.enhance', fields: [resource('audio', 'audio/*'), select('task', ['denoise', 'dereverb', 'isolate_voice', 'separate_stems'], true), num('strength', 0, 1, 0.05), bool('return_stems')] },
   'video.generate': { method: 'video.generate', fields: [text('prompt'), text('negative_prompt'), array('conditions', videoCondition), videoOutput, num('seed')] },

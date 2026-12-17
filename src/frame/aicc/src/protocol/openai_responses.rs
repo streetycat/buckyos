@@ -40,16 +40,111 @@ pub(crate) const OPENAI_AUDIO_TRANSCRIPTIONS_OPERATION_ID: &str = "audio.transcr
 pub(crate) const OPENAI_VIDEOS_OPERATION_ID: &str = "videos.create";
 
 const OPENAI_PROVIDER_NAMESPACE: &str = "openai";
-const DEFAULT_MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+/// OpenAI takes 50 MB of files and up to 512 MB of images in one request
+/// (https://developers.openai.com/api/docs/guides/file-inputs,
+/// https://developers.openai.com/api/docs/guides/images-vision); AICC sends
+/// up to 100 MiB, which holds a 50 MB file inlined as base64.
+const DEFAULT_MAX_REQUEST_BYTES: usize = 100 * 1024 * 1024;
 const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
+pub(crate) const OPENAI_EMBEDDINGS_ADAPTER_ID: &str = "openai-embeddings";
+pub(crate) const OPENAI_IMAGES_ADAPTER_ID: &str = "openai-images";
+pub(crate) const OPENAI_AUDIO_ADAPTER_ID: &str = "openai-audio";
+pub(crate) const OPENAI_VIDEOS_ADAPTER_ID: &str = "openai-videos";
+
+/// OpenAI Responses: `responses.create` and, selected only explicitly, the
+/// background form of the same endpoint.
 pub(crate) fn openai_responses_adapter() -> (AdapterDescriptor, CodecRegistration) {
-    openai_responses_adapter_with_reported_cost_currency(None)
+    let (mut descriptor, mut registration) = openai_platform_client(
+        OPENAI_RESPONSES_ADAPTER_ID,
+        Some("responses"),
+        &[OPENAI_RESPONSES_OPERATION_ID],
+    );
+    let (background, background_codecs) = background_responses_registration();
+    descriptor
+        .operations
+        .insert(background.operation_id.clone(), background);
+    registration.native_task_codecs.extend(background_codecs);
+    (descriptor, registration)
 }
 
-pub(super) fn openai_responses_adapter_with_reported_cost_currency(
-    reported_cost_currency: Option<&'static str>,
+pub(crate) fn openai_embeddings_adapter() -> (AdapterDescriptor, CodecRegistration) {
+    openai_platform_client(
+        OPENAI_EMBEDDINGS_ADAPTER_ID,
+        Some("embeddings"),
+        &[OPENAI_EMBEDDINGS_OPERATION_ID],
+    )
+}
+
+pub(crate) fn openai_images_adapter() -> (AdapterDescriptor, CodecRegistration) {
+    openai_platform_client(
+        OPENAI_IMAGES_ADAPTER_ID,
+        Some("images/generations"),
+        &[OPENAI_IMAGES_GENERATE_OPERATION_ID, OPENAI_IMAGES_EDIT_OPERATION_ID],
+    )
+}
+
+pub(crate) fn openai_audio_adapter() -> (AdapterDescriptor, CodecRegistration) {
+    openai_platform_client(
+        OPENAI_AUDIO_ADAPTER_ID,
+        Some("audio/speech"),
+        &[
+            OPENAI_AUDIO_SPEECH_OPERATION_ID,
+            OPENAI_AUDIO_TRANSCRIPTIONS_OPERATION_ID,
+        ],
+    )
+}
+
+pub(crate) fn openai_videos_adapter() -> (AdapterDescriptor, CodecRegistration) {
+    openai_platform_client(
+        OPENAI_VIDEOS_ADAPTER_ID,
+        Some("videos"),
+        &[OPENAI_VIDEOS_OPERATION_ID],
+    )
+}
+
+/// One client of the OpenAI platform: the named operations and their codecs.
+pub(super) fn openai_platform_client(
+    protocol_adapter_id: &str,
+    probe_path: Option<&str>,
+    operation_ids: &[&str],
 ) -> (AdapterDescriptor, CodecRegistration) {
+    let (operations, registration) = openai_platform_registration();
+    let keep = |operation_id: &str| operation_ids.contains(&operation_id);
+    (
+        AdapterDescriptor {
+            protocol_family_id: "openai".to_string(),
+            protocol_adapter_id: protocol_adapter_id.to_string(),
+            interface_generation: "v1".to_string(),
+            base_adapter_id: None,
+            status: AdapterStatus::Stable,
+            custom_provider_selectable: true,
+            default_base_url: super::DEFAULT_CLIENT_BASE_URL.to_owned(),
+            probe: probe_path.map(|path| super::AdapterProbe::new(super::DEFAULT_CLIENT_BASE_URL, path)),
+            credential: super::AdapterCredentialContract::bearer(),
+            operations: operations
+                .into_iter()
+                .filter(|(operation_id, _)| keep(operation_id))
+                .collect(),
+        },
+        CodecRegistration {
+            operation_codecs: registration
+                .operation_codecs
+                .into_iter()
+                .filter(|codec| keep(&codec.descriptor().operation_id))
+                .collect(),
+            native_task_codecs: registration
+                .native_task_codecs
+                .into_iter()
+                .filter(|codec| keep(&codec.descriptor().operation_id))
+                .collect(),
+        },
+    )
+}
+
+/// Every OpenAI platform operation with its codecs, before they are grouped
+/// into clients.
+pub(super) fn openai_platform_registration() -> (BTreeMap<String, OperationDescriptor>, CodecRegistration) {
     let responses = operation(
         OPENAI_RESPONSES_OPERATION_ID,
         vec![
@@ -62,6 +157,7 @@ pub(super) fn openai_responses_adapter_with_reported_cost_currency(
                     buckyos_api::features::WEB_SEARCH,
                     "reasoning",
                     buckyos_api::features::VISION,
+                    buckyos_api::features::DOCUMENT,
                 ],
             ),
             binding(
@@ -126,6 +222,7 @@ pub(super) fn openai_responses_adapter_with_reported_cost_currency(
         ],
         false,
     );
+    // The Images API wins over image generation through Responses.
     for operation in [&mut images_generate, &mut images_edit] {
         for binding in &mut operation.bindings {
             binding.default_priority = 100;
@@ -162,10 +259,15 @@ pub(super) fn openai_responses_adapter_with_reported_cost_currency(
                 [ExecutionMode::NativeTask],
                 std::iter::empty::<&str>(),
             ),
+            binding(
+                ApiType::VideoExtend,
+                [ExecutionMode::NativeTask],
+                std::iter::empty::<&str>(),
+            )
+            .explicit_only(),
         ],
         true,
     );
-
     let operations = BTreeMap::from([
         (responses.operation_id.clone(), responses.clone()),
         (embeddings.operation_id.clone(), embeddings.clone()),
@@ -181,48 +283,30 @@ pub(super) fn openai_responses_adapter_with_reported_cost_currency(
         ),
         (videos.operation_id.clone(), videos.clone()),
     ]);
-    let descriptor = AdapterDescriptor {
-        protocol_family_id: "openai".to_string(),
-        protocol_adapter_id: OPENAI_RESPONSES_ADAPTER_ID.to_string(),
-        interface_generation: "responses-v1".to_string(),
-        base_adapter_id: None,
-        component_adapter_ids: Vec::new(),
-        status: AdapterStatus::Stable,
-        probe_priority: 0,
-        probe_path: Some("responses".to_owned()),
-        credential: super::AdapterCredentialContract::bearer(),
-        operations,
-    };
     let operation_codecs: Vec<Arc<dyn OperationCodec>> = vec![
         Arc::new(OpenAiResponsesCodec::new(
             responses.clone(),
             ApiType::Llm,
-            reported_cost_currency,
         )),
         Arc::new(OpenAiResponsesCodec::new(
             responses.clone(),
             ApiType::VisionOcr,
-            reported_cost_currency,
         )),
         Arc::new(OpenAiResponsesCodec::new(
             responses.clone(),
             ApiType::VisionCaption,
-            reported_cost_currency,
         )),
         Arc::new(OpenAiResponsesCodec::new(
             responses.clone(),
             ApiType::ImageTextToImage,
-            reported_cost_currency,
         )),
         Arc::new(OpenAiResponsesCodec::new(
             responses.clone(),
             ApiType::ImageImageToImage,
-            reported_cost_currency,
         )),
         Arc::new(OpenAiResponsesCodec::new(
             responses,
             ApiType::AgentComputerUse,
-            reported_cost_currency,
         )),
         Arc::new(OpenAiEmbeddingCodec::new(embeddings)),
         Arc::new(OpenAiImageCodec::new(
@@ -248,10 +332,11 @@ pub(super) fn openai_responses_adapter_with_reported_cost_currency(
             videos.clone(),
             ApiType::VideoGenerate,
         )),
-        Arc::new(OpenAiVideoCodec::new(videos, ApiType::VideoEdit)),
+        Arc::new(OpenAiVideoCodec::new(videos.clone(), ApiType::VideoEdit)),
+        Arc::new(OpenAiVideoCodec::new(videos, ApiType::VideoExtend)),
     ];
     (
-        descriptor,
+        operations,
         CodecRegistration {
             operation_codecs,
             native_task_codecs,
@@ -288,19 +373,13 @@ fn binding(
 struct OpenAiResponsesCodec {
     descriptor: OperationDescriptor,
     api_type: ApiType,
-    reported_cost_currency: Option<&'static str>,
 }
 
 impl OpenAiResponsesCodec {
-    fn new(
-        descriptor: OperationDescriptor,
-        api_type: ApiType,
-        reported_cost_currency: Option<&'static str>,
-    ) -> Self {
+    fn new(descriptor: OperationDescriptor, api_type: ApiType) -> Self {
         Self {
             descriptor,
             api_type,
-            reported_cost_currency,
         }
     }
 }
@@ -373,13 +452,13 @@ impl OperationCodec for OpenAiResponsesCodec {
     async fn decode(&self, response: HttpResponse) -> ProtocolResultValue<ProtocolExecution> {
         ensure_success(&response)?;
         if is_sse(response.headers.get(CONTENT_TYPE)) {
-            return decode_buffered_responses_stream(response, self.reported_cost_currency);
+            return decode_buffered_responses_stream(response);
         }
         let value: Value = response.json(self.descriptor.max_response_bytes)?;
         let output = if self.api_type == ApiType::AgentComputerUse {
-            decode_computer_use_response(&value, self.reported_cost_currency)?
+            decode_computer_use_response(&value)?
         } else {
-            decode_response_object(&value, self.reported_cost_currency)?
+            decode_response_object(&value)?
         };
         Ok(ProtocolExecution::Immediate(
             normalize_responses_api_output(output, self.api_type),
@@ -417,7 +496,7 @@ impl OperationCodec for OpenAiResponsesCodec {
         let mut body = encode_responses_computer_use(request, call)?;
         body["previous_response_id"] = Value::String(required_string(&value, "id", "computer response")?);
         body["input"] = Value::Array(outputs);
-        Ok(Some((json_request(call, Method::POST, "responses", body)?, decode_computer_usage(&value, self.reported_cost_currency)?)))
+        Ok(Some((json_request(call, Method::POST, "responses", body)?, decode_computer_usage(&value)?)))
     }
 
     async fn decode_stream(
@@ -444,7 +523,6 @@ impl OperationCodec for OpenAiResponsesCodec {
         responses_protocol_stream(
             response,
             self.descriptor.max_response_bytes,
-            self.reported_cost_currency,
         )
         .await
     }
@@ -504,9 +582,6 @@ fn encode_responses_llm(
     if let Some(format) = &request.response_format {
         let format = match format.format_type {
             LlmResponseFormatType::Text => json!({"type": "text"}),
-            LlmResponseFormatType::Json | LlmResponseFormatType::JsonObject => {
-                json!({"type": "json_object"})
-            }
             LlmResponseFormatType::JsonSchema => {
                 let schema = format.json_schema.as_ref().ok_or_else(|| {
                     ProtocolError::invalid_request(
@@ -645,16 +720,13 @@ fn encode_responses_computer_use(
     Ok(Value::Object(body))
 }
 
-fn decode_computer_usage(response: &Value, reported_cost_currency: Option<&str>) -> ProtocolResultValue<Option<AiUsage>> {
-    let mut usage = decode_usage(response.get("usage"), reported_cost_currency)?.unwrap_or_default();
+fn decode_computer_usage(response: &Value) -> ProtocolResultValue<Option<AiUsage>> {
+    let mut usage = decode_usage(response.get("usage")).unwrap_or_default();
     usage.request_units = Some(1);
     Ok(Some(usage))
 }
 
-fn decode_computer_use_response(
-    response: &Value,
-    reported_cost_currency: Option<&str>,
-) -> ProtocolResultValue<ProtocolOutput> {
+fn decode_computer_use_response(response: &Value) -> ProtocolResultValue<ProtocolOutput> {
     if response.get("status").and_then(Value::as_str) == Some("failed") {
         return Err(response_failure(response));
     }
@@ -690,7 +762,7 @@ fn decode_computer_use_response(
             "actions": actions,
             "requires_next_observation": true
         }),
-        usage: decode_computer_usage(response, reported_cost_currency)?,
+        usage: decode_computer_usage(response)?,
         artifacts: Vec::new(),
     })
 }
@@ -1138,7 +1210,7 @@ fn apply_translation_options(
     Ok(())
 }
 
-fn require_parameter_subset(
+pub(super) fn require_parameter_subset(
     parameters: &BTreeMap<String, Value>,
     allowed: &[&str],
     operation: &str,
@@ -1201,7 +1273,12 @@ fn encode_responses_image_edit(
     }
     call.context.ignore_unsupported_options(
         "OpenAI Responses image edit",
-        &[("strength", request.strength.is_some())],
+        &[
+            ("negative_prompt", request.negative_prompt.is_some()),
+            ("aspect_ratio", request.aspect_ratio.is_some()),
+            ("seed", request.seed.is_some()),
+            ("strength", request.strength.is_some()),
+        ],
     );
     let mut content = vec![json!({"type": "input_text", "text": request.prompt})];
     for image in &request.images {
@@ -1212,7 +1289,7 @@ fn encode_responses_image_edit(
             .output
             .as_ref()
             .and_then(|output| output.size.as_deref()),
-        None,
+        request.quality.as_deref(),
         request
             .output
             .as_ref()
@@ -1252,10 +1329,7 @@ fn image_generation_tool(
     Ok(Value::Object(tool))
 }
 
-fn decode_response_object(
-    response: &Value,
-    reported_cost_currency: Option<&str>,
-) -> ProtocolResultValue<ProtocolOutput> {
+fn decode_response_object(response: &Value) -> ProtocolResultValue<ProtocolOutput> {
     let status = response
         .get("status")
         .and_then(Value::as_str)
@@ -1267,6 +1341,8 @@ fn decode_response_object(
         .get("output")
         .and_then(Value::as_array)
         .ok_or_else(|| ProtocolError::invalid_response("OpenAI response output is missing"))?;
+    let recovered = recover_dsml_tool_calls(output, response.get("id").and_then(Value::as_str));
+    let output = recovered.as_ref().unwrap_or(output);
     let mut blocks = Vec::new();
     let mut artifacts = Vec::new();
     let mut images = Vec::new();
@@ -1294,6 +1370,10 @@ fn decode_response_object(
         .filter(|block| matches!(block, AiContent::ProviderState { .. }))
         .cloned()
         .collect::<Vec<_>>();
+    let mut usage = decode_usage(response.get("usage"));
+    if !images.is_empty() {
+        usage.get_or_insert_with(AiUsage::default).image_units = Some(images.len() as u64);
+    }
     let value = json!({
         "message": message,
         "tool_calls": tool_calls,
@@ -1304,9 +1384,62 @@ fn decode_response_object(
     });
     Ok(ProtocolOutput {
         value,
-        usage: decode_usage(response.get("usage"), reported_cost_currency)?,
+        usage,
         artifacts,
     })
+}
+
+fn recover_dsml_tool_calls(output: &[Value], response_id: Option<&str>) -> Option<Vec<Value>> {
+    if output.iter().any(|item| item["type"] == "function_call") {
+        return None;
+    }
+    let (message_index, message) = output
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, item)| item["type"] == "message")?;
+    let parts = message.get("content").and_then(Value::as_array)?;
+    let (part_index, part) = parts
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, part)| part["type"] == "output_text")?;
+    let (prefix, calls) =
+        super::dsml::split_trailing_calls(part.get("text").and_then(Value::as_str)?)?;
+    let mut parts = parts.clone();
+    if prefix.trim().is_empty() {
+        parts.remove(part_index);
+    } else {
+        parts[part_index]["text"] = Value::String(prefix.trim_end().to_string());
+    }
+    let names = calls
+        .iter()
+        .map(|call| call.name.clone())
+        .collect::<Vec<_>>();
+    let function_calls = calls
+        .into_iter()
+        .enumerate()
+        .map(|(index, call)| {
+            json!({
+                "type": "function_call",
+                "call_id": format!("call_dsml_{index}_{}", response_id.unwrap_or_default()),
+                "name": call.name,
+                "arguments": Value::Object(call.arguments).to_string()
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut items = output.to_vec();
+    if parts.is_empty() {
+        items.splice(message_index..=message_index, function_calls);
+    } else {
+        items[message_index]["content"] = Value::Array(parts);
+        items.splice(message_index + 1..message_index + 1, function_calls);
+    }
+    log::warn!(
+        "OpenAI Responses reply {} wrote tool calls {names:?} as DSML text; decoded them as function calls",
+        response_id.unwrap_or("-"),
+    );
+    Some(items)
 }
 
 fn decode_response_item(
@@ -1459,13 +1592,8 @@ fn provider_state(value: Value) -> AiContent {
     }
 }
 
-fn decode_usage(
-    value: Option<&Value>,
-    reported_cost_currency: Option<&str>,
-) -> ProtocolResultValue<Option<AiUsage>> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
+fn decode_usage(value: Option<&Value>) -> Option<AiUsage> {
+    let value = value?;
     let input_tokens = value.get("input_tokens").and_then(Value::as_u64);
     let output_tokens = value.get("output_tokens").and_then(Value::as_u64);
     let total_tokens = value
@@ -1475,7 +1603,7 @@ fn decode_usage(
             (Some(input), Some(output)) => input.checked_add(output),
             _ => None,
         });
-    Ok(Some(AiUsage {
+    Some(AiUsage {
         cache_write_1h_input_tokens: None,
         input_tokens,
         output_tokens,
@@ -1495,6 +1623,10 @@ fn decode_usage(
         reference_images: None,
         request_units: None,
         characters: None,
+        video_input_tokens: None,
+        video_output_tokens: None,
+        compute_seconds: None,
+        megapixels: None,
         audio_input_tokens: value
             .pointer("/input_tokens_details/audio_tokens")
             .and_then(Value::as_u64),
@@ -1511,58 +1643,21 @@ fn decode_usage(
             .get("cost")
             .and_then(Value::as_f64)
             .filter(|amount| amount.is_finite() && *amount >= 0.0),
-        cost: decode_reported_cost(value, reported_cost_currency)?,
-    }))
+        cost: None,
+    })
 }
 
-fn decode_reported_cost(
-    value: &Value,
-    reported_cost_currency: Option<&str>,
-) -> ProtocolResultValue<Option<buckyos_api::AiCost>> {
-    let Some(cost) = value.get("cost") else {
-        return Ok(None);
-    };
-    let (amount, currency) = if let Some(cost) = cost.as_object() {
-        (
-            cost.get("amount").and_then(Value::as_f64),
-            cost.get("currency").and_then(Value::as_str),
-        )
-    } else {
-        (
-            cost.as_f64(),
-            value
-                .get("cost_currency")
-                .and_then(Value::as_str)
-                .or(reported_cost_currency),
-        )
-    };
-    let (Some(amount), Some(currency)) = (amount, currency) else {
-        return Ok(None);
-    };
-    if !amount.is_finite() || amount < 0.0 {
-        return Ok(None);
-    }
-    let currency = currency.trim().to_ascii_uppercase();
-    if currency.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(buckyos_api::AiCost { amount, currency }))
-}
-
-fn decode_buffered_responses_stream(
-    response: HttpResponse,
-    reported_cost_currency: Option<&str>,
-) -> ProtocolResultValue<ProtocolExecution> {
+fn decode_buffered_responses_stream(response: HttpResponse) -> ProtocolResultValue<ProtocolExecution> {
     let mut framer = SseFramer::new(SseConfig {
         termination_markers: Vec::new(),
         ..SseConfig::default()
     })?;
     let mut events = Vec::new();
     for frame in framer.push(&response.body)? {
-        events.extend(decode_response_frame(frame, reported_cost_currency)?);
+        events.extend(decode_response_frame(frame)?);
     }
     for frame in framer.finish(SseStreamEnd::EndOfStream)? {
-        events.extend(decode_response_frame(frame, reported_cost_currency)?);
+        events.extend(decode_response_frame(frame)?);
     }
     require_final_event(&events)?;
     Ok(ProtocolExecution::Stream(ProtocolStream {
@@ -1573,7 +1668,6 @@ fn decode_buffered_responses_stream(
 async fn responses_protocol_stream(
     response: StreamingHttpResponse,
     max_response_bytes: usize,
-    reported_cost_currency: Option<&'static str>,
 ) -> ProtocolResultValue<ProtocolStream> {
     let request_id = response.request_id.clone();
     let retry_after = response.retry_after;
@@ -1626,7 +1720,7 @@ async fn responses_protocol_stream(
             }
             match state.frames.next().await {
                 Some(Ok(SseFrame::Event(event))) => {
-                    match decode_response_frame(SseFrame::Event(event), reported_cost_currency) {
+                    match decode_response_frame(SseFrame::Event(event)) {
                         Ok(events) => state.pending.extend(events.into_iter().map(Ok)),
                         Err(error) => {
                             state.finished = true;
@@ -1668,7 +1762,6 @@ async fn responses_protocol_stream(
 
 fn decode_response_frame(
     frame: SseFrame,
-    reported_cost_currency: Option<&str>,
 ) -> ProtocolResultValue<Vec<ProtocolEvent>> {
     let SseFrame::Event(event) = frame else {
         return match frame {
@@ -1727,19 +1820,13 @@ fn decode_response_frame(
             let response = value.get("response").ok_or_else(|| {
                 ProtocolError::invalid_response("OpenAI completed event is missing response")
             })?;
-            Ok(vec![ProtocolEvent::Final(decode_response_object(
-                response,
-                reported_cost_currency,
-            )?)])
+            Ok(vec![ProtocolEvent::Final(decode_response_object(response)?)])
         }
         "response.incomplete" => {
             let response = value.get("response").ok_or_else(|| {
                 ProtocolError::invalid_response("OpenAI incomplete event is missing response")
             })?;
-            Ok(vec![ProtocolEvent::Final(decode_response_object(
-                response,
-                reported_cost_currency,
-            )?)])
+            Ok(vec![ProtocolEvent::Final(decode_response_object(response)?)])
         }
         "response.failed" | "error" => {
             Err(response_failure(value.get("response").unwrap_or(&value)))
@@ -1779,10 +1866,16 @@ fn response_failure(value: &Value) -> ProtocolError {
                 .and_then(Value::as_str)
         })
         .unwrap_or("OpenAI response failed");
-    ProtocolError::new(ProtocolErrorKind::Transport, message)
+    let code = value.pointer("/error/code").and_then(Value::as_str);
+    let kind = super::openai_error_kind(code, ProtocolErrorKind::Transport);
+    // Only the context code changes how AICC treats the failure.
+    ProtocolError::new(kind, message).with_provider_code(
+        code.filter(|_| kind == ProtocolErrorKind::ContextLengthExceeded)
+            .map(str::to_string),
+    )
 }
 
-fn provider_model_id(call: &CodecCall<'_>) -> ProtocolResultValue<String> {
+pub(super) fn provider_model_id(call: &CodecCall<'_>) -> ProtocolResultValue<String> {
     required_parameter(&call.input.resolved_parameters, "provider_model_id")
 }
 
@@ -1806,22 +1899,19 @@ fn required_string(value: &Value, name: &str, label: &str) -> ProtocolResultValu
         .ok_or_else(|| ProtocolError::invalid_response(format!("{label} is missing `{name}`")))
 }
 
-fn insert_optional(body: &mut Map<String, Value>, name: &str, value: Option<Value>) {
+pub(super) fn insert_optional(body: &mut Map<String, Value>, name: &str, value: Option<Value>) {
     if let Some(value) = value {
         body.insert(name.to_string(), value);
     }
 }
 
-fn endpoint(base_url: &str, path: &str) -> ProtocolResultValue<String> {
+/// `{base}/{path}`: a Provider's base carries its full path prefix, such as
+/// `https://api.openai.com/v1` or `https://api.deepseek.com`.
+pub(super) fn endpoint(base_url: &str, path: &str) -> ProtocolResultValue<String> {
     let mut url = Url::parse(base_url)
         .map_err(|_| ProtocolError::invalid_configuration("OpenAI base URL is invalid"))?;
-    let base_path = url.path().trim_end_matches('/');
-    let prefix = if base_path.is_empty() {
-        "/v1"
-    } else {
-        base_path
-    };
-    url.set_path(&format!("{prefix}/{}", path.trim_start_matches('/')));
+    let base_path = url.path().trim_end_matches('/').to_owned();
+    url.set_path(&format!("{base_path}/{}", path.trim_start_matches('/')));
     Ok(url.to_string())
 }
 
@@ -1837,7 +1927,7 @@ fn json_request(
     finish_request(&mut request, call.context)
 }
 
-fn finish_request(
+pub(super) fn finish_request(
     request: &mut HttpRequest,
     context: &CodecContext,
 ) -> ProtocolResultValue<HttpRequest> {
@@ -1849,7 +1939,7 @@ fn finish_request(
     )
 }
 
-fn ensure_success(response: &HttpResponse) -> ProtocolResultValue<()> {
+pub(super) fn ensure_success(response: &HttpResponse) -> ProtocolResultValue<()> {
     if response.status.is_success() {
         return Ok(());
     }
@@ -1861,7 +1951,7 @@ fn ensure_success(response: &HttpResponse) -> ProtocolResultValue<()> {
     ))
 }
 
-fn openai_http_error(
+pub(super) fn openai_http_error(
     status: StatusCode,
     body: &[u8],
     request_id: &str,
@@ -1912,12 +2002,24 @@ fn openai_http_error(
         .chars()
         .take(512)
         .collect();
+    // A numeric code (llama.cpp sends the HTTP status), or the status as a
+    // string (SN), says less than the type.
+    let numeric_code = value
+        .as_ref()
+        .and_then(|value| value.pointer("/error/code").or_else(|| value.get("code")))
+        .is_some_and(Value::is_number)
+        || provider_code.as_deref() == Some(status.as_str());
     let label = provider_code
         .as_deref()
+        .filter(|_| !numeric_code)
         .or(provider_type)
+        .or(provider_code.as_deref())
         .unwrap_or("http_error");
     ProtocolError::new(
-        super::protocol_error_kind_from_http_status(status),
+        super::openai_error_kind(
+            provider_code.as_deref(),
+            super::protocol_error_kind_from_http_status(status),
+        ),
         format!("OpenAI HTTP {status} {label}: {message}"),
     )
     .with_provider_code(provider_code)
@@ -2185,12 +2287,11 @@ fn decode_embedding_usage(value: Option<&Value>) -> ProtocolResultValue<Option<A
         .or_else(|| value.get("input_tokens"))
         .and_then(Value::as_u64);
     let total_tokens = value.get("total_tokens").and_then(Value::as_u64);
+    // An embedding generates no tokens; zero keeps token prices applicable.
     Ok(Some(AiUsage {
-        cache_write_1h_input_tokens: None,
         input_tokens,
-        output_tokens: None,
+        output_tokens: Some(0),
         total_tokens,
-        request_units: None,
         ..AiUsage::default()
     }))
 }
@@ -2260,7 +2361,7 @@ impl OperationCodec for OpenAiImageCodec {
             usage: Some(AiUsage {
                 image_units: Some(images.len() as u64),
                 request_units: Some(1),
-                ..decode_usage(value.get("usage"), None)?.unwrap_or_default()
+                ..decode_usage(value.get("usage")).unwrap_or_default()
             }),
             artifacts,
         }))
@@ -2324,11 +2425,19 @@ fn encode_image_edit(
     }
     call.context.ignore_unsupported_options(
         "OpenAI Images edit",
-        &[("strength", request.strength.is_some())],
+        &[
+            ("negative_prompt", request.negative_prompt.is_some()),
+            ("aspect_ratio", request.aspect_ratio.is_some()),
+            ("seed", request.seed.is_some()),
+            ("strength", request.strength.is_some()),
+        ],
     );
     let mut body = MultipartBody::new(32, call.context.limits.max_request_bytes)?;
     body.push(MultipartPart::bytes("model", provider_model_id(call)?))?;
     body.push(MultipartPart::bytes("prompt", request.prompt.clone()))?;
+    if let Some(quality) = &request.quality {
+        body.push(MultipartPart::bytes("quality", quality.clone()))?;
+    }
     for (index, source) in request.images.iter().enumerate() {
         push_multipart_resource(
             &mut body,
@@ -2379,11 +2488,14 @@ fn encode_image_inpaint(
         execution_mode: request.execution_mode,
         images: vec![request.image.clone()],
         prompt: request.prompt.clone(),
+        negative_prompt: None,
+        aspect_ratio: None,
+        quality: None,
+        seed: None,
         strength: None,
         output: request.output.clone(),
         idempotency_key: request.idempotency_key.clone(),
         task_options: request.task_options.clone(),
-        session_id: request.session_id.clone(),
     };
     encode_image_edit(&synthetic, Some(&request.mask), call)
 }
@@ -2581,7 +2693,7 @@ fn encode_audio_speech(
     json_request(call, Method::POST, "audio/speech", Value::Object(body))
 }
 
-fn decode_audio_speech(response: HttpResponse) -> ProtocolResultValue<ProtocolExecution> {
+pub(super) fn decode_audio_speech(response: HttpResponse) -> ProtocolResultValue<ProtocolExecution> {
     if response.body.is_empty() {
         return Err(ProtocolError::invalid_response(
             "OpenAI speech response is empty",
@@ -2683,7 +2795,7 @@ fn encode_audio_transcription(
     multipart_request(call, Method::POST, "audio/transcriptions", body)
 }
 
-fn default_audio_input_file_name(mime: &str) -> &'static str {
+pub(super) fn default_audio_input_file_name(mime: &str) -> &'static str {
     match mime.split(';').next().unwrap_or(mime).trim() {
         "audio/mpeg" | "audio/mp3" => "audio-input.mp3",
         "audio/wav" | "audio/x-wav" | "audio/wave" => "audio-input.wav",
@@ -2722,12 +2834,19 @@ fn decode_audio_transcription(response: HttpResponse) -> ProtocolResultValue<Pro
         })
         .transpose()?
         .unwrap_or_default();
-    let usage = match value
+    let mut usage = match value
         .get("usage")
         .and_then(|usage| usage.get("type"))
         .and_then(Value::as_str)
     {
-        Some("tokens") => decode_usage(value.get("usage"), None)?,
+        Some("tokens") => decode_usage(value.get("usage")).map(|mut usage| {
+            usage.audio_input_tokens = usage.audio_input_tokens.or_else(|| {
+                value
+                    .pointer("/usage/input_token_details/audio_tokens")
+                    .and_then(Value::as_u64)
+            });
+            usage
+        }),
         Some("duration") => Some(AiUsage {
             audio_seconds: value
                 .pointer("/usage/seconds")
@@ -2740,8 +2859,18 @@ fn decode_audio_transcription(response: HttpResponse) -> ProtocolResultValue<Pro
         // `input_tokens`, `output_tokens`, `total_tokens`, `cost` — and no
         // `type` discriminator. Decoding by field presence keeps the OpenAI
         // shapes working and stops the flat shape settling as `unknown`.
-        None => flat_transcription_usage(&value)?,
+        None => flat_transcription_usage(&value),
     };
+    // `duration` of the verbose and diarized forms is the input audio length;
+    // seconds the usage reports are what was billed and win.
+    if let Some(duration) = value
+        .get("duration")
+        .and_then(Value::as_f64)
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+    {
+        let usage = usage.get_or_insert_with(|| AiUsage::request_units(1));
+        usage.audio_seconds = usage.audio_seconds.or(Some(duration));
+    }
     Ok(ProtocolExecution::Immediate(ProtocolOutput {
         value: json!({
             "text": text,
@@ -2757,7 +2886,7 @@ fn decode_audio_transcription(response: HttpResponse) -> ProtocolResultValue<Pro
     }))
 }
 
-fn flat_transcription_usage(value: &Value) -> ProtocolResultValue<Option<AiUsage>> {
+fn flat_transcription_usage(value: &Value) -> Option<AiUsage> {
     const FIELDS: &[&str] = &[
         "seconds",
         "input_tokens",
@@ -2765,21 +2894,17 @@ fn flat_transcription_usage(value: &Value) -> ProtocolResultValue<Option<AiUsage
         "total_tokens",
         "cost",
     ];
-    let Some(raw) = value.get("usage").filter(|raw| raw.is_object()) else {
-        return Ok(None);
-    };
+    let raw = value.get("usage").filter(|raw| raw.is_object())?;
     if !FIELDS.iter().any(|field| raw.get(*field).is_some()) {
-        return Ok(None);
+        return None;
     }
-    let Some(mut usage) = decode_usage(Some(raw), None)? else {
-        return Ok(None);
-    };
+    let mut usage = decode_usage(Some(raw))?;
     usage.audio_seconds = raw
         .get("seconds")
         .and_then(Value::as_f64)
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
         .or(usage.audio_seconds);
-    Ok(Some(usage))
+    Some(usage)
 }
 
 fn value_string(value: &Value) -> String {
@@ -2789,7 +2914,7 @@ fn value_string(value: &Value) -> String {
     }
 }
 
-fn audio_format(media_type: &str) -> ProtocolResultValue<&'static str> {
+pub(super) fn audio_format(media_type: &str) -> ProtocolResultValue<&'static str> {
     match media_type {
         "audio/mpeg" => Ok("mp3"),
         "audio/opus" => Ok("opus"),
@@ -2808,9 +2933,9 @@ pub(super) fn background_responses_registration() -> (OperationDescriptor, Vec<A
     let api_types = [ApiType::VisionOcr, ApiType::ImageTextToImage, ApiType::ImageImageToImage];
     let descriptor = operation(OPENAI_RESPONSES_BACKGROUND_OPERATION_ID,
         api_types.into_iter().map(|api_type| binding(api_type, [ExecutionMode::NativeTask],
-            [if api_type == ApiType::VisionOcr { buckyos_api::features::VISION } else { "image_generation" }])).collect(), true);
+            [if api_type == ApiType::VisionOcr { buckyos_api::features::VISION } else { "image_generation" }]).explicit_only()).collect(), true);
     let codecs = api_types.into_iter().map(|api_type| Arc::new(OpenAiBackgroundResponsesCodec {
-        descriptor:descriptor.clone(),api_type,reported_cost_currency:None,
+        descriptor:descriptor.clone(),api_type,
     }) as Arc<dyn NativeTaskCodec>).collect();
     (descriptor, codecs)
 }
@@ -2827,7 +2952,6 @@ fn validate_response_id(id: &str) -> ProtocolResultValue<()> {
 struct OpenAiBackgroundResponsesCodec {
     descriptor: OperationDescriptor,
     api_type: ApiType,
-    reported_cost_currency: Option<&'static str>,
 }
 
 #[async_trait]
@@ -2893,7 +3017,7 @@ impl NativeTaskCodec for OpenAiBackgroundResponsesCodec {
                 result_ref: None, result_usage: None, result_artifacts: BTreeMap::new(),
             }),
             NativeTaskOperation::Result if state == NativeTaskState::Succeeded => Ok(NativeTaskOutput::Result(
-                normalize_responses_api_output(decode_response_object(&value, self.reported_cost_currency)?, self.api_type))),
+                normalize_responses_api_output(decode_response_object(&value)?, self.api_type))),
             NativeTaskOperation::Result => Err(ProtocolError::invalid_response("background response is not completed")),
             NativeTaskOperation::Cancel => Ok(NativeTaskOutput::Cancelled { accepted: state == NativeTaskState::Cancelled }),
         }
@@ -2958,6 +3082,55 @@ impl NativeTaskCodec for OpenAiVideoCodec {
     }
 }
 
+/// `POST /videos/extensions`: continues a completed video, identified by the
+/// Provider's video ID, for `seconds` more; the source keeps its resolution.
+fn encode_video_extension(
+    request: &buckyos_api::VideoExtendRequest,
+    input: &NativeTaskInput<'_>,
+) -> ProtocolResultValue<HttpRequest> {
+    let resource = input.context.materialized_resource(&request.video)?;
+    let id = resource
+        .provider_artifact_id
+        .as_deref()
+        .or(request.continuation_handle.as_deref())
+        .filter(|id| !id.is_empty() && id.len() <= 2048 && !id.chars().any(char::is_control))
+        .ok_or_else(|| {
+            ProtocolError::invalid_request(
+                "OpenAI video extension requires a source video ID or explicit continuation handle",
+            )
+        })?;
+    if resource.provider_artifact_id.is_some()
+        && request
+            .continuation_handle
+            .as_deref()
+            .is_some_and(|handle| handle != id)
+    {
+        return Err(ProtocolError::invalid_request(
+            "OpenAI video continuation handle must match the source artifact",
+        ));
+    }
+    if request.resolution.is_some() {
+        return Err(video_unsupported(
+            "OpenAI video extension inherits the source resolution",
+        ));
+    }
+    let mut body = json!({"video": {"id": id}, "prompt": request.prompt});
+    if let Some(seconds) = request.duration_seconds {
+        if !seconds.is_finite() || seconds <= 0.0 || seconds.fract() != 0.0 {
+            return Err(ProtocolError::invalid_request(
+                "OpenAI video extension duration must be a positive whole number of seconds",
+            ));
+        }
+        body["seconds"] = json!(format!("{seconds:.0}"));
+    }
+    let mut http_request = HttpRequest::new(
+        Method::POST,
+        endpoint(&input.context.base_url, "videos/extensions")?,
+    );
+    http_request.body = HttpBody::Json(body);
+    finish_request(&mut http_request, input.context)
+}
+
 fn encode_video_submit(
     input: &NativeTaskInput<'_>,
     api_type: ApiType,
@@ -3004,6 +3177,11 @@ fn encode_video_submit(
         // keeps the source video's model.
         body.push(MultipartPart::bytes("prompt", request.prompt.clone()))?;
         return multipart_request_context(input.context, Method::POST, "videos/edits", body);
+    }
+    if let (AiccCall::VideoExtend(request), ApiType::VideoExtend) =
+        (&codec_input.canonical_request, api_type)
+    {
+        return encode_video_extension(request, input);
     }
     if api_type != ApiType::VideoGenerate {
         return Err(ProtocolError::invalid_request(
@@ -3251,1577 +3429,8 @@ fn decode_video_cancel(response: HttpResponse) -> ProtocolResultValue<NativeTask
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::protocol::{
-        CodecContext, CodecInput, CodecLimits, CodecRegistry, GoldenBody, ProtocolContractHarness,
-        ResolvedCredential,
-    };
-    use crate::video::test_support::{model_contract, plan_parameters};
-    use crate::video::VideoMaterialFacts;
-    use buckyos_api::{
-        AiOutputOptions, AiToolSpec, ComputerEnvironment, ComputerUseRequest, EmbeddingTextRequest,
-        MaskSemantics, VideoCondition, VideoEditRequest, VideoGenerateRequest, VideoOutputSpec,
-        Viewport, VoiceSpec,
-    };
-    use bytes::Bytes;
-    use futures_util::{stream, StreamExt};
-    use reqwest::header::{HeaderMap, HeaderValue};
-    use std::time::{Duration, UNIX_EPOCH};
-
-    fn context() -> CodecContext {
-        CodecContext {
-            base_url: "https://api.openai.com/v1".to_string(),
-            state_coordinate: buckyos_api::ProviderStateCoordinate {
-                provider_profile_id: "openai".into(),
-                adapter_type: OPENAI_RESPONSES_ADAPTER_ID.into(),
-                origin_provider: "openai".into(),
-                origin_model: "test-model".into(),
-            },
-            credential: Some(
-                ResolvedCredential::bearer("secret://openai/key", "top-secret").unwrap(),
-            ),
-            resources: BTreeMap::new(),
-            limits: CodecLimits {
-                request_timeout: Duration::from_secs(30),
-                max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
-                max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-            },
-        }
-    }
-
-    fn context_with_resource(
-        source: &PublicResourceRef,
-        bytes: &'static [u8],
-        mime: &str,
-        file_name: Option<&str>,
-    ) -> CodecContext {
-        let mut context = context();
-        context.resources.insert(
-            crate::resource::ResourceKey::from_ref(source).into_string(),
-            MaterializedResource::new(
-                Bytes::from_static(bytes),
-                mime,
-                file_name.map(str::to_string),
-            )
-            .unwrap(),
-        );
-        context
-    }
-
-    fn input(call: AiccCall) -> CodecInput {
-        CodecInput {
-            canonical_request: call,
-            resolved_parameters: BTreeMap::from([(
-                "provider_model_id".to_string(),
-                json!("openai-test-model"),
-            )]),
-        }
-    }
-
-    fn registry() -> CodecRegistry {
-        let (descriptor, codecs) = openai_responses_adapter();
-        let mut registry = CodecRegistry::default();
-        registry.register_codecs(descriptor, codecs).unwrap();
-        crate::protocol::register_sn_openai_adapter(&mut registry).unwrap();
-        registry
-    }
-
-    #[test]
-    fn registers_seven_operations_without_derived_provider_branches() {
-        let registry = registry();
-        let descriptor = registry.adapter(OPENAI_RESPONSES_ADAPTER_ID).unwrap();
-        assert_eq!(descriptor.protocol_family_id, "openai");
-        assert_eq!(descriptor.base_adapter_id, None);
-        assert_eq!(descriptor.operations.len(), 7);
-        assert!(registry
-            .operation_descriptor(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_RESPONSES_OPERATION_ID,
-                ApiType::Llm,
-            )
-            .is_ok());
-        assert!(registry
-            .native_task_codec(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_VIDEOS_OPERATION_ID,
-                ApiType::VideoGenerate,
-            )
-            .is_ok());
-    }
-
-    #[test]
-    fn responses_accepts_typed_provider_defaults() {
-        let mut body = Map::new();
-        apply_responses_parameters(
-            &mut body,
-            &BTreeMap::from([
-                ("thinking".to_string(), json!({"type": "disabled"})),
-                ("max_output_tokens".to_string(), json!(2048)),
-            ]),
-        )
-        .unwrap();
-        assert_eq!(body["thinking"]["type"], "disabled");
-        assert_eq!(body["max_output_tokens"], 2048);
-
-        assert!(apply_responses_parameters(
-            &mut Map::new(),
-            &BTreeMap::from([("max_output_tokens".to_string(), json!(0))]),
-        )
-        .is_err());
-    }
-
-    fn response_fixture(value: Value) -> HttpResponse {
-        ProtocolContractHarness::default().response(StatusCode::OK,
-            &[("content-type", "application/json")], Bytes::from(serde_json::to_vec(&value).unwrap()),
-            "response-test", UNIX_EPOCH).unwrap()
-    }
-
-    #[tokio::test]
-    async fn background_responses_cover_submit_poll_result_cancel_and_failure() {
-        let registry = registry();
-        let context = context();
-        let request = input(AiccCall::ImagesGenerate(TextToImageInvokeRequest::new("test@p", "A blue square")));
-        let parameters = &request.resolved_parameters;
-        let wire = registry.encode_native(crate::protocol::SN_OPENAI_ADAPTER_ID,
-            OPENAI_RESPONSES_BACKGROUND_OPERATION_ID, ApiType::ImageTextToImage,
-            &NativeTaskInput {operation:NativeTaskOperation::Submit,remote_task_id:None,
-                codec_input:Some(&request),resolved_parameters:parameters,context:&context}).unwrap();
-        let HttpBody::Json(body) = wire.body else { panic!("JSON expected") };
-        assert_eq!(body["background"], true);
-        assert_eq!(body["stream"], false);
-        assert_eq!(body["tools"][0]["type"], "image_generation");
-        let id = format!("resp_{}=", "x".repeat(512));
-        let NativeTaskOutput::Submitted(handle) = registry.decode_native(crate::protocol::SN_OPENAI_ADAPTER_ID,
-            OPENAI_RESPONSES_BACKGROUND_OPERATION_ID, ApiType::ImageTextToImage, NativeTaskOperation::Submit,
-            response_fixture(json!({"id":id,"status":"queued","background":true}))).await.unwrap() else {panic!("submit expected")};
-        assert_eq!(handle.state, NativeTaskState::Queued);
-        assert!(handle.cancel_supported);
-        assert!(registry.decode_native(crate::protocol::SN_OPENAI_ADAPTER_ID,
-            OPENAI_RESPONSES_BACKGROUND_OPERATION_ID,ApiType::ImageTextToImage,NativeTaskOperation::Submit,
-            response_fixture(json!({"id":id,"status":"completed","background":false}))).await.is_err());
-        for (operation, method, suffix) in [(NativeTaskOperation::Status, Method::GET, ""),
-            (NativeTaskOperation::Result, Method::GET, ""), (NativeTaskOperation::Cancel, Method::POST, "/cancel")] {
-            let wire = registry.encode_native(crate::protocol::SN_OPENAI_ADAPTER_ID, OPENAI_RESPONSES_BACKGROUND_OPERATION_ID,
-                ApiType::ImageTextToImage, &NativeTaskInput {operation, remote_task_id:Some(&id),codec_input:None,
-                    resolved_parameters:parameters,context:&context}).unwrap();
-            assert_eq!(wire.method, method);
-            assert!(wire.url.ends_with(&format!("responses/{id}{suffix}")));
-        }
-        for status in ["failed", "incomplete", "unknown"] {
-            assert!(registry.decode_native(crate::protocol::SN_OPENAI_ADAPTER_ID, OPENAI_RESPONSES_BACKGROUND_OPERATION_ID,
-                ApiType::ImageTextToImage, NativeTaskOperation::Status,
-                response_fixture(json!({"id":id,"status":status,"error":{"code":"server_error","message":"failed"}}))).await.is_err());
-        }
-        let NativeTaskOutput::Result(output) = registry.decode_native(crate::protocol::SN_OPENAI_ADAPTER_ID,
-            OPENAI_RESPONSES_BACKGROUND_OPERATION_ID, ApiType::VisionOcr, NativeTaskOperation::Result,
-            response_fixture(json!({"id":id,"status":"completed","output":[{"type":"message","role":"assistant",
-                "content":[{"type":"output_text","text":"4827"}]}],"usage":{"input_tokens":4,"output_tokens":3,"total_tokens":7}})))
-            .await.unwrap() else {panic!("result expected")};
-        assert_eq!(output.value["text"], "4827");
-        assert_eq!(output.usage.unwrap().total_tokens, Some(7));
-        assert!(matches!(registry.decode_native(crate::protocol::SN_OPENAI_ADAPTER_ID, OPENAI_RESPONSES_BACKGROUND_OPERATION_ID,
-            ApiType::VisionOcr, NativeTaskOperation::Cancel,
-            response_fixture(json!({"id":id,"status":"cancelled"}))).await.unwrap(), NativeTaskOutput::Cancelled {accepted:true}));
-        assert!(validate_response_id("../other").is_err());
-    }
-
-    #[test]
-    fn computer_observation_handshake_is_correlated_and_never_executes_effects() {
-        let screenshot = PublicResourceRef::base64("image/png".into(), "cG5n".into());
-        let context = context_with_resource(&screenshot, b"png", "image/png", None);
-        let request = input(AiccCall::ComputerUse(ComputerUseRequest::new("test@p", "Click".into(),
-            ComputerEnvironment {environment_id:"browser".into(),session_id:"s".into(),screenshot,
-                viewport:Viewport {width:1280,height:720}}, vec!["left_click".into()])));
-        let registry = registry();
-        let response = response_fixture(json!({"id":"resp_1","status":"completed","output":[
-            {"type":"computer_call","call_id":"call_1","actions":[{"type":"screenshot"}]}],
-            "usage":{"input_tokens":4,"output_tokens":3,"total_tokens":7}}));
-        let (wire, usage) = registry.continuation_request(OPENAI_RESPONSES_ADAPTER_ID, OPENAI_RESPONSES_OPERATION_ID,
-            ApiType::AgentComputerUse, &response, &request, &context).unwrap().unwrap();
-        let HttpBody::Json(body) = wire.body else {panic!("JSON expected")};
-        assert_eq!(body["previous_response_id"], "resp_1");
-        assert_eq!(body["input"][0]["call_id"], "call_1");
-        assert_eq!(body["input"][0]["output"]["type"], "computer_screenshot");
-        assert_eq!(body["input"][0]["output"]["image_url"], "data:image/png;base64,cG5n");
-        assert_eq!(body["input"][0]["output"]["detail"], "original");
-        assert_eq!(usage.unwrap().total_tokens, Some(7));
-        let action = response_fixture(json!({"output":[{"type":"computer_call","actions":[{"type":"click","button":"left","x":640,"y":360}]}]}));
-        assert!(registry.continuation_request(OPENAI_RESPONSES_ADAPTER_ID, OPENAI_RESPONSES_OPERATION_ID,
-            ApiType::AgentComputerUse, &action, &request, &context).unwrap().is_none());
-        let invalid = response_fixture(json!({"id":"resp_1","output":[{"type":"computer_call","actions":[{"type":"screenshot"}]}]}));
-        assert!(registry.continuation_request(OPENAI_RESPONSES_ADAPTER_ID, OPENAI_RESPONSES_OPERATION_ID,
-            ApiType::AgentComputerUse, &invalid, &request, &context).is_err());
-    }
-
-    #[test]
-    fn responses_nests_typed_translation_options_in_the_user_input_text() {
-        let mut body = Map::from_iter([(
-            "input".to_owned(),
-            json!([{"role":"user","content":[{"type":"input_text","text":"hello"}]}]),
-        )]);
-        apply_responses_parameters(
-            &mut body,
-            &BTreeMap::from([(
-                "translation_options".to_owned(),
-                json!({"source_language":"en","target_language":"zh"}),
-            )]),
-        )
-        .unwrap();
-        assert_eq!(
-            body["input"][0]["content"][0]["translation_options"],
-            json!({"source_language":"en","target_language":"zh"})
-        );
-
-        assert!(apply_responses_parameters(
-            &mut Map::from_iter([(
-                "input".to_owned(),
-                json!([{"role":"user","content":[{"type":"input_text","text":"hello"}]}]),
-            )]),
-            &BTreeMap::from([(
-                "translation_options".to_owned(),
-                json!({"source_language":"en"}),
-            )]),
-        )
-        .is_err());
-    }
-
-    #[tokio::test]
-    async fn gpt_56_computer_use_maps_observation_and_action() {
-        let screenshot = PublicResourceRef::base64("image/png".to_owned(), "cG5n".to_owned());
-        let context = context_with_resource(&screenshot, b"png", "image/png", None);
-        let request = ComputerUseRequest::new(
-            "gpt-5.6@openai-main",
-            "Click the button".to_owned(),
-            ComputerEnvironment {
-                environment_id: "browser".to_owned(),
-                session_id: "session-1".to_owned(),
-                screenshot,
-                viewport: Viewport {
-                    width: 1280,
-                    height: 720,
-                },
-            },
-            vec!["left_click".to_owned()],
-        );
-        let registry = registry();
-        let wire = registry
-            .encode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_RESPONSES_OPERATION_ID,
-                ApiType::AgentComputerUse,
-                &input(AiccCall::ComputerUse(request)),
-                &context,
-            )
-            .unwrap();
-        let HttpBody::Json(body) = wire.body else {
-            panic!("expected JSON body")
-        };
-        assert_eq!(body["model"], "openai-test-model");
-        assert_eq!(body["tools"], json!([{"type":"computer"}]));
-        assert!(body["input"][0]["content"][1]["image_url"]
-            .as_str()
-            .unwrap()
-            .starts_with("data:image/png;base64,"));
-
-        let response = ProtocolContractHarness::default()
-            .response(
-                StatusCode::OK,
-                &[("content-type", "application/json")],
-                Bytes::from_static(br#"{"output":[{"type":"computer_call","action":{"type":"click","button":"left","x":640,"y":360}}],"usage":{"input_tokens":4,"output_tokens":3,"total_tokens":7}}"#),
-                "computer-1",
-                UNIX_EPOCH,
-            )
-            .unwrap();
-        let ProtocolExecution::Immediate(output) = registry
-            .decode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_RESPONSES_OPERATION_ID,
-                ApiType::AgentComputerUse,
-                response,
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("expected immediate computer-use output")
-        };
-        assert_eq!(output.value["actions"][0]["type"], "left_click");
-        assert_eq!(output.value["actions"][0]["x"], 640.0);
-        assert_eq!(output.value["requires_next_observation"], true);
-    }
-
-    #[test]
-    fn encodes_responses_messages_tools_structured_output_and_reasoning() {
-        let mut request = LlmChatInvokeRequest::new(
-            "ignored@instance",
-            vec![
-                AiMessage::text(AiRole::Developer, "be precise"),
-                AiMessage::new(
-                    AiRole::User,
-                    vec![
-                        AiContent::Text {
-                            text: "weather?".to_string(),
-                        },
-                        AiContent::Image {
-                            source: PublicResourceRef::url(
-                                "https://example.test/image.png".to_string(),
-                                Some("image/png".to_string()),
-                            ),
-                        },
-                    ],
-                ),
-                AiMessage::new(
-                    AiRole::Assistant,
-                    vec![
-                        AiContent::Thinking {
-                            source: buckyos_api::ProviderStateCoordinate::unbound(),
-                            summary: Some("ignored neutral summary".to_string()),
-                            text: None,
-                            provider_metadata: None,
-                        },
-                        AiContent::Text {
-                            text: "checking weather".to_string(),
-                        },
-                        AiContent::ProviderState {
-                            source: context().state_coordinate,
-                            provider: "openai".to_string(),
-                            value: json!({"type":"reasoning","id":"rs_1","encrypted_content":"opaque"}),
-                        },
-                        AiContent::ToolUse {
-                            call_id: "call_1".to_string(),
-                            name: "weather".to_string(),
-                            args: HashMap::from([("city".to_string(), json!("Paris"))]),
-                        },
-                    ],
-                ),
-                AiMessage::new(
-                    AiRole::Assistant,
-                    vec![
-                        AiContent::Text {
-                            text: "cannot answer fully".to_string(),
-                        },
-                        AiContent::ProviderState {
-                            source: context().state_coordinate,
-                            provider: "openai".to_string(),
-                            value: json!({"type":"refusal","refusal":"restricted"}),
-                        },
-                    ],
-                ),
-                AiMessage::new(
-                    AiRole::Tool,
-                    vec![AiContent::ToolResult {
-                        call_id: "call_1".to_string(),
-                        content: vec![AiToolResultContent::text("sunny")],
-                        is_error: false,
-                    }],
-                ),
-            ],
-        );
-        request.tools.push(AiToolSpec {
-            tool_type: "function".to_string(),
-            name: "weather".to_string(),
-            description: "Weather lookup".to_string(),
-            args_json_schema: json!({"type":"object","properties":{"city":{"type":"string"}}}),
-            output_schema: None,
-        });
-        request.response_format = Some(buckyos_api::LlmResponseFormat::json_schema(
-            Some("answer".to_string()),
-            json!({"type":"object"}),
-            Some(true),
-        ));
-        request.max_output_tokens = Some(256);
-        request.execution_mode = AiccExecutionMode::Stream;
-        let mut input = input(AiccCall::ChatCompletionsCreate(request));
-        input.resolved_parameters.insert(
-            "reasoning".to_string(),
-            json!({"effort":"high","summary":"auto"}),
-        );
-        let request = registry()
-            .encode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_RESPONSES_OPERATION_ID,
-                ApiType::Llm,
-                &input,
-                &context(),
-            )
-            .unwrap();
-        let golden = ProtocolContractHarness::default()
-            .request(&request)
-            .unwrap();
-        assert_eq!(golden.url, "https://api.openai.com/v1/responses");
-        assert_eq!(golden.headers["authorization"], "[REDACTED]");
-        let GoldenBody::Json(ref body) = golden.body else {
-            panic!("expected JSON request")
-        };
-        assert_eq!(body["model"], "openai-test-model");
-        assert_eq!(body["text"]["format"]["type"], "json_schema");
-        assert_eq!(body["reasoning"]["effort"], "high");
-        assert_eq!(body["stream"], true);
-        assert!(body.get("execution_mode").is_none());
-        let inputs = body["input"].as_array().unwrap();
-        assert!(inputs.iter().any(|item| {
-            item["type"] == "message"
-                && item["role"] == "assistant"
-                && item["content"].as_array().is_some_and(|content| {
-                    content.iter().any(|part| {
-                        part["type"] == "output_text" && part["text"] == "checking weather"
-                    })
-                })
-        }));
-        assert!(inputs.iter().any(|item| item["type"] == "reasoning"));
-        assert!(inputs.iter().any(|item| item["type"] == "function_call"));
-        assert!(inputs.iter().any(|item| {
-            item["type"] == "message"
-                && item["content"]
-                    .as_array()
-                    .is_some_and(|content| content.iter().any(|part| part["type"] == "refusal"))
-        }));
-        assert!(inputs
-            .iter()
-            .any(|item| item["type"] == "function_call_output"));
-        ProtocolContractHarness::default()
-            .assert_no_secrets(&format!("{request:?} {golden:?}"), &["top-secret"])
-            .unwrap();
-    }
-
-    #[test]
-    fn rejects_input_media_in_assistant_responses_history() {
-        let request = LlmChatInvokeRequest::new(
-            "ignored@instance",
-            vec![AiMessage::new(
-                AiRole::Assistant,
-                vec![AiContent::Image {
-                    source: PublicResourceRef::url(
-                        "https://example.test/image.png".to_string(),
-                        Some("image/png".to_string()),
-                    ),
-                }],
-            )],
-        );
-        let error = registry()
-            .encode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_RESPONSES_OPERATION_ID,
-                ApiType::Llm,
-                &input(AiccCall::ChatCompletionsCreate(request)),
-                &context(),
-            )
-            .unwrap_err();
-        assert!(error.message.contains("assistant history"));
-    }
-
-    #[tokio::test]
-    async fn decodes_ordered_response_tools_reasoning_images_usage_and_provider_state() {
-        let response = ProtocolContractHarness::default()
-            .response(
-                StatusCode::OK,
-                &[("content-type", "application/json")],
-                Bytes::from_static(
-                    br#"{
-                      "id":"resp_1","status":"completed",
-                      "output":[
-                        {"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"why"}],"encrypted_content":"opaque"},
-                        {"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer","annotations":[]}]},
-                        {"type":"function_call","call_id":"call_1","name":"weather","arguments":"{\"city\":\"Paris\"}"},
-                        {"type":"image_generation_call","id":"ig_1","status":"completed","result":"aW1hZ2U=","output_format":"png"},
-                        {"type":"web_search_call","id":"ws_1","status":"completed"}
-                      ],
-                      "usage":{"input_tokens":5,"output_tokens":7,"total_tokens":12,"cost":0.0125,"cost_currency":"USD","input_tokens_details":{"cached_tokens":2},"output_tokens_details":{"reasoning_tokens":3}}
-                    }"#,
-                ),
-                "request-1",
-                UNIX_EPOCH,
-            )
-            .unwrap();
-        let ProtocolExecution::Immediate(mut output) = registry()
-            .decode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_RESPONSES_OPERATION_ID,
-                ApiType::Llm,
-                response,
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("expected immediate result")
-        };
-        crate::protocol::bind_provider_state_source(&mut output.value, &context().state_coordinate);
-        let usage = output.usage.unwrap();
-        assert_eq!(usage.total_tokens, Some(12));
-        assert_eq!(usage.cache_read_input_tokens, Some(2));
-        assert_eq!(usage.reasoning_tokens, Some(3));
-        assert_eq!(
-            usage.cost,
-            Some(buckyos_api::AiCost {
-                amount: 0.0125,
-                currency: "USD".to_owned(),
-            })
-        );
-        assert!(usage.reported_cost.is_some());
-        assert_eq!(output.value["message"]["content"][0]["type"], "thinking");
-        assert_eq!(
-            output.value["message"]["content"][1]["type"],
-            "provider_state"
-        );
-        let image_state = output.value["provider_states"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|state| state["value"]["type"] == "image_generation_call")
-            .unwrap();
-        assert_eq!(image_state["value"]["result"]["kind"], "base64");
-        assert!(!image_state["value"]["result"].is_string());
-
-        let assistant: AiMessage = serde_json::from_value(output.value["message"].clone()).unwrap();
-        let request = LlmChatInvokeRequest::new(
-            "ignored@instance",
-            vec![AiMessage::text(AiRole::User, "continue"), assistant],
-        );
-        let wire = registry()
-            .encode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_RESPONSES_OPERATION_ID,
-                ApiType::Llm,
-                &input(AiccCall::ChatCompletionsCreate(request)),
-                &context(),
-            )
-            .unwrap();
-        let HttpBody::Json(body) = wire.body else {
-            panic!("expected JSON")
-        };
-        let replay = body["input"].as_array().unwrap();
-        assert_eq!(
-            &replay[1..],
-            json!([
-                {"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"why"}],"encrypted_content":"opaque"},
-                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer","annotations":[]}]},
-                {"type":"function_call","call_id":"call_1","name":"weather","arguments":"{\"city\":\"Paris\"}"},
-                {"type":"image_generation_call","id":"ig_1","status":"completed","result":"aW1hZ2U=","output_format":"png"},
-                {"type":"web_search_call","id":"ws_1","status":"completed"}
-            ])
-            .as_array()
-            .unwrap()
-        );
-        assert_eq!(output.value["message"]["content"][2]["text"], "answer");
-        assert_eq!(output.value["tool_calls"][0]["args"]["city"], "Paris");
-        assert_eq!(output.value["images"][0]["kind"], "base64");
-        assert_eq!(output.artifacts[0].mime.as_deref(), Some("image/png"));
-    }
-
-    #[tokio::test]
-    async fn rejects_failed_missing_and_invalid_responses_image_results() {
-        for output_item in [
-            json!({"type":"image_generation_call","status":"failed"}),
-            json!({"type":"image_generation_call","status":"completed"}),
-            json!({"type":"image_generation_call","status":"completed","result":"%%%"}),
-        ] {
-            let response = ProtocolContractHarness::default()
-                .response(
-                    StatusCode::OK,
-                    &[],
-                    Bytes::from(
-                        serde_json::to_vec(&json!({
-                            "id": "resp_image_error",
-                            "status": "completed",
-                            "output": [output_item]
-                        }))
-                        .unwrap(),
-                    ),
-                    "request-image-error",
-                    UNIX_EPOCH,
-                )
-                .unwrap();
-            let error = registry()
-                .decode(
-                    OPENAI_RESPONSES_ADAPTER_ID,
-                    OPENAI_RESPONSES_OPERATION_ID,
-                    ApiType::ImageTextToImage,
-                    response,
-                )
-                .await
-                .unwrap_err();
-            assert_eq!(error.kind, ProtocolErrorKind::InvalidResponse);
-            let public_error: buckyos_api::AiccError = error.into();
-            assert_eq!(public_error.code, buckyos_api::AiccErrorCode::ProviderError);
-        }
-    }
-
-    #[tokio::test]
-    async fn decodes_fragmented_responses_sse_and_rejects_missing_final() {
-        let completed = concat!(
-            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hel\",\"output_index\":0,\"content_index\":0}\n\n",
-            "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{}\"}\n\n",
-            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n"
-        );
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-        let split = completed.len() / 2;
-        let response = StreamingHttpResponse {
-            status: StatusCode::OK,
-            headers: headers.clone(),
-            body: Box::pin(stream::iter(vec![
-                Ok(Bytes::copy_from_slice(&completed.as_bytes()[..split])),
-                Ok(Bytes::copy_from_slice(&completed.as_bytes()[split..])),
-            ])),
-            request_id: "request-stream".to_string(),
-            retry_after: None,
-        };
-        let mut stream = registry()
-            .decode_stream(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_RESPONSES_OPERATION_ID,
-                ApiType::Llm,
-                response,
-            )
-            .await
-            .unwrap();
-        let events = stream.events.by_ref().collect::<Vec<_>>().await;
-        assert!(events.iter().all(Result::is_ok));
-        assert!(matches!(
-            events.last().unwrap().as_ref().unwrap(),
-            ProtocolEvent::Final(_)
-        ));
-
-        let trailing = format!(
-            "{completed}event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"late\"}}\n\n"
-        );
-        let response = StreamingHttpResponse {
-            status: StatusCode::OK,
-            headers: headers.clone(),
-            body: Box::pin(stream::iter(vec![Ok(Bytes::from(trailing))])),
-            request_id: "request-trailing".to_string(),
-            retry_after: None,
-        };
-        let stream = registry()
-            .decode_stream(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_RESPONSES_OPERATION_ID,
-                ApiType::Llm,
-                response,
-            )
-            .await
-            .unwrap();
-        let events = stream.events.collect::<Vec<_>>().await;
-        assert!(matches!(events.first(), Some(Ok(ProtocolEvent::Delta(_)))));
-        assert!(events.last().unwrap().is_err());
-
-        let response = StreamingHttpResponse {
-            status: StatusCode::OK,
-            headers,
-            body: Box::pin(stream::iter(vec![Ok(Bytes::from_static(
-                b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
-            ))])),
-            request_id: "request-truncated".to_string(),
-            retry_after: None,
-        };
-        let stream = registry()
-            .decode_stream(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_RESPONSES_OPERATION_ID,
-                ApiType::Llm,
-                response,
-            )
-            .await
-            .unwrap();
-        let events = stream.events.collect::<Vec<_>>().await;
-        assert!(events.last().unwrap().is_err());
-    }
-
-    #[tokio::test]
-    async fn maps_openai_http_errors_with_request_id_and_retry_after() {
-        let response = ProtocolContractHarness::default()
-            .response(
-                StatusCode::TOO_MANY_REQUESTS,
-                &[("retry-after", "2")],
-                Bytes::from_static(
-                    br#"{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"slow down"}}"#,
-                ),
-                "request-rate",
-                UNIX_EPOCH,
-            )
-            .unwrap();
-        let error = registry()
-            .decode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_RESPONSES_OPERATION_ID,
-                ApiType::Llm,
-                response,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind, ProtocolErrorKind::Transport);
-        assert_eq!(error.request_id.as_deref(), Some("request-rate"));
-        assert_eq!(error.retry_after, Some(Duration::from_secs(2)));
-        assert!(error.message.contains("rate_limit_exceeded"));
-
-        let stream_response = StreamingHttpResponse {
-            status: StatusCode::BAD_REQUEST,
-            headers: HeaderMap::new(),
-            body: Box::pin(stream::iter(vec![Ok(Bytes::from_static(
-                br#"{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"context is too long"}}"#,
-            ))])),
-            request_id: "request-context".to_string(),
-            retry_after: None,
-        };
-        let error = registry()
-            .decode_stream(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_RESPONSES_OPERATION_ID,
-                ApiType::Llm,
-                stream_response,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind, ProtocolErrorKind::InvalidRequest);
-        assert_eq!(error.request_id.as_deref(), Some("request-context"));
-        assert!(error.message.contains("context_length_exceeded"));
-
-        let numeric_error = openai_http_error(
-            StatusCode::BAD_GATEWAY,
-            br#"{"error":{"code":502,"message":"Provider error"}}"#,
-            "request-provider",
-            None,
-        );
-        assert_eq!(numeric_error.provider_code.as_deref(), Some("502"));
-        assert!(numeric_error.message.contains("502"));
-    }
-
-    #[test]
-    fn openai_http_error_keeps_status_and_bounded_redacted_plain_text() {
-        let body = format!(
-            "upstream timed out Bearer secret-value sk-123456789012345 {}",
-            "detail ".repeat(200)
-        );
-        let error = openai_http_error(
-            StatusCode::GATEWAY_TIMEOUT,
-            body.as_bytes(),
-            "request-timeout",
-            None,
-        );
-        assert_eq!(error.kind, ProtocolErrorKind::Timeout);
-        assert_eq!(error.http_status, Some(504));
-        assert!(error.message.contains("HTTP 504 Gateway Timeout"));
-        assert!(error.message.contains("upstream timed out"));
-        assert!(!error.message.contains("secret-value"));
-        assert!(!error.message.contains("sk-123456789012345"));
-        assert!(error.message.len() < 600);
-
-        let error = openai_http_error(
-            StatusCode::BAD_GATEWAY,
-            b"<!DOCTYPE html><html>private upstream error</html>",
-            "request-html",
-            None,
-        );
-        assert!(error.message.contains("HTTP 502 Bad Gateway"));
-        assert!(error.message.contains("HTML error body (omitted)"));
-        assert!(!error.message.contains("private upstream error"));
-        assert!(!error.message.contains('<'));
-    }
-
-    #[tokio::test]
-    async fn embeddings_round_trip_and_reject_non_text_resources() {
-        let request = EmbeddingTextRequest::new(
-            "ignored@instance",
-            vec![
-                EmbeddingTextItem::Text {
-                    text: "one".to_string(),
-                    id: Some("a".to_string()),
-                },
-                EmbeddingTextItem::Text {
-                    text: "two".to_string(),
-                    id: Some("b".to_string()),
-                },
-            ],
-        );
-        let wire = registry()
-            .encode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_EMBEDDINGS_OPERATION_ID,
-                ApiType::EmbeddingText,
-                &input(AiccCall::EmbeddingText(request)),
-                &context(),
-            )
-            .unwrap();
-        let GoldenBody::Json(body) = ProtocolContractHarness::default()
-            .request(&wire)
-            .unwrap()
-            .body
-        else {
-            panic!("expected JSON")
-        };
-        assert_eq!(body["input"], json!(["one", "two"]));
-
-        let response = ProtocolContractHarness::default()
-            .response(
-                StatusCode::OK,
-                &[],
-                Bytes::from_static(
-                    br#"{"object":"list","model":"text-embedding-test","data":[{"object":"embedding","index":0,"embedding":[0.25,0.75]}],"usage":{"prompt_tokens":3,"total_tokens":3}}"#,
-                ),
-                "request-embedding",
-                UNIX_EPOCH,
-            )
-            .unwrap();
-        let ProtocolExecution::Immediate(output) = registry()
-            .decode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_EMBEDDINGS_OPERATION_ID,
-                ApiType::EmbeddingText,
-                response,
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("expected immediate")
-        };
-        assert_eq!(output.value["data"][0]["embedding"][1], 0.75);
-        assert_eq!(output.usage.unwrap().input_tokens, Some(3));
-    }
-
-    #[tokio::test]
-    async fn images_generate_and_edit_use_independent_wire_operations() {
-        let mut generate = TextToImageInvokeRequest::new("ignored@instance", "a lighthouse");
-        generate.size = Some("1024x1024".to_string());
-        generate.output = Some(AiOutputOptions {
-            media_type: Some("image/png".to_string()),
-            ..AiOutputOptions::default()
-        });
-        let responses_wire = registry()
-            .encode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_RESPONSES_OPERATION_ID,
-                ApiType::ImageTextToImage,
-                &input(AiccCall::ImagesGenerate(generate.clone())),
-                &context(),
-            )
-            .unwrap();
-        let GoldenBody::Json(responses_body) = ProtocolContractHarness::default()
-            .request(&responses_wire)
-            .unwrap()
-            .body
-        else {
-            panic!("expected Responses JSON")
-        };
-        assert_eq!(responses_body["tools"][0]["type"], "image_generation");
-        assert_eq!(responses_body["tools"][0]["action"], "generate");
-
-        let wire = registry()
-            .encode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_IMAGES_GENERATE_OPERATION_ID,
-                ApiType::ImageTextToImage,
-                &input(AiccCall::ImagesGenerate(generate)),
-                &context(),
-            )
-            .unwrap();
-        assert_eq!(wire.url, "https://api.openai.com/v1/images/generations");
-
-        let image = PublicResourceRef::base64("image/png".to_string(), "aW1hZ2U=".to_string());
-        let materialized_context =
-            context_with_resource(&image, b"image", "image/png", Some("input.png"));
-        let edit = ImageToImageRequest::new(
-            "ignored@instance",
-            vec![image.clone()],
-            "add clouds".to_string(),
-        );
-        let responses_wire = registry()
-            .encode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_RESPONSES_OPERATION_ID,
-                ApiType::ImageImageToImage,
-                &input(AiccCall::ImageToImage(edit.clone())),
-                &materialized_context,
-            )
-            .unwrap();
-        let GoldenBody::Json(responses_body) = ProtocolContractHarness::default()
-            .request(&responses_wire)
-            .unwrap()
-            .body
-        else {
-            panic!("expected Responses JSON")
-        };
-        assert_eq!(responses_body["tools"][0]["action"], "edit");
-        assert_eq!(
-            responses_body["input"][0]["content"][1]["type"],
-            "input_image"
-        );
-
-        let wire = registry()
-            .encode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_IMAGES_EDIT_OPERATION_ID,
-                ApiType::ImageImageToImage,
-                &input(AiccCall::ImageToImage(edit)),
-                &materialized_context,
-            )
-            .unwrap();
-        let GoldenBody::Multipart(parts) = ProtocolContractHarness::default()
-            .request(&wire)
-            .unwrap()
-            .body
-        else {
-            panic!("expected multipart")
-        };
-        assert!(parts.iter().any(|part| part.name == "image"));
-
-        let inpaint = ImageInpaintRequest {
-            exact_model: "ignored@instance".to_string(),
-            trace_id: None,
-            execution_mode: Default::default(),
-            image: image.clone(),
-            mask: image,
-            prompt: "replace sky".to_string(),
-            mask_semantics: Some(MaskSemantics::AlphaZeroIsEditArea),
-            output: None,
-            idempotency_key: None,
-            task_options: None,
-            session_id: None,
-        };
-        assert!(registry()
-            .encode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_IMAGES_EDIT_OPERATION_ID,
-                ApiType::ImageInpaint,
-                &input(AiccCall::ImageInpaint(inpaint)),
-                &materialized_context,
-            )
-            .is_ok());
-
-        let response = ProtocolContractHarness::default()
-            .response(
-                StatusCode::OK,
-                &[],
-                Bytes::from_static(br#"{"data":[{"b64_json":"aW1hZ2U=","output_format":"png"}]}"#),
-                "request-image",
-                UNIX_EPOCH,
-            )
-            .unwrap();
-        let ProtocolExecution::Immediate(output) = registry()
-            .decode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_IMAGES_GENERATE_OPERATION_ID,
-                ApiType::ImageTextToImage,
-                response,
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("expected immediate")
-        };
-        assert_eq!(output.artifacts.len(), 1);
-    }
-
-    /// OpenRouter's transcription reports a flat usage object without the
-    /// OpenAI `type` discriminator; decoding it keeps the tokens and the cost.
-    #[tokio::test]
-    async fn openrouter_transcription_decodes_flat_usage_and_cost() {
-        let body = json!({
-            "text": "今天上海天气不错",
-            "usage": {
-                "seconds": 3.5,
-                "input_tokens": 12,
-                "output_tokens": 7,
-                "total_tokens": 19,
-                "cost": 0.000508
-            }
-        });
-        let response = ProtocolContractHarness::default()
-            .response(
-                StatusCode::OK,
-                &[("content-type", "application/json")],
-                Bytes::from(body.to_string()),
-                "request-openrouter-asr",
-                UNIX_EPOCH,
-            )
-            .unwrap();
-        let ProtocolExecution::Immediate(output) = registry()
-            .decode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_AUDIO_TRANSCRIPTIONS_OPERATION_ID,
-                ApiType::AudioSpeechRecognition,
-                response,
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("expected immediate")
-        };
-        let usage = output.usage.expect("flat usage must decode");
-        assert_eq!(usage.input_tokens, Some(12));
-        assert_eq!(usage.output_tokens, Some(7));
-        assert_eq!(usage.total_tokens, Some(19));
-        assert_eq!(usage.reported_cost, Some(0.000508));
-        assert_eq!(usage.audio_seconds, Some(3.5));
-    }
-
-    #[tokio::test]
-    async fn audio_speech_and_materialized_url_transcription_map_multipart_and_usage() {
-        let speech = AudioTextToSpeechRequest::new(
-            "ignored@instance",
-            "hello".to_string(),
-            VoiceSpec::default(),
-        );
-        let mut speech_input = input(AiccCall::AudioTextToSpeech(speech));
-        speech_input
-            .resolved_parameters
-            .insert("voice".to_string(), json!("alloy"));
-        let wire = registry()
-            .encode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_AUDIO_SPEECH_OPERATION_ID,
-                ApiType::AudioTextToSpeech,
-                &speech_input,
-                &context(),
-            )
-            .unwrap();
-        assert_eq!(wire.url, "https://api.openai.com/v1/audio/speech");
-        let response = ProtocolContractHarness::default()
-            .response(
-                StatusCode::OK,
-                &[("content-type", "audio/mpeg")],
-                Bytes::from_static(b"audio"),
-                "request-speech",
-                UNIX_EPOCH,
-            )
-            .unwrap();
-        let ProtocolExecution::Immediate(output) = registry()
-            .decode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_AUDIO_SPEECH_OPERATION_ID,
-                ApiType::AudioTextToSpeech,
-                response,
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("expected speech")
-        };
-        assert_eq!(output.artifacts[0].mime.as_deref(), Some("audio/mpeg"));
-        assert_eq!(output.usage, Some(AiUsage::request_units(1)));
-
-        let audio = PublicResourceRef::url(
-            "https://download.invalid/audio.wav?credential=must-not-leak".to_string(),
-            Some("audio/wav".to_string()),
-        );
-        let materialized_context =
-            context_with_resource(&audio, b"audio", "audio/wav", Some("audio.wav"));
-        let mut transcription =
-            AudioSpeechRecognitionRequest::new("ignored@instance", audio.clone());
-        transcription.timestamps = Some("segment".to_string());
-        let error = registry()
-            .encode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_AUDIO_TRANSCRIPTIONS_OPERATION_ID,
-                ApiType::AudioSpeechRecognition,
-                &input(AiccCall::AudioSpeechRecognition(transcription.clone())),
-                &context(),
-            )
-            .unwrap_err();
-        assert_eq!(error.kind, ProtocolErrorKind::InvalidRequest);
-        let rendered_error = format!("{error:?}");
-        assert!(!rendered_error.contains("must-not-leak"));
-        assert!(!rendered_error.contains("audio"));
-        assert!(!rendered_error.contains("top-secret"));
-        let wire = registry()
-            .encode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_AUDIO_TRANSCRIPTIONS_OPERATION_ID,
-                ApiType::AudioSpeechRecognition,
-                &input(AiccCall::AudioSpeechRecognition(transcription)),
-                &materialized_context,
-            )
-            .unwrap();
-        let GoldenBody::Multipart(parts) = ProtocolContractHarness::default()
-            .request(&wire)
-            .unwrap()
-            .body
-        else {
-            panic!("expected multipart")
-        };
-        assert!(parts.iter().any(|part| part.name == "file"));
-        let file = parts.iter().find(|part| part.name == "file").unwrap();
-        assert_eq!(file.bytes, b"audio");
-        assert_eq!(file.mime.as_deref(), Some("audio/wav"));
-        assert_eq!(file.file_name.as_deref(), Some("audio.wav"));
-        assert!(parts
-            .iter()
-            .any(|part| part.name == "response_format" && part.bytes == b"verbose_json"));
-        let rendered_request = format!("{wire:?}");
-        assert!(!rendered_request.contains("must-not-leak"));
-        assert!(!rendered_request.contains("top-secret"));
-
-        let response = ProtocolContractHarness::default()
-            .response(
-                StatusCode::OK,
-                &[],
-                Bytes::from_static(
-                    br#"{"text":"hello","segments":[{"id":0,"start":0.0,"end":1.0,"text":"hello"}],"usage":{"type":"tokens","input_tokens":2,"output_tokens":1,"total_tokens":3}}"#,
-                ),
-                "request-asr",
-                UNIX_EPOCH,
-            )
-            .unwrap();
-        let ProtocolExecution::Immediate(output) = registry()
-            .decode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_AUDIO_TRANSCRIPTIONS_OPERATION_ID,
-                ApiType::AudioSpeechRecognition,
-                response,
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("expected transcription")
-        };
-        assert_eq!(output.value["segments"][0]["text"], "hello");
-        assert_eq!(output.usage.unwrap().total_tokens, Some(3));
-    }
-
-    #[test]
-    fn audio_transcription_derives_file_extension_from_mime() {
-        let audio = PublicResourceRef::base64("audio/mpeg".to_string(), STANDARD.encode(b"audio"));
-        let materialized_context = context_with_resource(&audio, b"audio", "audio/mpeg", None);
-        let transcription = AudioSpeechRecognitionRequest::new("ignored@instance", audio);
-        let wire = registry()
-            .encode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_AUDIO_TRANSCRIPTIONS_OPERATION_ID,
-                ApiType::AudioSpeechRecognition,
-                &input(AiccCall::AudioSpeechRecognition(transcription)),
-                &materialized_context,
-            )
-            .unwrap();
-        let GoldenBody::Multipart(parts) = ProtocolContractHarness::default()
-            .request(&wire)
-            .unwrap()
-            .body
-        else {
-            panic!("expected multipart")
-        };
-        let file = parts.iter().find(|part| part.name == "file").unwrap();
-        assert_eq!(file.mime.as_deref(), Some("audio/mpeg"));
-        assert_eq!(file.file_name.as_deref(), Some("audio-input.mp3"));
-    }
-
-    #[tokio::test]
-    async fn videos_cover_submit_status_content_cancel_and_validate_task_ids() {
-        let registry = registry();
-        let mut context = context();
-        let mut text =
-            VideoGenerateRequest::new("ignored@instance", Some("a cat playing piano".to_string()));
-        text.output = Some(VideoOutputSpec {
-            duration_seconds: Some(8.0),
-            aspect_ratio: Some("16:9".into()),
-            ..Default::default()
-        });
-        let contract = model_contract("openai", "sora-2");
-        let parameters = plan_parameters(&contract, &text, &VideoMaterialFacts::new(), "sora-test");
-        let codec_input = CodecInput {
-            canonical_request: AiccCall::VideoGenerate(text),
-            resolved_parameters: parameters.clone(),
-        };
-        let submit = NativeTaskInput {
-            operation: NativeTaskOperation::Submit,
-            remote_task_id: None,
-            codec_input: Some(&codec_input),
-            resolved_parameters: &parameters,
-            context: &context,
-        };
-        let request = registry
-            .encode_native(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_VIDEOS_OPERATION_ID,
-                ApiType::VideoGenerate,
-                &submit,
-            )
-            .unwrap();
-        assert_eq!(request.url, "https://api.openai.com/v1/videos");
-        let GoldenBody::Multipart(parts) = ProtocolContractHarness::default()
-            .request(&request)
-            .unwrap()
-            .body
-        else {
-            panic!("expected video multipart")
-        };
-        let field = |name: &str| {
-            parts
-                .iter()
-                .find(|part| part.name == name)
-                .map(|part| String::from_utf8(part.bytes.clone()).unwrap())
-        };
-        assert_eq!(field("seconds").as_deref(), Some("8"));
-        assert_eq!(field("size").as_deref(), Some("1280x720"));
-
-        let image = PublicResourceRef::base64("image/png".to_string(), "aW1hZ2U=".to_string());
-        context.resources.insert(
-            crate::resource::ResourceKey::from_ref(&image).into_string(),
-            MaterializedResource::new(
-                Bytes::from_static(b"image"),
-                "image/png",
-                Some("input.png".to_string()),
-            )
-            .unwrap(),
-        );
-        let mut animate =
-            VideoGenerateRequest::new("ignored@instance", Some("animate the cat".to_string()));
-        animate.conditions = vec![VideoCondition::Keyframe {
-            id: "cat".into(),
-            resource: image,
-            position: KeyframePosition::Start,
-        }];
-        let image_parameters =
-            plan_parameters(&contract, &animate, &VideoMaterialFacts::new(), "sora-test");
-        let image_codec_input = CodecInput {
-            canonical_request: AiccCall::VideoGenerate(animate),
-            resolved_parameters: image_parameters.clone(),
-        };
-        let image_submit = NativeTaskInput {
-            operation: NativeTaskOperation::Submit,
-            remote_task_id: None,
-            codec_input: Some(&image_codec_input),
-            resolved_parameters: &image_parameters,
-            context: &context,
-        };
-        let request = registry
-            .encode_native(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_VIDEOS_OPERATION_ID,
-                ApiType::VideoGenerate,
-                &image_submit,
-            )
-            .unwrap();
-        let GoldenBody::Multipart(parts) = ProtocolContractHarness::default()
-            .request(&request)
-            .unwrap()
-            .body
-        else {
-            panic!("expected video multipart")
-        };
-        assert!(parts
-            .iter()
-            .any(|part| part.name == "input_reference" && part.bytes == b"image"));
-
-        let source_video =
-            PublicResourceRef::base64("video/mp4".to_string(), STANDARD.encode(b"source-video"));
-        let mut video_context = context_with_resource(
-            &source_video,
-            b"source-video",
-            "video/mp4",
-            Some("source.mp4"),
-        );
-        video_context
-            .resources
-            .get_mut(crate::resource::ResourceKey::from_ref(&source_video).as_str())
-            .unwrap()
-            .provider_artifact_id = Some("video_source".to_string());
-        let video_codec_input = input(AiccCall::VideoEdit(VideoEditRequest::new(
-            "ignored@instance",
-            source_video.clone(),
-            "change the color palette".to_string(),
-        )));
-        let video_parameters =
-            BTreeMap::from([("provider_model_id".to_string(), json!("sora-test"))]);
-        let video_submit = NativeTaskInput {
-            operation: NativeTaskOperation::Submit,
-            remote_task_id: None,
-            codec_input: Some(&video_codec_input),
-            resolved_parameters: &video_parameters,
-            context: &video_context,
-        };
-        let request = registry
-            .encode_native(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_VIDEOS_OPERATION_ID,
-                ApiType::VideoEdit,
-                &video_submit,
-            )
-            .unwrap();
-        assert_eq!(request.url, "https://api.openai.com/v1/videos/edits");
-        let GoldenBody::Json(body) = ProtocolContractHarness::default()
-            .request(&request)
-            .unwrap()
-            .body
-        else {
-            panic!("expected video edit JSON")
-        };
-        assert_eq!(body["video"]["id"], "video_source");
-
-        let mut upload_context = video_context.clone();
-        upload_context
-            .resources
-            .get_mut(crate::resource::ResourceKey::from_ref(&source_video).as_str())
-            .unwrap()
-            .provider_artifact_id = None;
-        let video_upload_submit = NativeTaskInput {
-            operation: NativeTaskOperation::Submit,
-            remote_task_id: None,
-            codec_input: Some(&video_codec_input),
-            resolved_parameters: &video_parameters,
-            context: &upload_context,
-        };
-        let request = registry
-            .encode_native(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_VIDEOS_OPERATION_ID,
-                ApiType::VideoEdit,
-                &video_upload_submit,
-            )
-            .unwrap();
-        let GoldenBody::Multipart(parts) = ProtocolContractHarness::default()
-            .request(&request)
-            .unwrap()
-            .body
-        else {
-            panic!("expected uploaded video edit multipart")
-        };
-        assert!(parts.iter().any(|part| {
-            part.name == "video"
-                && part.bytes == b"source-video"
-                && part.file_name.as_deref() == Some("source.mp4")
-        }));
-        // The official edit body is the source video and the prompt only.
-        assert_eq!(
-            parts.iter().map(|part| part.name.as_str()).collect::<Vec<_>>(),
-            ["video", "prompt"]
-        );
-
-        let response = ProtocolContractHarness::default()
-            .response(
-                StatusCode::OK,
-                &[("retry-after", "1")],
-                Bytes::from_static(
-                    br#"{"id":"video_1","status":"queued","expires_at":1712697600}"#,
-                ),
-                "request-video",
-                UNIX_EPOCH,
-            )
-            .unwrap();
-        let NativeTaskOutput::Submitted(handle) = registry
-            .decode_native(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_VIDEOS_OPERATION_ID,
-                ApiType::VideoGenerate,
-                NativeTaskOperation::Submit,
-                response,
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("expected submitted")
-        };
-        assert_eq!(handle.remote_task_id, "video_1");
-        assert_eq!(
-            handle
-                .result_artifacts
-                .get("video")
-                .map(|artifact| artifact.id.as_str()),
-            Some("video_1")
-        );
-        assert_eq!(handle.state, NativeTaskState::Queued);
-        assert!(handle.cancel_supported);
-        assert_eq!(
-            handle.result_artifacts["video"].expires_at_ms,
-            Some(1_712_697_600_000)
-        );
-
-        let status = ProtocolContractHarness::default()
-            .response(
-                StatusCode::OK,
-                &[],
-                Bytes::from_static(
-                    br#"{"id":"video_1","status":"completed","expires_at":1712697700}"#,
-                ),
-                "request-status",
-                UNIX_EPOCH,
-            )
-            .unwrap();
-        let NativeTaskOutput::Status {
-            result_artifacts, ..
-        } = registry
-            .decode_native(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_VIDEOS_OPERATION_ID,
-                ApiType::VideoGenerate,
-                NativeTaskOperation::Status,
-                status,
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("expected status")
-        };
-        assert_eq!(
-            result_artifacts["video"].expires_at_ms,
-            Some(1_712_697_700_000)
-        );
-        let failed_status = ProtocolContractHarness::default()
-            .response(
-                StatusCode::OK,
-                &[],
-                Bytes::from_static(
-                    br#"{"id":"video_2","status":"failed","error":{"code":"safety_violation","message":"The prompt was rejected","misalignment":"policy"}}"#,
-                ),
-                "request-failed-status",
-                UNIX_EPOCH,
-            )
-            .unwrap();
-        let error = registry
-            .decode_native(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_VIDEOS_OPERATION_ID,
-                ApiType::VideoGenerate,
-                NativeTaskOperation::Status,
-                failed_status,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind, ProtocolErrorKind::ProviderRejected);
-        assert_eq!(error.provider_code.as_deref(), Some("safety_violation"));
-        assert_eq!(
-            error.message,
-            "OpenAI safety_violation: The prompt was rejected (misalignment: policy)"
-        );
-        assert_eq!(
-            video_expires_at_ms(&json!({
-                "created_at": 1_712_697_600_i64,
-                "expires_at": null
-            }))
-            .unwrap(),
-            Some(1_712_870_400_000)
-        );
-
-        for (operation, method, suffix) in [
-            (NativeTaskOperation::Status, Method::GET, ""),
-            (NativeTaskOperation::Result, Method::GET, "/content"),
-            (NativeTaskOperation::Cancel, Method::DELETE, ""),
-        ] {
-            let input = NativeTaskInput {
-                operation,
-                remote_task_id: Some("video_1"),
-                codec_input: None,
-                resolved_parameters: &parameters,
-                context: &context,
-            };
-            let request = registry
-                .encode_native(
-                    OPENAI_RESPONSES_ADAPTER_ID,
-                    OPENAI_VIDEOS_OPERATION_ID,
-                    ApiType::VideoGenerate,
-                    &input,
-                )
-                .unwrap();
-            assert_eq!(request.method, method);
-            assert_eq!(
-                request.url,
-                format!("https://api.openai.com/v1/videos/video_1{suffix}")
-            );
-        }
-
-        let invalid = NativeTaskInput {
-            operation: NativeTaskOperation::Status,
-            remote_task_id: Some("../secret"),
-            codec_input: None,
-            resolved_parameters: &parameters,
-            context: &context,
-        };
-        assert!(registry
-            .encode_native(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_VIDEOS_OPERATION_ID,
-                ApiType::VideoGenerate,
-                &invalid,
-            )
-            .is_err());
-
-        let content = ProtocolContractHarness::default()
-            .response(
-                StatusCode::OK,
-                &[("content-type", "video/mp4")],
-                Bytes::from_static(b"video"),
-                "request-content",
-                UNIX_EPOCH,
-            )
-            .unwrap();
-        let NativeTaskOutput::Result(output) = registry
-            .decode_native(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_VIDEOS_OPERATION_ID,
-                ApiType::VideoGenerate,
-                NativeTaskOperation::Result,
-                content,
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("expected result")
-        };
-        assert_eq!(output.artifacts[0].mime.as_deref(), Some("video/mp4"));
-
-        let cancelled = ProtocolContractHarness::default()
-            .response(
-                StatusCode::OK,
-                &[],
-                Bytes::from_static(br#"{"id":"video_1","deleted":true}"#),
-                "request-cancel",
-                UNIX_EPOCH,
-            )
-            .unwrap();
-        assert!(matches!(
-            registry
-                .decode_native(
-                    OPENAI_RESPONSES_ADAPTER_ID,
-                    OPENAI_VIDEOS_OPERATION_ID,
-                    ApiType::VideoGenerate,
-                    NativeTaskOperation::Cancel,
-                    cancelled,
-                )
-                .await
-                .unwrap(),
-            NativeTaskOutput::Cancelled { accepted: true }
-        ));
-    }
-
-    #[test]
-    fn rejects_foreign_credentials_and_ignores_seed_and_stop() {
-        let mut bad_context = context();
-        bad_context.credential =
-            Some(ResolvedCredential::named_header("secret://key", "x-api-key", "secret").unwrap());
-        let request = LlmChatInvokeRequest::new(
-            "ignored@instance",
-            vec![AiMessage::text(AiRole::User, "hello")],
-        );
-        assert_eq!(
-            registry()
-                .encode(
-                    OPENAI_RESPONSES_ADAPTER_ID,
-                    OPENAI_RESPONSES_OPERATION_ID,
-                    ApiType::Llm,
-                    &input(AiccCall::ChatCompletionsCreate(request.clone())),
-                    &bad_context,
-                )
-                .unwrap_err()
-                .kind,
-            ProtocolErrorKind::Authentication
-        );
-        let mut request = request;
-        request.seed = Some(7);
-        request.stop = vec!["END".to_string()];
-        let wire = registry()
-            .encode(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_RESPONSES_OPERATION_ID,
-                ApiType::Llm,
-                &input(AiccCall::ChatCompletionsCreate(request)),
-                &context(),
-            )
-            .unwrap();
-        let HttpBody::Json(body) = wire.body else {
-            panic!("expected JSON")
-        };
-        assert!(body.get("seed").is_none());
-        assert!(body.get("stop").is_none());
-    }
-}
+#[path = "openai_responses_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 mod billing_usage_tests {
@@ -4830,7 +3439,7 @@ mod billing_usage_tests {
     #[test]
     fn normalized_usage_settles_with_cache_and_thinking_dimensions() {
         let wire = json!({"input_tokens":150,"output_tokens":40,"total_tokens":190,"input_tokens_details":{"cached_tokens":20,"cache_write_tokens":30},"output_tokens_details":{"reasoning_tokens":10}});
-        let usage = decode_usage(Some(&wire), None).unwrap().unwrap();
+        let usage = decode_usage(Some(&wire)).unwrap();
         assert_eq!(usage.input_tokens, Some(150));
         assert_eq!(usage.output_tokens, Some(40));
         assert_eq!(usage.total_tokens, Some(190));
@@ -4850,12 +3459,16 @@ mod billing_usage_tests {
 mod review_cost_tests {
     use super::*;
     #[test]
-    fn invalid_optional_cost_telemetry_is_ignored() {
+    fn a_reported_cost_is_only_a_non_negative_number_and_never_a_settled_cost() {
+        let usage = decode_usage(Some(&serde_json::json!({"cost":0.5}))).unwrap();
+        assert_eq!(usage.reported_cost, Some(0.5));
+        assert!(usage.cost.is_none());
         for value in [
-            serde_json::json!({"cost":{"amount":-1,"currency":"USD"}}),
-            serde_json::json!({"cost":{"amount":1,"currency":" "}}),
+            serde_json::json!({"cost":-1}),
+            serde_json::json!({"cost":{"amount":1,"currency":"USD"}}),
         ] {
-            assert!(decode_reported_cost(&value, None).unwrap().is_none());
+            let usage = decode_usage(Some(&value)).unwrap();
+            assert!(usage.reported_cost.is_none() && usage.cost.is_none());
         }
     }
 }

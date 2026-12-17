@@ -1,168 +1,232 @@
-import { CheckCircleRounded, DownloadRounded } from "@mui/icons-material";
-import { Alert, Button, CircularProgress, Divider, Stack, Typography } from "@mui/material";
-import { useState } from "react";
+import {
+  Alert,
+  Box,
+  Button,
+  Checkbox,
+  CircularProgress,
+  FormControlLabel,
+  MenuItem,
+  Stack,
+  TextField,
+  Typography,
+} from "@mui/material";
+import { MutableRefObject, ReactNode, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { activateNode, customDomainPublication, deriveActiveNames, deriveGatewayTopology, prepareSignedActivation } from "../../../active_lib";
-import { WizardData } from "../../types";
+import {
+  activateNode,
+  deriveActiveNames,
+  deriveDomainSetup,
+  deriveGatewayTopology,
+  type SignedActivation,
+} from "../../../active_lib";
+import { activeErrorOf, certificateUntrusted, checkItemsOf } from "../../domain";
+import { errorText, type ErrorText } from "../../errors";
+import { CheckItem, GatewayType, RelayRegionOutcome, WizardData } from "../../types";
+import type { UpdateWizard } from "../ActiveWizard";
+import { UntrustedImpact } from "../domain/CertificatePanel";
+import CheckList from "../domain/CheckList";
+import { ErrorAlert, Lead, StatusLine, StepActions, mono } from "../ui";
+
+export type Activated = {
+  accessHostname: string;
+  zoneDid: string;
+  activatedAt: number;
+  /** The relay the region chosen asked for, when one was asked for. */
+  relayRegion: RelayRegionOutcome | null;
+};
 
 type Props = {
   wizardData: WizardData;
-  onUpdate: (data: Partial<WizardData>) => void;
-  onActivated: (targetUrl: string) => void;
+  onUpdate: UpdateWizard;
+  onActivated: (activated: Activated) => void;
   onBack: () => void;
   isWalletRuntime: boolean;
+  /** Survives going back to another step, so a wallet is not asked to sign the same documents again. */
+  signed: MutableRefObject<SignedActivation | null>;
 };
 
-const ReviewStep = ({ wizardData, onUpdate, onActivated, onBack, isWalletRuntime }: Props) => {
+const ReviewStep = ({ wizardData, onUpdate, onActivated, onBack, isWalletRuntime, signed }: Props) => {
   const { t } = useTranslation();
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<ErrorText | null>(null);
+  const [failedItems, setFailedItems] = useState<CheckItem[]>([]);
   const names = wizardData.owner_document ? deriveActiveNames(wizardData) : null;
   const topology = deriveGatewayTopology(wizardData);
-
-  const preparePublication = async () => {
-    setError("");
-    setLoading(true);
-    try {
-      const result = await prepareSignedActivation(wizardData);
-      onUpdate({
-        prepared_documents: result.prepared,
-        signed_documents: result.signed,
-        admin_password_hash: result.adminPasswordHash,
-      });
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const downloadPublication = () => {
-    try {
-      const publication = customDomainPublication(wizardData);
-      const url = URL.createObjectURL(new Blob([publication.content], { type: "application/jwt" }));
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = "did.json";
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    }
-  };
+  const setup = deriveDomainSetup(wizardData);
 
   const activate = async () => {
-    setError("");
+    setError(null);
+    setFailedItems([]);
     setLoading(true);
     try {
-      const result = await activateNode(wizardData);
+      const result = await activateNode(wizardData, signed);
       onUpdate({
-        prepared_documents: result.prepared,
-        signed_documents: result.signed,
         sn_access_token: null,
+        sn_access_token_at: null,
         sn_refresh_token: null,
         admin_password_hash: "",
         device_private_key: "",
         web_owner_material: null,
       });
-      onActivated(`https://${result.accessHostname}`);
+      onActivated({ ...result, activatedAt: Date.now() });
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setFailedItems(
+        checkItemsOf(activeErrorOf(cause)?.detail ?? "").filter(
+          (item) => item.status === "fail" || item.status === "waiting",
+        ),
+      );
+      setError(errorText(t, cause));
     } finally {
       setLoading(false);
     }
   };
 
   if (!names || !wizardData.owner_document) {
-    return <Alert severity="error">{t("wallet_info_incomplete", "OwnerDocument is missing")}</Alert>;
+    return <Alert severity="error">{t("wallet_info_incomplete")}</Alert>;
   }
+
+  const gatewayTitle =
+    wizardData.gatewy_type === GatewayType.WAN
+      ? t("gateway_public_ip_title")
+      : wizardData.gatewy_type === GatewayType.PortForward
+        ? t("gateway_direct_title")
+        : t("gateway_sn_relay_title");
+  const gatewayDetail =
+    topology.net_id === "portmap"
+      ? `RTCP ${topology.rtcp_port}`
+      : topology.public_ips.length > 0
+        ? topology.public_ips.join(", ")
+        : "";
+
+  // Identifiers (DIDs, host names) are set in mono; words stay in the interface font.
+  const rows: Array<{ label: ReactNode; value: ReactNode; detail?: ReactNode; mono?: boolean }> = [
+    { label: t("review_owner_did"), value: names.owner_did, mono: true },
+    { label: t("review_zone_did"), value: names.zone_did, mono: true },
+    { label: t("access_domain"), value: names.access_hostname, mono: true },
+    ...(setup
+      ? [
+          { label: t("domain_mode_title"), value: t(`mode_${setup.mode}`) },
+          { label: t("cert_source_title"), value: t(`cert_source_${setup.certificate}`) },
+        ]
+      : []),
+    { label: t("review_gateway"), value: gatewayTitle, detail: gatewayDetail },
+    ...(wizardData.selected_region
+      ? [
+          {
+            label: t("region_probe_title"),
+            value: t(`region_name_${wizardData.selected_region}`, { defaultValue: wizardData.selected_region }),
+          },
+        ]
+      : []),
+    { label: t("review_bns_name"), value: names.bns_publish_name, mono: true },
+  ];
 
   return (
     <Stack spacing={3}>
-      <Alert severity="info">
-        {isWalletRuntime
-          ? t(
-              "wallet_signing_review",
-              "The wallet will ask twice: first for Boot, Device and DeviceMini, then for ZoneDocument.",
-            )
-          : t(
-              "web_signing_review",
-              "The recovery phrase will be used once in local memory to sign four activation documents.",
-            )}
-      </Alert>
-      <Stack spacing={1.25} divider={<Divider flexItem />}>
-        <Stack direction="row" justifyContent="space-between" gap={2}>
-          <Typography color="text.secondary">Owner DID</Typography>
-          <Typography sx={{ wordBreak: "break-all" }}>{names.owner_did}</Typography>
-        </Stack>
-        <Stack direction="row" justifyContent="space-between" gap={2}>
-          <Typography color="text.secondary">Zone DID</Typography>
-          <Typography sx={{ wordBreak: "break-all" }}>{names.zone_did}</Typography>
-        </Stack>
-        <Stack direction="row" justifyContent="space-between" gap={2}>
-          <Typography color="text.secondary">{t("domain_placeholder")}</Typography>
-          <Typography sx={{ wordBreak: "break-all" }}>{names.access_hostname}</Typography>
-        </Stack>
-        <Stack direction="row" justifyContent="space-between" gap={2}>
-          <Typography color="text.secondary">Gateway</Typography>
-          <Typography>{topology.net_id}</Typography>
-        </Stack>
-        {!isWalletRuntime && (
-          <Stack direction="row" justifyContent="space-between" gap={2}>
-            <Typography color="text.secondary">{t("region_probe_title", "Network Region")}</Typography>
-            <Typography>
-              {wizardData.selected_region ||
-                t("region_server_fallback", "Automatic server fallback")}
+      <Lead>{t(isWalletRuntime ? "wallet_signing_review" : "web_signing_review")}</Lead>
+      <Box component="dl" sx={{ m: 0, borderRadius: "12px", border: "1px solid var(--cp-border)", overflow: "hidden" }}>
+        {rows.map((row, index) => (
+          <Box
+            key={index}
+            sx={{
+              display: "grid",
+              gridTemplateColumns: { xs: "1fr", sm: "180px minmax(0, 1fr)" },
+              alignItems: "baseline",
+              columnGap: 2,
+              rowGap: 0.5,
+              px: 2,
+              py: 1.5,
+              borderTop: index === 0 ? "none" : "1px solid var(--cp-border)",
+            }}
+          >
+            <Typography component="dt" variant="body2" color="text.secondary">
+              {row.label}
             </Typography>
-          </Stack>
-        )}
-        <Stack direction="row" justifyContent="space-between" gap={2}>
-          <Typography color="text.secondary">BNS publish name</Typography>
-          <Typography>{names.bns_publish_name}</Typography>
-        </Stack>
-      </Stack>
-      {wizardData.use_self_domain && (
-        <Alert severity="info">
-          <Stack spacing={1.5}>
-            <Typography>
-              {t("device_publication_intro", "Before activation, host the signed device identity document at the HTTPS address below. This address must remain available while this node is offline; it cannot depend on this node's relay tunnel.")}
-            </Typography>
-            <Typography sx={{ wordBreak: "break-all" }}>
-              {`https://ood1.${names.access_hostname}/.well-known/did.json`}
-            </Typography>
-            <Typography variant="body2">
-              {t("device_publication_content", "Publish this HTTPS document path through an independent host or proxy, and serve the file unchanged as application/jwt. Preserve RTCP routing for the device hostname and port. Activation will verify the exact signed document.")}
-            </Typography>
-            <Stack direction="row" spacing={2}>
-              <Button onClick={preparePublication} disabled={loading || Boolean(wizardData.signed_documents)}>
-                {t("prepare_device_publication", "Prepare signed document")}
-              </Button>
-              <Button onClick={downloadPublication} disabled={loading || !wizardData.signed_documents} startIcon={<DownloadRounded />}>
-                {t("download_device_publication", "Download did.json")}
-              </Button>
-            </Stack>
-          </Stack>
+            <Box component="dd" sx={{ m: 0, minWidth: 0 }}>
+              <Typography
+                variant="body2"
+                sx={{ ...(row.mono ? { ...mono, fontSize: 13 } : {}), overflowWrap: "anywhere" }}
+              >
+                {row.value}
+              </Typography>
+              {row.detail ? (
+                <Typography variant="caption" color="text.secondary" sx={{ ...mono, display: "block" }}>
+                  {row.detail}
+                </Typography>
+              ) : null}
+            </Box>
+          </Box>
+        ))}
+      </Box>
+      {certificateUntrusted(wizardData) && (
+        <Alert severity="warning">
+          {t("cert_untrusted_title")}
+          <UntrustedImpact />
         </Alert>
       )}
-      {error && <Alert severity="error">{error}</Alert>}
-      <Stack direction="row" justifyContent="space-between" spacing={2}>
-        <Button onClick={onBack} disabled={loading}>
-          {t("back_button")}
-        </Button>
+      {wizardData.host_accounts.length > 0 && (
+        <Stack spacing={1.5}>
+          <TextField
+            select
+            label={t("host_account_label")}
+            helperText={t("host_account_hint")}
+            value={wizardData.host_account}
+            disabled={loading}
+            onChange={(event) => onUpdate({ host_account: event.target.value })}
+            SelectProps={{ displayEmpty: true }}
+            InputLabelProps={{ shrink: true }}
+          >
+            <MenuItem value="">{t("host_account_none")}</MenuItem>
+            {wizardData.host_accounts.map((account) => (
+              <MenuItem key={account} value={account} sx={{ fontFamily: "var(--cp-font-mono)", fontSize: 13 }}>
+                {account}
+              </MenuItem>
+            ))}
+          </TextField>
+          {wizardData.host_account === "root" && <Alert severity="warning">{t("host_account_root_warning")}</Alert>}
+        </Stack>
+      )}
+      {!isWalletRuntime && wizardData.web_owner_material && (
+        <Stack spacing={1.5}>
+          <FormControlLabel
+            control={
+              <Checkbox
+                size="small"
+                checked={wizardData.save_owner_mnemonic}
+                disabled={loading}
+                onChange={(event) => onUpdate({ save_owner_mnemonic: event.target.checked })}
+              />
+            }
+            label={<Typography variant="body2">{t("save_mnemonic_label")}</Typography>}
+          />
+          {wizardData.save_owner_mnemonic && <Alert severity="warning">{t("save_mnemonic_warning")}</Alert>}
+        </Stack>
+      )}
+      {loading && (
+        <StatusLine tone="accent" live>
+          {t(setup?.certificate === "acme" ? "activating_hint_challenge" : "activating_hint")}
+        </StatusLine>
+      )}
+      {error && <ErrorAlert {...error} />}
+      {failedItems.length > 0 && <CheckList items={failedItems} />}
+      <StepActions
+        back={
+          <Button variant="text" onClick={onBack} disabled={loading}>
+            {t("back_button")}
+          </Button>
+        }
+      >
         <Button
           variant="contained"
           size="large"
           onClick={activate}
-          disabled={loading || (wizardData.use_self_domain && !wizardData.signed_documents)}
-          startIcon={loading ? <CircularProgress size={18} /> : <CheckCircleRounded />}
+          disabled={loading}
+          startIcon={loading ? <CircularProgress size={16} thickness={5} color="inherit" /> : undefined}
+          sx={{ minWidth: 120 }}
         >
-          {loading
-            ? t("activating", "Activating…")
-            : wizardData.use_self_domain
-              ? t("verify_publication_and_activate", "Verify publication and activate")
-              : t("activate_button", "Activate")}
+          {loading ? t("activating") : t("activate_button")}
         </Button>
-      </Stack>
+      </StepActions>
     </Stack>
   );
 };

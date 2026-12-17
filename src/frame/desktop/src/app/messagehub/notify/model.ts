@@ -3,17 +3,7 @@
  * (`buckyos-api/src/msg_notify.rs`) and the rules a card follows. Pure, so
  * the Deno datamodel tests use it directly.
  */
-import {
-  NOTIFY_CHOICE_CONTROL_ID,
-  NOTIFY_TEXT_CONTROL_ID,
-  type HumanPromptOption,
-  type HumanTaskPrompt,
-  type NotifyCategory,
-  type NotifyKind,
-  type NotifyLevel,
-  type NotifySource,
-  type NotifyStatus,
-} from '../protocol/msgobj'
+import { NOTIFY_CHOICE_CONTROL_ID, NOTIFY_TEXT_CONTROL_ID, type HumanPromptOption, type HumanTaskPrompt, type NotifyCategory, type NotifyKind, type NotifyLevel, type NotifySource, type NotifyStatus } from 'buckyos'
 
 export const NOTIFY_ACTION_ANSWER = 'answer'
 export const NOTIFY_ACTION_DISMISS = 'dismiss'
@@ -54,6 +44,9 @@ export interface NotifyDelivery {
 
 /** `notify.get` / `notify.list` item: the only source of a card's state. */
 export interface NotifyView {
+  activity_policy?: 'keep' | 'hidden' | 'unread_only'
+  delivery_mode?: 'standard' | 'conversation_only' | 'center_only'
+  question?: NotifyRecordRef
   notify_id: string
   url: string
   to_user: string

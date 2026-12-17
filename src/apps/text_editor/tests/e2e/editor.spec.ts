@@ -5,6 +5,8 @@ const replace = async (page: Page, text: string) => { const editor = page.locato
 const state = async (page: Page) => (await page.request.get('http://127.0.0.1:3260/test/state')).json()
 /** Everything the editor reaches on the server: NFSP for files, the bucket service for its buffers and recovery area. */
 const server = /\/(nfs|bucket)\/v1\/|\/kapi\/nfs-server/
+// The system file picker a standalone tab frames over the editor (the harness's stand-in at the system origin).
+const picker = (page: Page) => page.frameLocator('[data-buckyos-sysdlg] iframe')
 const action = async (page: Page, name: string) => { await page.getByRole('button', { name: 'Actions', exact: true }).first().click(); await page.getByRole('menuitem', { name, exact: true }).click() }
 test.beforeEach(async ({ request }) => { await request.post('http://127.0.0.1:3260/test/reset') })
 test('a narrow direct launch keeps welcome actions usable after restoring an open sidebar', async ({ page }) => {
@@ -120,6 +122,46 @@ test('App Frame handshake, open reuse, theme and pending close guard', async ({ 
   await expect(page.locator('#app')).toHaveCount(0)
 })
 
+test('transfer.v1: offers the open file, then the selected text; takes text at the cursor and opens Zone files', async ({ page }) => {
+  await page.goto('/tests/harness/shell.html')
+  const editor = page.frameLocator('#app')
+  await expect(editor.locator('.cm-content')).toContainText('Hello')
+  const offers = () => page.evaluate(() => (window as any).offers as Array<{ offerId: string; purpose: string; items: Array<{ kind: string; formats: string[]; inline?: Record<string, string> }> }>)
+  await expect.poll(async () => (await offers()).at(-1)?.items[0].kind).toBe('zone-file')
+  const file = (await offers()).at(-1)!
+  expect(file.purpose).toBe('drag')
+  expect(JSON.parse(file.items[0].inline!['application/vnd.buckyos.content-refs+json']).items[0].source).toEqual({ kind: 'cyfs-path', path: 'cyfs://' + path })
+  expect(file.items[0].inline!['text/plain']).toBe('demo.md')
+  // Selecting text offers it instead; the file offer is withdrawn.
+  await editor.locator('.cm-content').click(); await page.keyboard.press('Control+a')
+  await expect.poll(async () => (await offers()).at(-1)?.items[0].kind).toBe('text')
+  expect((await offers()).at(-1)!.items[0].inline!['text/plain']).toContain('Hello')
+  await expect.poll(() => page.evaluate(() => (window as any).withdrawn as string[])).toContain(file.offerId)
+  // As a target: text goes in at the cursor, a Zone file opens in a tab.
+  await page.keyboard.press('Control+End')
+  const result = await page.evaluate(async () => {
+    const host = (window as any).host
+    const operationId = 'operation-0000000001'
+    const items = [{ itemKey: '0', kind: 'text', formats: ['text/plain'], operations: ['copy'] }]
+    const answer = await host.transferProbe({ operationId, seq: 1, items, at: 'focus' })
+    const delivered = await host.transferDeliver({ operationId, targetId: answer.targetId, operation: 'copy', at: 'focus', items: [{ itemKey: '0', format: 'text/plain', value: ' Delivered' }] })
+    return { answer, delivered }
+  })
+  expect(result.answer).toEqual({ targetId: 'cursor', action: 'Insert at the cursor', accept: [{ itemKey: '0', format: 'text/plain', operation: 'copy' }] })
+  expect(result.delivered).toEqual({ status: 'done', items: [{ itemKey: '0', status: 'done' }] })
+  await expect(editor.locator('.cm-content')).toContainText('Delivered')
+  const opened = await page.evaluate(async () => {
+    const host = (window as any).host
+    const operationId = 'operation-0000000002'
+    const ref = { origin: 'zone', kind: 'file', source: { kind: 'cyfs-path', path: 'cyfs:///home/test-user/notes/other.txt' }, hints: { name: 'other.txt' } }
+    const items = [{ itemKey: '0', kind: 'zone-file', formats: ['application/vnd.buckyos.content-refs+json', 'text/plain'], operations: ['copy', 'link'] }]
+    const answer = await host.transferProbe({ operationId, seq: 1, items, at: { x: 10, y: 10 } })
+    return host.transferDeliver({ operationId, targetId: answer.targetId, operation: answer.accept[0].operation, at: { x: 10, y: 10 }, items: [{ itemKey: '0', format: answer.accept[0].format, value: ref }] })
+  })
+  expect(opened).toEqual({ status: 'done', items: [{ itemKey: '0', status: 'done' }] })
+  await expect(editor.getByRole('tab')).toHaveCount(2)
+})
+
 test('offline editing keeps local prewrite and reconnect synchronizes', async ({ page }) => {
   await open(page)
   await page.route(server, route => route.abort('internetdisconnected'))
@@ -140,8 +182,8 @@ test('view mode stays read only and Save as creates a separate file', async ({ p
   await expect(page.locator('.cm-content')).toHaveAttribute('contenteditable', 'false')
   await expect(page.getByRole('button', { name: 'Convert to UTF-8 and edit', exact: true })).toHaveCount(0)
   await action(page, 'Save as…')
-  await page.getByLabel('File name', { exact: true }).fill('copy.md')
-  await page.getByRole('button', { name: 'Choose', exact: true }).click()
+  await picker(page).getByLabel('Name').fill('copy.md')
+  await picker(page).getByRole('button', { name: 'Answer save' }).click()
   await expect.poll(async () => (await state(page))['/home/test-user/notes/copy.md']).toContain('# Hello')
   expect((await state(page))[path]).toContain('# Hello')
 })
@@ -174,6 +216,45 @@ test('primary window restores a kept workspace; secondary window starts empty', 
   await page.waitForFunction(() => (window as any).editorWorkspace)
   await expect(page.locator('.cm-content')).toContainText('Recover my workspace')
   await page.screenshot({ path: '/tmp/text-editor-workspace.png', fullPage: true })
+})
+
+test('a new file opens after the previous session folder was deleted', async ({ page, request }) => {
+  await open(page)
+  await expect.poll(() => page.evaluate(async () => {
+    const saved = await (window as any).editorWorkspace?.local.get('workspace')
+    return saved?.session?.container?.path
+  })).toBe('cyfs:///home/test-user/notes')
+  await page.goto('about:blank')
+
+  const nfsp = 'http://127.0.0.1:3260/nfs/v1'
+  const { result: { session } } = await (await request.post(`${nfsp}/hello`, { data: { args: {} } })).json()
+  const deleted = await request.post(`${nfsp}/delete`, { data: {
+    session, seq: 1, at: { realm: 'dfs', path: '/home/test-user' }, args: { name: 'notes', recursive: true },
+  } })
+  expect((await deleted.json()).ok).toBe(true)
+  const fresh = '/home/test-user/fresh.txt'
+  await request.post('http://127.0.0.1:3260/test/modify', { data: { path: fresh, text: 'A different document' } })
+  await page.goto('/?src=' + encodeURIComponent('cyfs://' + fresh))
+  await expect(page.locator('.cm-content')).toHaveText('A different document')
+  await expect(page.getByRole('option', { name: 'fresh.txt', exact: true })).toBeVisible()
+  await expect(page.getByRole('status')).toHaveCount(0)
+})
+
+test('a desktop open request succeeds when its file exists and its session folder is gone', async ({ page }) => {
+  await page.goto('/tests/harness/shell.html')
+  const editor = page.frameLocator('#app')
+  await expect(editor.locator('.cm-content')).toContainText('Hello')
+  const reply = await page.evaluate(() => {
+    const source = { kind: 'cyfs-path', path: 'cyfs:///home/test-user/notes/other.txt' }
+    return (window as any).host.open({
+      requestId: crypto.randomUUID(), source, session: {
+        kind: 'container', current: source, container: { kind: 'cyfs-path', path: 'cyfs:///home/test-user/gone' },
+      },
+    })
+  })
+  expect(reply.accepted).toBe(true)
+  await expect(editor.locator('.cm-content')).toContainText('Other file')
+  await expect(editor.getByRole('status')).toHaveCount(0)
 })
 
 test('expired sign-in shows a banner that can be muted and clears when the session returns', async ({ page }) => {
@@ -249,24 +330,67 @@ test('Open with from the embedded Preview goes to the system chooser with what i
   await page.waitForTimeout(1000)
   expect(stats).toBeLessThan(10)
 })
-test('Save as creates missing folders, names a file in the way, and never creates folders while browsing', async ({ page }) => {
+test('Save as asks the system file picker, creates missing folders and names a file in the way', async ({ page }) => {
   await open(page)
   await action(page, 'Save as…')
-  const location = page.getByLabel('Location', { exact: true })
-  await location.fill('cyfs:///home/test-user/notes/new/deeper')
-  await expect(page.getByRole('dialog').getByRole('note')).toContainText('will be created')
+  // standalone tab: the picker page of the system origin is framed over the editor, starting next to the document
+  await expect(picker(page).getByTestId('fake-picker')).toContainText('"mode":"save"')
+  await expect(picker(page).getByLabel('Parent')).toHaveValue('cyfs:///home/test-user/notes')
+  await expect(picker(page).getByLabel('Name')).toHaveValue('demo.md')
+  await picker(page).getByLabel('Parent').fill('cyfs:///home/test-user/notes/new/deeper')
   expect(Object.keys(await state(page)).some(p => p.includes('/notes/new'))).toBe(false)
-  await page.getByLabel('File name', { exact: true }).fill('copy.md')
-  await page.getByRole('button', { name: 'Choose', exact: true }).click()
+  await picker(page).getByLabel('Name').fill('copy.md')
+  await picker(page).getByRole('button', { name: 'Answer save' }).click()
   await expect.poll(async () => (await state(page))['/home/test-user/notes/new/deeper/copy.md']).toContain('# Hello')
+  await expect(page.locator('[data-buckyos-sysdlg]')).toHaveCount(0)
+  await expect(page.locator('body')).not.toHaveAttribute('style', /position/)
   await action(page, 'Save as…')
-  await location.fill('cyfs:///home/test-user/notes/other.txt/inside')
-  await page.getByLabel('File name', { exact: true }).fill('x.md')
-  await page.getByRole('button', { name: 'Choose', exact: true }).click()
+  await picker(page).getByLabel('Parent').fill('cyfs:///home/test-user/notes/other.txt/inside')
+  await picker(page).getByLabel('Name').fill('x.md')
+  await picker(page).getByRole('button', { name: 'Answer save' }).click()
   await expect(page.getByRole('status')).toContainText('The file was not saved.')
   await expect(page.getByRole('status')).toContainText('cyfs:///home/test-user/notes/other.txt/inside')
   await expect(page.getByRole('status')).toContainText('a path part is a file')
   expect((await state(page))['/home/test-user/notes/other.txt']).toBe('Other file\n')
+})
+test('the picker replaces an existing file only when it says the user agreed, and cancelling changes nothing', async ({ page }) => {
+  await open(page); await replace(page, '# Mine\n')
+  await action(page, 'Save as…')
+  await picker(page).getByLabel('Name').fill('other.txt')
+  await picker(page).getByRole('button', { name: 'Answer cancel' }).click()
+  await expect(page.locator('[data-buckyos-sysdlg]')).toHaveCount(0)
+  expect((await state(page))['/home/test-user/notes/other.txt']).toBe('Other file\n')
+  await action(page, 'Save as…')
+  await picker(page).getByLabel('Name').fill('other.txt')
+  await picker(page).getByLabel('Overwrite').check()
+  await picker(page).getByRole('button', { name: 'Answer save' }).click()
+  await expect.poll(async () => (await state(page))['/home/test-user/notes/other.txt']).toBe('# Mine\n')
+})
+test('Open file opens what was chosen in the system file picker', async ({ page }) => {
+  await open(page)
+  await action(page, 'Open file')
+  await expect(picker(page).getByTestId('fake-picker')).toContainText('"mode":"open"')
+  await picker(page).getByLabel('Name').fill('other.txt')
+  await picker(page).getByRole('button', { name: 'Answer open' }).click()
+  await expect(page.locator('.cm-content').last()).toContainText('Other file')
+})
+test('in a Desktop window the shell shows the picker: Save as goes over the App Frame', async ({ page }) => {
+  await page.goto('/tests/harness/shell.html')
+  const app = page.frameLocator('#app')
+  await expect(app.locator('.cm-content')).toContainText('Hello')
+  await app.getByRole('button', { name: 'Actions', exact: true }).first().click()
+  await app.getByRole('menuitem', { name: 'Save as…', exact: true }).click()
+  await expect.poll(() => page.evaluate(() => (window as any).dialogs.length)).toBe(1)
+  expect(await page.evaluate(() => (window as any).dialogs[0])).toMatchObject({ path: 'sysdlg/select', params: { mode: 'save', suggestedName: 'demo.md', start: { kind: 'cyfs-path', path: 'cyfs:///home/test-user/notes' } } })
+  await expect(app.locator('[data-buckyos-sysdlg]')).toHaveCount(0)
+  await page.evaluate(() => (window as any).answerDialog({ action: 'save', parent: { kind: 'cyfs-path', path: 'cyfs:///home/test-user/notes' }, name: 'from-shell.md', overwrite: false }))
+  await expect.poll(async () => (await state(page))['/home/test-user/notes/from-shell.md']).toContain('# Hello')
+  // a shell that refuses says so in the editor, and nothing is written
+  await app.getByRole('button', { name: 'Actions', exact: true }).first().click()
+  await app.getByRole('menuitem', { name: 'Save as…', exact: true }).click()
+  await expect.poll(() => page.evaluate(() => (window as any).dialogs.length)).toBe(2)
+  await page.evaluate(() => (window as any).answerDialog({ code: 'unsupported' }))
+  await expect(app.getByRole('status')).toContainText('file picker is not available')
 })
 test('a save whose answer is lost is replayed or verified, never reported as failed', async ({ page }) => {
   await open(page); await replace(page, '# Answer lost once\n')
@@ -338,4 +462,39 @@ test('when nothing could be stored, closing does not pretend the draft is safe',
   await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
   await expect(page.locator('#app')).toHaveCount(1)
   await expect(editor.locator('.cm-content')).toContainText('unsafe')
+})
+
+test('Discuss with Agent embeds the system conversation beside the editor and asks about the open document', async ({ page }) => {
+  await open(page)
+  await action(page, 'Discuss with Agent')
+  const panel = page.getByRole('complementary', { name: 'Conversation with your Agent' })
+  await expect(panel).toHaveAttribute('data-status', 'ready')
+  const conversation = panel.frameLocator('iframe')
+  await expect(conversation.getByTestId('fake-conversation')).toHaveText(JSON.stringify({ target: { kind: 'agent' }, theme: 'light', placeholder: 'Ask about this document…' }))
+  // The document goes as a reference the Agent reads with its own rights, in the user's name, once.
+  await expect(conversation.locator('#sent li')).toHaveText([JSON.stringify({ text: 'Let’s talk about this document: demo.md', attachments: [{ kind: 'cyfs-path', path: 'cyfs://' + path }] })])
+  await expect(panel).toHaveAttribute('data-session', 'session-from-editor')
+  await page.getByRole('button', { name: 'Close the conversation' }).click()
+  await expect(panel).toHaveCount(0)
+})
+
+test('the editor and its search panel follow the desktop language without losing edits', async ({ page }) => {
+  await page.goto('/tests/harness/shell.html')
+  const frame = page.frameLocator('#app')
+  const editor = frame.locator('.cm-content')
+  await expect(editor).toContainText('Hello')
+  await editor.click()
+  await page.keyboard.press('Control+End')
+  await page.keyboard.insertText(' unsaved')
+  await editor.press('Control+f')
+  await frame.getByRole('textbox', { name: 'Find', exact: true }).fill('unsaved')
+  await page.evaluate(() => {
+    const host = (window as unknown as { host: { send: (type: string, payload: unknown) => void } }).host
+    host.send('frame.localeChanged', { locale: 'fr-FR' })
+  })
+  await expect(frame.locator('html')).toHaveAttribute('lang', 'fr')
+  await expect(frame.getByRole('listbox', { name: 'Fichiers' })).toBeVisible()
+  await expect(frame.getByRole('textbox', { name: 'Rechercher', exact: true })).toHaveValue('unsaved')
+  await expect(editor).toContainText('unsaved')
+  await expect(page.locator('#title')).toContainText('Éditeur de texte')
 })

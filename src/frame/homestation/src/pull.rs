@@ -1,7 +1,6 @@
 //! Pull (§4.4 "Pull 是事实来源"): read followed streams by change cursor, fetch objects and
 //! chunks by ObjId from whoever may hold them, resolve remote entries.
 
-use crate::auth::make_reader_proof;
 use crate::error::{bad, HsError, HsResult};
 use crate::ingress::Arrival;
 use crate::protocol::*;
@@ -17,6 +16,18 @@ pub struct SyncReport {
     pub heads: usize,
     pub objects: usize,
     pub resynced: bool,
+}
+
+/// Service id other zones' HomeStations sign in for.
+pub const HOMESTATION_SERVICE: &str = "homestation";
+
+/// A refused login is final for this attempt; anything else may pass later.
+pub fn cross_zone_error(e: buckyos_api::CrossZoneError) -> HsError {
+    if e.is_retryable() {
+        HsError::Unavailable(e.to_string())
+    } else {
+        HsError::Unauthorized(e.to_string())
+    }
 }
 
 pub fn dir_error(e: crate::directory::DirError) -> HsError {
@@ -35,19 +46,25 @@ impl Station {
         Ok((home, origin))
     }
 
-    /// GET a protocol path on another zone, identified by a reader proof.
+    /// GET a protocol path on another zone as this station's owner: a session of that zone,
+    /// signed in by this zone's device (`CrossZoneClient`).
     pub async fn remote_get(&self, zone: &str, origin: &str, path_and_query: &str) -> HsResult<reqwest::Response> {
         self.remote_get_as(zone, origin, path_and_query, true).await
     }
 
     /// `as_owner = false` reads as an anonymous visitor (portal previews).
     pub async fn remote_get_as(&self, zone: &str, origin: &str, path_and_query: &str, as_owner: bool) -> HsResult<reqwest::Response> {
-        let url = format!("{}{}", origin.trim_end_matches('/'), path_and_query);
-        let mut request = self.http.get(&url).header("host", zone).timeout(Duration::from_secs(20));
         if as_owner {
-            let proof = make_reader_proof(&self.signer, &self.cfg.owner, zone).map_err(HsError::Internal)?;
-            request = request.header("authorization", format!("DID {proof}"));
+            let owner = name_lib::DID::from_str(&self.cfg.owner).map_err(|e| HsError::Internal(format!("owner is not a DID: {e}")))?;
+            let request = buckyos_api::CrossZoneRequest::new(http::Method::GET, path_and_query).timeout(Duration::from_secs(20));
+            return self
+                .cross_zone
+                .request_host(zone, HOMESTATION_SERVICE, &buckyos_api::Principal::new(owner), request)
+                .await
+                .map_err(cross_zone_error);
         }
+        let url = format!("{}{}", origin.trim_end_matches('/'), path_and_query);
+        let request = self.http.get(&url).header("host", zone).timeout(Duration::from_secs(20));
         request.send().await.map_err(|e| HsError::Unavailable(format!("GET {url}: {e}")))
     }
 
@@ -85,8 +102,6 @@ impl Station {
         for (id, kind, _did) in sources {
             let result = if kind == "person" {
                 self.sync_person(&id).await.map(|_| ())
-            } else if kind == "channel" {
-                Ok(())
             } else if self.cfg.spider_enabled {
                 self.crawl_source(&id).await.map(|_| ())
             } else {
@@ -106,13 +121,16 @@ impl Station {
     pub async fn record_source_error(&self, id: &str, error: &str) -> HsResult<()> {
         let id = id.to_string();
         let reason = error.to_string();
-        let error = serde_json::json!({ "at": now_ms(), "reason": error }).to_string();
         let now = now_ms();
         let changed = self
             .db
             .call(move |c| {
                 let previous: Option<String> = c.query_row("SELECT last_error FROM sources WHERE id=?1 AND owner=?2", params![id, c.owner], |r| r.get(0)).unwrap_or(None);
-                let same = previous.and_then(|p| serde_json::from_str::<Value>(&p).ok()).and_then(|p| p.get("reason").and_then(Value::as_str).map(str::to_string)) == Some(reason);
+                let previous = previous.and_then(|p| serde_json::from_str::<Value>(&p).ok());
+                let same = previous.as_ref().and_then(|p| p.get("reason").and_then(Value::as_str)) == Some(reason.as_str());
+                // `since`: the first failure after the last success (a success clears `last_error`).
+                let since = previous.as_ref().and_then(|p| p.get("since").or_else(|| p.get("at")).and_then(Value::as_i64)).unwrap_or(now);
+                let error = serde_json::json!({ "at": now, "since": since, "reason": reason }).to_string();
                 c.execute("UPDATE sources SET last_error=?2, last_fetch_at=?3 WHERE id=?1 AND owner=?4", params![id, error, now, c.owner])?;
                 Ok(!same)
             })
@@ -284,7 +302,9 @@ impl Station {
         };
         if home == self.home() {
             let entry = entry.to_string();
-            return self.db.call(move |c| crate::publish::get_head(c, &entry)).await;
+            return self.db.call(move |c| {
+                crate::publish::get_head(c, &entry)
+            }).await;
         }
         let origin = self.directory.origin_of_zone(&home.zone).await.map_err(dir_error)?;
         let response = self.remote_get(&home.zone, &origin, &home.path(&format!("{}/@/{}", namespace.as_str(), key))).await?;
@@ -297,11 +317,12 @@ impl Station {
         let restricted = response.headers().get(crate::delivery::HEADER_AUDIENCE).and_then(|v| v.to_str().ok()) == Some("restricted");
         let body = response.text().await.map_err(|e| HsError::Unavailable(e.to_string()))?;
         let verified = crate::objects::verify_jwt(self.directory.as_ref(), body.trim(), Some(OBJ_TYPE_HEAD)).await.map_err(HsError::from)?;
-        if verified.claims.get("entry").and_then(Value::as_str) != Some(entry) {
+        let received_entry = verified.claims.get("entry").and_then(Value::as_str).ok_or_else(|| bad("head has no entry"))?;
+        if EntryRef::parse(received_entry).map_err(bad)? != EntryRef::parse(entry).map_err(bad)? {
             return Err(bad("head is for another entry"));
         }
+        let entry = received_entry.to_string();
         self.ingest_head(verified, restricted).await?;
-        let entry = entry.to_string();
         self.db.call(move |c| crate::publish::get_head(c, &entry)).await
     }
 

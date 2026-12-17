@@ -1,119 +1,107 @@
 use crate::error::{StorageError, StorageResult};
 use crate::execution::{
     ExecutionOutput, ExecutionRecord, ExecutionState, ExecutionStore, IdempotencyClaim,
-    IdempotencyScope, PinnedProviderTask, RecoverableExecutions, RetiredExecution,
-    UsageCompletion, UsageCompletionPort,
+    IdempotencyScope, PinnedProviderTask, UsageCompletion, UsageCompletionPort,
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use buckyos_api::completed_install::pre_release_data;
 use buckyos_api::{
     ai_methods, get_rdb_instance, AiUsage, AiccError, AiccErrorCode, AiccRouteTraceEvent,
     AiccUsageEvent, Money, QueryRouteTraceRequest, QueryRouteTraceResponse, QueryUsageRequest,
     QueryUsageResponse, RdbBackend, UsageAggregate, UsageBucketedRow, UsageGroupedRow,
-    UsageQueryFilters, UsageQueryGroup, UsageQueryOutputMode, UsageQueryTimeRange,
+    UsageQueryFilters, UsageQueryGroup, UsageQueryOutputMode, UsageQueryTimeRange, UsageSortOrder,
     AICC_USAGE_LOG_RDB_INSTANCE_ID,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::any::{install_default_drivers, AnyPoolOptions, AnyRow};
-use sqlx::{Any, AnyPool, Executor, QueryBuilder, Row};
+use sqlx::{Any, AnyConnection, AnyPool, Connection, Executor, QueryBuilder, Row};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Once;
+use std::time::Duration;
 
-mod quota;
-pub(crate) use quota::{AdmitOutcome, AttemptAdmission, QuotaWriteError, SettleOutcome};
+mod api_token;
+mod policy;
+mod routing;
+mod voice;
+pub(crate) use api_token::ApiTokenRecord;
+pub(crate) use voice::{VoiceCustody, VoiceRecord, VoiceSample, VoiceState};
+pub(crate) use policy::{
+    new_policy_id, ChargeOutcome, CounterState, CreditEntryDraft, PolicyWriteError,
+};
 
 const SERVICE_NAME: &str = "aicc";
-const STORAGE_SCHEMA_VERSION: i64 = 3;
+pub(crate) const STORAGE_SCHEMA_VERSION: i64 = 12;
 const INVENTORY_SCHEMA_VERSION: i64 = 1;
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1_000;
 static INSTALL_DRIVERS: Once = Once::new();
 
-/// The complete current table set, applied together with `quota::QUOTA_SCHEMA`
+/// The complete current table set, applied together with `policy::POLICY_SCHEMA`
 /// only when the database holds no AICC table yet.
-const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS aicc_schema_meta (
- schema_key TEXT PRIMARY KEY, schema_version BIGINT NOT NULL, updated_at_ms BIGINT NOT NULL);
-CREATE TABLE IF NOT EXISTS aicc_provider_inventory_lkgs (
- provider_instance_name TEXT PRIMARY KEY, schema_version INTEGER NOT NULL DEFAULT 1,
- provider_profile_id TEXT NOT NULL, protocol_adapter_id TEXT NOT NULL,
- provider_model_list_fingerprint TEXT NOT NULL, metadata_applied_seq BIGINT NOT NULL,
- inventory_revision TEXT, discovered_at_ms BIGINT NOT NULL, snapshot_json TEXT NOT NULL,
- snapshot_sha256 TEXT NOT NULL, created_at_ms BIGINT NOT NULL, updated_at_ms BIGINT NOT NULL);
-CREATE INDEX IF NOT EXISTS idx_aicc_provider_inventory_lkgs_updated ON aicc_provider_inventory_lkgs(updated_at_ms);
-CREATE INDEX IF NOT EXISTS idx_aicc_provider_inventory_lkgs_metadata ON aicc_provider_inventory_lkgs(metadata_applied_seq);
-CREATE TABLE IF NOT EXISTS aicc_usage_event (
- event_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
- caller_app_id TEXT, task_id TEXT NOT NULL, trace_id TEXT, idempotency_key TEXT, method TEXT NOT NULL,
- capability TEXT NOT NULL, request_model TEXT NOT NULL, provider_instance_name TEXT NOT NULL,
- provider_model TEXT NOT NULL, input_tokens BIGINT, output_tokens BIGINT, total_tokens BIGINT,
- request_units BIGINT, usage_json TEXT NOT NULL, finance_snapshot_json TEXT,
- finance_amount REAL, finance_currency TEXT, finance_valid INTEGER NOT NULL DEFAULT 0,
- created_at_ms BIGINT NOT NULL, operator_id TEXT, attribution_json TEXT);
-CREATE INDEX IF NOT EXISTS idx_aicc_usage_event_time ON aicc_usage_event(created_at_ms);
-CREATE INDEX IF NOT EXISTS idx_aicc_usage_event_tenant_time ON aicc_usage_event(tenant_id, created_at_ms);
-CREATE INDEX IF NOT EXISTS idx_aicc_usage_event_trace_time ON aicc_usage_event(trace_id, created_at_ms);
-CREATE INDEX IF NOT EXISTS idx_aicc_usage_event_user_time ON aicc_usage_event(user_id, created_at_ms);
-CREATE INDEX IF NOT EXISTS idx_aicc_usage_event_method_time ON aicc_usage_event(method, created_at_ms);
-CREATE INDEX IF NOT EXISTS idx_aicc_usage_event_provider_instance_time ON aicc_usage_event(provider_instance_name, created_at_ms);
-CREATE INDEX IF NOT EXISTS idx_aicc_usage_event_model_time ON aicc_usage_event(provider_model, created_at_ms);
-CREATE INDEX IF NOT EXISTS idx_aicc_usage_event_request_model_time ON aicc_usage_event(request_model, created_at_ms);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_aicc_usage_event_tenant_task ON aicc_usage_event(tenant_id, task_id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_aicc_usage_event_tenant_idem ON aicc_usage_event(tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
-CREATE TABLE IF NOT EXISTS aicc_execution_record (
- tenant_id TEXT NOT NULL, method TEXT NOT NULL, idempotency_key TEXT NOT NULL,
- task_id TEXT NOT NULL UNIQUE, body_fingerprint TEXT NOT NULL, state TEXT NOT NULL,
- record_json TEXT NOT NULL, created_at_ms BIGINT NOT NULL, expires_at_ms BIGINT NOT NULL,
- PRIMARY KEY (tenant_id, method, idempotency_key));
-CREATE INDEX IF NOT EXISTS idx_aicc_execution_record_state ON aicc_execution_record(state, created_at_ms);
-CREATE INDEX IF NOT EXISTS idx_aicc_execution_record_expiry ON aicc_execution_record(expires_at_ms);
-CREATE TABLE IF NOT EXISTS aicc_route_trace_event (
- trace_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, caller_app_id TEXT, task_id TEXT NOT NULL,
- request_id TEXT, route_id TEXT, provider_trace_id TEXT, request_model TEXT NOT NULL,
- selected_exact_model TEXT, provider_instance_name TEXT, api_type TEXT NOT NULL,
- scheduler_profile TEXT, outcome TEXT, route_trace_json TEXT NOT NULL, created_at_ms BIGINT NOT NULL,
- fallback_applied INTEGER NOT NULL DEFAULT 0, warning_count BIGINT NOT NULL DEFAULT 0);
-CREATE INDEX IF NOT EXISTS idx_aicc_route_trace_event_time ON aicc_route_trace_event(created_at_ms);
-CREATE INDEX IF NOT EXISTS idx_aicc_route_trace_event_tenant_time ON aicc_route_trace_event(tenant_id, created_at_ms);
-CREATE INDEX IF NOT EXISTS idx_aicc_route_trace_event_task_time ON aicc_route_trace_event(task_id, created_at_ms);
-CREATE INDEX IF NOT EXISTS idx_aicc_route_trace_event_fallback_time ON aicc_route_trace_event(tenant_id, fallback_applied, created_at_ms);
-CREATE INDEX IF NOT EXISTS idx_aicc_route_trace_event_warning_time ON aicc_route_trace_event(tenant_id, warning_count, created_at_ms);
-CREATE TABLE IF NOT EXISTS aicc_session_route_history (
- tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, caller_app_id TEXT NOT NULL,
- session_id TEXT NOT NULL, selected_exact_model TEXT NOT NULL, updated_at_ms BIGINT NOT NULL,
- PRIMARY KEY (tenant_id, user_id, caller_app_id, session_id));
-CREATE INDEX IF NOT EXISTS idx_aicc_session_route_history_updated ON aicc_session_route_history(updated_at_ms);
-CREATE TABLE IF NOT EXISTS aicc_artifact_scope (
- obj_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
- caller_app_id TEXT NOT NULL, created_at_ms BIGINT NOT NULL);
-CREATE INDEX IF NOT EXISTS idx_aicc_artifact_scope_tenant ON aicc_artifact_scope(tenant_id, created_at_ms);
-CREATE TABLE IF NOT EXISTS aicc_artifact_url_source (
- url_hash TEXT PRIMARY KEY, url TEXT NOT NULL,
- provider_instance_name TEXT NOT NULL, protocol_adapter_id TEXT NOT NULL,
- origin_provider TEXT NOT NULL, artifact_id TEXT, content_digest TEXT, expires_at_ms BIGINT,
- tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, caller_app_id TEXT NOT NULL,
- request_id TEXT NOT NULL, created_at_ms BIGINT NOT NULL);
-CREATE INDEX IF NOT EXISTS idx_aicc_artifact_url_source_tenant ON aicc_artifact_url_source(tenant_id, created_at_ms);
-CREATE INDEX IF NOT EXISTS idx_aicc_artifact_url_source_provider ON aicc_artifact_url_source(provider_instance_name, created_at_ms);
-CREATE TABLE IF NOT EXISTS aicc_provider_artifact (
- content_digest TEXT NOT NULL, obj_id TEXT NOT NULL,
- provider_instance_name TEXT NOT NULL, origin_provider TEXT NOT NULL, tenant_id TEXT NOT NULL,
- artifact_id TEXT NOT NULL, expires_at_ms BIGINT, created_at_ms BIGINT NOT NULL,
- CHECK ((content_digest='') <> (obj_id='')),
- PRIMARY KEY (content_digest, obj_id, provider_instance_name, origin_provider, tenant_id));
-CREATE INDEX IF NOT EXISTS idx_aicc_provider_artifact_provider
- ON aicc_provider_artifact(provider_instance_name, origin_provider, created_at_ms);
-CREATE TABLE IF NOT EXISTS aicc_audit_event (
- audit_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, caller_app_id TEXT, event_type TEXT NOT NULL,
- trace_id TEXT, request_id TEXT, task_id TEXT, route_id TEXT, provider_trace_id TEXT,
- provider_instance_name TEXT, exact_model TEXT, data_json TEXT NOT NULL, created_at_ms BIGINT NOT NULL);
-CREATE INDEX IF NOT EXISTS idx_aicc_audit_event_time ON aicc_audit_event(created_at_ms);
-CREATE INDEX IF NOT EXISTS idx_aicc_audit_event_tenant_time ON aicc_audit_event(tenant_id, created_at_ms);
-CREATE INDEX IF NOT EXISTS idx_aicc_audit_event_trace_time ON aicc_audit_event(trace_id, created_at_ms);
-CREATE INDEX IF NOT EXISTS idx_aicc_audit_event_task_time ON aicc_audit_event(task_id, created_at_ms);
-"#;
+const SCHEMA: &str = include_str!("schema.sql");
+
+/// A metered `AiUsage` field stored in its own `aicc_usage_event` column.
+#[derive(Debug, Clone, Copy)]
+enum UsageDimension {
+    Count(Option<u64>),
+    Amount(Option<f64>),
+}
+
+/// The metered fields of `usage` that `UsageAggregate::dimensions` sums, in
+/// column order. The token totals and `request_units` have columns of their
+/// own; the reported cost is finance, not a quantity. Adding an `AiUsage`
+/// field fails to compile here until it is placed: a new dimension needs a
+/// column at the end of `schema.sql` and a schema version.
+fn usage_dimensions(usage: &AiUsage) -> [(&'static str, UsageDimension); 17] {
+    let AiUsage {
+        audio_input_tokens,
+        image_input_tokens,
+        video_input_tokens,
+        audio_output_tokens,
+        image_output_tokens,
+        video_output_tokens,
+        reported_cost: _,
+        input_tokens: _,
+        output_tokens: _,
+        total_tokens: _,
+        cache_read_input_tokens,
+        cache_write_input_tokens,
+        cache_write_1h_input_tokens,
+        reasoning_tokens,
+        image_units,
+        audio_seconds,
+        video_seconds,
+        reference_images,
+        request_units: _,
+        characters,
+        compute_seconds,
+        megapixels,
+        cost: _,
+    } = usage;
+    use UsageDimension::{Amount, Count};
+    [
+        ("cache_read_input_tokens", Count(*cache_read_input_tokens)),
+        ("cache_write_input_tokens", Count(*cache_write_input_tokens)),
+        ("cache_write_1h_input_tokens", Count(*cache_write_1h_input_tokens)),
+        ("reasoning_tokens", Count(*reasoning_tokens)),
+        ("audio_input_tokens", Count(*audio_input_tokens)),
+        ("audio_output_tokens", Count(*audio_output_tokens)),
+        ("image_input_tokens", Count(*image_input_tokens)),
+        ("image_output_tokens", Count(*image_output_tokens)),
+        ("video_input_tokens", Count(*video_input_tokens)),
+        ("video_output_tokens", Count(*video_output_tokens)),
+        ("image_units", Count(*image_units)),
+        ("reference_images", Count(*reference_images)),
+        ("characters", Count(*characters)),
+        ("audio_seconds", Amount(*audio_seconds)),
+        ("video_seconds", Amount(*video_seconds)),
+        ("compute_seconds", Amount(*compute_seconds)),
+        ("megapixels", Amount(*megapixels)),
+    ]
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct InventoryLkgsRecord {
@@ -278,7 +266,10 @@ pub(crate) struct ProviderCompletion {
     pub finance_snapshot: Option<Value>,
     pub operator_id: Option<String>,
     pub attribution: Option<buckyos_api::AiccAttribution>,
+    pub credit: Option<(i64, buckyos_api::CreditChargeStatus)>,
+    pub subjects: Vec<String>,
     pub created_at_ms: i64,
+    pub fallback_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,49 +288,6 @@ pub(crate) struct RouteTraceRecord {
     pub outcome: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub(crate) struct AuditEvent {
-    pub audit_id: String,
-    pub tenant_id: String,
-    pub caller_app_id: Option<String>,
-    pub event_type: String,
-    pub trace_id: Option<String>,
-    pub request_id: Option<String>,
-    pub task_id: Option<String>,
-    pub route_id: Option<String>,
-    pub provider_trace_id: Option<String>,
-    pub provider_instance_name: Option<String>,
-    pub exact_model: Option<String>,
-    pub data: Value,
-    pub created_at_ms: i64,
-}
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct AuditQuery {
-    pub tenant_id: String,
-    pub event_types: Vec<String>,
-    pub trace_ids: Vec<String>,
-    pub request_ids: Vec<String>,
-    pub task_ids: Vec<String>,
-    pub route_ids: Vec<String>,
-    pub provider_trace_ids: Vec<String>,
-    pub start_time_ms: Option<i64>,
-    pub end_time_ms: Option<i64>,
-    pub limit: Option<u32>,
-    pub cursor: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct AuditQueryResult {
-    pub events: Vec<AuditEvent>,
-    pub next_cursor: Option<String>,
-}
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct RetentionResult {
-    pub route_traces_deleted: u64,
-    pub audit_events_deleted: u64,
-}
-
 pub(crate) struct AiccStorage {
     pool: AnyPool,
     backend: RdbBackend,
@@ -353,31 +301,71 @@ impl AiccStorage {
         } else {
             8
         };
-        let pool = AnyPoolOptions::new()
-            .max_connections(connections)
-            .connect(connection)
-            .await?;
+        let sqlite = backend == RdbBackend::Sqlite;
+        let mut options = AnyPoolOptions::new().max_connections(connections);
+        if sqlite {
+            options = options.max_lifetime(None).idle_timeout(None);
+        }
+        let pool = options.connect(connection).await?;
         let storage = Self { pool, backend };
-        storage.init_schema().await?;
+        if sqlite && connections > 1 {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            let mut delay = Duration::from_millis(100);
+            loop {
+                match storage.init_sqlite_file().await {
+                    Ok(()) => break,
+                    Err(error) if error.is_retryable() && tokio::time::Instant::now() < deadline => {
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(Duration::from_secs(1));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        } else {
+            storage.init_schema().await?;
+        }
         Ok(storage)
+    }
+
+    async fn init_sqlite_file(&self) -> StorageResult<()> {
+        // Changing the journal mode would also modify an unsupported database.
+        let mut connection = self.pool.acquire().await?;
+        self.init_schema_on(&mut connection).await?;
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode=WAL")
+            .fetch_one(&mut *connection)
+            .await?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(StorageError::InvalidRecord(format!(
+                "SQLite WAL mode is required, got {mode}"
+            )));
+        }
+        Ok(())
     }
 
     /// Creates the full current schema in an empty database; an existing one
     /// must already record `STORAGE_SCHEMA_VERSION`.
     async fn init_schema(&self) -> StorageResult<()> {
+        let mut connection = self.pool.acquire().await?;
+        self.init_schema_on(&mut connection).await
+    }
+
+    async fn init_schema_on(&self, connection: &mut AnyConnection) -> StorageResult<()> {
         let tables_sql = match self.backend {
-            RdbBackend::Sqlite => {
-                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'aicc\\_%' ESCAPE '\\'"
-            }
+            RdbBackend::Sqlite => "SELECT name FROM main.sqlite_schema",
             RdbBackend::Postgres => {
                 "SELECT table_name::text FROM information_schema.tables
                  WHERE table_schema=current_schema() AND table_name LIKE 'aicc\\_%' ESCAPE '\\'"
             }
         };
-        let tables: Vec<String> = sqlx::query_scalar(tables_sql).fetch_all(&self.pool).await?;
+        let mut transaction = match self.backend {
+            RdbBackend::Sqlite => connection.begin_with("BEGIN IMMEDIATE").await?,
+            RdbBackend::Postgres => connection.begin().await?,
+        };
+        let tables: Vec<String> = sqlx::query_scalar(tables_sql)
+            .fetch_all(&mut *transaction)
+            .await?;
         if tables.is_empty() {
-            let mut transaction = self.pool.begin().await?;
-            for statement in [SCHEMA, quota::QUOTA_SCHEMA]
+            for statement in [SCHEMA, policy::POLICY_SCHEMA, voice::VOICE_SCHEMA]
                 .into_iter()
                 .flat_map(|script| script.split(';'))
                 .map(str::trim)
@@ -392,32 +380,47 @@ impl AiccStorage {
                 .bind(STORAGE_SCHEMA_VERSION)
                 .execute(&mut *transaction)
                 .await?;
-            transaction.commit().await?;
+            self.seed_default_policies(&mut transaction).await?;
         } else {
             let version: Option<i64> = if tables.iter().any(|name| name == "aicc_schema_meta") {
                 sqlx::query_scalar(
                     "SELECT schema_version FROM aicc_schema_meta WHERE schema_key='aicc'",
                 )
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *transaction)
                 .await?
             } else {
                 None
             };
             match version {
                 Some(STORAGE_SCHEMA_VERSION) => {}
-                Some(version) => {
+                Some(version) if version > STORAGE_SCHEMA_VERSION => {
                     return Err(StorageError::UnsupportedSchema(format!(
-                        "schema version {version}; this build reads {STORAGE_SCHEMA_VERSION}"
+                        "AICC storage schema version {version}; this build reads {STORAGE_SCHEMA_VERSION}"
+                    )))
+                }
+                Some(version) => {
+                    return Err(StorageError::UnsupportedSchema(pre_release_data(
+                        "AICC storage",
+                        format!("schema version {version}"),
+                        format!("schema version {STORAGE_SCHEMA_VERSION}"),
                     )))
                 }
                 None => {
-                    return Err(StorageError::UnsupportedSchema(format!(
-                        "tables {tables:?} exist without a schema version"
+                    return Err(StorageError::UnsupportedSchema(pre_release_data(
+                        "AICC storage",
+                        format!("tables {tables:?} without a schema version"),
+                        format!("schema version {STORAGE_SCHEMA_VERSION}"),
                     )))
                 }
             }
         }
-        self.seed_default_visibility().await
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pool_for_tests(&self) -> &AnyPool {
+        &self.pool
     }
 
     pub(crate) async fn open_from_service_spec() -> StorageResult<Self> {
@@ -425,65 +428,6 @@ impl AiccStorage {
             .await
             .map_err(|e| StorageError::InvalidRecord(e.to_string()))?;
         Self::open(&instance.connection, instance.backend).await
-    }
-
-    pub(crate) async fn session_exact_model(
-        &self,
-        tenant_id: &str,
-        user_id: &str,
-        caller_app_id: Option<&str>,
-        session_id: &str,
-    ) -> StorageResult<Option<String>> {
-        let sql = self.sql(
-            "SELECT selected_exact_model FROM aicc_session_route_history
-             WHERE tenant_id=? AND user_id=? AND caller_app_id=? AND session_id=?",
-        );
-        Ok(sqlx::query(&sql)
-            .bind(tenant_id)
-            .bind(user_id)
-            .bind(caller_app_id.unwrap_or_default())
-            .bind(session_id)
-            .fetch_optional(&self.pool)
-            .await?
-            .map(|row| row.get("selected_exact_model")))
-    }
-
-    pub(crate) async fn remember_session_exact_model(
-        &self,
-        tenant_id: &str,
-        user_id: &str,
-        caller_app_id: Option<&str>,
-        session_id: &str,
-        selected_exact_model: &str,
-        updated_at_ms: i64,
-    ) -> StorageResult<()> {
-        if [tenant_id, user_id, session_id, selected_exact_model]
-            .iter()
-            .any(|value| value.trim().is_empty())
-            || session_id.len() > 512
-            || updated_at_ms < 0
-        {
-            return Err(StorageError::InvalidRecord(
-                "session route history is invalid".into(),
-            ));
-        }
-        let sql = self.sql(
-            "INSERT INTO aicc_session_route_history
-             (tenant_id,user_id,caller_app_id,session_id,selected_exact_model,updated_at_ms)
-             VALUES (?,?,?,?,?,?) ON CONFLICT(tenant_id,user_id,caller_app_id,session_id)
-             DO UPDATE SET selected_exact_model=excluded.selected_exact_model,
-                           updated_at_ms=excluded.updated_at_ms",
-        );
-        sqlx::query(&sql)
-            .bind(tenant_id)
-            .bind(user_id)
-            .bind(caller_app_id.unwrap_or_default())
-            .bind(session_id)
-            .bind(selected_exact_model)
-            .bind(updated_at_ms)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
     }
 
     pub(crate) async fn remember_artifact_scope(
@@ -508,24 +452,29 @@ impl AiccStorage {
              (obj_id,tenant_id,user_id,caller_app_id,created_at_ms) VALUES (?,?,?,?,?)
              ON CONFLICT(obj_id) DO NOTHING",
         );
-        sqlx::query(&sql)
-            .bind(obj_id)
-            .bind(tenant_id)
-            .bind(user_id)
-            .bind(caller_app_id.unwrap_or_default())
-            .bind(created_at_ms)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    pub(crate) async fn artifact_tenant(&self, obj_id: &str) -> StorageResult<Option<String>> {
-        let sql = self.sql("SELECT tenant_id FROM aicc_artifact_scope WHERE obj_id=?");
-        Ok(sqlx::query(&sql)
-            .bind(obj_id)
-            .fetch_optional(&self.pool)
-            .await?
-            .map(|row| row.get("tenant_id")))
+        let mut delay = Duration::from_millis(100);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match sqlx::query(&sql)
+                .bind(obj_id)
+                .bind(tenant_id)
+                .bind(user_id)
+                .bind(caller_app_id.unwrap_or_default())
+                .bind(created_at_ms)
+                .execute(&self.pool)
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    let error = StorageError::from(error);
+                    if !error.is_retryable() || tokio::time::Instant::now() >= deadline {
+                        return Err(error);
+                    }
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(1));
+                }
+            }
+        }
     }
 
     pub(crate) async fn artifact_owner(
@@ -915,6 +864,15 @@ impl AiccStorage {
         Ok(())
     }
 
+    /// The highest metadata generation any stored inventory was built for.
+    pub(crate) async fn max_metadata_applied_seq(&self) -> StorageResult<u64> {
+        let sql = self.sql(
+            "SELECT COALESCE(MAX(metadata_applied_seq), 0) AS seq FROM aicc_provider_inventory_lkgs",
+        );
+        let row = sqlx::query(&sql).fetch_one(&self.pool).await?;
+        from_i64(row.try_get("seq")?)
+    }
+
     pub(crate) async fn load_inventory(
         &self,
         name: &str,
@@ -968,12 +926,51 @@ impl AiccStorage {
             finance_snapshot_json: completion.finance_snapshot,
             operator_id: completion.operator_id,
             attribution: completion.attribution,
+            credit: completion
+                .credit
+                .map(|(micro, _)| buckyos_api::format_credit_micro(micro)),
+            credit_status: completion.credit.map(|(_, status)| status),
+            subjects: completion.subjects,
             created_at_ms: completion.created_at_ms,
+            fallback_from: completion.fallback_from,
+            origin_zone: None,
         };
         self.write_usage(&event).await
     }
 
     async fn write_usage(&self, e: &AiccUsageEvent) -> StorageResult<UsageWriteOutcome> {
+        let mut tx = self.pool.begin().await?;
+        let inserted = self.insert_usage(&mut tx, e).await?;
+        if inserted {
+            let subject_sql = self.sql(
+                "INSERT INTO aicc_usage_event_subject (event_id,subject,created_at_ms) VALUES (?,?,?)
+                 ON CONFLICT DO NOTHING",
+            );
+            for subject in &e.subjects {
+                sqlx::query(&subject_sql)
+                    .bind(&e.event_id)
+                    .bind(subject)
+                    .bind(e.created_at_ms)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(if inserted {
+            UsageWriteOutcome::Inserted
+        } else {
+            UsageWriteOutcome::Duplicate
+        })
+    }
+
+    /// Insert one usage event unless a row with its id, its task or its
+    /// idempotency key exists; `true` when inserted. The subjects are the
+    /// caller's to write.
+    pub(super) async fn insert_usage(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Any>,
+        e: &AiccUsageEvent,
+    ) -> StorageResult<bool> {
         if [
             &e.event_id,
             &e.tenant_id,
@@ -1000,13 +997,30 @@ impl AiccStorage {
             ));
         }
         let finance = e.finance_snapshot_json.as_ref().and_then(valid_finance);
-        let sql = self.sql("INSERT INTO aicc_usage_event
-          (event_id,tenant_id,user_id,caller_app_id,task_id,trace_id,idempotency_key,method,capability,
+        let credit_micro = e
+            .credit
+            .as_deref()
+            .map(|credit| {
+                buckyos_api::parse_credit_micro(credit)
+                    .ok_or_else(|| StorageError::InvalidRecord("usage credit is invalid".into()))
+            })
+            .transpose()?;
+        let dimensions = usage_dimensions(&e.usage_json);
+        let mut columns = String::from(
+            "event_id,tenant_id,user_id,caller_app_id,task_id,trace_id,idempotency_key,method,capability,
            request_model,provider_instance_name,provider_model,input_tokens,output_tokens,total_tokens,
            request_units,usage_json,finance_snapshot_json,finance_amount,finance_currency,finance_valid,
-           operator_id,attribution_json,created_at_ms)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING");
-        let result = sqlx::query(&sql)
+           operator_id,attribution_json,credit_micro,credit_status,created_at_ms,fallback_from,origin_zone",
+        );
+        for (name, _) in &dimensions {
+            columns.push(',');
+            columns.push_str(name);
+        }
+        let values = vec!["?"; 28 + dimensions.len()].join(",");
+        let sql = self.sql(&format!(
+            "INSERT INTO aicc_usage_event ({columns}) VALUES ({values}) ON CONFLICT DO NOTHING"
+        ));
+        let mut insert = sqlx::query(&sql)
             .bind(&e.event_id)
             .bind(&e.tenant_id)
             .bind(&e.user_id)
@@ -1035,14 +1049,22 @@ impl AiccStorage {
             .bind(i64::from(finance.is_some()))
             .bind(&e.operator_id)
             .bind(e.attribution.as_ref().map(serde_json::to_string).transpose()?)
+            .bind(credit_micro)
+            .bind(e.credit_status.map(|status| status.as_str()))
             .bind(e.created_at_ms)
-            .execute(&self.pool)
-            .await?;
-        Ok(if result.rows_affected() == 1 {
-            UsageWriteOutcome::Inserted
-        } else {
-            UsageWriteOutcome::Duplicate
-        })
+            .bind(&e.fallback_from)
+            .bind(&e.origin_zone);
+        for (_, dimension) in dimensions {
+            insert = match dimension {
+                UsageDimension::Count(value) => insert.bind(opt_i64(value)?),
+                // A quantity that cannot be summed is not stored; usage_json keeps it.
+                UsageDimension::Amount(value) => {
+                    insert.bind(value.filter(|amount| amount.is_finite() && *amount >= 0.0))
+                }
+            };
+        }
+        let result = insert.execute(&mut **tx).await?;
+        Ok(result.rows_affected() == 1)
     }
 
     async fn claim_execution(&self, initial: &ExecutionRecord) -> StorageResult<IdempotencyClaim> {
@@ -1147,81 +1169,26 @@ impl AiccStorage {
             == 1)
     }
 
-    async fn recoverable_executions(&self) -> StorageResult<RecoverableExecutions> {
+    async fn recoverable_executions(&self) -> StorageResult<Vec<ExecutionRecord>> {
         let rows = sqlx::query(
             "SELECT task_id,state,record_json FROM aicc_execution_record
              WHERE state IN ('submitted','queued','running') ORDER BY created_at_ms,task_id",
         )
         .fetch_all(&self.pool)
         .await?;
-        let mut recoverable = RecoverableExecutions::default();
-        for row in rows {
-            let task_id: String = row.try_get("task_id")?;
-            let record_json: String = row.try_get("record_json")?;
-            match serde_json::from_str::<ExecutionRecord>(&record_json) {
-                Ok(record) => recoverable.records.push(record),
-                Err(error) => {
-                    log::warn!(
-                        "AICC task recovery: retiring unreadable execution {task_id}: {error}"
-                    );
-                    recoverable
-                        .retired
-                        .push(self.retire_execution(task_id, &record_json).await?);
-                }
-            }
-        }
-        Ok(recoverable)
-    }
-
-    /// Stores an unreadable execution as failed. The record keeps what this
-    /// build can still read; its provider binding and staged output, which
-    /// name removed methods or API types, are dropped.
-    async fn retire_execution(
-        &self,
-        task_id: String,
-        record_json: &str,
-    ) -> StorageResult<RetiredExecution> {
-        let error = AiccError::new(
-            AiccErrorCode::UnsupportedOperation,
-            "the task was started with a request this AICC version no longer supports",
-        );
-        let mut value = serde_json::from_str::<Value>(record_json).unwrap_or(Value::Null);
-        let quota_attempt_id = value
-            .pointer("/binding/quota_attempt_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let retired = match value.as_object_mut() {
-            Some(object) => {
-                object.remove("binding");
-                object.remove("output");
-                object.insert("state".into(), serde_json::to_value(ExecutionState::Failed)?);
-                object.insert("error".into(), serde_json::to_value(&error)?);
-                serde_json::from_value::<ExecutionRecord>(value).ok()
-            }
-            None => None,
-        };
-        match retired {
-            Some(record) => {
-                let sql = self.sql(
-                    "UPDATE aicc_execution_record SET state='failed',record_json=? WHERE task_id=?",
-                );
-                sqlx::query(&sql)
-                    .bind(serde_json::to_string(&record)?)
-                    .bind(&task_id)
-                    .execute(&self.pool)
-                    .await?;
-            }
-            None => {
-                let sql =
-                    self.sql("UPDATE aicc_execution_record SET state='failed' WHERE task_id=?");
-                sqlx::query(&sql).bind(&task_id).execute(&self.pool).await?;
-            }
-        }
-        Ok(RetiredExecution {
-            task_id,
-            error,
-            quota_attempt_id,
-        })
+        rows.into_iter()
+            .map(|row| {
+                let task_id: String = row.try_get("task_id")?;
+                let record_json: String = row.try_get("record_json")?;
+                serde_json::from_str::<ExecutionRecord>(&record_json).map_err(|error| {
+                    StorageError::UnsupportedSchema(pre_release_data(
+                        format!("AICC execution record {task_id}"),
+                        error,
+                        "a record this build writes",
+                    ))
+                })
+            })
+            .collect()
     }
 
     pub(crate) async fn query_usage(
@@ -1230,27 +1197,42 @@ impl AiccStorage {
         now_ms: i64,
     ) -> StorageResult<QueryUsageResponse> {
         let (start, end) = time_range(&req.time_range, now_ms)?;
-        let total = self
-            .usage_aggregates(start, end, &req.filters, &[], None)
-            .await?
-            .into_iter()
-            .next()
-            .map(|row| row.aggregate)
-            .unwrap_or_default();
-        let grouped = if req.group_by.is_empty() {
-            Vec::new()
+        let mode = req.output_mode;
+        let single = matches!(mode, UsageQueryOutputMode::Page | UsageQueryOutputMode::Groups);
+        if single && req.time_bucket.is_some() {
+            return Err(StorageError::InvalidRecord(
+                "page and groups outputs take no time_bucket".into(),
+            ));
+        }
+        if mode == UsageQueryOutputMode::Page && !req.group_by.is_empty() {
+            return Err(StorageError::InvalidRecord("page output takes no group_by".into()));
+        }
+        if mode == UsageQueryOutputMode::Groups && req.group_by.is_empty() {
+            return Err(StorageError::InvalidRecord("groups output requires group_by".into()));
+        }
+        let total = if single {
+            None
         } else {
-            self.usage_aggregates(start, end, &req.filters, &req.group_by, None)
-                .await?
-                .into_iter()
-                .map(|row| UsageGroupedRow {
-                    group: row.group,
-                    aggregate: row.aggregate,
-                })
-                .collect()
+            Some(
+                self.usage_aggregates(start, end, &req.filters, &[], None)
+                    .await?
+                    .into_iter()
+                    .next()
+                    .map(|row| row.aggregate)
+                    .unwrap_or_default(),
+            )
         };
+        let (grouped, next_group_offset) =
+            if req.group_by.is_empty() || mode == UsageQueryOutputMode::Page {
+                (Vec::new(), None)
+            } else {
+                let rows = self
+                    .usage_aggregates(start, end, &req.filters, &req.group_by, None)
+                    .await?;
+                group_page(rows, req.group_limit, req.group_offset)
+            };
         let buckets = match req.time_bucket {
-            Some(bucket) => self
+            Some(bucket) if !single => self
                 .usage_aggregates(
                     start,
                     end,
@@ -1266,48 +1248,108 @@ impl AiccStorage {
                     aggregate: row.aggregate,
                 })
                 .collect(),
-            None => Vec::new(),
+            _ => Vec::new(),
         };
         let mut raw = Vec::new();
+        let mut execution_states = HashMap::new();
         let mut next_cursor = None;
-        if matches!(
-            req.output_mode,
-            UsageQueryOutputMode::Events | UsageQueryOutputMode::SummaryAndEvents
-        ) {
-            let cursor = req.cursor.as_deref().map(decode_cursor).transpose()?;
+        let mut total_count = None;
+        if mode.returns_events() {
+            total_count = Some(match &total {
+                Some(total) => total.total_requests,
+                None => {
+                    let mut query = usage_query(
+                        "SELECT COUNT(*) AS event_count FROM aicc_usage_event WHERE created_at_ms>="
+                            .to_owned(),
+                        start,
+                        end,
+                        &req.filters,
+                        None,
+                    );
+                    let count: i64 = query
+                        .build()
+                        .fetch_one(&self.pool)
+                        .await?
+                        .try_get("event_count")?;
+                    from_i64(count)?
+                }
+            });
+            let order = req.sort_order.unwrap_or_default();
+            let cursor = req
+                .cursor
+                .as_deref()
+                .map(|cursor| decode_usage_cursor(cursor, order))
+                .transpose()?;
             let page_limit = limit(req.limit);
             let mut query = usage_query(
-                "SELECT * FROM aicc_usage_event WHERE created_at_ms>=".to_owned(),
+                "SELECT u.*, (SELECT e.state FROM aicc_execution_record e
+                   WHERE e.task_id=u.task_id AND e.tenant_id=u.tenant_id) AS execution_state
+                 FROM aicc_usage_event u WHERE created_at_ms>=".to_owned(),
                 start,
                 end,
                 &req.filters,
-                cursor.as_ref(),
+                cursor.as_ref().map(|cursor| (cursor, order)),
             );
             query
-                .push(" ORDER BY created_at_ms DESC,event_id DESC LIMIT ")
+                .push(match order {
+                    UsageSortOrder::Asc => " ORDER BY created_at_ms ASC,event_id ASC LIMIT ",
+                    UsageSortOrder::Desc => " ORDER BY created_at_ms DESC,event_id DESC LIMIT ",
+                })
                 .push_bind((page_limit + 1) as i64);
-            raw = query
-                .build()
-                .fetch_all(&self.pool)
-                .await?
-                .into_iter()
-                .map(usage_from_row)
-                .collect::<StorageResult<Vec<_>>>()?;
-            if raw.len() > page_limit {
-                next_cursor = Some(encode_cursor(
+            let rows = query.build().fetch_all(&self.pool).await?;
+            let has_more = rows.len() > page_limit;
+            for row in rows.into_iter().take(page_limit) {
+                let state: Option<String> = row.try_get("execution_state")?;
+                let event = usage_from_row(row)?;
+                if let Some(state) = state {
+                    execution_states.insert(event.event_id.clone(), state);
+                }
+                raw.push(event);
+            }
+            if has_more {
+                next_cursor = Some(encode_usage_cursor(
                     raw[page_limit - 1].created_at_ms,
                     &raw[page_limit - 1].event_id,
+                    order,
                 ));
-                raw.truncate(page_limit);
             }
+            self.load_usage_subjects(&mut raw).await?;
         }
         Ok(QueryUsageResponse {
             total,
             grouped,
+            next_group_offset,
+            total_count,
             buckets,
             events: raw,
+            execution_states,
             next_cursor,
         })
+    }
+
+    async fn load_usage_subjects(&self, events: &mut [AiccUsageEvent]) -> StorageResult<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut query = QueryBuilder::<Any>::new(
+            "SELECT event_id,subject FROM aicc_usage_event_subject WHERE event_id IN (",
+        );
+        let mut separated = query.separated(",");
+        for event in events.iter() {
+            separated.push_bind(event.event_id.clone());
+        }
+        separated.push_unseparated(") ORDER BY subject");
+        let mut subjects = HashMap::<String, Vec<String>>::new();
+        for row in query.build().fetch_all(&self.pool).await? {
+            subjects
+                .entry(row.try_get("event_id")?)
+                .or_default()
+                .push(row.try_get("subject")?);
+        }
+        for event in events.iter_mut() {
+            event.subjects = subjects.remove(&event.event_id).unwrap_or_default();
+        }
+        Ok(())
     }
 
     async fn usage_aggregates(
@@ -1325,26 +1367,39 @@ impl AiccStorage {
             ));
         }
         for group in groups {
-            select.push_str(group.as_key());
-            select.push(',');
+            select.push_str(&format!("{} AS g_{},", group_expr(*group), group.as_key()));
         }
         select.push_str(
             "finance_currency,COUNT(*) AS total_requests,\
              COALESCE(SUM(COALESCE(input_tokens,0)),0) AS input_tokens,\
              COALESCE(SUM(COALESCE(output_tokens,0)),0) AS output_tokens,\
-             COALESCE(SUM(COALESCE(total_tokens,0)),0) AS total_tokens,\
+             COALESCE(SUM(COALESCE(total_tokens,COALESCE(input_tokens,0)+COALESCE(output_tokens,0))),0) AS total_tokens,\
              COALESCE(SUM(CASE WHEN request_units IS NULL OR request_units<1 THEN 1 ELSE request_units END),0) AS request_units,\
              COALESCE(SUM(CASE WHEN finance_valid=1 THEN finance_amount ELSE 0 END),0.0) AS finance_amount,\
-             COALESCE(SUM(finance_valid),0) AS valid_finance_count \
-             FROM aicc_usage_event WHERE created_at_ms>=",
+             COALESCE(SUM(finance_valid),0) AS valid_finance_count,\
+             COALESCE(SUM(COALESCE(credit_micro,0)),0) AS credit_micro,\
+             COALESCE(SUM(CASE WHEN credit_status IN ('unpriced','unknown_usage') THEN 1 ELSE 0 END),0) AS credit_incomplete_count",
         );
+        for (name, _) in usage_dimensions(&AiUsage::default()) {
+            select.push_str(&format!(
+                ",COALESCE(SUM(CAST({name} AS DOUBLE PRECISION)),0.0) AS sum_{name},COUNT({name}) AS count_{name}"
+            ));
+        }
+        select.push_str(" FROM aicc_usage_event");
+        if groups.contains(&UsageQueryGroup::UserGroup) {
+            select.push_str(
+                " JOIN (SELECT event_id AS subject_event_id, subject AS user_group FROM aicc_usage_event_subject) subjects \
+                 ON subjects.subject_event_id=aicc_usage_event.event_id",
+            );
+        }
+        select.push_str(" WHERE created_at_ms>=");
         let mut query = usage_query(select, start, end, filters, None);
         query.push(" GROUP BY ");
         if let Some(span) = bucket_span_ms {
             query.push(format!("(created_at_ms / {span}) * {span},"));
         }
         for group in groups {
-            query.push(group.as_key()).push(',');
+            query.push(group_expr(*group)).push(',');
         }
         query.push("finance_currency");
         let rows = query.build().fetch_all(&self.pool).await?;
@@ -1361,12 +1416,12 @@ impl AiccStorage {
                 "trace identity is incomplete".into(),
             ));
         }
+        // Served by the fallback LLM or by a usecase's unavailable policy.
         let fallback_applied = r
             .trace
             .route_trace_json
-            .get("fallback_applied")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .get("fallback")
+            .is_some_and(|fallback| !fallback.is_null());
         let warning_count = r
             .trace
             .route_trace_json
@@ -1448,111 +1503,6 @@ impl AiccStorage {
                 .collect::<Result<Vec<_>, _>>()?,
             next_cursor,
             total_count: Some(from_i64(total_count)?),
-        })
-    }
-
-    pub(crate) async fn write_audit_event(&self, e: &AuditEvent) -> StorageResult<()> {
-        if e.audit_id.trim().is_empty()
-            || e.tenant_id.trim().is_empty()
-            || e.event_type.trim().is_empty()
-            || e.trace_id.as_ref().is_some_and(|v| v.trim().is_empty())
-            || e.created_at_ms < 0
-        {
-            return Err(StorageError::InvalidRecord(
-                "audit identity is incomplete".into(),
-            ));
-        }
-        let sql = self.sql("INSERT INTO aicc_audit_event
-          (audit_id,tenant_id,caller_app_id,event_type,trace_id,request_id,task_id,route_id,provider_trace_id,
-           provider_instance_name,exact_model,data_json,created_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
-           ON CONFLICT(audit_id) DO NOTHING");
-        sqlx::query(&sql)
-            .bind(&e.audit_id)
-            .bind(&e.tenant_id)
-            .bind(&e.caller_app_id)
-            .bind(&e.event_type)
-            .bind(&e.trace_id)
-            .bind(&e.request_id)
-            .bind(&e.task_id)
-            .bind(&e.route_id)
-            .bind(&e.provider_trace_id)
-            .bind(&e.provider_instance_name)
-            .bind(&e.exact_model)
-            .bind(serde_json::to_string(&e.data)?)
-            .bind(e.created_at_ms)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    pub(crate) async fn query_audit(&self, q: &AuditQuery) -> StorageResult<AuditQueryResult> {
-        if q.tenant_id.trim().is_empty() {
-            return Err(StorageError::InvalidRecord("audit tenant is empty".into()));
-        }
-        let mut query = QueryBuilder::<Any>::new("SELECT * FROM aicc_audit_event WHERE tenant_id=");
-        query.push_bind(q.tenant_id.clone());
-        if let Some(start) = q.start_time_ms {
-            query.push(" AND created_at_ms>=").push_bind(start);
-        }
-        if let Some(end) = q.end_time_ms {
-            query.push(" AND created_at_ms<").push_bind(end);
-        }
-        push_in_clause(&mut query, "event_type", &q.event_types);
-        push_in_clause(&mut query, "trace_id", &q.trace_ids);
-        push_in_clause(&mut query, "request_id", &q.request_ids);
-        push_in_clause(&mut query, "task_id", &q.task_ids);
-        push_in_clause(&mut query, "route_id", &q.route_ids);
-        push_in_clause(&mut query, "provider_trace_id", &q.provider_trace_ids);
-        query.push(" ORDER BY created_at_ms DESC,audit_id DESC");
-        let rows = query.build().fetch_all(&self.pool).await?;
-        let cursor = q.cursor.as_deref().map(decode_cursor).transpose()?;
-        let mut events = rows
-            .into_iter()
-            .map(audit_from_row)
-            .collect::<StorageResult<Vec<_>>>()?;
-        events.retain(|e| {
-            audit_matches(e, q) && cursor_allows(e.created_at_ms, &e.audit_id, cursor.as_ref())
-        });
-        let page_limit = limit(q.limit);
-        let next_cursor = (events.len() > page_limit).then(|| {
-            encode_cursor(
-                events[page_limit - 1].created_at_ms,
-                &events[page_limit - 1].audit_id,
-            )
-        });
-        events.truncate(page_limit);
-        Ok(AuditQueryResult {
-            events,
-            next_cursor,
-        })
-    }
-
-    pub(crate) async fn enforce_diagnostic_retention(
-        &self,
-        cutoff_ms: i64,
-    ) -> StorageResult<RetentionResult> {
-        if cutoff_ms < 0 {
-            return Err(StorageError::InvalidRecord(
-                "negative retention cutoff".into(),
-            ));
-        }
-        let trace_sql = self.sql("DELETE FROM aicc_route_trace_event WHERE created_at_ms<?");
-        let audit_sql = self.sql("DELETE FROM aicc_audit_event WHERE created_at_ms<?");
-        let mut tx = self.pool.begin().await?;
-        let traces = sqlx::query(&trace_sql)
-            .bind(cutoff_ms)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        let audits = sqlx::query(&audit_sql)
-            .bind(cutoff_ms)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        tx.commit().await?;
-        Ok(RetentionResult {
-            route_traces_deleted: traces,
-            audit_events_deleted: audits,
         })
     }
 
@@ -1645,7 +1595,7 @@ impl ExecutionStore for AiccStorage {
         .map_err(storage_error)
     }
 
-    async fn recoverable(&self) -> Result<RecoverableExecutions, AiccError> {
+    async fn recoverable(&self) -> Result<Vec<ExecutionRecord>, AiccError> {
         self.recoverable_executions().await.map_err(storage_error)
     }
 
@@ -1675,7 +1625,21 @@ impl UsageCompletionPort for AiccStorage {
             usage: Some(completion.usage),
             finance_snapshot: completion
                 .finance_snapshot
-                .map(serde_json::to_value)
+                .map(|cost| {
+                    let mut value = serde_json::to_value(cost)?;
+                    if let (Some(origin), Some(object)) =
+                        (&completion.pricing_origin, value.as_object_mut())
+                    {
+                        object.insert(
+                            "pricing_source".into(),
+                            serde_json::to_value(origin.source)?,
+                        );
+                        if let Some(basis) = &origin.basis {
+                            object.insert("pricing_basis".into(), serde_json::to_value(basis)?);
+                        }
+                    }
+                    Ok::<_, serde_json::Error>(value)
+                })
                 .transpose()
                 .map_err(|_| {
                     AiccError::new(
@@ -1685,7 +1649,10 @@ impl UsageCompletionPort for AiccStorage {
                 })?,
             operator_id: completion.operator_id,
             attribution: completion.attribution,
+            credit: completion.credit,
+            subjects: completion.subjects,
             created_at_ms: completion.completed_at_ms,
+            fallback_from: completion.fallback_from,
         })
         .await
         .map(|_| ())
@@ -1716,6 +1683,26 @@ fn validate_initial_execution(record: &ExecutionRecord) -> StorageResult<()> {
     Ok(())
 }
 
+/// Decodes one stored JSON column value the way AICC reads it back.
+pub(crate) fn validate_persisted_json(table: &str, column: &str, raw: &str) -> Result<(), String> {
+    let decoded = match (table, column) {
+        ("aicc_execution_record", "record_json") => {
+            serde_json::from_str::<ExecutionRecord>(raw).map(drop)
+        }
+        ("aicc_policy_definition", "body_json") => {
+            serde_json::from_str::<buckyos_api::PolicyBody>(raw).map(drop)
+        }
+        ("aicc_routing_layer" | "aicc_routing_group", "content_json") => {
+            serde_json::from_str::<buckyos_api::AiccUsecaseRoutes>(raw).map(drop)
+        }
+        ("aicc_price_entry", "pricing_json") => {
+            serde_json::from_str::<crate::catalog::Pricing>(raw).map(drop)
+        }
+        _ => return Err(format!("AICC does not read {table}.{column} as JSON")),
+    };
+    decoded.map_err(|error| format!("{table}.{column}: {error}"))
+}
+
 fn execution_from_row(row: AnyRow) -> StorageResult<ExecutionRecord> {
     let record_json: String = row.try_get("record_json")?;
     Ok(serde_json::from_str(&record_json)?)
@@ -1739,11 +1726,14 @@ fn execution_is_terminal(state: ExecutionState) -> bool {
     )
 }
 
-fn storage_error(_: StorageError) -> AiccError {
-    AiccError::new(
-        AiccErrorCode::InternalError,
-        "persistent AICC storage operation failed",
-    )
+fn storage_error(error: StorageError) -> AiccError {
+    let message = match &error {
+        StorageError::UnsupportedSchema(message) => message.as_str(),
+        _ => "persistent AICC storage operation failed",
+    };
+    let mut result = AiccError::new(AiccErrorCode::InternalError, message);
+    result.retriable = error.is_retryable();
+    result
 }
 
 fn inventory_from_row(row: AnyRow) -> StorageResult<InventoryLkgsRecord> {
@@ -1791,7 +1781,16 @@ fn usage_from_row(row: AnyRow) -> StorageResult<AiccUsageEvent> {
             .try_get::<Option<String>, _>("attribution_json")?
             .map(|value| serde_json::from_str(&value))
             .transpose()?,
+        credit: row
+            .try_get::<Option<i64>, _>("credit_micro")?
+            .map(buckyos_api::format_credit_micro),
+        credit_status: row
+            .try_get::<Option<String>, _>("credit_status")?
+            .and_then(|status| buckyos_api::CreditChargeStatus::parse(&status)),
+        subjects: Vec::new(),
         created_at_ms: row.try_get("created_at_ms")?,
+        fallback_from: row.try_get("fallback_from")?,
+        origin_zone: row.try_get("origin_zone")?,
     })
 }
 
@@ -1876,25 +1875,6 @@ fn route_trace_record_to_value(record: RouteTraceRecord) -> StorageResult<Value>
     Ok(value)
 }
 
-fn audit_from_row(row: AnyRow) -> StorageResult<AuditEvent> {
-    let data: String = row.try_get("data_json")?;
-    Ok(AuditEvent {
-        audit_id: row.try_get("audit_id")?,
-        tenant_id: row.try_get("tenant_id")?,
-        caller_app_id: row.try_get("caller_app_id")?,
-        event_type: row.try_get("event_type")?,
-        trace_id: row.try_get("trace_id")?,
-        request_id: row.try_get("request_id")?,
-        task_id: row.try_get("task_id")?,
-        route_id: row.try_get("route_id")?,
-        provider_trace_id: row.try_get("provider_trace_id")?,
-        provider_instance_name: row.try_get("provider_instance_name")?,
-        exact_model: row.try_get("exact_model")?,
-        data: serde_json::from_str(&data)?,
-        created_at_ms: row.try_get("created_at_ms")?,
-    })
-}
-
 fn time_range(range: &UsageQueryTimeRange, now: i64) -> StorageResult<(i64, i64)> {
     let day = 86_400_000i64;
     let value = match range {
@@ -1940,7 +1920,7 @@ fn usage_query(
     start: i64,
     end: i64,
     filters: &UsageQueryFilters,
-    cursor: Option<&(i64, String)>,
+    cursor: Option<(&(i64, String), UsageSortOrder)>,
 ) -> QueryBuilder<'static, Any> {
     let mut query = QueryBuilder::<Any>::new(select);
     query
@@ -1976,13 +1956,28 @@ fn usage_query(
     push_in_clause(&mut query, "task_id", &filters.task_ids);
     push_in_clause(&mut query, "idempotency_key", &filters.idempotency_keys);
     push_in_clause(&mut query, "method", &filters.methods);
-    if let Some((timestamp, id)) = cursor {
+    if filters.fallback_only {
+        query.push(" AND fallback_from IS NOT NULL");
+    }
+    if !filters.user_groups.is_empty() {
+        query.push(" AND event_id IN (SELECT event_id FROM aicc_usage_event_subject WHERE subject IN (");
+        let mut separated = query.separated(",");
+        for value in &filters.user_groups {
+            separated.push_bind(value.clone());
+        }
+        separated.push_unseparated("))");
+    }
+    if let Some(((timestamp, id), order)) = cursor {
+        let after = match order {
+            UsageSortOrder::Asc => ">",
+            UsageSortOrder::Desc => "<",
+        };
         query
-            .push(" AND (created_at_ms<")
+            .push(format!(" AND (created_at_ms{after}"))
             .push_bind(*timestamp)
             .push(" OR (created_at_ms=")
             .push_bind(*timestamp)
-            .push(" AND event_id<")
+            .push(format!(" AND event_id{after}"))
             .push_bind(id.clone())
             .push("))");
     }
@@ -2104,6 +2099,9 @@ struct SqlUsageAggregateAccumulator {
     aggregate: UsageAggregate,
     valid_finance_count: u64,
     finance: BTreeMap<String, Option<f64>>,
+    credit_micro: i64,
+    credit_incomplete_count: u64,
+    dimensions: BTreeMap<&'static str, f64>,
 }
 
 struct SqlUsageAggregateRow {
@@ -2127,7 +2125,7 @@ fn merge_usage_aggregate_rows(
         let values = groups
             .iter()
             .map(|group| {
-                row.try_get::<Option<String>, _>(group.as_key())
+                row.try_get::<Option<String>, _>(format!("g_{}", group.as_key()).as_str())
                     .map(|value| value.unwrap_or_default())
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -2140,6 +2138,16 @@ fn merge_usage_aggregate_rows(
         accumulator.aggregate.total_tokens += from_i64(row.try_get("total_tokens")?)?;
         accumulator.aggregate.consumed_request_units += from_i64(row.try_get("request_units")?)?;
         accumulator.valid_finance_count += valid_finance_count;
+        accumulator.credit_micro = accumulator
+            .credit_micro
+            .saturating_add(row.try_get::<i64, _>("credit_micro")?);
+        accumulator.credit_incomplete_count += from_i64(row.try_get("credit_incomplete_count")?)?;
+        for (name, _) in usage_dimensions(&AiUsage::default()) {
+            if row.try_get::<i64, _>(format!("count_{name}").as_str())? > 0 {
+                *accumulator.dimensions.entry(name).or_default() +=
+                    row.try_get::<f64, _>(format!("sum_{name}").as_str())?;
+            }
+        }
         if valid_finance_count > 0 {
             let currency: Option<String> = row.try_get("finance_currency")?;
             let amount: f64 = row.try_get("finance_amount")?;
@@ -2167,6 +2175,15 @@ fn merge_usage_aggregate_rows(
                 .into_iter()
                 .filter_map(|(currency, amount)| amount.map(|amount| Money::new(amount, currency)))
                 .collect();
+            accumulator.aggregate.credit_total =
+                buckyos_api::format_credit_micro(accumulator.credit_micro);
+            accumulator.aggregate.credit_complete = accumulator.credit_incomplete_count == 0;
+            accumulator.aggregate.dimensions = accumulator
+                .dimensions
+                .into_iter()
+                .filter(|(_, amount)| amount.is_finite())
+                .map(|(name, amount)| (name.to_owned(), amount))
+                .collect();
             SqlUsageAggregateRow {
                 bucket_start_ms,
                 group: groups
@@ -2180,6 +2197,41 @@ fn merge_usage_aggregate_rows(
         .collect())
 }
 
+/// The SQL value of a group dimension. Calls without an App, with an empty
+/// one or from `system` form one `system` group, as the filter treats them.
+fn group_expr(group: UsageQueryGroup) -> &'static str {
+    match group {
+        UsageQueryGroup::CallerAppId => "COALESCE(NULLIF(caller_app_id,''),'system')",
+        other => other.as_key(),
+    }
+}
+
+/// One page of the groups, largest first: total tokens, then requests, then
+/// the group values (the order `merge_usage_aggregate_rows` returns them in).
+fn group_page(
+    mut rows: Vec<SqlUsageAggregateRow>,
+    group_limit: Option<u32>,
+    group_offset: Option<u32>,
+) -> (Vec<UsageGroupedRow>, Option<u32>) {
+    rows.sort_by(|left, right| {
+        (right.aggregate.total_tokens, right.aggregate.total_requests)
+            .cmp(&(left.aggregate.total_tokens, left.aggregate.total_requests))
+    });
+    let offset = group_offset.unwrap_or(0) as usize;
+    let end = offset.saturating_add(limit(Some(group_limit.unwrap_or(MAX_LIMIT as u32))));
+    let next = (end < rows.len()).then(|| u32::try_from(end).unwrap_or(u32::MAX));
+    let page = rows
+        .into_iter()
+        .skip(offset)
+        .take(end - offset)
+        .map(|row| UsageGroupedRow {
+            group: row.group,
+            aggregate: row.aggregate,
+        })
+        .collect();
+    (page, next)
+}
+
 #[cfg(test)]
 fn aggregate<'a>(events: impl IntoIterator<Item = &'a AiccUsageEvent>) -> UsageAggregate {
     let mut a = UsageAggregate::default();
@@ -2188,8 +2240,19 @@ fn aggregate<'a>(events: impl IntoIterator<Item = &'a AiccUsageEvent>) -> UsageA
         a.total_requests += 1;
         a.input_tokens += e.input_tokens.unwrap_or(0);
         a.output_tokens += e.output_tokens.unwrap_or(0);
-        a.total_tokens += e.total_tokens.unwrap_or(0);
+        a.total_tokens += e
+            .total_tokens
+            .unwrap_or_else(|| e.input_tokens.unwrap_or(0) + e.output_tokens.unwrap_or(0));
         a.consumed_request_units += e.request_units.unwrap_or(1).max(1);
+        for (name, dimension) in usage_dimensions(&e.usage_json) {
+            let amount = match dimension {
+                UsageDimension::Count(value) => value.map(|count| count as f64),
+                UsageDimension::Amount(value) => value.filter(|v| v.is_finite() && *v >= 0.0),
+            };
+            if let Some(amount) = amount {
+                *a.dimensions.entry(name.to_owned()).or_default() += amount;
+            }
+        }
         match e.finance_snapshot_json.as_ref().and_then(valid_finance) {
             Some((amount, currency)) => {
                 let total = finance.entry(currency).or_insert(Some(0.0));
@@ -2222,20 +2285,6 @@ fn valid_finance(value: &Value) -> Option<(f64, String)> {
     Some((amount, currency.to_ascii_uppercase()))
 }
 
-fn audit_matches(e: &AuditEvent, q: &AuditQuery) -> bool {
-    q.start_time_ms.is_none_or(|v| e.created_at_ms >= v)
-        && q.end_time_ms.is_none_or(|v| e.created_at_ms < v)
-        && exact(&q.event_types, Some(&e.event_type))
-        && exact(&q.trace_ids, e.trace_id.as_deref())
-        && exact(&q.request_ids, e.request_id.as_deref())
-        && exact(&q.task_ids, e.task_id.as_deref())
-        && exact(&q.route_ids, e.route_id.as_deref())
-        && exact(&q.provider_trace_ids, e.provider_trace_id.as_deref())
-}
-
-fn exact(values: &[String], actual: Option<&str>) -> bool {
-    values.is_empty() || actual.is_some_and(|a| values.iter().any(|v| v == a))
-}
 fn limit(value: Option<u32>) -> usize {
     value
         .map(|v| v as usize)
@@ -2245,6 +2294,30 @@ fn limit(value: Option<u32>) -> usize {
 fn encode_cursor(timestamp: i64, id: &str) -> String {
     URL_SAFE_NO_PAD.encode(format!("{timestamp}\0{id}"))
 }
+/// A cursor of the event page; an ascending one is marked so that it is
+/// refused by a query in the other order instead of skipping events.
+fn encode_usage_cursor(timestamp: i64, id: &str, order: UsageSortOrder) -> String {
+    match order {
+        UsageSortOrder::Desc => encode_cursor(timestamp, id),
+        UsageSortOrder::Asc => URL_SAFE_NO_PAD.encode(format!("{ASC_CURSOR_MARK}{timestamp}\0{id}")),
+    }
+}
+fn decode_usage_cursor(value: &str, order: UsageSortOrder) -> StorageResult<(i64, String)> {
+    match order {
+        UsageSortOrder::Desc => decode_cursor(value),
+        UsageSortOrder::Asc => {
+            let bytes = URL_SAFE_NO_PAD
+                .decode(value)
+                .map_err(|_| StorageError::InvalidCursor)?;
+            let text = String::from_utf8(bytes).map_err(|_| StorageError::InvalidCursor)?;
+            let rest = text
+                .strip_prefix(ASC_CURSOR_MARK)
+                .ok_or(StorageError::InvalidCursor)?;
+            decode_cursor(&URL_SAFE_NO_PAD.encode(rest))
+        }
+    }
+}
+const ASC_CURSOR_MARK: &str = "asc\0";
 fn decode_cursor(value: &str) -> StorageResult<(i64, String)> {
     let bytes = URL_SAFE_NO_PAD
         .decode(value)
@@ -2258,9 +2331,6 @@ fn decode_cursor(value: &str) -> StorageResult<(i64, String)> {
         timestamp.parse().map_err(|_| StorageError::InvalidCursor)?,
         id.into(),
     ))
-}
-fn cursor_allows(timestamp: i64, id: &str, cursor: Option<&(i64, String)>) -> bool {
-    cursor.is_none_or(|(t, i)| timestamp < *t || (timestamp == *t && id < i.as_str()))
 }
 fn sha256_hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
@@ -2324,1449 +2394,4 @@ fn placeholders(sql: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::execution::{
-        NativeTaskResumeDescriptor, PinnedPricingBasis, PinnedPricingSnapshot, ResumeCredential,
-        ResumeCredentialKind,
-    };
-    use buckyos_api::{AiCost, ApiType, UsageQueryBucket, UsageQueryFilters};
-    use serde_json::json;
-
-    async fn db() -> AiccStorage {
-        AiccStorage::open("sqlite::memory:", RdbBackend::Sqlite)
-            .await
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn storage_records_its_global_schema_version() {
-        let storage = db().await;
-        let version: i64 = sqlx::query_scalar(
-            "SELECT schema_version FROM aicc_schema_meta WHERE schema_key='aicc'",
-        )
-        .fetch_one(&storage.pool)
-        .await
-        .unwrap();
-        assert_eq!(version, STORAGE_SCHEMA_VERSION);
-    }
-
-    async fn route_trace_ids(storage: &AiccStorage) -> Vec<String> {
-        sqlx::query_scalar("SELECT trace_id FROM aicc_route_trace_event ORDER BY trace_id")
-            .fetch_all(&storage.pool)
-            .await
-            .unwrap()
-    }
-
-    async fn insert_route_trace(storage: &AiccStorage, trace_id: &str) {
-        sqlx::query(
-            "INSERT INTO aicc_route_trace_event
-             (trace_id,tenant_id,task_id,request_model,api_type,route_trace_json,created_at_ms)
-             VALUES (?,'tenant-a','task-a','model-a','llm.chat','{}',1)",
-        )
-        .bind(trace_id)
-        .execute(&storage.pool)
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn storage_rejects_other_schema_versions_without_touching_rows() {
-        let storage = db().await;
-        insert_route_trace(&storage, "trace-kept").await;
-        for version in [STORAGE_SCHEMA_VERSION - 1, STORAGE_SCHEMA_VERSION + 1] {
-            sqlx::query("UPDATE aicc_schema_meta SET schema_version=? WHERE schema_key='aicc'")
-                .bind(version)
-                .execute(&storage.pool)
-                .await
-                .unwrap();
-            let error = storage.init_schema().await.unwrap_err();
-            assert!(
-                matches!(error, StorageError::UnsupportedSchema(_)),
-                "{error}"
-            );
-            assert_eq!(
-                route_trace_ids(&storage).await,
-                vec!["trace-kept".to_string()]
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn storage_rejects_non_empty_database_without_schema_version() {
-        let storage = db().await;
-        insert_route_trace(&storage, "trace-kept").await;
-        sqlx::query("DELETE FROM aicc_schema_meta")
-            .execute(&storage.pool)
-            .await
-            .unwrap();
-        let error = storage.init_schema().await.unwrap_err();
-        assert!(
-            matches!(error, StorageError::UnsupportedSchema(_)),
-            "{error}"
-        );
-
-        sqlx::query("DROP TABLE aicc_schema_meta")
-            .execute(&storage.pool)
-            .await
-            .unwrap();
-        let error = storage.init_schema().await.unwrap_err();
-        assert!(
-            matches!(error, StorageError::UnsupportedSchema(_)),
-            "{error}"
-        );
-        assert_eq!(
-            route_trace_ids(&storage).await,
-            vec!["trace-kept".to_string()]
-        );
-        let meta: Option<String> = sqlx::query_scalar(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='aicc_schema_meta'",
-        )
-        .fetch_optional(&storage.pool)
-        .await
-        .unwrap();
-        assert_eq!(meta, None);
-    }
-
-    #[tokio::test]
-    async fn storage_reopens_current_database_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let connection = format!(
-            "sqlite://{}?mode=rwc",
-            dir.path().join("aicc.db").to_str().unwrap()
-        );
-        let storage = AiccStorage::open(&connection, RdbBackend::Sqlite)
-            .await
-            .unwrap();
-        insert_route_trace(&storage, "trace-kept").await;
-        storage.pool.close().await;
-        let storage = AiccStorage::open(&connection, RdbBackend::Sqlite)
-            .await
-            .unwrap();
-        assert_eq!(
-            route_trace_ids(&storage).await,
-            vec!["trace-kept".to_string()]
-        );
-    }
-
-    #[tokio::test]
-    async fn artifact_url_source_round_trips_exact_url_and_scope() {
-        let db = db().await;
-        let record = ArtifactUrlSourceRecord {
-            url: "https://provider.example/files/one?token=secret".into(),
-            provider_instance_name: "provider-main".into(),
-            protocol_adapter_id: "provider-adapter".into(),
-            origin_provider: "openai".into(),
-            artifact_id: Some("video.mp4".into()),
-            content_digest: None,
-            expires_at_ms: None,
-            tenant_id: "tenant-a".into(),
-            user_id: "user-a".into(),
-            caller_app_id: Some("app-a".into()),
-            request_id: "request-a".into(),
-            created_at_ms: 10,
-        };
-        db.remember_artifact_url_source(&record).await.unwrap();
-        assert_eq!(
-            db.artifact_url_source(&record.url, 10).await.unwrap(),
-            Some(record.clone())
-        );
-        assert_eq!(
-            db.artifact_url_source("https://provider.example/files/two", 10)
-                .await
-                .unwrap(),
-            None
-        );
-
-        let expiring = ArtifactUrlSourceRecord {
-            url: "https://provider.example/files/expiring".into(),
-            expires_at_ms: Some(20),
-            ..record
-        };
-        db.remember_artifact_url_source(&expiring).await.unwrap();
-        assert!(db
-            .artifact_url_source(&expiring.url, 19)
-            .await
-            .unwrap()
-            .is_some());
-        assert_eq!(
-            db.artifact_url_source(&expiring.url, 20).await.unwrap(),
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn artifact_url_source_refreshes_within_tenant_without_cross_tenant_takeover() {
-        let db = db().await;
-        let original = ArtifactUrlSourceRecord {
-            url: "https://provider.example/files/reused".into(),
-            provider_instance_name: "provider-old".into(),
-            protocol_adapter_id: "adapter-old".into(),
-            origin_provider: "openai".into(),
-            artifact_id: Some("artifact-old".into()),
-            content_digest: None,
-            expires_at_ms: Some(100),
-            tenant_id: "tenant-a".into(),
-            user_id: "user-a".into(),
-            caller_app_id: Some("app-a".into()),
-            request_id: "request-old".into(),
-            created_at_ms: 10,
-        };
-        db.remember_artifact_url_source(&original).await.unwrap();
-
-        let refreshed = ArtifactUrlSourceRecord {
-            provider_instance_name: "provider-current".into(),
-            protocol_adapter_id: "adapter-current".into(),
-            artifact_id: Some("artifact-current".into()),
-            request_id: "request-current".into(),
-            created_at_ms: 20,
-            ..original.clone()
-        };
-        db.remember_artifact_url_source(&refreshed).await.unwrap();
-        assert_eq!(
-            db.artifact_url_source(&original.url, 20).await.unwrap(),
-            Some(refreshed.clone())
-        );
-
-        let other_tenant = ArtifactUrlSourceRecord {
-            tenant_id: "tenant-b".into(),
-            user_id: "user-b".into(),
-            provider_instance_name: "provider-attacker".into(),
-            request_id: "request-attacker".into(),
-            created_at_ms: 30,
-            ..original.clone()
-        };
-        db.remember_artifact_url_source(&other_tenant)
-            .await
-            .unwrap();
-        assert_eq!(
-            db.artifact_url_source(&original.url, 30).await.unwrap(),
-            Some(refreshed)
-        );
-    }
-
-    #[tokio::test]
-    async fn provider_artifacts_are_shared_and_scoped_by_instance_origin_and_tenant() {
-        let db = db().await;
-        let key = ProviderArtifactKey::ContentDigest(format!("sha256:{}", "ab".repeat(32)));
-        let record = ProviderArtifactRecord {
-            key: key.clone(),
-            provider_instance_name: "aggregator-primary".into(),
-            origin_provider: "openai".into(),
-            tenant_id: "tenant-a".into(),
-            artifact_id: "video_123".into(),
-            expires_at_ms: None,
-            created_at_ms: 10,
-        };
-        db.remember_provider_artifact(&record).await.unwrap();
-        assert_eq!(
-            db.provider_artifact(&key, "aggregator-primary", "openai", "tenant-a", 10)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("video_123")
-        );
-        // The handle belongs to one Provider account, so it is scoped by origin,
-        // by Provider instance and by tenant.
-        assert_eq!(
-            db.provider_artifact(&key, "aggregator-primary", "gemini", "tenant-a", 10)
-                .await
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            db.provider_artifact(&key, "another-aggregator", "openai", "tenant-a", 10)
-                .await
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            db.provider_artifact(&key, "aggregator-primary", "openai", "tenant-b", 10)
-                .await
-                .unwrap(),
-            None
-        );
-
-        // A record that is already expired on arrival deletes the entry instead
-        // of writing it.
-        let stale = ProviderArtifactRecord {
-            artifact_id: "stale-video".into(),
-            expires_at_ms: Some(9),
-            ..record.clone()
-        };
-        db.remember_provider_artifact(&stale).await.unwrap();
-        assert_eq!(
-            db.provider_artifact(&key, "aggregator-primary", "openai", "tenant-a", 10)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("video_123")
-        );
-
-        // Forgetting is guarded by the handle that was read, so a stale expiry
-        // cannot drop a handle a concurrent call already refreshed.
-        db.forget_provider_artifact(
-            &key,
-            "aggregator-primary",
-            "openai",
-            "tenant-a",
-            "different-id",
-        )
-        .await
-        .unwrap();
-        assert!(db
-            .provider_artifact(&key, "aggregator-primary", "openai", "tenant-a", 10)
-            .await
-            .unwrap()
-            .is_some());
-        db.forget_provider_artifact(
-            &key,
-            "aggregator-primary",
-            "openai",
-            "tenant-a",
-            "video_123",
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            db.provider_artifact(&key, "aggregator-primary", "openai", "tenant-a", 10)
-                .await
-                .unwrap(),
-            None
-        );
-
-        let expiring_key =
-            ProviderArtifactKey::ContentDigest(format!("sha256:{}", "ef".repeat(32)));
-        let expiring = ProviderArtifactRecord {
-            key: expiring_key.clone(),
-            artifact_id: "video_expiring".into(),
-            expires_at_ms: Some(20),
-            ..record.clone()
-        };
-        db.remember_provider_artifact(&expiring).await.unwrap();
-        assert_eq!(
-            db.provider_artifact(
-                &expiring_key,
-                "aggregator-primary",
-                "openai",
-                "tenant-a",
-                19
-            )
-            .await
-            .unwrap()
-            .as_deref(),
-            Some("video_expiring")
-        );
-        assert_eq!(
-            db.provider_artifact(
-                &expiring_key,
-                "aggregator-primary",
-                "openai",
-                "tenant-a",
-                20
-            )
-            .await
-            .unwrap(),
-            None
-        );
-
-        // A key that is not a content digest is rejected rather than silently
-        // stored under an unusable key.
-        assert!(db
-            .remember_provider_artifact(&ProviderArtifactRecord {
-                key: ProviderArtifactKey::ContentDigest("not-a-digest".into()),
-                ..record.clone()
-            })
-            .await
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn completing_a_downloaded_artifact_digest_files_the_handle_under_the_digest_key() {
-        let db = db().await;
-        let mut pending = ArtifactUrlSourceRecord {
-            url: "https://provider.example/files/generated".into(),
-            provider_instance_name: "aggregator-primary".into(),
-            protocol_adapter_id: "aggregator-adapter".into(),
-            origin_provider: "openai".into(),
-            artifact_id: Some("video_456".into()),
-            content_digest: None,
-            expires_at_ms: Some(100),
-            tenant_id: "tenant-b".into(),
-            user_id: "user-b".into(),
-            caller_app_id: None,
-            request_id: "request-b".into(),
-            created_at_ms: 11,
-        };
-        db.remember_artifact_url_source(&pending).await.unwrap();
-        let downloaded_digest = format!("sha256:{}", "cd".repeat(32));
-        db.complete_artifact_url_digest(&pending, &downloaded_digest, 12)
-            .await
-            .unwrap();
-        pending.content_digest = Some(downloaded_digest.clone());
-        assert_eq!(
-            db.artifact_url_source(&pending.url, 12).await.unwrap(),
-            Some(pending)
-        );
-        // Reading the artifact back is what produced the digest, so the handle
-        // becomes reachable by digest too — for the owning tenant only.
-        let key = ProviderArtifactKey::ContentDigest(downloaded_digest);
-        assert_eq!(
-            db.provider_artifact(&key, "aggregator-primary", "openai", "tenant-b", 12)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("video_456")
-        );
-        assert_eq!(
-            db.provider_artifact(&key, "aggregator-primary", "openai", "tenant-a", 12)
-                .await
-                .unwrap(),
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn provider_artifacts_are_keyed_by_object_id_without_a_digest() {
-        let db = db().await;
-        let key = ProviderArtifactKey::ObjectId(format!("cyfile:{}", "ab".repeat(32)));
-        let record = ProviderArtifactRecord {
-            key: key.clone(),
-            provider_instance_name: "aggregator-primary".into(),
-            origin_provider: "gemini".into(),
-            tenant_id: "tenant-a".into(),
-            artifact_id: "files/abc123".into(),
-            expires_at_ms: None,
-            created_at_ms: 10,
-        };
-        // No content digest is available anywhere in this record: the whole
-        // point of the object key is that the entry is usable without ever
-        // having read the payload.
-        db.remember_provider_artifact(&record).await.unwrap();
-        assert_eq!(
-            db.provider_artifact(&key, "aggregator-primary", "gemini", "tenant-a", 10)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("files/abc123")
-        );
-        // Scoped by Provider instance, origin and tenant, exactly like the
-        // digest key — both key kinds share one table.
-        assert_eq!(
-            db.provider_artifact(&key, "aggregator-primary", "openai", "tenant-a", 10)
-                .await
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            db.provider_artifact(&key, "another-aggregator", "gemini", "tenant-a", 10)
-                .await
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            db.provider_artifact(&key, "aggregator-primary", "gemini", "tenant-b", 10)
-                .await
-                .unwrap(),
-            None
-        );
-
-        // The two key columns never collide: the same text filed under the other
-        // kind stays a separate row.
-        let digest_key = ProviderArtifactKey::ContentDigest(format!("sha256:{}", "cd".repeat(32)));
-        db.remember_provider_artifact(&ProviderArtifactRecord {
-            key: digest_key.clone(),
-            artifact_id: "video_456".into(),
-            origin_provider: "gemini".into(),
-            ..record.clone()
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            db.provider_artifact(&digest_key, "aggregator-primary", "gemini", "tenant-a", 10)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("video_456")
-        );
-        assert_eq!(
-            db.provider_artifact(&key, "aggregator-primary", "gemini", "tenant-a", 10)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("files/abc123")
-        );
-        db.forget_provider_artifact(
-            &digest_key,
-            "aggregator-primary",
-            "gemini",
-            "tenant-a",
-            "video_456",
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            db.provider_artifact(&digest_key, "aggregator-primary", "gemini", "tenant-a", 10)
-                .await
-                .unwrap(),
-            None
-        );
-        // Dropping the digest row left the object row alone.
-        assert_eq!(
-            db.provider_artifact(&key, "aggregator-primary", "gemini", "tenant-a", 10)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("files/abc123")
-        );
-
-        // A record that is already expired on arrival deletes the entry instead
-        // of writing it.
-        let stale = ProviderArtifactRecord {
-            artifact_id: "files/stale".into(),
-            expires_at_ms: Some(9),
-            ..record.clone()
-        };
-        db.remember_provider_artifact(&stale).await.unwrap();
-        assert_eq!(
-            db.provider_artifact(&key, "aggregator-primary", "gemini", "tenant-a", 10)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("files/abc123")
-        );
-
-        let expiring = ProviderArtifactRecord {
-            key: ProviderArtifactKey::ObjectId(format!("cyfile:{}", "ef".repeat(32))),
-            artifact_id: "files/expiring".into(),
-            expires_at_ms: Some(20),
-            ..record.clone()
-        };
-        db.remember_provider_artifact(&expiring).await.unwrap();
-        assert_eq!(
-            db.provider_artifact(
-                &expiring.key,
-                "aggregator-primary",
-                "gemini",
-                "tenant-a",
-                19
-            )
-            .await
-            .unwrap()
-            .as_deref(),
-            Some("files/expiring")
-        );
-        assert_eq!(
-            db.provider_artifact(
-                &expiring.key,
-                "aggregator-primary",
-                "gemini",
-                "tenant-a",
-                20
-            )
-            .await
-            .unwrap(),
-            None
-        );
-
-        // A key that is not an object id is rejected rather than silently stored
-        // under an unusable key.
-        assert!(db
-            .remember_provider_artifact(&ProviderArtifactRecord {
-                key: ProviderArtifactKey::ObjectId("not-an-object-id".into()),
-                ..record.clone()
-            })
-            .await
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn session_route_history_is_durable_scoped_and_upserted() {
-        let db = db().await;
-        assert_eq!(
-            db.session_exact_model("tenant-a", "user-a", Some("app-a"), "session-1")
-                .await
-                .unwrap(),
-            None
-        );
-        db.remember_session_exact_model(
-            "tenant-a",
-            "user-a",
-            Some("app-a"),
-            "session-1",
-            "gpt-5.6@openai-a",
-            1,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            db.session_exact_model("tenant-a", "user-a", Some("app-a"), "session-1")
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("gpt-5.6@openai-a")
-        );
-        assert_eq!(
-            db.session_exact_model("tenant-b", "user-a", Some("app-a"), "session-1")
-                .await
-                .unwrap(),
-            None
-        );
-        db.remember_session_exact_model(
-            "tenant-a",
-            "user-a",
-            Some("app-a"),
-            "session-1",
-            "gpt-5.6@openai-b",
-            2,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            db.session_exact_model("tenant-a", "user-a", Some("app-a"), "session-1")
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("gpt-5.6@openai-b")
-        );
-    }
-
-    #[tokio::test]
-    async fn artifact_scope_records_the_creating_tenant_once() {
-        let db = db().await;
-        db.remember_artifact_scope("cyfile:artifact", "tenant-a", "user-a", Some("app-a"), 1)
-            .await
-            .unwrap();
-        db.remember_artifact_scope("cyfile:artifact", "tenant-b", "user-b", Some("app-b"), 2)
-            .await
-            .unwrap();
-        assert_eq!(
-            db.artifact_tenant("cyfile:artifact")
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("tenant-a")
-        );
-        assert_eq!(db.artifact_tenant("cyfile:missing").await.unwrap(), None);
-        assert_eq!(
-            db.artifact_owner("cyfile:artifact").await.unwrap(),
-            Some(("tenant-a".to_owned(), "user-a".to_owned()))
-        );
-        assert_eq!(db.artifact_owner("cyfile:missing").await.unwrap(), None);
-    }
-
-    fn completion(id: &str, task: &str, idem: &str, at: i64) -> ProviderCompletion {
-        ProviderCompletion {
-            event_id: id.into(),
-            tenant_id: "tenant-a".into(),
-            user_id: "user-a".into(),
-            caller_app_id: Some("app-a".into()),
-            task_id: task.into(),
-            trace_id: Some(format!("trace-{id}")),
-            idempotency_key: Some(idem.into()),
-            method: ai_methods::CHAT_COMPLETIONS_CREATE.into(),
-            capability: "llm".into(),
-            request_model: "llm.chat".into(),
-            provider_instance_name: "openai-primary".into(),
-            provider_model: "gpt-5:reasoning@openai-primary".into(),
-            usage: Some(AiUsage {
-                input_tokens: Some(10),
-                output_tokens: Some(5),
-                total_tokens: Some(15),
-                request_units: None,
-                ..AiUsage::default()
-            }),
-            finance_snapshot: Some(json!({"amount": 0.25, "currency": "USD"})),
-            operator_id: None,
-            attribution: None,
-            created_at_ms: at,
-        }
-    }
-
-    fn usage_event(id: &str, finance: Option<Value>, request_units: Option<u64>) -> AiccUsageEvent {
-        let usage = AiUsage {
-            input_tokens: None,
-            output_tokens: None,
-            total_tokens: None,
-            request_units,
-            ..AiUsage::default()
-        };
-        AiccUsageEvent {
-            event_id: id.into(),
-            tenant_id: "tenant-a".into(),
-            user_id: "user-a".into(),
-            caller_app_id: Some("app-a".into()),
-            task_id: format!("task-{id}"),
-            trace_id: Some(format!("trace-{id}")),
-            idempotency_key: Some(format!("idem-{id}")),
-            method: ai_methods::CHAT_COMPLETIONS_CREATE.into(),
-            capability: "llm".into(),
-            request_model: "llm.chat".into(),
-            provider_instance_name: "openai-primary".into(),
-            provider_model: "gpt-5:reasoning@openai-primary".into(),
-            input_tokens: None,
-            output_tokens: None,
-            total_tokens: None,
-            request_units,
-            usage_json: usage,
-            finance_snapshot_json: finance,
-            operator_id: None,
-            attribution: None,
-            created_at_ms: 10_000,
-        }
-    }
-
-    fn execution_record(task_id: &str, key: &str) -> ExecutionRecord {
-        ExecutionRecord {
-            scope: crate::execution::IdempotencyScope::new(
-                "tenant-a",
-                ai_methods::CHAT_COMPLETIONS_CREATE,
-                key,
-            )
-            .unwrap(),
-            usage_event_id: format!("usage-{task_id}"),
-            trace_id: Some(format!("trace-{task_id}")),
-            user_id: "user-a".into(),
-            caller_app_id: Some("app-a".into()),
-            attribution: None,
-            request_model: "llm.chat".into(),
-            body_fingerprint: format!("fingerprint-{task_id}"),
-            task_id: task_id.into(),
-            event_ref: format!("event-{task_id}"),
-            state: ExecutionState::Submitted,
-            binding: None,
-            output: None,
-            error: None,
-            created_at_ms: 10_000,
-            expires_at_ms: 100_000_000,
-        }
-    }
-
-    fn provider_binding() -> PinnedProviderTask {
-        let reference = "system-config://secrets/aicc/openai-primary/api-key".to_string();
-        let fingerprint = sha256_hex(reference.as_bytes())[..16].to_string();
-        PinnedProviderTask {
-            reported_cost_currency: None,
-            quota_attempt_id: None,
-            runtime_generation: 7,
-            origin_provider: "openai".into(),
-            exact_model: "gpt-5:reasoning@openai-primary".into(),
-            provider_model_id: "gpt-5".into(),
-            provider_instance_name: "openai-primary".into(),
-            protocol_adapter_id: "openai-responses".into(),
-            operation: "responses.create".into(),
-            api_type: ApiType::Llm,
-            remote_task_id: Some("remote-1".into()),
-            result_artifacts: BTreeMap::new(),
-            cancel_supported: true,
-            resume: Some(NativeTaskResumeDescriptor {
-                base_url: "https://openai-primary.invalid/v1".into(),
-                credential: Some(ResumeCredential {
-                    reference,
-                    kind: ResumeCredentialKind::NamedHeader,
-                    header_name: Some("X-Api-Key".into()),
-                    fingerprint,
-                }),
-                resolved_parameters: BTreeMap::from([
-                    ("provider_model_id".into(), json!("gpt-5")),
-                    ("status_path".into(), json!("/tasks/{task_id}")),
-                    ("result_path".into(), json!("/tasks/{task_id}/result")),
-                    ("cancel_path".into(), json!("/tasks/{task_id}/cancel")),
-                ]),
-                input_leases: Vec::new(),
-                resource_access_context: crate::resource::ResourceAccessContext::new(
-                    "tenant-a",
-                    "alice",
-                    "request-a",
-                )
-                .unwrap(),
-                output_video_seconds: None,
-                request_timeout_ms: 30_000,
-                max_poll_duration_ms: 30 * 60 * 1_000,
-                active_poll_elapsed_ms: 0,
-                max_request_bytes: 1_048_576,
-                max_response_bytes: 8_388_608,
-                url_fallback: None,
-            }),
-            pricing: Some(PinnedPricingSnapshot {
-                currency: "USD".into(),
-                basis: PinnedPricingBasis::Tokens {
-                    cache_write_input_token: None,
-                    cache_write_1h_input_token: None,
-                    audio_input_token: None,
-                    image_input_token: None,
-                    audio_output_token: None,
-                    image_output_token: None,
-                    input_token: Some(0.000_001_25),
-                    cache_input_token: Some(0.000_000_125),
-                    output_token: Some(0.000_01),
-                    tiers: None,
-                },
-            }),
-        }
-    }
-
-    fn execution_output() -> ExecutionOutput {
-        ExecutionOutput {
-            value: json!({"answer": 42}),
-            usage: AiUsage::request_units(1),
-            cost: None,
-            artifacts: vec![],
-        }
-    }
-
-    #[tokio::test]
-    async fn inventory_round_trip_and_corrupt_row_rebuild() {
-        let db = db().await;
-        let mut record = InventoryLkgsRecord::new(
-            "openai-primary",
-            "openai",
-            "openai-responses",
-            "f1",
-            4,
-            None,
-            10,
-            json!({"models":["gpt-5"]}),
-            10,
-        )
-        .unwrap();
-        db.upsert_inventory(&record).await.unwrap();
-        record.metadata_applied_seq = 5;
-        record.updated_at_ms = 20;
-        db.upsert_inventory(&record).await.unwrap();
-        assert_eq!(
-            db.load_inventory("openai-primary")
-                .await
-                .unwrap()
-                .unwrap()
-                .metadata_applied_seq,
-            5
-        );
-        sqlx::query("UPDATE aicc_provider_inventory_lkgs SET snapshot_sha256='bad'")
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        assert!(db.load_inventory("openai-primary").await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn execution_store_persists_claim_binding_and_terminal_cas() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("aicc.db");
-        let connection = format!("sqlite://{}?mode=rwc", path.display());
-        let db = AiccStorage::open(&connection, RdbBackend::Sqlite)
-            .await
-            .unwrap();
-
-        let running = execution_record("task-running", "key-running");
-        assert!(matches!(
-            db.claim(running.clone()).await.unwrap(),
-            IdempotencyClaim::Created(_)
-        ));
-        assert!(matches!(
-            db.claim(running.clone()).await.unwrap(),
-            IdempotencyClaim::Existing(existing) if existing == running
-        ));
-        let mut conflicting = running.clone();
-        conflicting.body_fingerprint = "different".into();
-        assert!(matches!(
-            db.claim(conflicting).await.unwrap(),
-            IdempotencyClaim::Conflict
-        ));
-        assert!(db
-            .set_running(
-                &running.task_id,
-                ExecutionState::Running,
-                provider_binding(),
-            )
-            .await
-            .unwrap());
-        drop(db);
-
-        let db = AiccStorage::open(&connection, RdbBackend::Sqlite)
-            .await
-            .unwrap();
-        let restored = db.get_task(&running.task_id).await.unwrap().unwrap();
-        assert_eq!(restored.state, ExecutionState::Running);
-        assert_eq!(restored.binding, Some(provider_binding()));
-        let restored_binding = restored.binding.as_ref().unwrap();
-        assert_eq!(
-            restored_binding.resume.as_ref(),
-            provider_binding().resume.as_ref()
-        );
-        assert_eq!(
-            restored_binding.pricing.as_ref(),
-            provider_binding().pricing.as_ref()
-        );
-        let encoded_binding = serde_json::to_string(restored_binding).unwrap();
-        assert!(encoded_binding.contains("system-config://secrets/aicc/openai-primary/api-key"));
-        assert!(!encoded_binding.contains("plaintext-secret"));
-        assert_eq!(db.recoverable().await.unwrap().records, vec![restored]);
-        assert!(db.try_cancel(&running.task_id).await.unwrap());
-        assert!(!db
-            .try_complete(&running.task_id, execution_output())
-            .await
-            .unwrap());
-
-        let completed = execution_record("task-complete", "key-complete");
-        db.claim(completed.clone()).await.unwrap();
-        assert!(db
-            .try_complete(&completed.task_id, execution_output())
-            .await
-            .unwrap());
-        assert_eq!(
-            db.get_task(&completed.task_id)
-                .await
-                .unwrap()
-                .unwrap()
-                .state,
-            ExecutionState::Succeeded
-        );
-
-        let failed = execution_record("task-failed", "key-failed");
-        db.claim(failed.clone()).await.unwrap();
-        assert!(db
-            .try_fail(
-                &failed.task_id,
-                AiccError::new(AiccErrorCode::ProviderError, "provider failed"),
-            )
-            .await
-            .unwrap());
-        assert_eq!(
-            db.get_task(&failed.task_id).await.unwrap().unwrap().state,
-            ExecutionState::Failed
-        );
-
-        let raced = execution_record("task-raced", "key-raced");
-        db.claim(raced.clone()).await.unwrap();
-        let (complete, cancel) = tokio::join!(
-            db.try_complete(&raced.task_id, execution_output()),
-            db.try_cancel(&raced.task_id)
-        );
-        assert_ne!(complete.unwrap(), cancel.unwrap());
-        assert!(db.recoverable().await.unwrap().records.is_empty());
-    }
-
-    #[tokio::test]
-    async fn an_execution_of_a_removed_api_type_is_retired_without_blocking_recovery() {
-        let db = db().await;
-        let current = execution_record("task-current", "key-current");
-        db.claim(current.clone()).await.unwrap();
-        let old = execution_record("task-old-video", "key-old-video");
-        db.claim(old.clone()).await.unwrap();
-        let mut binding = serde_json::to_value(provider_binding()).unwrap();
-        binding["api_type"] = json!("video.txt2video");
-        binding["quota_attempt_id"] = json!("attempt-old");
-        let mut old_json = serde_json::to_value(&old).unwrap();
-        old_json["state"] = json!("running");
-        old_json["binding"] = binding;
-        sqlx::query("UPDATE aicc_execution_record SET state='running',record_json=? WHERE task_id=?")
-            .bind(old_json.to_string())
-            .bind(&old.task_id)
-            .execute(&db.pool)
-            .await
-            .unwrap();
-
-        let recoverable = db.recoverable().await.unwrap();
-        assert_eq!(recoverable.records, vec![current]);
-        assert_eq!(recoverable.retired.len(), 1);
-        assert_eq!(recoverable.retired[0].task_id, old.task_id);
-        assert_eq!(
-            recoverable.retired[0].quota_attempt_id.as_deref(),
-            Some("attempt-old")
-        );
-        let retired = db.get_task(&old.task_id).await.unwrap().unwrap();
-        assert_eq!(retired.state, ExecutionState::Failed);
-        assert!(retired.binding.is_none());
-        assert_eq!(
-            retired.error.unwrap().code,
-            AiccErrorCode::UnsupportedOperation
-        );
-        assert!(db.recoverable().await.unwrap().retired.is_empty());
-    }
-
-    #[tokio::test]
-    async fn usage_completion_writer_is_durable_and_idempotent() {
-        let db = db().await;
-        let completion = UsageCompletion {
-            event_id: "usage-production".into(),
-            tenant_id: "tenant-a".into(),
-            user_id: "user-a".into(),
-            caller_app_id: Some("app-a".into()),
-            task_id: "task-production".into(),
-            trace_id: Some("trace-production".into()),
-            idempotency_key: "idem-production".into(),
-            method: ai_methods::CHAT_COMPLETIONS_CREATE.into(),
-            capability: "llm".into(),
-            request_model: "llm.chat".into(),
-            provider_instance_name: "openai-primary".into(),
-            provider_model: "gpt-5:reasoning@openai-primary".into(),
-            usage: AiUsage {
-                input_tokens: Some(10),
-                output_tokens: Some(5),
-                total_tokens: Some(15),
-                request_units: None,
-                ..AiUsage::default()
-            },
-            finance_snapshot: Some(AiCost {
-                amount: 0.25,
-                currency: "EUR".into(),
-            }),
-            operator_id: None,
-            attribution: None,
-            completed_at_ms: 10_000,
-        };
-        db.write_once(completion.clone()).await.unwrap();
-        db.write_once(completion).await.unwrap();
-
-        let result = db
-            .query_usage(
-                &QueryUsageRequest::new(UsageQueryTimeRange::Explicit {
-                    start_time_ms: 10_000,
-                    end_time_ms: 10_001,
-                }),
-                10_001,
-            )
-            .await
-            .unwrap();
-        assert_eq!(result.total.total_requests, 1);
-        assert_eq!(result.total.consumed_request_units, 1);
-        assert_eq!(result.total.finance_totals, vec![Money::new(0.25, "EUR")]);
-        assert!(result.total.finance_complete);
-    }
-
-    #[tokio::test]
-    async fn usage_is_optional_deduplicated_and_queryable() {
-        let db = db().await;
-        let mut missing = completion("e0", "t0", "i0", 9_000);
-        missing.usage = None;
-        assert_eq!(
-            db.write_provider_completion(missing).await.unwrap(),
-            UsageWriteOutcome::Inserted
-        );
-        assert_eq!(
-            db.write_provider_completion(completion("e1", "t1", "i1", 9_000))
-                .await
-                .unwrap(),
-            UsageWriteOutcome::Inserted
-        );
-        assert_eq!(
-            db.write_provider_completion(completion("e2", "t1", "i2", 10_000))
-                .await
-                .unwrap(),
-            UsageWriteOutcome::Duplicate
-        );
-        assert_eq!(
-            db.write_provider_completion(completion("e3", "t3", "i1", 10_000))
-                .await
-                .unwrap(),
-            UsageWriteOutcome::Duplicate
-        );
-        db.write_provider_completion(completion("e4", "t4", "i4", 10_000))
-            .await
-            .unwrap();
-        let request = QueryUsageRequest {
-            time_range: UsageQueryTimeRange::Explicit {
-                start_time_ms: 1,
-                end_time_ms: 20_000,
-            },
-            filters: UsageQueryFilters::default(),
-            group_by: vec![
-                UsageQueryGroup::ProviderInstanceName,
-                UsageQueryGroup::Method,
-                UsageQueryGroup::UserId,
-            ],
-            time_bucket: Some(UsageQueryBucket::Hour),
-            output_mode: UsageQueryOutputMode::SummaryAndEvents,
-            limit: Some(1),
-            cursor: None,
-            zone_wide: false,
-        };
-        let first = db.query_usage(&request, 20_000).await.unwrap();
-        assert_eq!(first.total.total_requests, 3);
-        assert_eq!(first.total.total_tokens, 30);
-        assert_eq!(first.total.consumed_request_units, 3);
-        assert_eq!(first.total.finance_totals, vec![Money::new(0.75, "USD")]);
-        assert!(first.total.finance_complete);
-        assert_eq!(first.grouped.len(), 1);
-        assert_eq!(first.grouped[0].group["user_id"], "user-a");
-        assert_eq!(
-            first.grouped[0].group["method"],
-            ai_methods::CHAT_COMPLETIONS_CREATE
-        );
-        assert_eq!(
-            first.grouped[0].group["provider_instance_name"],
-            "openai-primary"
-        );
-        assert_eq!(first.grouped[0].aggregate, first.total);
-        assert_eq!(first.buckets.len(), 1);
-        assert_eq!(first.buckets[0].aggregate, first.total);
-        assert_eq!(first.events.len(), 1);
-        assert!(first.next_cursor.is_some());
-        let mut next = request;
-        next.cursor = first.next_cursor;
-        assert_eq!(db.query_usage(&next, 20_000).await.unwrap().events.len(), 1);
-    }
-
-    #[test]
-    fn finance_aggregation_is_currency_explicit_and_fail_closed() {
-        let empty = aggregate(std::iter::empty());
-        assert_eq!(empty, UsageAggregate::default());
-
-        let complete = [
-            usage_event(
-                "one",
-                Some(json!({"amount": 0.25, "currency": " usd "})),
-                None,
-            ),
-            usage_event(
-                "two",
-                Some(json!({"amount": 0.25, "currency": "USD"})),
-                Some(0),
-            ),
-            usage_event(
-                "three",
-                Some(json!({"amount": 0.25, "currency": "usd"})),
-                Some(3),
-            ),
-        ];
-        let complete = aggregate(&complete);
-        assert_eq!(complete.consumed_request_units, 5);
-        assert_eq!(complete.finance_totals, vec![Money::new(0.75, "USD")]);
-        assert!(complete.finance_complete);
-
-        let partial = [
-            usage_event(
-                "priced",
-                Some(json!({"amount": 0.25, "currency": "USD"})),
-                None,
-            ),
-            usage_event("missing", None, None),
-        ];
-        let partial = aggregate(&partial);
-        assert_eq!(partial.finance_totals, vec![Money::new(0.25, "USD")]);
-        assert!(!partial.finance_complete);
-
-        for (id, finance) in [
-            ("negative", json!({"amount": -0.1, "currency": "USD"})),
-            ("not-number", json!({"amount": "0.1", "currency": "USD"})),
-            ("no-amount", json!({"currency": "USD"})),
-            ("no-currency", json!({"amount": 0.1})),
-            ("empty-currency", json!({"amount": 0.1, "currency": " "})),
-        ] {
-            let event = usage_event(id, Some(finance), None);
-            let invalid = aggregate([&event]);
-            assert!(invalid.finance_totals.is_empty(), "{id}");
-            assert!(!invalid.finance_complete, "{id}");
-        }
-
-        let mixed = [
-            usage_event(
-                "dollars",
-                Some(json!({"amount": 0.25, "currency": "USD"})),
-                None,
-            ),
-            usage_event(
-                "euros",
-                Some(json!({"amount": 0.25, "currency": "EUR"})),
-                None,
-            ),
-        ];
-        let mixed = aggregate(&mixed);
-        assert_eq!(
-            mixed.finance_totals,
-            vec![Money::new(0.25, "EUR"), Money::new(0.25, "USD")]
-        );
-        assert!(mixed.finance_complete);
-
-        let overflow = [
-            usage_event(
-                "huge-one",
-                Some(json!({"amount": 1.0e308, "currency": "JPY"})),
-                None,
-            ),
-            usage_event(
-                "huge-two",
-                Some(json!({"amount": 1.0e308, "currency": "JPY"})),
-                None,
-            ),
-            usage_event(
-                "valid-dollars",
-                Some(json!({"amount": 0.5, "currency": "USD"})),
-                None,
-            ),
-        ];
-        let overflow = aggregate(&overflow);
-        assert_eq!(overflow.finance_totals, vec![Money::new(0.5, "USD")]);
-        assert!(!overflow.finance_complete);
-    }
-
-    #[tokio::test]
-    async fn usage_identity_filters_use_half_open_time_range() {
-        let db = db().await;
-        db.write_provider_completion(completion("start", "task-start", "idem-start", 10_000))
-            .await
-            .unwrap();
-        db.write_provider_completion(completion("end", "task-end", "idem-end", 11_000))
-            .await
-            .unwrap();
-        let request = QueryUsageRequest {
-            time_range: UsageQueryTimeRange::Explicit {
-                start_time_ms: 10_000,
-                end_time_ms: 11_000,
-            },
-            filters: UsageQueryFilters {
-                user_ids: vec!["user-a".into()],
-                methods: vec![ai_methods::CHAT_COMPLETIONS_CREATE.into()],
-                provider_instance_names: vec!["openai-primary".into()],
-                ..UsageQueryFilters::default()
-            },
-            group_by: vec![],
-            time_bucket: None,
-            output_mode: UsageQueryOutputMode::Events,
-            limit: None,
-            cursor: None,
-            zone_wide: false,
-        };
-        let response = db.query_usage(&request, 12_000).await.unwrap();
-        assert_eq!(response.total.total_requests, 1);
-        assert_eq!(response.events[0].event_id, "start");
-
-        let mut invalid = completion("bad", "task-bad", "idem-bad", 12_000);
-        invalid.method = "provider.list".into();
-        assert!(matches!(
-            db.write_provider_completion(invalid).await,
-            Err(StorageError::InvalidRecord(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn usage_system_app_filters_match_missing_empty_and_literal_system_ids() {
-        let db = db().await;
-        let mut system = completion("system", "task-system", "idem-system", 10_000);
-        system.caller_app_id = None;
-        db.write_provider_completion(system).await.unwrap();
-        db.write_provider_completion(completion("app", "task-app", "idem-app", 10_001))
-            .await
-            .unwrap();
-
-        for (id, caller) in [("literal-system", "system"), ("empty-system", "")] {
-            let mut event = completion(id, &format!("task-{id}"), &format!("idem-{id}"), 10_002);
-            event.caller_app_id = Some(caller.into());
-            db.write_provider_completion(event).await.unwrap();
-        }
-        for filters in [
-            UsageQueryFilters {
-                caller_app_ids: vec!["system".into()],
-                ..UsageQueryFilters::default()
-            },
-            UsageQueryFilters {
-                caller_app_query: Some("SYSTEM".into()),
-                ..UsageQueryFilters::default()
-            },
-        ] {
-            let response = db
-                .query_usage(
-                    &QueryUsageRequest {
-                        time_range: UsageQueryTimeRange::Explicit {
-                            start_time_ms: 1,
-                            end_time_ms: 20_000,
-                        },
-                        filters,
-                        group_by: vec![],
-                        time_bucket: None,
-                        output_mode: UsageQueryOutputMode::Events,
-                        limit: None,
-                        cursor: None,
-                        zone_wide: false,
-                    },
-                    20_000,
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.total.total_requests, 3);
-            assert!(response
-                .events
-                .iter()
-                .all(|event| event.event_id.ends_with("system")));
-        }
-    }
-
-    #[tokio::test]
-    async fn route_trace_filters_are_applied_before_cursor_pagination() {
-        let db = db().await;
-        for (id, at, fallback, warnings, outcome) in [
-            ("fallback-new", 400, true, vec!["degraded"], "succeeded"),
-            ("fallback-old", 300, true, vec![], "succeeded"),
-            ("warning", 200, false, vec!["slow"], "succeeded"),
-            ("failed", 100, false, vec![], "failed"),
-        ] {
-            db.write_route_trace(&RouteTraceRecord {
-                trace: AiccRouteTraceEvent {
-                    trace_id: id.into(),
-                    tenant_id: "tenant-a".into(),
-                    caller_app_id: Some("app-a".into()),
-                    task_id: format!("task-{id}"),
-                    request_model: "llm.chat".into(),
-                    selected_exact_model: Some("gpt-5@openai-primary".into()),
-                    provider_instance_name: Some("openai-primary".into()),
-                    api_type: "llm".into(),
-                    route_trace_json: json!({
-                        "requested_model": "llm.chat",
-                        "fallback_applied": fallback,
-                        "warnings": warnings,
-                        "ranked_candidates": []
-                    }),
-                    created_at_ms: at,
-                },
-                request_id: Some(format!("request-{id}")),
-                route_id: None,
-                provider_trace_id: None,
-                scheduler_profile: Some("balanced".into()),
-                outcome: Some(outcome.into()),
-            })
-            .await
-            .unwrap();
-        }
-
-        let mut fallback = QueryRouteTraceRequest {
-            limit: Some(1),
-            outcome: Some("fallback".into()),
-            ..QueryRouteTraceRequest::default()
-        };
-        let first = db.query_route_traces("tenant-a", &fallback).await.unwrap();
-        assert_eq!(first.total_count, Some(2));
-        assert_eq!(first.traces[0]["trace_id"], "fallback-new");
-        assert!(first.next_cursor.is_some());
-        fallback.cursor = first.next_cursor;
-        let second = db.query_route_traces("tenant-a", &fallback).await.unwrap();
-        assert_eq!(second.traces[0]["trace_id"], "fallback-old");
-        assert!(second.next_cursor.is_none());
-
-        for (outcome, expected) in [("warning", 2), ("failed", 1)] {
-            let response = db
-                .query_route_traces(
-                    "tenant-a",
-                    &QueryRouteTraceRequest {
-                        outcome: Some(outcome.into()),
-                        ..QueryRouteTraceRequest::default()
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.total_count, Some(expected));
-            assert_eq!(response.traces.len(), expected as usize);
-        }
-    }
-
-    #[tokio::test]
-    async fn trace_audit_are_correlated_and_retained() {
-        let db = db().await;
-        let mut usage = completion("usage-1", "task-1", "idem-1", 100);
-        usage.trace_id = Some("trace-1".into());
-        db.write_provider_completion(usage).await.unwrap();
-        db.write_route_trace(&RouteTraceRecord {
-            trace: AiccRouteTraceEvent {
-                trace_id: "trace-1".into(),
-                tenant_id: "tenant-a".into(),
-                caller_app_id: Some("app-a".into()),
-                task_id: "task-1".into(),
-                request_model: "llm.chat".into(),
-                selected_exact_model: Some("gpt-5@openai-primary".into()),
-                provider_instance_name: Some("openai-primary".into()),
-                api_type: "llm".into(),
-                route_trace_json: json!({
-                    "request_id": "request-1",
-                    "api_type": "llm",
-                    "requested_model": "llm.chat",
-                    "requested_model_type": "logical",
-                    "selected_exact_model": "gpt-5@openai-primary",
-                    "selected_provider_instance_name": "openai-primary",
-                    "ranked_candidates": []
-                }),
-                created_at_ms: 100,
-            },
-            request_id: Some("request-1".into()),
-            route_id: Some("route-1".into()),
-            provider_trace_id: Some("provider-1".into()),
-            scheduler_profile: Some("balanced".into()),
-            outcome: Some("succeeded".into()),
-        })
-        .await
-        .unwrap();
-        db.write_audit_event(&AuditEvent {
-            audit_id: "audit-1".into(),
-            tenant_id: "tenant-a".into(),
-            caller_app_id: None,
-            event_type: "provider.completed".into(),
-            trace_id: Some("trace-1".into()),
-            request_id: Some("request-1".into()),
-            task_id: Some("task-1".into()),
-            route_id: Some("route-1".into()),
-            provider_trace_id: Some("provider-1".into()),
-            provider_instance_name: Some("openai-primary".into()),
-            exact_model: Some("gpt-5@openai-primary".into()),
-            data: json!({"status":"succeeded"}),
-            created_at_ms: 100,
-        })
-        .await
-        .unwrap();
-        let mut usage_query = QueryUsageRequest::new(UsageQueryTimeRange::Explicit {
-            start_time_ms: 100,
-            end_time_ms: 101,
-        });
-        usage_query.output_mode = UsageQueryOutputMode::Events;
-        let usages = db.query_usage(&usage_query, 101).await.unwrap();
-        let traces = db
-            .query_route_traces(
-                "tenant-a",
-                &QueryRouteTraceRequest {
-                    limit: None,
-                    cursor: None,
-                    start_time_ms: None,
-                    end_time_ms: None,
-                    task_ids: vec!["task-1".into()],
-                    request_ids: vec!["request-1".into()],
-                    api_types: vec![],
-                    provider_instance_names: vec![],
-                    selected_exact_models: vec![],
-                    scheduler_profiles: vec![],
-                    query: None,
-                    outcome: None,
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(traces.total_count, Some(1));
-        let audits = db
-            .query_audit(&AuditQuery {
-                tenant_id: "tenant-a".into(),
-                trace_ids: vec!["trace-1".into()],
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert_eq!(usages.events[0].trace_id.as_deref(), Some("trace-1"));
-        assert_eq!(audits.events.len(), 1);
-        assert_eq!(audits.events[0].trace_id.as_deref(), Some("trace-1"));
-        assert_eq!(
-            traces.traces[0]
-                .pointer("/trace_id")
-                .and_then(Value::as_str),
-            Some("trace-1")
-        );
-        let deleted = db.enforce_diagnostic_retention(101).await.unwrap();
-        assert_eq!(
-            deleted,
-            RetentionResult {
-                route_traces_deleted: 1,
-                audit_events_deleted: 1
-            }
-        );
-    }
-
-    #[test]
-    fn postgres_placeholders_are_numbered() {
-        assert_eq!(placeholders("a=? AND b=?"), "a=$1 AND b=$2")
-    }
-}
+mod tests;

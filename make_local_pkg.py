@@ -823,11 +823,12 @@ def _timings_subdir(timings_dir: str | None, target: TargetScript, project_key: 
 
 def _buckyos_build_command(
     *,
+    entrypoint: list[str],
     app_keys: list[str],
     rust_target: str | None,
     timings_dir: Path | None,
 ) -> list[str]:
-    cmd = ["buckyos-build"]
+    cmd = list(entrypoint)
     for app_key in app_keys:
         cmd.append(f"--app={app_key}")
     if rust_target:
@@ -1061,6 +1062,7 @@ def _prepare_publish_dependencies(
             if not skip_cargo_update:
                 _run_checked(["cargo", "update"], cwd=dep.source_dir, dry_run=dry_run)
             dep_build_cmd = _buckyos_build_command(
+                entrypoint=["buckyos-build"],
                 app_keys=[dep.key],
                 rust_target=rust_target,
                 timings_dir=_timings_subdir(timings_dir, target, dep.key),
@@ -1095,17 +1097,12 @@ def _prepare_common_build_root(
     if not skip_cargo_update:
         _run_checked(["cargo", "update"], cwd=SRC_DIR, dry_run=dry_run)
     buckyos_build_cmd = _buckyos_build_command(
+        entrypoint=[_python_executable(), str(SRC_DIR / "buckyos-build.py")],
         app_keys=["buckyos"],
         rust_target=rust_target,
         timings_dir=_timings_subdir(timings_dir, target, "buckyos"),
     )
     _run_checked(buckyos_build_cmd, cwd=SRC_DIR, dry_run=dry_run)
-    if target.platform_key == "macos":
-        _run_checked(
-            [_python_executable(), str(SRC_DIR / "tools" / "macos_runtime_bundle.py"), "assemble"],
-            cwd=SRC_DIR,
-            dry_run=dry_run,
-        )
     _run_checked(
         ["buckyos-install", "--all", f"--target-rootfs={buckyos_root}", "--app=buckyos"],
         cwd=SRC_DIR,
@@ -1128,6 +1125,12 @@ def _prepare_common_build_root(
         cwd=SRC_DIR,
         dry_run=dry_run,
     )
+    if target.platform_key in ("macos", "windows"):
+        profiles = buckyos_root / "etc" / "product-profiles"
+        print(f"[stage] desktop product profiles => {profiles}")
+        if not dry_run:
+            shutil.copytree(SRC_DIR / "product", profiles, dirs_exist_ok=True)
+
     if edition == "lite":
         # BuckyOS Desktop Lite runs no container: the paios_images module keeps
         # only its README, never an image manifest or tarballs.
@@ -1163,6 +1166,17 @@ def _paios_images_module() -> Any:
     return module
 
 
+def _docker_command() -> list[str]:
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        probe = subprocess.run(["docker", "version"], capture_output=True, text=True)
+        if "permission denied" in probe.stderr:
+            print("[paios-images] this user cannot reach the Docker socket; docker commands run through sudo")
+            if subprocess.run(["sudo", "true"]).returncode != 0:
+                raise RuntimeError("Docker access needs sudo on this machine, and sudo was refused")
+            return ["sudo", "docker"]
+    return ["docker"]
+
+
 def _stage_local_paios_images(target: TargetScript, *, dry_run: bool) -> None:
     """Pin this machine's paios/aios and paios/exttool latest-<arch> images into the
     staged root (bin/paios-images/), like a release package, for offline test installs."""
@@ -1176,21 +1190,22 @@ def _stage_local_paios_images(target: TargetScript, *, dry_run: bool) -> None:
         print(f"[paios-images] would pin local paios/aios and paios/exttool latest-{arch} into {out_dir}")
         return
     images: dict[str, Any] = {}
+    docker = _docker_command()
     with tempfile.TemporaryDirectory(prefix="buckyos-paios-images-") as temporary:
         for name in ("aios", "exttool"):
             source = f"paios/{name}:latest-{arch}"
-            inspected = subprocess.run(["docker", "image", "inspect", source], capture_output=True, text=True)
+            inspected = subprocess.run([*docker, "image", "inspect", source], capture_output=True, text=True)
             if inspected.returncode != 0:
                 raise RuntimeError(f"{source} is not in the local Docker store: {inspected.stderr.strip()}")
             data = json.loads(inspected.stdout)[0]
             image_id = data["Id"]
             short_id = image_id.split(":", 1)[-1][:12]
             reference = f"paios/{name}:local-{short_id}-{arch}"
-            _run_checked(["docker", "tag", image_id, reference])
+            _run_checked([*docker, "tag", image_id, reference])
             tar_path = out_dir / f"{name}-{arch}-{short_id}.tar.gz"
             print(f"[paios-images] docker save {reference} -> {tar_path}")
             with tar_path.open("wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as packed:
-                saving = subprocess.Popen(["docker", "save", reference], stdout=subprocess.PIPE)
+                saving = subprocess.Popen([*docker, "save", reference], stdout=subprocess.PIPE)
                 assert saving.stdout is not None
                 shutil.copyfileobj(saving.stdout, packed, 4 * 1024 * 1024)
                 if saving.wait() != 0:

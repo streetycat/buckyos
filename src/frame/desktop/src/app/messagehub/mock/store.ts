@@ -1,30 +1,39 @@
-import { attachmentSize, type AttachmentDirectory, type ComposerAttachmentInput } from '../conversation/input/attachmentDraft'
+import { attachmentSize, type AttachmentDirectory, type ComposerAttachmentInput } from '../../../components/conversation/input/attachmentDraft'
 import type { z } from 'zod'
 import { createCodeAssistantMockReaders } from '../../codeassistant/mockHistory'
-import { InMemoryConversationMessageReader } from '../conversation/history/data-source'
-import { registerObjectAccess, rememberLocalObject } from '../conversation/history/objectAccess'
-import { jpegName, normalizeImageFile } from '../conversation/input/imageNormalize'
-import type { ConversationMessageReader } from '../conversation/history/types'
-import { getMessageStableId, messageNotify, messageVoice, notifySessionCategory, type MessageObject, type MessageDeliveryStatus } from '../protocol/msgobj'
-import { effectiveContent, foldMessageRelations, messageObjId, messageRelation, messageSummaryText } from '../conversation/history/relations'
-import { createSessionSchema, creationReason, defaultPreferences, groupSharedStateSchema, isMessageActivity, sharedStateSchema, memberStateSchema, presentationSchema, selectDefaultSession, sessionAccess, sessionKey, sessionTitle, sortSessions, viewerSessionKey } from '../sessionModel'
-import { createGroupSchema, GROUP_INVITATION_INTENT, groupSessionId, groupSessionKey, participating, withinWindow } from '../groupModel'
+import { InMemoryConversationMessageReader } from '../../../components/conversation/history/data-source'
+import { registerObjectAccess, rememberLocalObject } from '../../../components/conversation/history/objectAccess'
+import { setImageDimensionViewer } from '../../../components/conversation/media/imageDimensions'
+import type { ConversationMessageReader } from '../../../components/conversation/history/types'
+import { notifyCategoryFromSessionId } from 'buckyos'
+import { getMessageStableId, messageAgentTaskId, messageNotify, messageVoice, type MessageObject, type MessageDeliveryStatus } from '../../../components/conversation/model/msgobj'
+import { effectiveContent, foldMessageRelations, messageObjId, messageRelation, messageSummaryText } from '../../../components/conversation/history/relations'
+import { createSessionSchema, creationReason, defaultPreferences, groupSharedStateSchema, sharedStateSchema, memberStateSchema, NATIVE_CONNECTION_LABEL, presentationSchema, selectDefaultSession, sessionAccess, sessionKey, sessionTitle, sortSessions, viewerSessionKey } from '../sessionModel'
+import { isMessageActivity } from '../../../components/conversation/model/activity'
+import { createGroupSchema, DEFAULT_HISTORY_BEFORE_JOIN, groupIdSchema, groupSessionId, groupSessionKey, inviteBlocked, MAX_HISTORY_BEFORE_JOIN, participating } from '../groupModel'
+import { GROUP_INVITATION_INTENT, withinWindow } from '../../../components/conversation/model/groupNotice'
+import { mockSource } from '../../../components/conversation/sessionSources'
 import { ensureDefaultSession } from '../store/defaultSession'
-import { noGroupCapabilities, type CreationPolicy, type Entity, type EntityDetail, type GroupInfo, type GroupInvitation, type GroupMemberState, type GroupRole, type GroupSessionInfo, type GroupSessionParticipant, type GroupSessionParticipants, type MessageHubContext, type ReadReceipt, type RuntimeState, type Session, type SessionAccess, type SessionBinding, type SessionPreferences } from '../types'
-import { createOutgoingMockMessage, getMockEntityDid, MOCK_SELF_DID, mockEntities, mockEntityDetails, mockMessageReaders, mockMessageSeeds, mockSessions } from './data'
-import { isHiddenAccount } from '../api/projection'
+import { noGroupCapabilities, type Entity, type EntityDetail, type GroupInfo, type GroupInvitation, type GroupMemberState, type GroupProfileInput, type GroupRole, type GroupSessionInfo, type GroupSessionParticipant, type GroupSessionParticipants, type MessageHubContext, type ReadReceipt, type RuntimeState, type Session, type SessionAccess, type SessionBinding, type SessionPreferences } from '../types'
+import { createOutgoingMockMessage, getMockEntityDid, mockEntities, mockEntityDetails, mockMessageReaders, mockMessageSeeds, mockSessions } from './data'
+import { MOCK_SELF_DID } from '../../../components/conversation/mock/ids'
+import { friendlyDidName, isHiddenAccount, peerDisplayName } from '../api/projection'
 import { mockObjectAccess, registerMockUpload, registerMockDirectory } from './objects'
 import { mockAgentGroupAllowed } from '../../../api/control_panel_mock'
 import { MOCK_NOTIFY_SENDER, mockNotifyEntity, mockNotifyMessages, mockNotifySessions } from './notify'
 import { translate } from '../translate'
-import { didDisplayName } from '../../../presentation/model'
-import type { ConnectionChoice, MessageHubStore, OutgoingPayload, OutgoingUpload, OwnerStatus, SyncStatus } from '../store/types'
+import { mockAgentPanel } from './agentpanel'
+import type { ConnectionChoice, DefaultSessionOptions, MessageHubStore, OwnerStatus, SyncStatus } from '../store/types'
+import type { OutgoingPayload, OutgoingUpload } from '../../../components/conversation/model/outgoing'
+import type { UnverifiedGroupMessage } from '../../../shared/messagehub/wire.ts'
 import { registerNetworkMockHost, type NetworkMockGroup } from '../../../components/network/mock/hosts'
 import { canStage, pendingBubble } from '../store/outgoing'
 import { emptyDisplay, type GroupDisplayInfo, type GroupHookInfo, type GroupPanelRef } from '../extensions/model'
 
 /** The group's Zone in mock data; its panels come from this dev server (`mockPanelOrigins`). */
 export const MOCK_GROUP_HOST = 'did:web:zone.example'
+/** A group DID of the mock Zone, as the host derives it from a short id. */
+const mockGroupDid = (groupId: string) => `did:web:${groupId}.zone.example`
 const MOCK_PANEL_URL = `${typeof window !== 'undefined' ? window.location.origin : 'http://localhost'}/messagehub/mock-panel.html`
 
 interface MockGroupSession {
@@ -64,10 +73,17 @@ interface MockGroup {
   sessions: Record<string, MockGroupSession>
   inviteLinks: Record<string, { requireApproval: boolean; revoked: boolean }>
   pendingTransfer?: { memberDid: string; transferId: string; expiresAt: number }
+  /** `default_session.history_before_join`; absent means the host's default. */
+  historyBeforeJoin?: number
   panels?: MockPanelDecl[]
   display?: GroupDisplayInfo
   /** `default_session.hooks`. */
   hooks?: GroupHookInfo[]
+  /** `membership.join_policy` when it is not `invite_only`, with the passphrase it admits by. */
+  joinPolicy?: 'passphrase'
+  passphrase?: { value: string; expiresAt?: number }
+  /** Messages a joined group's sync could not verify (`joined[].unverified`). */
+  unverified?: UnverifiedGroupMessage[]
 }
 
 type Snapshot = {
@@ -80,16 +96,20 @@ type Snapshot = {
   messages: Record<string, MessageObject[]>
   delivery: Record<string, Record<string, MessageDeliveryStatus>>
   preferences: Record<string, SessionPreferences>
-  policies: Record<string, CreationPolicy>
   drafts: Record<string, string>
   draftAttachments: Record<string, ComposerAttachmentInput[]>
   uploads: Record<string, { name: string; blob: Blob; directory?: AttachmentDirectory }>
   /** The seed's pinned / muted entities; a flag holds until pin or mute is written for that entity, then its sessions' preferences decide as in the real store. */
   seedFlags?: Record<string, { isPinned?: boolean; isMuted?: boolean }>
+  /** The stored default with an Agent, by owner and Agent: the session's key, null once that session was deleted. */
+  defaults?: Record<string, { session: string | null }>
 }
 const allEntities = (entities: Entity[]): Entity[] => entities.flatMap(entity => [entity, ...allEntities(entity.children ?? [])])
 export const findEntity = (id: string) => allEntities(mockEntities).find(entity => entity.id === id)
 export const MOCK_AGENT_OWNER = getMockEntityDid('agent-coder')
+/** The viewer's Telegram conversation with that Agent, in the Agent's mailbox. */
+export const MOCK_TELEGRAM_SESSION = 'tg:agent-bot:4201'
+const MOCK_TELEGRAM_USER = 'did:msgtunnel:4201.user.tg-agent-bot'
 export const MOCK_PRODUCT_TEAM = getMockEntityDid('group-team')
 export const MOCK_HIKING_GROUP = 'did:buckyos:group:weekend-hiking'
 export const MOCK_BOOK_CLUB = 'did:buckyos:group:book-club'
@@ -142,9 +162,9 @@ function seedSnapshot(now: number): Snapshot {
       reading: { sessionId: 'reading', title: 'Reading list', description: '', announcement: '', lifecycle: 'active', revision: 'rev-reading-1', receipts: 'count', allowGuests: true, participants: { [MOCK_SELF_DID]: 'invited_guest' } },
     }, inviteLinks: { 'book-club-token': { requireApproval: false, revoked: false } } },
   }
-  const notice = (id: string, from: string, sessionId: string, at: number, groupDid: string, action: string, data: Record<string, unknown>): MessageObject => ({
+  const notice = (id: string, from: string, sessionId: string, at: number, groupDid: string, action: string, data: Record<string, unknown>, by?: string): MessageObject => ({
     from, to: [MOCK_SELF_DID], kind: 'operation', created_at_ms: at, ui_message_id: id, ui_session_id: sessionId,
-    content: { format: 'text/plain', content: action, machine: { intent: GROUP_INVITATION_INTENT, data: { group_did: groupDid, action, data: data as Record<string, never> } } },
+    content: { format: 'text/plain', content: action, machine: { intent: GROUP_INVITATION_INTENT, data: { group_did: groupDid, action, ...(by ? { by } : {}), data: data as Record<string, never> } } },
   })
   sessions[sessionKey(MOCK_SELF_DID, 'session-carol-1')] = {
     id: 'session-carol-1', ownerDid: MOCK_SELF_DID, entityId: carol, title: 'Telegram', type: 'chat', source: 'telegram', binding: { kind: 'tunnel', tunnelInstanceId: 'telegram-personal', endpointDid: 'did:telegram:telegram-personal:carol', connectionName: 'Telegram · Personal', supportsMultipleSessions: false, canCreateRemoteSession: false, canSend: true, connected: true }, origin: 'connection', lifecycle: 'active',
@@ -158,18 +178,30 @@ function seedSnapshot(now: number): Snapshot {
     [sessionKey(MOCK_SELF_DID, 'session-bob-1')]: [notice('msg-invite-hiking', bob, 'session-bob-1', now - 50 * 60000, MOCK_HIKING_GROUP, 'invite', { invite_id: 'invite-hiking', role: 'member', expires_at_ms: now + INVITE_TTL_MS, state: 'invited' })],
     [sessionKey(MOCK_SELF_DID, 'session-alice-1')]: [
       notice('msg-invite-team-active', alice, 'session-alice-1', now - 12 * 60000, MOCK_PRODUCT_TEAM, 'invite', { invite_id: 'invite-team-self', role: 'admin', expires_at_ms: now + INVITE_TTL_MS, state: 'active' }),
-      notice('msg-pending-erin', alice, 'session-alice-1', now - 11 * 60000, MOCK_PRODUCT_TEAM, 'pending_approval', { member_did: erin, invited_by: bob }),
-      notice('msg-transfer-team', alice, 'session-alice-1', now - 10 * 60000, MOCK_PRODUCT_TEAM, 'owner_transfer', { transfer_id: 'transfer-team', expires_at_ms: now + INVITE_TTL_MS }),
+    ],
+    [sessionKey(MOCK_SELF_DID, 'session-team-1')]: [
+      notice('msg-pending-erin', MOCK_PRODUCT_TEAM, 'session-team-1', now - 11 * 60000, MOCK_PRODUCT_TEAM, 'pending_approval', { member_did: erin, invited_by: bob }, erin),
+      notice('msg-transfer-team', MOCK_PRODUCT_TEAM, 'session-team-1', now - 10 * 60000, MOCK_PRODUCT_TEAM, 'owner_transfer', { transfer_id: 'transfer-team', expires_at_ms: now + INVITE_TTL_MS }, alice),
     ],
     [sessionKey(MOCK_SELF_DID, 'session-carol-1')]: [
       notice('msg-invite-book-agent', carol, 'session-carol-1', now - 42 * 60000, MOCK_BOOK_CLUB, 'invite', { invite_id: 'invite-book-agent', role: 'member', expires_at_ms: now + INVITE_TTL_MS, state: 'invited', member_did: MOCK_AGENT_OWNER }),
       notice('msg-session-invite-reading', carol, 'session-carol-1', now - 40 * 60000, MOCK_BOOK_CLUB, 'session_invite', { session_id: 'reading', title: 'Reading list' }),
     ],
   }
+  sessions[sessionKey(MOCK_AGENT_OWNER, MOCK_TELEGRAM_SESSION)] = {
+    id: MOCK_TELEGRAM_SESSION, ownerDid: MOCK_AGENT_OWNER, entityId: MOCK_TELEGRAM_USER, title: 'Telegram', type: 'chat', source: 'telegram',
+    binding: { kind: 'tunnel', tunnelInstanceId: 'tg-agent-bot', endpointDid: MOCK_TELEGRAM_USER, remoteContextId: MOCK_TELEGRAM_SESSION, connectionName: 'Telegram', supportsMultipleSessions: false, canCreateRemoteSession: false, canSend: true, connected: true },
+    origin: 'connection', lifecycle: 'active', createdAt: now - 60 * 86400000, lastActiveAt: now - 26 * 3600000, unreadCount: 0, shared: { title: '', description: '', updatedAt: now - 60 * 86400000 }, members: {},
+  }
+  const telegram = (id: string, from: string, to: string, at: number, content: string): MessageObject => ({ from, to: [to], kind: 'chat', to_session: MOCK_TELEGRAM_SESSION, created_at_ms: at, ui_message_id: id, ui_session_id: MOCK_TELEGRAM_SESSION, content: { format: 'text/plain', content } })
+  messages[sessionKey(MOCK_AGENT_OWNER, MOCK_TELEGRAM_SESSION)] = [
+    telegram('msg-tg-1', MOCK_TELEGRAM_USER, MOCK_AGENT_OWNER, now - 26 * 3600000 - 60000, 'Remind me about the release on Friday.'),
+    telegram('msg-tg-2', MOCK_AGENT_OWNER, MOCK_TELEGRAM_USER, now - 26 * 3600000, 'I will remind you here on **Friday at 9:00**.'),
+  ]
   // System Notify: the three category sessions and a CodeAssistant conversation with copies.
   for (const session of mockNotifySessions(now)) sessions[sessionKey(session.ownerDid, session.id)] = session
   Object.assign(messages, mockNotifyMessages(now))
-  return { groups, sessions, deleted: {}, withoutSeed: {}, hidden: {}, messages, delivery: {}, preferences: {}, seedFlags: Object.fromEntries(mockEntities.filter(entity => entity.isPinned || entity.isMuted).map(entity => [entity.id, { isPinned: !!entity.isPinned, isMuted: !!entity.isMuted }])), policies: {}, drafts: {}, draftAttachments: {}, uploads: {} }
+  return { groups, sessions, deleted: {}, withoutSeed: {}, hidden: {}, messages, delivery: {}, preferences: {}, seedFlags: Object.fromEntries(mockEntities.filter(entity => entity.isPinned || entity.isMuted).map(entity => [entity.id, { isPinned: !!entity.isPinned, isMuted: !!entity.isMuted }])), drafts: {}, draftAttachments: {}, uploads: {} }
 }
 
 function groupEvent(group: MockGroup, action: string, actorDid: string, at: number, subjectDid?: string): MessageObject {
@@ -184,6 +216,11 @@ function openDatabase(): Promise<IDBDatabase> {
     request.onsuccess = () => resolve(request.result)
     request.onerror = () => reject(request.error)
   })
+}
+
+/** The order msg-center takes an Agent's native sessions in while no default is stored: active and registered first, then the earliest created. */
+function mainSessionOrder(sessions: Session[]): Session[] {
+  return sessions.filter(session => session.binding.kind === 'native').sort((a, b) => Number(a.lifecycle === 'archived') - Number(b.lifecycle === 'archived') || Number(!a.createdAt) - Number(!b.createdAt) || a.createdAt - b.createdAt || a.id.localeCompare(b.id))
 }
 
 export class MessageHubMockStore implements MessageHubStore {
@@ -214,8 +251,11 @@ export class MessageHubMockStore implements MessageHubStore {
   private sessionMemberLists = new WeakMap<Snapshot, Map<string, GroupSessionParticipants | null>>()
   /** DIDs opened without a seeded entity (`addPeer`). */
   private peers = new Map<string, { name?: string; type?: 'person' | 'agent' }>()
+  /** Seeded people whose contact and conversations were deleted (`contactRemoved`). */
+  private removed = new Set<string>()
   constructor() {
     if (import.meta.env.DEV && typeof window !== 'undefined') Object.assign(window, { __messageHubMock: this })
+    mockAgentPanel.onTurnEnded = (sessionId, taskId, text) => this.agentTurnEnded(sessionId, taskId, text)
     registerNetworkMockHost({
       people: () => this.entities(defaultContext)
         .flatMap(entity => [entity, ...(entity.children ?? [])])
@@ -229,7 +269,7 @@ export class MessageHubMockStore implements MessageHubStore {
         return group && group.lifecycle !== 'deleted' ? this.networkGroup(group) : null
       },
       groups: () => Object.values(this.snapshot.groups).filter(group => group.lifecycle !== 'deleted' && group.members[MOCK_SELF_DID]?.state === 'active').map(group => this.networkGroup(group)),
-      requestJoin: async (did, invite) => (await this.requestGroupJoin(defaultContext, did, invite)) === 'pending_admin_approval' ? 'pending_admin_approval' : 'active',
+      requestJoin: async (did, invite, passphrase) => (await this.requestGroupJoin(defaultContext, did, invite, passphrase)) === 'pending_admin_approval' ? 'pending_admin_approval' : 'active',
     })
   }
   private networkGroup(group: MockGroup): NetworkMockGroup {
@@ -239,7 +279,7 @@ export class MessageHubMockStore implements MessageHubStore {
       name: group.name,
       description: group.description,
       owner: group.ownerDid,
-      joinPolicy: 'invite_only',
+      joinPolicy: group.joinPolicy ?? 'invite_only',
       memberCount: Object.values(group.members).filter(member => member.state === 'active').length,
       ...(me ? { myState: me.state, ...(me.state === 'active' ? { myRole: me.role } : {}) } : {}),
     }
@@ -262,7 +302,7 @@ export class MessageHubMockStore implements MessageHubStore {
       const session = peer ? undefined : Object.values(this.snapshot.sessions).find(item => item.entityId === id && item.binding.kind === 'native')
       if (!peer && !session) return undefined
       const type = peer?.type ?? 'person'
-      return { id, type, name: peer?.name || session?.members[id]?.nickname || didDisplayName(id), tags: [], unreadCount: 0, lastActiveAt: 0, source: 'buckyos', sources: ['buckyos'], domain: 'managed' }
+      return { id, type, name: peerDisplayName(id, peer?.name) || peerDisplayName(id, session?.members[id]?.nickname) || friendlyDidName(id, type === 'agent'), tags: [], unreadCount: 0, lastActiveAt: 0, source: 'buckyos', sources: ['buckyos'], domain: 'managed' }
     }
     if (group.members[MOCK_SELF_DID]?.state !== 'active' && !Object.values(this.snapshot.sessions).some(session => session.entityId === id)) return undefined
     return { id, type: 'group', name: group.name, tags: ['group'], unreadCount: 0, lastActiveAt: group.createdAt, source: 'buckyos', sources: ['buckyos'], domain: 'managed' }
@@ -272,6 +312,16 @@ export class MessageHubMockStore implements MessageHubStore {
   entityDetail(context: MessageHubContext, id: string): EntityDetail | null {
     const entity = this.entities(context).flatMap(item => [item, ...(item.children ?? [])]).find(item => item.id === id)
     return entity ? { ...mockEntityDetails[id], ...entity } : null
+  }
+  async contactRemoved(context: MessageHubContext, did: string, deletedSessions: boolean) {
+    if (!deletedSessions) return
+    await this.mutate(next => {
+      for (const [key, session] of Object.entries(next.sessions)) if (session.ownerDid === context.ownerDid && session.entityId === did) delete next.sessions[key]
+    })
+    this.peers.delete(did)
+    this.removed.add(did)
+    this.snapshot = { ...this.snapshot }
+    this.listeners.forEach(listener => listener())
   }
   addPeer(context: MessageHubContext, did: string, info: { name?: string; type?: 'person' | 'agent' } = {}) {
     if (!this.canView(context) || this.lookup(did)) return
@@ -327,6 +377,7 @@ export class MessageHubMockStore implements MessageHubStore {
     return this.initializePromise
   }
   private async load() {
+    setImageDimensionViewer(`mock:${MOCK_SELF_DID}`)
     registerObjectAccess(mockObjectAccess)
     this.db = await openDatabase()
     const stored = await new Promise<Snapshot | undefined>((resolve, reject) => {
@@ -357,12 +408,17 @@ export class MessageHubMockStore implements MessageHubStore {
       Object.assign(stored.sessions, seeded.sessions, stored.sessions)
     }
     // Demo sessions added after a browser stored its snapshot.
-    for (const id of ['session-coder-task', 'session-coder-ask', 'session-coder-qa', ...mockNotifySessions(this.now()).map(session => session.id)]) {
+    for (const id of ['session-coder-task', 'session-coder-ask', 'session-coder-qa', 'session-coder-work', ...mockNotifySessions(this.now()).map(session => session.id)]) {
       const demoKey = sessionKey(MOCK_SELF_DID, id)
       if (stored && !stored.sessions[demoKey] && !stored.deleted[demoKey]) {
         stored.sessions[demoKey] = this.snapshot.sessions[demoKey]
         if (this.snapshot.messages[demoKey]) stored.messages[demoKey] ??= this.snapshot.messages[demoKey]
       }
+    }
+    const telegramKey = sessionKey(MOCK_AGENT_OWNER, MOCK_TELEGRAM_SESSION)
+    if (stored && !stored.sessions[telegramKey]) {
+      stored.sessions[telegramKey] = this.snapshot.sessions[telegramKey]
+      stored.messages[telegramKey] = this.snapshot.messages[telegramKey]
     }
     if (stored) this.snapshot = { ...stored, hidden: stored.hidden ?? {}, uploads: stored.uploads ?? {} }
     else await this.persist(this.snapshot)
@@ -415,7 +471,6 @@ export class MessageHubMockStore implements MessageHubStore {
   preferences(context: MessageHubContext, id: string) { return this.snapshot.preferences[viewerSessionKey(context, id)] ?? defaultPreferences }
   /** Mock preferences are local and always loaded. */
   async loadPreferences() {}
-  policy(context: MessageHubContext, entityId: string) { return this.snapshot.policies[sessionKey(context.ownerDid, entityId)] ?? 'default' }
   sessions(context: MessageHubContext, entityId?: string, lifecycle?: Session['lifecycle']) {
     if (!this.canView(context)) return []
     return sortSessions(Object.values(this.snapshot.sessions).filter(session => session.ownerDid === context.ownerDid && (!entityId || session.entityId === entityId) && (!lifecycle || session.lifecycle === lifecycle)), id => this.preferences(context, id))
@@ -424,28 +479,66 @@ export class MessageHubMockStore implements MessageHubStore {
     const project = (entity: Entity): Entity => {
       const sessions = this.sessions(context, entity.id)
       const latest = [...sessions].sort((a, b) => b.lastActiveAt - a.lastActiveAt || a.id.localeCompare(b.id))[0]
-      const policy = this.policy(context, entity.id)
       const choices = this.connections(context, entity.id)
-      const reason = choices.some(choice => !creationReason(context, entity, policy, choice.binding)) ? undefined : creationReason(context, entity, policy, choices[0]?.binding)
+      const reason = choices.some(choice => !creationReason(context, entity, choice.binding)) ? undefined : creationReason(context, entity, choices[0]?.binding)
       const prefs = sessions.map(session => this.preferences(context, session.id))
       const seed = this.snapshot.seedFlags?.[entity.id]
       const flags = { isPinned: seed?.isPinned ?? prefs.some(item => item.pinned), isMuted: seed?.isMuted ?? (prefs.length > 0 && prefs.every(item => item.muted)) }
-      return { ...entity, ...flags, unreadCount: sessions.reduce((sum, session) => sum + session.unreadCount, 0), lastActiveAt: latest?.lastActiveAt ?? 0, lastMessage: latest?.lastMessage, sessionCreation: { policy, canCreate: !reason, unavailableReason: reason }, children: entity.children?.map(project) }
+      return { ...entity, ...flags, unreadCount: sessions.reduce((sum, session) => sum + session.unreadCount, 0), lastActiveAt: latest?.lastActiveAt ?? 0, lastMessage: latest?.lastMessage, sessionCreation: { canCreate: !reason, unavailableReason: reason }, children: entity.children?.map(project) }
     }
     const sessionPeers = Object.values(this.snapshot.sessions).filter(session => session.ownerDid === context.ownerDid).map(session => session.entityId)
     const dynamic = [...new Set([...Object.keys(this.snapshot.groups), ...this.peers.keys(), ...sessionPeers])].filter(id => id !== MOCK_NOTIFY_SENDER && !findEntity(id)).concat(MOCK_NOTIFY_SENDER).map(id => this.lookup(id)).filter((entity): entity is Entity => Boolean(entity))
-    return [...mockEntities.map(entity => this.lookup(entity.id) ?? entity), ...dynamic].filter(entity => !isHiddenAccount({ did: entity.id, name: entity.name, tags: entity.tags }, context.ownerDid, { dids: [MOCK_SELF_DID] })).map(project).sort((a, b) => Number(!!b.isPinned) - Number(!!a.isPinned) || b.lastActiveAt - a.lastActiveAt || a.id.localeCompare(b.id))
+    return [...mockEntities.map(entity => this.lookup(entity.id) ?? entity), ...dynamic].filter(entity => !this.removed.has(entity.id)).filter(entity => !isHiddenAccount({ did: entity.id, name: entity.name, tags: entity.tags }, context.ownerDid, { dids: [MOCK_SELF_DID] })).map(project).sort((a, b) => Number(!!b.isPinned) - Number(!!a.isPinned) || b.lastActiveAt - a.lastActiveAt || a.id.localeCompare(b.id))
   }
   defaultSession(context: MessageHubContext, entityId: string) {
     const entity = this.findEntity(context, entityId)
-    return entity ? selectDefaultSession(entity, this.sessions(context, entityId, 'active')) : null
+    if (!entity) return null
+    return this.isAgentOf(context, entity) ? this.storedDefault(context, entityId) : selectDefaultSession(entity, this.sessions(context, entityId, 'active'))
   }
-  ensureDefaultSession(context: MessageHubContext, entityId: string) { return ensureDefaultSession(this, context, entityId) }
+  private isAgentOf(context: MessageHubContext, entity: Entity | undefined) { return entity?.type === 'agent' && context.mode === 'self' }
+  private storedDefault(context: MessageHubContext, entityId: string): Session | null {
+    const key = this.snapshot.defaults?.[sessionKey(context.ownerDid, entityId)]?.session
+    if (!key) return null
+    const [owner, id] = JSON.parse(key) as [string, string]
+    return (owner === context.ownerDid ? this.sessions(context, entityId) : this.channelSessions(context, entityId)).find(session => session.id === id) ?? null
+  }
+  /** `msg.get_default_session`. */
+  async agentDefaultSession(context: MessageHubContext, entityId: string, options: DefaultSessionOptions = {}): Promise<Session | null> {
+    const entity = this.lookup(entityId)
+    if (!entity || !this.isAgentOf(context, entity)) return null
+    const current = this.storedDefault(context, entityId)
+    if (current && !(options.writable && current.ownerDid !== context.ownerDid)) return current
+    const stored = this.snapshot.defaults?.[sessionKey(context.ownerDid, entityId)]
+    const inheritMute = this.entities(context).find(item => item.id === entityId)?.isMuted === true
+    const earliest = stored && !current ? undefined : mainSessionOrder(this.sessions(context, entityId)).find(session => mockSource(context.ownerDid, session.id) === null)
+    return this.mutate(next => {
+      this.requireOwn(context)
+      const session = earliest ?? this.addSession(next, context, entity, { kind: 'native', targetDid: entityId }, '', '')
+      if (!earliest && inheritMute) next.preferences[viewerSessionKey(context, session.id)] = { ...defaultPreferences, muted: true }
+      if (!current) next.defaults = { ...next.defaults, [sessionKey(context.ownerDid, entityId)]: { session: sessionKey(context.ownerDid, session.id) } }
+      return session
+    })
+  }
+  ensureDefaultSession(context: MessageHubContext, entityId: string, options?: DefaultSessionOptions) { return ensureDefaultSession(this, context, entityId, options) }
+  async loadConversations() {}
+  setDefaultSession(context: MessageHubContext, session: Session) {
+    return this.mutate(next => {
+      this.requireOwn(context)
+      next.defaults = { ...next.defaults, [sessionKey(context.ownerDid, session.entityId)]: { session: sessionKey(session.ownerDid, session.id) } }
+    })
+  }
+  channelSessions(context: MessageHubContext, entityId: string): Session[] {
+    if (!this.canView(context) || context.mode !== 'self' || this.lookup(entityId)?.type !== 'agent') return []
+    return Object.values(this.snapshot.sessions).filter(session => session.ownerDid === entityId && session.binding.kind === 'tunnel').map(session => ({ ...session, entityId, unreadCount: 0 }))
+  }
+  isOwnAgent(context: MessageHubContext, id: string): boolean {
+    return context.mode === 'self' && context.ownerDid === context.viewerDid && context.ownerDid === MOCK_SELF_DID && id === MOCK_AGENT_OWNER
+  }
   connections(context: MessageHubContext, entityId: string): ConnectionChoice[] {
     const entity = this.lookup(entityId)
     const choices = new Map<string, ConnectionChoice>()
     const known = [...Object.values(this.snapshot.sessions), ...Object.values(this.snapshot.deleted).map(deleted => deleted.session)].filter(session => session.ownerDid === context.ownerDid && session.entityId === entityId)
-    if (entity && (entity.type === 'agent' || entity.source === 'buckyos' || entity.domain === 'managed' || known.some(session => session.binding.kind === 'native'))) choices.set('native', { id: 'native', binding: { kind: 'native', targetDid: entityId }, label: 'BuckyOS' })
+    if (entity && (entity.type === 'agent' || entity.source === 'buckyos' || entity.domain === 'managed' || known.some(session => session.binding.kind === 'native'))) choices.set('native', { id: 'native', binding: { kind: 'native', targetDid: entityId }, label: NATIVE_CONNECTION_LABEL })
     for (const session of known) {
       if (session.binding.kind === 'tunnel') choices.set(session.binding.tunnelInstanceId, { id: session.binding.tunnelInstanceId, binding: session.binding, label: session.binding.connectionName })
     }
@@ -501,10 +594,8 @@ export class MessageHubMockStore implements MessageHubStore {
   saveDraft(context: MessageHubContext, id: string, value: string) {
     return this.mutate(next => { this.requireOwn(context); this.requireSession(next, context, id); next.drafts[viewerSessionKey(context, id)] = value }, false)
   }
-  setPolicy(context: MessageHubContext, entityId: string, policy: CreationPolicy) {
-    return this.mutate(next => { this.requireOwn(context); if (!this.lookup(entityId)) throw Error('binding_unknown'); next.policies[sessionKey(context.ownerDid, entityId)] = policy })
-  }
   create(context: MessageHubContext, input: z.infer<typeof createSessionSchema>) {
+    const inheritMute = this.entities(context).find(item => item.id === input.entityId)?.isMuted === true
     return this.mutate(next => {
       this.requireOwn(context)
       const values = createSessionSchema.parse(input)
@@ -513,13 +604,22 @@ export class MessageHubMockStore implements MessageHubStore {
       const group = next.groups[entity.id]
       if (group && !this.groupInfo(group, context.ownerDid).can.createSession) throw Error('rejected: capability-denied')
       const binding = this.connections(context, entity.id).find(choice => choice.id === values.connection)?.binding
-      const reason = creationReason(context, entity, this.policy(context, entity.id), binding)
+      const reason = creationReason(context, entity, binding)
       if (reason || !binding) throw Error(reason)
-      const now = this.now(), id = crypto.randomUUID()
-      const session: Session = { id, ownerDid: context.ownerDid, entityId: entity.id, title: entity.name, type: 'chat', binding: binding.kind === 'tunnel' ? { ...binding, remoteContextId: id } : binding, source: binding.kind === 'tunnel' ? binding.connectionName.split(' · ')[0].toLowerCase() : 'buckyos', origin: 'manual', lifecycle: 'active', createdAt: now, lastActiveAt: now, unreadCount: 0, shared: { title: values.title, description: '', updatedAt: now }, members: { [context.ownerDid]: { nickname: 'Me', updatedAt: now }, [entity.id]: { nickname: entity.name, updatedAt: now } } }
-      next.sessions[sessionKey(context.ownerDid, id)] = session
+      const session = this.addSession(next, context, entity, binding, values.title, values.description ?? '')
+      if (entity.type === 'agent') {
+        if (values.memoryMode && values.memoryMode !== 'normal') session.memoryMode = values.memoryMode
+        if (values.setDefault) next.defaults = { ...next.defaults, [sessionKey(context.ownerDid, entity.id)]: { session: sessionKey(context.ownerDid, session.id) } }
+      }
+      if (inheritMute) next.preferences[viewerSessionKey(context, session.id)] = { ...defaultPreferences, ...next.preferences[viewerSessionKey(context, session.id)], muted: true }
       return session
     })
+  }
+  private addSession(next: Snapshot, context: MessageHubContext, entity: Entity, binding: SessionBinding, title: string, description: string): Session {
+    const now = this.now(), id = crypto.randomUUID()
+    const session: Session = { id, ownerDid: context.ownerDid, entityId: entity.id, title: entity.name, type: 'chat', binding: binding.kind === 'tunnel' ? { ...binding, remoteContextId: id } : binding, source: binding.kind === 'tunnel' ? binding.connectionName.split(' · ')[0].toLowerCase() : 'buckyos', origin: 'manual', lifecycle: 'active', createdAt: now, lastActiveAt: now, unreadCount: 0, shared: { title, description, updatedAt: now }, members: { [context.ownerDid]: { nickname: 'Me', updatedAt: now }, [entity.id]: { nickname: entity.name, updatedAt: now } } }
+    next.sessions[sessionKey(context.ownerDid, id)] = session
+    return session
   }
   manage(context: MessageHubContext, id: string, action: 'archive' | 'restore' | 'delete') {
     return this.mutate(next => {
@@ -529,6 +629,8 @@ export class MessageHubMockStore implements MessageHubStore {
       next.deleted[key] = { at: this.now(), session: { ...session, title: this.lookup(session.entityId)?.name ?? '', shared: { title: '', description: '', updatedAt: this.now() }, members: {}, lastMessage: undefined, unreadCount: 0 } }
       next.withoutSeed[key] = true
       delete next.sessions[key]; delete next.messages[key]; delete next.delivery[key]
+      const stored = next.defaults?.[sessionKey(context.ownerDid, session.entityId)]
+      if (stored?.session === key) stored.session = null
       for (const collection of [next.preferences, next.drafts, next.draftAttachments]) for (const prefKey of Object.keys(collection)) {
         const [, owner, sessionId] = JSON.parse(prefKey) as string[]
         if (owner === context.ownerDid && sessionId === id) delete collection[prefKey]
@@ -539,7 +641,7 @@ export class MessageHubMockStore implements MessageHubStore {
   updatePreferences(context: MessageHubContext, id: string, patch: Partial<SessionPreferences>) {
     return this.mutate(next => {
       const session = this.requireSession(next, context, id)
-      if (Object.keys(patch).some(key => !['title', 'pinned', 'muted', 'showActions', 'pinnedMessage'].includes(key))) throw Error('permission_denied')
+      if (Object.keys(patch).some(key => !['title', 'description', 'pinned', 'muted', 'showActions', 'pinnedMessage'].includes(key))) throw Error('permission_denied')
       if (Object.keys(patch).some(key => key !== 'showActions')) this.requireOwn(context)
       const seed = next.seedFlags?.[session.entityId]
       if (seed && ('pinned' in patch || 'muted' in patch)) next.seedFlags = { ...next.seedFlags, [session.entityId]: { ...seed, ...('pinned' in patch ? { isPinned: undefined } : {}), ...('muted' in patch ? { isMuted: undefined } : {}) } }
@@ -620,6 +722,8 @@ export class MessageHubMockStore implements MessageHubStore {
       if (payload.mentions.all && !(group && this.groupInfo(group, context.ownerDid).can.mentionAll)) throw Error('rejected: capability-denied')
       message.mentions = payload.mentions
     }
+    // The seeded Agent takes the owner's redact of an input as its retraction and stops the Turn that handles it.
+    if (payload.relatesTo?.rel === 'redact' && session?.entityId === MOCK_AGENT_OWNER && context.ownerDid === MOCK_SELF_DID) mockAgentPanel.retract(id)
     if (payload.attachments.length > 0) return this.sendWithUploads(context, id, message, payload, confirmation)
     if (session && this.hookDenies(session, payload)) return this.rejectByHook(context, session, payload)
     return this.sendMessage(context, id, message, confirmation, canStage(payload) ? payload.localId : undefined)
@@ -652,8 +756,7 @@ export class MessageHubMockStore implements MessageHubStore {
     this.sendingLocalIds.add(localId)
     try {
       show({ phase: 'preparing' })
-      const files: File[] = []
-      for (const item of payload.attachments) files.push(item.directory ? item.file : await normalizeImageFile(item.file))
+      const files = payload.attachments.map(item => item.file)
       const total = payload.attachments.reduce((sum, item) => sum + attachmentSize(item), 0)
       const steps = 4
       for (let step = 0; step <= steps; step++) {
@@ -664,7 +767,7 @@ export class MessageHubMockStore implements MessageHubStore {
       payload.signal?.throwIfAborted()
       const uploads = files.map((file, index) => {
         const label = payload.attachments[index].relativePath || payload.attachments[index].file.name
-        return { objId: `${payload.attachments[index].directory ? 'cydir' : 'cyfile'}:mock-upload-${crypto.randomUUID()}`, name: file === payload.attachments[index].file ? label : jpegName(label), file, directory: payload.attachments[index].directory }
+        return { objId: `${payload.attachments[index].directory ? 'cydir' : 'cyfile'}:mock-upload-${crypto.randomUUID()}`, name: label, file, directory: payload.attachments[index].directory }
       })
       message.content = { ...message.content, refs: uploads.map(upload => ({ role: 'input', target: { type: 'data_obj', obj_id: upload.objId, uri_hint: `cyfs://${upload.objId}` }, label: upload.name })) }
       await this.sendMessage(context, id, message, confirmation, localId, next => {
@@ -749,6 +852,18 @@ export class MessageHubMockStore implements MessageHubStore {
       if (next.preferences[prefsKey]?.pinnedMessage?.id === messageObjId(message)) next.preferences[prefsKey] = { ...next.preferences[prefsKey], pinnedMessage: null }
     })
   }
+  clearHistory(context: MessageHubContext, id: string) {
+    return this.mutate(next => {
+      this.requireOwn(context)
+      const session = this.requireSession(next, context, id), key = sessionKey(context.ownerDid, id)
+      next.withoutSeed[key] = true
+      delete next.messages[key]; delete next.delivery[key]; delete next.hidden[key]
+      session.lastMessage = undefined
+      session.unreadCount = 0
+      const prefsKey = viewerSessionKey(context, id)
+      if (next.preferences[prefsKey]?.pinnedMessage) next.preferences[prefsKey] = { ...next.preferences[prefsKey], pinnedMessage: null }
+    })
+  }
   sendMessage(context: MessageHubContext, id: string, message: MessageObject, confirmation: string | undefined, localId?: string, extra?: (next: Snapshot) => void) {
     return this.mutate(next => {
       this.requireOwn(context)
@@ -826,7 +941,7 @@ export class MessageHubMockStore implements MessageHubStore {
   denyOwner = (owner: string) => { this.revokedOwners.add(owner); this.snapshot = { ...this.snapshot }; this.listeners.forEach(listener => listener()) }
   title(context: MessageHubContext, session: Session) {
     const preferences = this.preferences(context, session.id)
-    const category = notifySessionCategory(session.id)
+    const category = notifyCategoryFromSessionId(session.id)
     return category && !preferences.title ? translate(`messagehub.notify.category.${category}`, session.title) : sessionTitle(session, preferences)
   }
 
@@ -857,7 +972,9 @@ export class MessageHubMockStore implements MessageHubStore {
       did: group.did, name: group.name, description: group.description, ownerDid: group.ownerDid, hostDid: group.hostDid, hosted: true, lifecycle: group.lifecycle, revision: group.revision, myRole, members, sessions: this.groupSessions(group),
       can: { ...noGroupCapabilities, invite: active, remove: active, createSession: active, approve: active, updateRole: myRole === 'owner' && group.lifecycle === 'active', moderate: active, updateConfig: active, manageSession: active, inviteGuest: active, updateSharedState: active, redactAny: active, mentionAll: active, transferOwner: myRole === 'owner' && group.lifecycle === 'active' },
       messageRules: { editWindowMs: EDIT_WINDOW_MS, recallWindowMs: RECALL_WINDOW_MS },
+      historyBeforeJoin: group.historyBeforeJoin ?? DEFAULT_HISTORY_BEFORE_JOIN,
       pendingTransfer: group.pendingTransfer,
+      unverifiedMessages: group.unverified,
     }
   }
   group(context: MessageHubContext, groupDid: string) {
@@ -930,20 +1047,29 @@ export class MessageHubMockStore implements MessageHubStore {
     if (memberDid === MOCK_SELF_DID) this.mainSession(next, group, this.now())
     this.groupLog(next, group, 'entity.member_joined', memberDid, memberDid)
   }
-  createGroup(context: MessageHubContext, input: { name: string; members: string[] }) {
+  checkGroupId(context: MessageHubContext, groupId: string) {
+    this.requireOwn(context)
+    if (!groupIdSchema.safeParse(groupId).success) return Promise.reject(Error('rejected: invalid-group-id'))
+    const did = mockGroupDid(groupId)
+    return Promise.resolve({ did, available: !this.snapshot.groups[did] })
+  }
+  createGroup(context: MessageHubContext, input: z.infer<typeof createGroupSchema>) {
     return this.mutate(next => {
       this.requireOwn(context)
       const values = createGroupSchema.parse(input)
       if (!values.name) throw Error('invalid-group-name')
+      if (values.joinPolicy === 'passphrase' && !values.passphrase?.trim()) throw Error('rejected: passphrase-required')
+      if (values.groupId && next.groups[mockGroupDid(values.groupId)]) throw Error('rejected: group-did-already-used')
       const members = [...new Set(values.members)].filter(did => did !== context.ownerDid)
       for (const did of members) {
         const entity = this.lookup(did)
         if (!entity || (entity.type !== 'person' && entity.type !== 'agent')) throw Error('member-must-be-single-entity')
         if (entity.type === 'agent' && mockAgentGroupAllowed(did) === false) throw Error('agent-group-disabled')
       }
-      const now = this.now(), did = `did:buckyos:group:${crypto.randomUUID().slice(0, 8)}`
+      const now = this.now(), did = values.groupId ? mockGroupDid(values.groupId) : `did:buckyos:group:${crypto.randomUUID().slice(0, 8)}`
       const group: MockGroup = { did, name: values.name, description: '', ownerDid: context.ownerDid, hostDid: MOCK_GROUP_HOST, lifecycle: 'active', createdAt: now, revision: crypto.randomUUID(), members: { [context.ownerDid]: { role: 'owner', state: 'active' } }, sessions: {}, inviteLinks: {} }
       for (const member of members) group.members[member] = { role: 'member', state: 'invited', inviteId: crypto.randomUUID(), expiresAt: now + INVITE_TTL_MS, invitedBy: context.ownerDid }
+      if (values.joinPolicy === 'passphrase') { group.joinPolicy = 'passphrase'; group.passphrase = { value: values.passphrase ?? '', ...(values.passphraseExpiresAt ? { expiresAt: values.passphraseExpiresAt } : {}) } }
       next.groups[did] = group
       this.mainSession(next, group, now)
       this.groupLog(next, group, 'entity.group_created', context.ownerDid)
@@ -951,14 +1077,16 @@ export class MessageHubMockStore implements MessageHubStore {
       return did
     })
   }
-  updateGroupProfile(context: MessageHubContext, groupDid: string, profile: { name: string; description: string }) {
+  updateGroupProfile(context: MessageHubContext, groupDid: string, profile: GroupProfileInput) {
     return this.mutate(next => {
       const group = this.requireGroup(next, context, groupDid)
       this.requireCapability(group, context.ownerDid, 'updateConfig')
       const name = profile.name.trim(), description = profile.description.trim()
+      const history = profile.historyBeforeJoin ?? group.historyBeforeJoin ?? DEFAULT_HISTORY_BEFORE_JOIN
       if (!name || name.length > 64) throw Error('invalid-group-name')
-      if (group.name === name && group.description === description) return
-      group.name = name; group.description = description; group.revision = crypto.randomUUID()
+      if (!Number.isInteger(history) || history < 0 || history > MAX_HISTORY_BEFORE_JOIN) throw Error('invalid-session-rules')
+      if (group.name === name && group.description === description && history === (group.historyBeforeJoin ?? DEFAULT_HISTORY_BEFORE_JOIN)) return
+      group.name = name; group.description = description; group.historyBeforeJoin = history; group.revision = crypto.randomUUID()
       this.groupLog(next, group, 'entity.config_changed', context.ownerDid)
     })
   }
@@ -972,7 +1100,7 @@ export class MessageHubMockStore implements MessageHubStore {
         if (!entity || (entity.type !== 'person' && entity.type !== 'agent')) { failed.push({ did, reason: 'member-must-be-single-entity' }); continue }
         if (entity.type === 'agent' && mockAgentGroupAllowed(did) === false) { failed.push({ did, reason: 'agent-group-disabled' }); continue }
         const current = group.members[did]
-        if (current && participating({ did, ...current })) { failed.push({ did, reason: 'member-already-participating' }); continue }
+        if (current && inviteBlocked({ did, ...current })) { failed.push({ did, reason: 'member-already-participating' }); continue }
         group.members[did] = { role: 'member', state: 'invited', inviteId: crypto.randomUUID(), expiresAt: this.now() + INVITE_TTL_MS, invitedBy: context.ownerDid }
         this.groupLog(next, group, 'entity.member_invited', context.ownerDid, did)
       }
@@ -984,10 +1112,20 @@ export class MessageHubMockStore implements MessageHubStore {
       const group = this.requireGroup(next, context, groupDid)
       if (!this.groupInfo(group, context.ownerDid).can.remove) throw Error('capability-denied')
       const member = group.members[memberDid]
-      if (!member || !participating({ did: memberDid, ...member })) throw Error('not-found')
+      if (member?.state !== 'active') throw Error('not-found')
       if (member.role === 'owner' || memberDid === context.ownerDid) throw Error('role-not-allowed')
-      member.state = member.state === 'active' ? 'removed' : 'revoked'
-      this.groupLog(next, group, member.state === 'removed' ? 'entity.member_removed' : 'entity.invite_revoked', context.ownerDid, memberDid)
+      member.state = 'removed'
+      this.groupLog(next, group, 'entity.member_removed', context.ownerDid, memberDid)
+    })
+  }
+  revokeGroupInvite(context: MessageHubContext, groupDid: string, memberDid: string) {
+    return this.mutate(next => {
+      const group = this.requireGroup(next, context, groupDid)
+      if (!this.groupInfo(group, context.ownerDid).can.invite) throw Error('capability-denied')
+      const member = group.members[memberDid]
+      if (member?.state !== 'invited') throw Error('not-found')
+      member.state = 'revoked'
+      this.groupLog(next, group, 'entity.invite_revoked', context.ownerDid, memberDid)
     })
   }
   private decideMember(context: MessageHubContext, groupDid: string, memberDid: string, approve: boolean) {
@@ -1072,7 +1210,7 @@ export class MessageHubMockStore implements MessageHubStore {
       link.revoked = true
     })
   }
-  requestGroupJoin(context: MessageHubContext, groupDid: string, invite?: string) {
+  requestGroupJoin(context: MessageHubContext, groupDid: string, invite?: string, passphrase?: string) {
     return this.mutate(next => {
       const group = this.requireGroup(next, context, groupDid)
       const me = group.members[context.ownerDid]
@@ -1080,6 +1218,14 @@ export class MessageHubMockStore implements MessageHubStore {
       if (me && (me.state === 'active' || me.state === 'pending_admin_approval')) throw Error('member-already-participating')
       const link = invite ? group.inviteLinks[invite] : undefined
       if (invite && (!link || link.revoked)) throw Error('invalid-invite-link')
+      if (!invite && group.joinPolicy === 'passphrase' && group.passphrase) {
+        if (!passphrase?.trim()) throw Error('passphrase-required')
+        if (group.passphrase.expiresAt !== undefined && group.passphrase.expiresAt <= this.now()) throw Error('passphrase-expired')
+        if (passphrase !== group.passphrase.value) throw Error('passphrase-mismatch')
+        group.members[context.ownerDid] = { role: 'member', state: 'active' }
+        this.activate(next, group, context.ownerDid)
+        return group.members[context.ownerDid].state
+      }
       if (!invite) throw Error('invite-required')
       group.members[context.ownerDid] = { role: 'member', state: link!.requireApproval ? 'pending_admin_approval' : 'active' }
       if (link!.requireApproval) this.groupLog(next, group, 'entity.member_requested', context.ownerDid, context.ownerDid)
@@ -1208,6 +1354,12 @@ export class MessageHubMockStore implements MessageHubStore {
   }
   /** Test hook: an invited member accepts. */
   /** A message arrives from the session's peer (an Agent's placeholder, its final edit, …). */
+  /** The seeded Agent replaces the placeholder of a Turn it stopped, as the final edit of any Turn does. */
+  private agentTurnEnded = (sessionId: string, taskId: string, text: string) => {
+    const anchor = this.timeline(MOCK_SELF_DID, sessionId).find(message => messageAgentTaskId(message) === taskId)
+    const target = anchor && messageObjId(anchor)
+    if (target) void this.simulateIncoming(sessionId, { content: { format: 'text/plain', content: text }, relates_to: { rel: 'edit', target } })
+  }
   simulateIncoming = (sessionId: string, message: Pick<MessageObject, 'content'> & Partial<MessageObject>) => this.mutate(next => {
     const session = next.sessions[sessionKey(MOCK_SELF_DID, sessionId)]
     if (!session) throw Error('not-found')
@@ -1218,6 +1370,11 @@ export class MessageHubMockStore implements MessageHubStore {
     if (!group || member?.state !== 'invited') return
     member.state = 'active'
     this.groupLog(next, group, 'entity.member_joined', memberDid, memberDid)
+  })
+  /** Test hook: this Zone's sync of the group skipped messages that did not verify. */
+  simulateUnverified = (groupDid: string, messages: UnverifiedGroupMessage[]) => this.mutate(next => {
+    const group = next.groups[groupDid]
+    if (group) group.unverified = messages
   })
   /** Test hook: another member posts a relation (edit / redact / reaction / reply) into a group session. */
   injectRelation = (owner: string, id: string, from: string, target: string, relation: { rel: string; key?: string }, content = '') => this.mutate(next => {

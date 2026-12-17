@@ -1,8 +1,8 @@
-/* 标准对象的交互改进 (doc/workspace/标准对象的交互改进.md §9): object states, hover affordances, the Miro-style
+/* 标准对象的交互改进 (design/workspace/标准对象的交互改进.md §9): object states, hover affordances, the Miro-style
  * selection box with rotation, the icon near toolbar, in-place editing, locking and the version check. */
 
 import { devices, type Page } from '@playwright/test'
-import { blockCenter, fitAll, openCanvas, setCanvasMode, test, expect, type Api } from './fixtures'
+import { blockCenter, fitAll, openCanvas, openProperties, setCanvasMode, test, expect, wishCard, wishStageEnded, wishStep, zoomIn, type Api } from './fixtures'
 
 const ALICE = 'tok-alice'
 const SHOTS = 'test-results/aiworkspace-objects'
@@ -28,6 +28,14 @@ async function hover(page: Page, blockId: string) {
   await page.mouse.move(c.x, c.y)
 }
 
+/** Hover a wish's card on its title row: its request field (most of an editable card) is a field, which no Block's hover
+ * covers. */
+async function hoverWish(page: Page) {
+  const title = (await wishCard(page, 'wish-analysis').getByTestId('aiws-wish-title').boundingBox())!
+  await page.mouse.move(title.x + 5, title.y + title.height / 2 - 2)
+  await page.mouse.move(title.x + 10, title.y + title.height / 2)
+}
+
 test('OX01/OX02/OX06 resting objects draw no host frame; hover shows the outline and affordances; selection shows round handles', async ({ page, api }) => {
   const ws = await objectsWorkspace(api, `ox01 ${Date.now()}`)
   await openCanvas(page, ALICE, ws.workspace_id)
@@ -45,14 +53,17 @@ test('OX01/OX02/OX06 resting objects draw no host frame; hover shows the outline
   // OX02: a solid outline at once, the name label after a short delay; nothing while dragging
   await hover(page, 'blk-sales')
   await expect(page.getByTestId('aiws-hover-outline')).toBeVisible()
-  await expect(page.getByTestId('aiws-afford-name')).toContainText('原始销售数据')
-  await expect(page.getByTestId('aiws-afford-add-row')).toBeVisible()
+  await expect(page.getByTestId('aiws-cell-title-blk-sales')).toBeVisible()
+  await expect(page.getByTestId('aiws-afford-name')).toHaveCount(0)
+  await expect(page.getByTestId('aiws-afford-add-row')).toHaveCount(0)
   await shot(page, 'ox02-hover-table')
   await page.mouse.move(5, 500)
   await expect(page.getByTestId('aiws-afford-name')).toHaveCount(0)
-  await hover(page, 'blk-wish')
-  await expect(page.getByTestId('aiws-afford-wish-run')).toBeVisible()
-  await expect(page.getByTestId('aiws-afford-open')).toBeVisible()
+  // a wish: its name; its card carries its own buttons, nothing floats over it (许愿格交互升级 §3.6)
+  await hoverWish(page)
+  await expect(page.getByTestId('aiws-afford-name')).toBeVisible()
+  await expect(page.getByTestId('aiws-afford-wish-run')).toHaveCount(0)
+  await expect(page.getByTestId('aiws-afford-open')).toHaveCount(0)
   await shot(page, 'ox02-hover-wish')
   await hover(page, 'blk-note')
   await expect(page.getByTestId('aiws-afford-reply')).toBeVisible()
@@ -85,7 +96,7 @@ test('OX01 dark theme: resting, hovered and selected objects read on the dark ca
   await expect(page.getByTestId('aiws-canvas-block-blk-note')).toBeVisible()
   await page.mouse.move(5, 500)
   await shot(page, 'ox01-rest-dark')
-  await hover(page, 'blk-wish')
+  await hoverWish(page)
   await expect(page.getByTestId('aiws-afford-name')).toBeVisible()
   await shot(page, 'ox02-hover-wish-dark')
   await page.getByTestId('aiws-canvas-block-blk-note').click()
@@ -93,47 +104,66 @@ test('OX01 dark theme: resting, hovered and selected objects read on the dark ca
   await shot(page, 'ox06-selected-note-dark')
 })
 
-test('OX03/OX13 a wish opens in the right panel; "run" there or on hover starts its next step; the card stays a card', async ({ page, api }) => {
+test('OX03/OX13 a wish is its card: its tab, next step and request take the first click without selecting the Block; a press elsewhere on it selects it and a drag moves it; no side panel; the toolbar runs only a macro', async ({ page, api }) => {
   const ws = await objectsWorkspace(api, `ox03 ${Date.now()}`)
   await openCanvas(page, ALICE, ws.workspace_id)
-  await fitAll(page)
-  // hover → run: the panel opens and the analysis (first pass) runs at once
-  await hover(page, 'blk-wish')
-  await page.getByTestId('aiws-afford-wish-run').click()
-  await expect(page.locator('[data-testid="aiws-side-panel"][data-tab="wish"]')).toBeVisible()
-  await expect(page.getByTestId('aiws-wish-analysis')).toContainText('模拟执行器', { timeout: 20_000 })
-  await expect(page.getByTestId('aiws-wish-card-state')).toContainText('正在右侧面板中编辑')
-  await expect(page.getByTestId('aiws-canvas-block-blk-wish').locator('[data-role="editor"]')).toHaveCount(0)
-  await shot(page, 'ox13-wish-panel')
-  // the canvas stays usable: picking an object offers it as an input
-  await page.getByTestId('aiws-canvas-block-blk-intro').click()
-  await expect(page.getByTestId('aiws-wish-add-selection')).toContainText('1 项')
-  await page.getByTestId('aiws-wish-add-selection').click()
-  await expect(page.getByTestId('aiws-wish-input')).toHaveCount(2)
-  // the toolbar's run executes once the analysis is current again
-  await page.getByTestId('aiws-canvas-block-blk-wish').click()
+  const block = page.getByTestId('aiws-canvas-block-blk-wish')
+  const card = wishCard(page, 'wish-analysis')
+  await expect(block).not.toHaveClass(/is-selected/)
+  // the next step acts on the first click (the analysis runs) and selects nothing
+  await wishStep(page, api, ALICE, ws.workspace_id, 'wish-analysis', 'analyze')
+  await expect(block).not.toHaveClass(/is-selected/)
+  await expect(page.getByTestId('aiws-side-panel')).toHaveCount(0)
+  await shot(page, 'ox13-wish-card')
+  // so does a tab, and the request's field takes the caret
+  await card.getByTestId('aiws-wish-tab-prompt').click()
+  await expect(card).toHaveAttribute('data-tab', 'prompt')
+  await card.getByTestId('aiws-wish-prompt').click()
+  await expect(card.getByTestId('aiws-wish-prompt')).toBeFocused()
+  await expect(block).not.toHaveClass(/is-selected/)
+  await card.getByTestId('aiws-wish-prompt').press('Escape')
+  // its title is the card itself: a press selects the Block; the toolbar has no run before there is a macro
+  await card.getByTestId('aiws-wish-title').click()
+  await expect(block).toHaveClass(/is-selected/)
+  await expect(page.getByTestId('aiws-near-toolbar')).toBeVisible()
+  await expect(page.getByTestId('aiws-near-wish-run')).toHaveCount(0)
+  // a drag from there moves it
+  const at = (await api.read(ALICE, ws.workspace_id, 'blk-wish')).placement as { x: number; y: number }
+  const title = (await card.getByTestId('aiws-wish-title').boundingBox())!
+  await page.mouse.move(title.x + 20, title.y + title.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(title.x + 80, title.y + title.height / 2 + 40, { steps: 8 })
+  await page.mouse.up()
+  await expect.poll(async () => ((await api.read(ALICE, ws.workspace_id, 'blk-wish')).placement as { x: number }).x).toBeGreaterThan(at.x)
+  // coded: the toolbar's run is the card's run button, the macro and nothing else
+  await wishStep(page, api, ALICE, ws.workspace_id, 'wish-analysis', 'code', { tab: 'analysis' })
+  await card.getByTestId('aiws-wish-title').click()
+  await expect(page.getByTestId('aiws-near-wish-run')).toBeEnabled()
+  const before = (await api.history(ALICE, ws.workspace_id, 'wish-analysis')).run[0]?.id
   await page.getByTestId('aiws-near-wish-run').click()
-  await expect(page.getByTestId('aiws-wish-needs-analysis')).toHaveCount(0, { timeout: 20_000 })
-  await page.getByTestId('aiws-near-wish-run').click()
-  await expect(page.getByTestId('aiws-wish-candidate')).toBeVisible({ timeout: 30_000 })
-  // closing the panel: the card is a plain card again
-  await page.getByTestId('aiws-side-close').click()
-  await expect(page.getByTestId('aiws-wish-card-state')).toHaveCount(0)
+  expect((await wishStageEnded(page, api, ALICE, ws.workspace_id, 'wish-analysis', 'run', before)).ok).toBe(true)
+  expect((await api.history(ALICE, ws.workspace_id, 'wish-analysis')).results_count).toBe(1)
+  await expect(page.getByTestId('aiws-side-panel')).toHaveCount(0)
 })
 
 test('OX04/OX12 the table: "+ row" on hover adds a record; filter, fields and new record are toolbar tools, not a bar in the Block', async ({ page, api }) => {
   const ws = await objectsWorkspace(api, `ox04 ${Date.now()}`)
   await openCanvas(page, ALICE, ws.workspace_id)
   await fitAll(page)
-  const before = (await api.rpc(ALICE, 'doc.query', { workspace_id: ws.workspace_id, source_id: 'sales', limit: 1 })).total
+  const before = (await api.table(ALICE, ws.workspace_id, { source_id: 'sales', limit: 1 })).total
   await hover(page, 'blk-sales')
-  await page.getByTestId('aiws-afford-add-row').click()
+  await page.getByTestId('aiws-add-record-blk-sales').hover()
+  await page.getByTestId('aiws-add-record-blk-sales').click()
   const frame = page.getByTestId('aiws-canvas-block-blk-sales')
-  await expect(frame.getByLabel('新记录 区域')).toBeFocused()
+  // the new record's form (UI 框架 PRD §7.3): a side panel, every field, added in one Commit
+  const form = page.getByTestId('aiws-table-record-panel')
+  await expect(form).toHaveAttribute('data-mode', 'new')
+  await expect(form.getByLabel('新记录 区域')).toBeFocused()
   await page.keyboard.type('东北')
-  await frame.getByLabel('新记录 产品').fill('雪地靴')
-  await frame.getByTestId('aiws-add-record-submit').click()
-  await expect.poll(async () => (await api.rpc(ALICE, 'doc.query', { workspace_id: ws.workspace_id, source_id: 'sales', limit: 1 })).total).toBe(before + 1)
+  await form.getByLabel('新记录 产品').fill('雪地靴')
+  await form.getByTestId('aiws-table-record-add').click()
+  await expect(form).toHaveCount(0)
+  await expect.poll(async () => (await api.table(ALICE, ws.workspace_id, { source_id: 'sales', limit: 1 })).total).toBe(before + 1)
   // editing: no bar inside the Block; the tools are in the near toolbar and show which panel is open
   await expect(frame.locator('.aiws-table-bar')).toHaveCount(0)
   await page.getByTestId('aiws-near-table-filter').click()
@@ -171,14 +201,24 @@ test('OX05/OX11 notes: typing starts editing, the colour and size come from the 
   await page.getByTestId('aiws-near-note-size').click()
   await page.getByTestId('aiws-near-note-size-l').click()
   await expect(note.locator('.aiws-note')).toHaveAttribute('data-size', 'l')
-  // reply: an annotation whose target is the note; the note counts it and opens the filtered panel
+  await openProperties(page)
+  const looks = page.getByTestId('aiws-props-panel').getByTestId('aiws-note-looks')
+  await expect(looks.getByRole('button')).toHaveCount(6)
+  const pin = looks.getByRole('button').filter({ has: page.locator('[data-look="pin"]') })
+  await pin.click()
+  await expect(pin).toHaveAttribute('aria-pressed', 'true')
+  await expect.poll(async () => (await api.read(ALICE, ws.workspace_id, 'note-1')).content.payload.style).toMatchObject({ look: 'pin', size: 'l', color: '#dbe8ff' })
+  await page.getByTestId('aiws-props-close').click()
+  await expect(note.locator('.aiws-note')).toHaveAttribute('data-look', 'pin')
   await page.getByTestId('aiws-near-note-reply').click()
-  await expect(page.getByTestId('aiws-annotation-draft-target')).toContainText('回复便签')
-  await page.getByLabel('批注内容').fill('已核对，没问题')
+  await expect(page.getByTestId('aiws-annotations-filter')).toContainText('记得核对华南的成本!')
+  await page.getByLabel('评论内容').fill('已核对，没问题')
   await page.getByTestId('aiws-annotation-save').click()
-  await expect(page.getByTestId('aiws-note-replies-note-1')).toHaveText('1 条回复')
+  await expect(page.getByTestId('aiws-note-replies-note-1').locator('.aiws-message-count')).toHaveText('1')
   const reply = (await api.outline(ALICE, ws.workspace_id)).find((e: { type_id: string; target_id?: string }) => e.type_id === 'buckyos.annotation' && e.target_id === 'note-1')
   expect(reply).toBeTruthy()
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('aiws-discussion')).toHaveCount(0)
   await page.getByTestId('aiws-note-replies-note-1').click()
   await expect(page.getByTestId('aiws-annotations-filter')).toBeVisible()
   await expect(page.getByTestId('aiws-annotation')).toHaveCount(1)
@@ -248,6 +288,8 @@ test('OX06/OX07 resize by corner and edge (notes keep their proportions), rotate
   await page.getByTestId('aiws-near-group').click()
   await expect.poll(async () => (await api.outline(ALICE, ws.workspace_id)).find((e: { entity_id: string }) => e.entity_id === 'blk-shape').parent_id).not.toBe('sf-analysis')
   expect((await placement('blk-shape')).rotation).toBe(90)
+  // the new group is selected once its Commit is answered: then the shortcut ungroups it
+  await expect(page.getByTestId('aiws-near-ungroup')).toBeVisible()
   await page.keyboard.press('Control+Shift+G')
   await expect.poll(async () => (await api.outline(ALICE, ws.workspace_id)).find((e: { entity_id: string }) => e.entity_id === 'blk-shape').parent_id).toBe('sf-analysis')
   expect((await placement('blk-shape')).rotation).toBe(90)
@@ -328,7 +370,7 @@ test('OX10 rich text: double-click, Enter or typing opens it in place; the forma
   await page.keyboard.type('X')
   const prose = page.getByTestId('aiws-richtext-intro')
   await expect(prose).toBeFocused()
-  await expect(prose).toContainText('模拟"。X')
+  await expect(prose).toContainText('更新结果。X')
   // no toolbar, lock bar or form inside the Block; the format tools are in the near toolbar
   await expect(intro.locator('.aiws-inline-tools, .aiws-toolbar, .aiws-lock-bar, select')).toHaveCount(0)
   await expect(page.getByTestId('aiws-near-bold')).toBeVisible()
@@ -356,6 +398,53 @@ test('OX10 rich text: double-click, Enter or typing opens it in place; the forma
   await page.getByTestId('aiws-near-text-size').click()
   await page.getByTestId('aiws-near-text-size-l').click()
   await expect(intro.locator('[data-text-size="l"]')).toBeVisible()
+})
+
+test('OX10 double-click preserves the canvas viewport, text layout and caret', async ({ page, api }) => {
+  const ws = await api.demo(ALICE, 'quarterly', `in-place rich text ${Date.now()}`)
+  const result = await api.commit(ALICE, ws, [
+    { op: 'entity.create', entity_id: 'text', type_id: 'buckyos.richtext', parent_id: 'sf-analysis-content', order_key: 'z', payload: {
+      content: { type: 'doc', content: [
+        { type: 'paragraph', attrs: { block_id: 'title' }, content: [{ type: 'text', text: '机制的思考' }] },
+        { type: 'paragraph', attrs: { block_id: 'blank' } },
+        { type: 'paragraph', attrs: { block_id: 'line' }, content: [{ type: 'text', text: '第一行' }, { type: 'hard_break' }] },
+        { type: 'paragraph', attrs: { block_id: 'session' }, content: [{ type: 'text', text: 'session要不要使用memory?' }] },
+        { type: 'paragraph', attrs: { block_id: 'work' }, content: [{ type: 'text', text: 'work是否只读?' }] },
+      ] },
+    } },
+    { op: 'entity.create', entity_id: 'blk-text', type_id: 'buckyos.cell', parent_id: 'sf-analysis', order_key: 'z',
+      placement: { x: 200, y: 220, w: 2100, h: 100 }, payload: { view: { type: 'richtext' }, source_ref: { entity_id: 'text' } } },
+  ])
+  expect(result.status, JSON.stringify(result)).toBe('accepted')
+  await openCanvas(page, ALICE, ws.workspace_id)
+  await zoomIn(page)
+  const block = page.getByTestId('aiws-canvas-block-blk-text')
+  const paragraphs = block.locator('.aiws-prose > p')
+  await expect(paragraphs).toHaveCount(5)
+  const body = page.getByTestId('aiws-block-blk-text')
+  await body.evaluate((el) => { el.scrollTop = 40 })
+  await expect(body).toHaveJSProperty('scrollTop', 40)
+  const layout = () => paragraphs.evaluateAll((ps) => ps.map((p) => {
+    const { x, y, height } = p.getBoundingClientRect()
+    return { x, y, height }
+  }))
+  const before = await layout()
+  const world = page.getByTestId('aiws-world')
+  const transform = await world.evaluate((el) => getComputedStyle(el).transform)
+  const point = await paragraphs.nth(3).evaluate((p) => {
+    const range = document.createRange()
+    range.setStart(p.firstChild!, 'session'.length)
+    range.collapse(true)
+    const { x, y, height } = range.getBoundingClientRect()
+    return { x, y: y + height / 2 }
+  })
+  await page.mouse.dblclick(point.x, point.y)
+  await expect(page.getByTestId('aiws-richtext-text')).toBeFocused()
+  await expect(world).toHaveCSS('transform', transform)
+  await expect(body).toHaveJSProperty('scrollTop', 40)
+  expect(await layout()).toEqual(before)
+  await page.keyboard.insertText('|')
+  await expect(paragraphs.nth(3)).toHaveText('session|要不要使用memory?')
 })
 
 test('OX14 the near toolbar avoids the floating toolbars and moves what does not fit into "more"; the context menu lists the same actions', async ({ page, api }) => {
@@ -388,6 +477,8 @@ test('OX14 the near toolbar avoids the floating toolbars and moves what does not
   await page.mouse.click(600, 860)
   await page.getByTestId('aiws-canvas-block-blk-shape').click({ button: 'right' })
   await expect(page.getByTestId('aiws-menu-delete')).toBeVisible()
+  // more than twelve items: "arrange" (lock, order, move to canvas) is a submenu (UI 框架 PRD §10.3)
+  await page.getByTestId('aiws-menu-group-arrange').click()
   await expect(page.getByTestId('aiws-menu-lock')).toBeVisible()
 })
 
@@ -417,14 +508,205 @@ test.describe('OX15 a tablet (touch, not a phone)', () => {
     await openCanvas(page, ALICE, ws.workspace_id)
     await fitAll(page)
     await expect(page.getByTestId('aiws-canvas')).toHaveAttribute('data-pointer', 'touch')
-    const c = await blockCenter(page, 'blk-wish')
-    await page.touchscreen.tap(c.x, c.y)
+    // (on its title: the card's request field, tabs and buttons take a tap themselves)
+    const title = (await wishCard(page, 'wish-analysis').getByTestId('aiws-wish-title').boundingBox())!
+    await page.touchscreen.tap(title.x + 10, title.y + title.height / 2)
     await expect(page.getByTestId('aiws-selection-blk-wish')).toBeVisible()
     await expect(page.getByTestId('aiws-handle-se')).toHaveAttribute('r', '7')
     await expect(page.locator('.aiws-handle-hit').first()).toHaveAttribute('r', '22')
     // no hover on touch: the affordances come with the selection
-    await expect(page.getByTestId('aiws-afford-wish-run')).toBeVisible()
+    await expect(page.getByTestId('aiws-afford-name')).toBeVisible()
     await expect(page.getByTestId('aiws-rotate-handle')).toHaveCSS('width', '36px')
     await shot(page, 'ox15-tablet-selected')
   })
+})
+
+test('ordinary canvas table hands the first click to the cell and appends once on Tab', async ({ page, api }) => {
+  const ws = await api.rpc(ALICE, 'ws.create', { title: `Grid ${Date.now()}` })
+  expect((await api.commit(ALICE, ws, [
+    { op: 'entity.create', entity_id: 'grid-data', type_id: 'buckyos.container', parent_id: 'canvas-content', order_key: 'h', payload: { kind: 'folder', system: 'surface_content', surface_id: 'grid-page' } },
+    { op: 'entity.create', entity_id: 'grid-page', type_id: 'buckyos.container', parent_id: 'surfaces', order_key: 'h', payload: { kind: 'surface', title: 'Grid', layout: { mode: 'free' }, content_folder_id: 'grid-data' } },
+  ])).status).toBe('accepted')
+  await openCanvas(page, ALICE, ws.workspace_id)
+  await page.getByTestId('aiws-tool-table').click()
+  await page.getByTestId('aiws-tool-insert-table').click()
+  await page.mouse.click(560, 330)
+  const frame = page.locator('.aiws-frame-block[data-view="table"]')
+  await expect(frame.getByRole('columnheader')).toHaveCount(3)
+  await expect(frame.getByRole('gridcell')).toHaveCount(6)
+  const id = (await frame.getAttribute('data-block-id'))!
+  const view = await api.read(ALICE, ws.workspace_id, id)
+  const source = view.content.payload.source_ref.entity_id
+  const query = () => api.table(ALICE, ws.workspace_id, { source_id: source, limit: 10 })
+  const fields = (await api.read(ALICE, ws.workspace_id, source)).content.fields
+  const rows = (await query()).rows
+  const first = frame.getByTestId(`aiws-cell-${rows[0].record_id}-${fields[0].field_id}`)
+  await first.click()
+  await first.getByRole('textbox').fill('323')
+  await first.getByRole('textbox').press('Enter')
+  await expect.poll(async () => (await query()).rows[0].values[fields[0].field_id]).toBe('323')
+  const last = frame.getByTestId(`aiws-cell-${rows[1].record_id}-${fields[2].field_id}`)
+  await last.click()
+  await last.getByRole('textbox').fill('tail')
+  await last.getByRole('textbox').press('Tab')
+  await expect.poll(async () => (await query()).total).toBe(3)
+  const added = (await query()).rows[2]
+  await expect(frame.getByTestId(`aiws-cell-${added.record_id}-${fields[0].field_id}`).locator('[data-row]')).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(frame).toBeFocused()
+  const name = frame.getByTestId(`aiws-cell-title-${id}`)
+  const titleInput = frame.getByTestId(`aiws-cell-title-input-${id}`)
+  await first.click()
+  await expect(first.getByRole('textbox')).toBeFocused()
+  await name.click()
+  await expect(frame).toHaveClass(/is-selected/)
+  await expect(frame).not.toHaveClass(/is-editing/)
+  await expect(titleInput).toHaveCount(0)
+  await first.click()
+  await first.getByRole('textbox').fill('324')
+  await name.dblclick()
+  await expect(titleInput).toBeFocused()
+  await titleInput.fill('Grid title')
+  await titleInput.press('Enter')
+  await expect.poll(async () => (await query()).rows[0].values[fields[0].field_id]).toBe('324')
+  await expect(name).toHaveText('Grid title')
+  await frame.getByTestId('aiws-table-properties').click()
+  const properties = page.getByTestId('aiws-table-properties-panel')
+  await properties.getByRole('checkbox').click()
+  await expect.poll(async () => (await api.read(ALICE, ws.workspace_id, id)).content.payload.config?.show_header).toBe(false)
+  await properties.getByRole('combobox').selectOption('striped')
+  await page.keyboard.press('Escape')
+  await expect(frame.getByRole('columnheader')).toHaveCount(0)
+  await frame.getByTestId('aiws-table-toggle-layout').click()
+  await expect(frame.getByTestId('aiws-table-card')).toHaveCount(3)
+  await openCanvas(page, ALICE, ws.workspace_id)
+  await expect(frame.getByTestId('aiws-table-card')).toHaveCount(3)
+  await expect(name).toHaveText('Grid title')
+  await frame.getByTestId('aiws-table-toggle-layout').click()
+  await expect(first).toContainText('324')
+  await expect(frame.getByRole('columnheader')).toHaveCount(0)
+  await expect(frame.getByTestId(`aiws-table-${id}`)).toHaveAttribute('data-grid-style', 'striped')
+})
+
+async function accessGrid(api: Api, title: string, lockRequired: boolean) {
+  const ws = await api.freeCanvas(ALICE, title)
+  const made = await api.commit(ALICE, ws, [
+    { op: 'entity.create', entity_id: 'rows', type_id: 'buckyos.table-source', name: 'Rows', parent_id: 'data', order_key: 'a', payload: {
+      fields: [{ field_id: 'title', name: 'Title', type: 'text' }, { field_id: 'flag', name: 'Flag', type: 'boolean' }],
+    } },
+    { op: 'table.insert_records', source_id: 'rows', records: [{ record_id: 'one', values: { flag: false } }] },
+    { op: 'entity.create', entity_id: 'grid', type_id: 'buckyos.cell', parent_id: 'free', order_key: 'a', placement: { x: 40, y: 40, w: 480, h: 240 },
+      payload: { title: 'Rows', view: { type: 'table' }, source_ref: { entity_id: 'rows' } } },
+  ])
+  expect(made.status, JSON.stringify(made)).toBe('accepted')
+  if (lockRequired) {
+    const policy = await api.commit(ALICE, ws, [{ op: 'entity.set_write_policy', entity_id: 'rows', policy: 'lock_required', expect: { rev: made.seq } }])
+    expect(policy.status, JSON.stringify(policy)).toBe('accepted')
+  }
+  return ws
+}
+
+test('a static grid takes a required lock on first click and toggles a boolean exactly once', async ({ page, api }) => {
+  const ws = await accessGrid(api, `first click lock ${Date.now()}`, true)
+  await openCanvas(page, ALICE, ws.workspace_id)
+  const frame = page.getByTestId('aiws-canvas-block-grid')
+  const title = frame.getByTestId('aiws-cell-one-title')
+  const holders = async () => (await api.rpc(ALICE, 'lock.list', { workspace_id: ws.workspace_id })).locks.map((lock: { principal: string }) => lock.principal)
+  expect(await holders()).toEqual([])
+  await title.click()
+  await expect.poll(holders).toEqual(['alice'])
+  await title.getByRole('textbox').fill('First click')
+  await title.getByRole('textbox').press('Enter')
+  await expect.poll(async () => (await api.cell(ALICE, ws.workspace_id, 'rows', 'one', 'title')).value).toBe('First click')
+  await page.getByTestId('aiws-canvas').click({ position: { x: 850, y: 550 } })
+  await expect.poll(holders).toEqual([])
+  const seq = await api.headSeq(ALICE, ws.workspace_id)
+  await frame.getByTestId('aiws-cell-one-flag').getByRole('checkbox').click()
+  await expect.poll(holders).toEqual(['alice'])
+  await expect.poll(async () => (await api.cell(ALICE, ws.workspace_id, 'rows', 'one', 'flag')).value).toBe(true)
+  expect(await api.headSeq(ALICE, ws.workspace_id)).toBe(seq + 1)
+})
+
+test('a lock held by another principal leaves the static grid intact', async ({ page, api }) => {
+  const ws = await accessGrid(api, `occupied table lock ${Date.now()}`, true)
+  const bob = 'tok-bob'
+  await api.rpc(ALICE, 'acl.set', { workspace_id: ws.workspace_id, changes: [{ subject: 'bob', allow: ['read', 'update'] }] })
+  const taken = await api.rpc(bob, 'lock.acquire', { workspace_id: ws.workspace_id, session_id: 'other-editor', entity_ids: ['rows'] })
+  expect(taken.locks).toHaveLength(1)
+  await openCanvas(page, ALICE, ws.workspace_id)
+  const frame = page.getByTestId('aiws-canvas-block-grid')
+  const before = await api.headSeq(ALICE, ws.workspace_id)
+  await frame.getByTestId('aiws-cell-one-flag').click()
+  await page.getByTestId('aiws-near-lock-state').click()
+  await expect(page.getByTestId('aiws-lock-holder')).toContainText('bob')
+  await expect(frame.getByTestId('aiws-cell-one-title').getByRole('textbox')).toHaveCount(0)
+  expect((await api.cell(ALICE, ws.workspace_id, 'rows', 'one', 'flag')).value).toBe(false)
+  expect(await api.headSeq(ALICE, ws.workspace_id)).toBe(before)
+})
+
+test('a reader cannot edit a canvas grid; granting only append adds a row without changing the schema or view', async ({ page, api }) => {
+  const ws = await accessGrid(api, `table append only ${Date.now()}`, false)
+  const bob = 'tok-bob'
+  await api.rpc(ALICE, 'acl.set', { workspace_id: ws.workspace_id, changes: [{ subject: 'bob', allow: ['read'] }] })
+  await openCanvas(page, bob, ws.workspace_id)
+  const frame = page.getByTestId('aiws-canvas-block-grid')
+  const flag = frame.getByTestId('aiws-cell-one-flag')
+  await flag.click()
+  await expect(frame.getByTestId('aiws-add-record-grid')).toHaveCount(0)
+  await expect(flag.getByRole('checkbox')).not.toBeChecked()
+  expect((await api.cell(ALICE, ws.workspace_id, 'rows', 'one', 'flag')).value).toBe(false)
+
+  await api.rpc(ALICE, 'acl.set', { workspace_id: ws.workspace_id, changes: [{ subject: 'bob', resource: '/data/Rows', allow: ['read', 'append'] }] })
+  await openCanvas(page, bob, ws.workspace_id)
+  const add = frame.getByTestId('aiws-add-record-grid')
+  await add.hover()
+  await add.click()
+  await expect.poll(async () => (await api.table(ALICE, ws.workspace_id, { source_id: 'rows' })).total).toBe(2)
+  await expect(frame.getByTestId('aiws-edge-column-grid')).toHaveCount(0)
+  expect((await api.read(ALICE, ws.workspace_id, 'rows')).content.fields).toHaveLength(2)
+  expect((await api.read(ALICE, ws.workspace_id, 'grid')).content.payload.fields).toBeUndefined()
+})
+
+test('sticky notes on a shape stack, expand and detach with their replies', async ({ page, api }) => {
+  const ws = await objectsWorkspace(api, 'Shape notes ' + Date.now())
+  const made = await api.commit(ALICE, ws, [
+    ...Array.from({ length: 5 }, (_, i) => ({
+      op: 'entity.create', entity_id: 'tag-' + i, type_id: 'buckyos.annotation', parent_id: 'sf-analysis-content', order_key: 'y' + (i + 1),
+      payload: { kind: 'note', body: 'Tag ' + i, target: { entity_id: 'blk-shape' } },
+    })),
+    { op: 'entity.create', entity_id: 'response', type_id: 'buckyos.annotation', parent_id: 'sf-analysis-content', order_key: 'z1',
+      payload: { kind: 'note', body: 'Under review', target: { entity_id: 'tag-2' } } },
+  ])
+  expect(made.status, JSON.stringify(made)).toBe('accepted')
+  await openCanvas(page, ALICE, ws.workspace_id)
+  await fitAll(page)
+  const stack = page.getByTestId('aiws-attached-blk-shape')
+  await expect(stack.locator('.aiws-paper')).toHaveCount(3)
+  await stack.getByText('+2', { exact: true }).click()
+  const list = page.locator('.aiws-thread-list button')
+  await expect(list).toHaveCount(5)
+  await list.filter({ hasText: 'Tag 2' }).click()
+  await expect(page.getByTestId('aiws-annotation')).toContainText('Under review')
+  await page.getByText('取下来', { exact: true }).click()
+  await expect(stack.getByText('+1', { exact: true })).toBeVisible()
+  await expect(page.getByTestId('aiws-note-tag-2').locator('.aiws-message-count')).toHaveText('1')
+  await expect.poll(async () => (await api.read(ALICE, ws.workspace_id, 'tag-2')).content.payload.target).toBeUndefined()
+})
+
+test('deleting the last sticky note asks first and undo restores the discussion', async ({ page, api }) => {
+  const ws = await objectsWorkspace(api, 'Undo discussion ' + Date.now())
+  await api.commit(ALICE, ws, [{ op: 'entity.create', entity_id: 'response', type_id: 'buckyos.annotation', parent_id: 'sf-analysis-content', order_key: 'y1',
+    payload: { kind: 'note', body: 'Keep me', target: { entity_id: 'note-1' } } }])
+  await openCanvas(page, ALICE, ws.workspace_id)
+  await fitAll(page)
+  const paper = page.getByTestId('aiws-note-note-1')
+  await expect(paper.locator('.aiws-message-count')).toHaveText('1')
+  await paper.locator('.aiws-note-body').click()
+  const confirmations: string[] = []
+  page.on('dialog', async (dialog) => { confirmations.push(dialog.message()); await dialog.accept() })
+  await page.keyboard.press('Delete')
+  await expect(paper).toHaveCount(0)
+  expect(confirmations[0]).toContain('1')
+  await page.keyboard.press('Control+z')
+  await expect(paper.locator('.aiws-message-count')).toHaveText('1')
 })

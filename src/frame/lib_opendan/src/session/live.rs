@@ -31,18 +31,6 @@ impl Session {
     pub(super) fn load(dir: SessionDir) -> Result<Self> {
         let config = dir.config()?;
         let state = dir.state()?;
-        if state.schema != SESSION_STATE_SCHEMA {
-            return Err(OpenDanError::blocked(
-                format!("unsupported state.json schema `{}`", state.schema),
-                None,
-            ));
-        }
-        if config.schema != SESSION_CONFIG_SCHEMA {
-            return Err(OpenDanError::blocked(
-                format!("unsupported session_config.json schema `{}`", config.schema),
-                None,
-            ));
-        }
         let next_seq = state.worklog.committed_seq + 1;
         let worklog_end = state.worklog.committed_bytes;
         Ok(Self {
@@ -154,7 +142,7 @@ impl Session {
         Ok(self
             .dir
             .summary_opt()?
-            .unwrap_or_else(|| SessionSummary::initial(self.config.prompt.mechanical_compress.clone())))
+            .unwrap_or_else(SessionSummary::initial))
     }
 
     pub fn write_summary(&self, lease: &Lease, summary: &SessionSummary) -> Result<()> {
@@ -187,13 +175,13 @@ impl Session {
             one_line_status: self.state.one_line_status.clone(),
             report_brief,
             pending_decision: self.state.pending_decision.clone(),
-            waiting_for: self
-                .state
-                .waiting_for
-                .as_ref()
-                .filter(|_| self.state.run_state == crate::protocol::RunState::Waiting)
-                .map(|w| w.kind),
+            needs_input: self.state.needs_input(
+                self.config.session.kind == crate::protocol::SessionKind::Goal
+                    && self.config.session.goal.is_some(),
+            ),
             turn_open: self.state.open_turn.is_some(),
+            paused: self.state.paused.as_ref().map(|p| p.source),
+            retry_not_before_ms: self.state.retry.as_ref().map(|r| r.not_before_ms),
             activity: self.state.activity.clone(),
             last_runner: self.writer.as_ref().map(|w| crate::protocol::LastRunner {
                 runner_id: w.runner_id.clone(),
@@ -203,8 +191,11 @@ impl Session {
                 at_ms: crate::now_ms(),
             }),
             last_error: self.state.last_error.clone(),
-            topic: Some(self.state.topic.clone())
-                .filter(|t| !t.title.trim().is_empty() || !t.tags.is_empty()),
+            // A conversation that leaves nothing in Memory shows no topic.
+            topic: Some(self.state.topic.clone()).filter(|t| {
+                self.config.session.policy.memory.writes()
+                    && (!t.title.trim().is_empty() || !t.tags.is_empty())
+            }),
             updated_at_ms: self.state.updated_at_ms,
         }
     }

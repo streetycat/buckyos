@@ -6,39 +6,20 @@ use ::kRPC::{RPCErrors, RPCSessionToken};
 use buckyos_api::{
     bind_token_auth_method, bind_token_ceiling, bind_token_external, AuthMethod, AuthTarget,
     SessionCeiling, SessionScope, SessionSource, TokenPrincipalKind, UserType,
+    REFRESH_RECOVERY_SECONDS, TOKEN_SRC_APP_CLAIM, TOKEN_SRC_DEVICE_CLAIM,
 };
 use rusqlite::types::Type;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// The rotated-away refresh token is still answered with the current pair for this long,
-/// so pages of one host refreshing over the same cookie at once do not revoke their family.
-pub const REFRESH_GRACE_SECONDS: u64 = 10;
+/// so pages of one host refreshing over the same cookie at once do not revoke their family,
+/// and a runtime that lost an answer may ask again.
+pub const REFRESH_GRACE_SECONDS: u64 = REFRESH_RECOVERY_SECONDS + 5;
 
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS families (
-  family_key TEXT PRIMARY KEY,
-  subject TEXT NOT NULL,
-  principal_kind TEXT NOT NULL,
-  target TEXT NOT NULL,
-  session_id TEXT NOT NULL,
-  claims TEXT NOT NULL,
-  source TEXT,
-  parent_key TEXT,
-  absolute_exp INTEGER,
-  created_at INTEGER NOT NULL,
-  refresh_jti TEXT NOT NULL,
-  refresh_exp INTEGER NOT NULL,
-  session_jti TEXT NOT NULL,
-  session_exp INTEGER NOT NULL,
-  prev_refresh_jti TEXT,
-  prev_rotated_at INTEGER
-);
-CREATE INDEX IF NOT EXISTS families_subject ON families(subject);
-CREATE INDEX IF NOT EXISTS families_parent ON families(parent_key);
-";
+const SCHEMA: &str = include_str!("families.sql");
 
 const COLUMNS: &str = "family_key, subject, principal_kind, target, session_id, claims, source, \
      parent_key, absolute_exp, created_at, refresh_jti, refresh_exp, session_jti, session_exp, \
@@ -48,13 +29,26 @@ const COLUMNS: &str = "family_key, subject, principal_kind, target, session_id, 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct FamilyClaims {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_share: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_share_did: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_method: Option<AuthMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support_ticket: Option<buckyos_api::SupportTicket>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub external: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restricted: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<SessionScope>,
+    /// Cross-Zone login: the device that vouched, and the App it declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_app: Option<String>,
 }
 
 impl FamilyClaims {
@@ -70,6 +64,40 @@ impl FamilyClaims {
         Self::with_ceiling(auth_method, true, &SessionCeiling::external())
     }
 
+    /// An External of another Zone signed in by its device's assertion, held to `scopes`.
+    pub fn cross_zone(
+        scopes: impl IntoIterator<Item = SessionScope>,
+        src_device: String,
+        src_app: Option<String>,
+    ) -> Self {
+        Self {
+            src_device: Some(src_device),
+            src_app,
+            ..Self::with_ceiling(
+                AuthMethod::CrossZoneAssertion,
+                true,
+                &SessionCeiling::restricted(scopes),
+            )
+        }
+    }
+
+    /// The account of this Zone a DID of another Zone is bound to, signed in by that Zone's
+    /// device: the account type's ceiling held to `scopes` (an AICC using this Zone's AICC as
+    /// a Provider gets `aicc` only, whatever the account type).
+    pub fn cross_zone_account(
+        user_type: UserType,
+        scopes: impl IntoIterator<Item = SessionScope>,
+        src_device: String,
+        src_app: Option<String>,
+    ) -> Self {
+        Self {
+            src_device: Some(src_device),
+            src_app,
+            ..Self::account(AuthMethod::CrossZoneAssertion, user_type)
+                .narrowed(&SessionCeiling::restricted(scopes))
+        }
+    }
+
     /// An account session held below the account's own ceiling (App sign-in).
     pub fn restricted(auth_method: AuthMethod, scopes: impl IntoIterator<Item = SessionScope>) -> Self {
         Self::with_ceiling(auth_method, false, &SessionCeiling::restricted(scopes))
@@ -78,9 +106,15 @@ impl FamilyClaims {
     fn with_ceiling(auth_method: AuthMethod, external: bool, ceiling: &SessionCeiling) -> Self {
         Self {
             auth_method: Some(auth_method),
+            oauth_source_id: None,
+            resource_share: None,
+            resource_share_did: None,
+            support_ticket: None,
             external,
             restricted: ceiling.restricted,
             scopes: ceiling.scopes.iter().copied().collect(),
+            src_device: None,
+            src_app: None,
         }
     }
 
@@ -96,13 +130,22 @@ impl FamilyClaims {
         let ceiling = self.ceiling().intersect(ceiling);
         Self {
             auth_method: self.auth_method,
+            oauth_source_id: self.oauth_source_id.clone(),
+            resource_share: self.resource_share.clone(),
+            resource_share_did:self.resource_share_did.clone(),
+            support_ticket: self.support_ticket.clone(),
             external: self.external,
             restricted: ceiling.restricted,
             scopes: ceiling.scopes.into_iter().collect(),
+            src_device: self.src_device.clone(),
+            src_app: self.src_app.clone(),
         }
     }
 
     pub fn bind(&self, token: &mut RPCSessionToken) {
+        if let Some(ticket) = &self.support_ticket {
+            token.extra.insert(buckyos_api::TOKEN_SUPPORT_TICKET.into(),serde_json::json!(ticket));
+        }
         if let Some(auth_method) = self.auth_method {
             bind_token_auth_method(token, auth_method);
         }
@@ -110,6 +153,19 @@ impl FamilyClaims {
             bind_token_external(token);
         }
         bind_token_ceiling(token, &self.ceiling());
+        for (claim, value) in [
+            ("oauth_source_id", &self.oauth_source_id),
+            ("resource_share", &self.resource_share),
+            ("resource_share_did", &self.resource_share_did),
+            (TOKEN_SRC_DEVICE_CLAIM, &self.src_device),
+            (TOKEN_SRC_APP_CLAIM, &self.src_app),
+        ] {
+            if let Some(value) = value {
+                token
+                    .extra
+                    .insert(claim.to_string(), serde_json::Value::String(value.clone()));
+            }
+        }
     }
 }
 
@@ -213,8 +269,12 @@ pub enum RefreshCommit {
     Reused,
 }
 
+/// Every call runs on the blocking pool, so a slow disk holds up the calls queued behind it and
+/// never the server's async workers. Reads have a connection of their own: under WAL they see
+/// the last commit without waiting for a write in flight. An in-memory store has one connection.
 pub struct FamilyStore {
-    conn: Mutex<Connection>,
+    writer: Arc<Mutex<Connection>>,
+    reader: Arc<Mutex<Connection>>,
 }
 
 fn db_error(error: rusqlite::Error) -> RPCErrors {
@@ -354,6 +414,23 @@ fn delete_tree(tx: &Transaction, key: &str) -> rusqlite::Result<u32> {
     Ok(removed)
 }
 
+fn shared(conn: Connection) -> Arc<Mutex<Connection>> {
+    Arc::new(Mutex::new(conn))
+}
+
+async fn run<T: Send + 'static>(
+    conn: &Arc<Mutex<Connection>>,
+    action: impl FnOnce(&mut Connection) -> Result<T, RPCErrors> + Send + 'static,
+) -> Result<T, RPCErrors> {
+    let conn = conn.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut conn = conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        action(&mut conn)
+    })
+    .await
+    .map_err(|error| RPCErrors::ReasonError(format!("session family store: {error}")))?
+}
+
 impl FamilyStore {
     pub fn open(path: &Path) -> Result<Self, RPCErrors> {
         if let Some(parent) = path.parent() {
@@ -364,83 +441,104 @@ impl FamilyStore {
                 ))
             })?;
         }
-        let conn = Connection::open(path).map_err(db_error)?;
-        conn.pragma_update(None, "journal_mode", "WAL")
+        let writer = Self::init(Connection::open(path).map_err(db_error)?)?;
+        let reader = Connection::open(path).map_err(db_error)?;
+        reader
+            .busy_timeout(std::time::Duration::from_secs(5))
             .map_err(db_error)?;
-        Self::init(conn)
+        Ok(Self {
+            writer: shared(writer),
+            reader: shared(reader),
+        })
     }
 
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self, RPCErrors> {
-        Self::init(Connection::open_in_memory().map_err(db_error)?)
-    }
-
-    fn init(conn: Connection) -> Result<Self, RPCErrors> {
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(db_error)?;
-        conn.execute_batch(SCHEMA).map_err(db_error)?;
+        let conn = shared(Self::init(Connection::open_in_memory().map_err(db_error)?)?);
         Ok(Self {
-            conn: Mutex::new(conn),
+            writer: conn.clone(),
+            reader: conn,
         })
     }
 
-    fn write<T>(
-        &self,
-        action: impl FnOnce(&Transaction) -> rusqlite::Result<T>,
-    ) -> Result<T, RPCErrors> {
-        let mut conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+    /// WAL with `synchronous=NORMAL`: a commit is not flushed to disk on its own, so a refresh
+    /// does not wait for the disk. Power loss may drop the last rotations; their holders
+    /// present an unknown refresh token and sign in again.
+    fn init(conn: Connection) -> Result<Connection, RPCErrors> {
+        conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(db_error)?;
-        let result = action(&tx).map_err(db_error)?;
-        tx.commit().map_err(db_error)?;
-        Ok(result)
+        buckyos_sqlite_schema::initialize(&conn, 1, &[SCHEMA]).map_err(db_error)?;
+        conn.pragma_update(None, "journal_mode", "WAL").map_err(db_error)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(db_error)?;
+        Ok(conn)
     }
 
-    pub fn get(&self, key: &str) -> Result<Option<FamilyRecord>, RPCErrors> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        select_record(&conn, key).map_err(db_error)
+    async fn read<T: Send + 'static>(
+        &self,
+        action: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T, RPCErrors> {
+        run(&self.reader, move |conn| action(conn).map_err(db_error)).await
     }
 
-    pub fn is_live(&self, key: &str, now: u64) -> Result<bool, RPCErrors> {
+    async fn write<T: Send + 'static>(
+        &self,
+        action: impl FnOnce(&Transaction) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T, RPCErrors> {
+        run(&self.writer, move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_error)?;
+            let result = action(&tx).map_err(db_error)?;
+            tx.commit().map_err(db_error)?;
+            Ok(result)
+        })
+        .await
+    }
+
+    pub async fn get(&self, key: &str) -> Result<Option<FamilyRecord>, RPCErrors> {
+        let key = key.to_string();
+        self.read(move |conn| select_record(conn, &key)).await
+    }
+
+    pub async fn is_live(&self, key: &str, now: u64) -> Result<bool, RPCErrors> {
         Ok(self
-            .get(key)?
+            .get(key)
+            .await?
             .map(|record| record.is_live(now))
             .unwrap_or(false))
     }
 
-    pub fn insert(&self, record: &FamilyRecord) -> Result<(), RPCErrors> {
-        self.write(|tx| write_record(tx, record))
+    pub async fn insert(&self, record: &FamilyRecord) -> Result<(), RPCErrors> {
+        let record = record.clone();
+        self.write(move |tx| write_record(tx, &record)).await
     }
 
     /// Insert a delegated family only while its source is live, in one transaction, so nothing
     /// is delegated from a session once its logout committed.
-    pub fn insert_delegated(
+    pub async fn insert_delegated(
         &self,
         source_key: &str,
         record: &FamilyRecord,
         now: u64,
     ) -> Result<bool, RPCErrors> {
-        self.write(|tx| {
-            let live = select_record(tx, source_key)?
+        let source_key = source_key.to_string();
+        let record = record.clone();
+        self.write(move |tx| {
+            let live = select_record(tx, &source_key)?
                 .map(|source| source.is_live(now))
                 .unwrap_or(false);
             if live {
-                write_record(tx, record)?;
+                write_record(tx, &record)?;
             }
             Ok(live)
         })
+        .await
     }
 
     /// Compare-and-replace of the current pair: commits only while `old_jti` is still current,
     /// so a logout or a competing rotation that happened meanwhile is never overwritten.
-    pub fn rotate(
+    pub async fn rotate(
         &self,
         key: &str,
         old_jti: &str,
@@ -450,7 +548,8 @@ impl FamilyStore {
     ) -> Result<RefreshCommit, RPCErrors> {
         let claims = serde_json::to_string(claims)
             .map_err(|error| RPCErrors::ReasonError(error.to_string()))?;
-        self.write(|tx| {
+        let (key, old_jti, next) = (key.to_string(), old_jti.to_string(), next.clone());
+        self.write(move |tx| {
             let changed = tx.execute(
                 "UPDATE families SET prev_refresh_jti = refresh_jti, prev_rotated_at = ?1, \
                  refresh_jti = ?2, refresh_exp = ?3, session_jti = ?4, session_exp = ?5, claims = ?6 \
@@ -469,45 +568,51 @@ impl FamilyStore {
             if changed == 1 {
                 return Ok(RefreshCommit::Committed);
             }
-            let current = select_record(tx, key)?;
+            let current = select_record(tx, &key)?;
             Ok(
-                match classify_refresh_presentation(current.as_ref(), old_jti, now) {
+                match classify_refresh_presentation(current.as_ref(), &old_jti, now) {
                     RefreshPresentation::Grace => RefreshCommit::Grace(current.unwrap()),
                     RefreshPresentation::Missing => RefreshCommit::LoggedOut,
                     RefreshPresentation::Current | RefreshPresentation::Reused => {
-                        delete_tree(tx, key)?;
+                        delete_tree(tx, &key)?;
                         RefreshCommit::Reused
                     }
                 },
             )
         })
+        .await
     }
 
-    pub fn update_claims(&self, key: &str, claims: &FamilyClaims) -> Result<(), RPCErrors> {
+    pub async fn update_claims(&self, key: &str, claims: &FamilyClaims) -> Result<(), RPCErrors> {
         let claims = serde_json::to_string(claims)
             .map_err(|error| RPCErrors::ReasonError(error.to_string()))?;
-        self.write(|tx| {
+        let key = key.to_string();
+        self.write(move |tx| {
             tx.execute(
                 "UPDATE families SET claims = ?1 WHERE family_key = ?2",
                 params![claims, key],
             )?;
             Ok(())
         })
+        .await
     }
 
     /// Revoke a family together with its dependent delegations; returns the rows removed.
-    pub fn remove(&self, key: &str) -> Result<u32, RPCErrors> {
-        self.write(|tx| delete_tree(tx, key))
+    pub async fn remove(&self, key: &str) -> Result<u32, RPCErrors> {
+        let key = key.to_string();
+        self.write(move |tx| delete_tree(tx, &key)).await
     }
 
     /// Revoke the subject's families `matches` selects, except `keep` and its delegations.
-    pub fn revoke_matching(
+    pub async fn revoke_matching(
         &self,
         subject: &str,
         keep: Option<&str>,
-        matches: impl Fn(&FamilyRecord) -> bool,
+        matches: impl Fn(&FamilyRecord) -> bool + Send + 'static,
     ) -> Result<u32, RPCErrors> {
-        self.write(|tx| {
+        let subject = subject.to_string();
+        let keep = keep.map(str::to_string);
+        self.write(move |tx| {
             let records = {
                 let mut stmt = tx.prepare(&format!(
                     "SELECT {COLUMNS} FROM families WHERE subject = ?1"
@@ -515,6 +620,7 @@ impl FamilyStore {
                 let rows = stmt.query_map(params![subject], read_record)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
+            let keep = keep.as_deref();
             let mut removed = 0;
             for record in records {
                 let key = record.key();
@@ -528,12 +634,13 @@ impl FamilyStore {
             }
             Ok(removed)
         })
+        .await
     }
 
     /// Drop families whose refresh or absolute expiry passed, then delegations left without
     /// their parent.
-    pub fn gc(&self, now: u64) -> Result<u32, RPCErrors> {
-        self.write(|tx| {
+    pub async fn gc(&self, now: u64) -> Result<u32, RPCErrors> {
+        self.write(move |tx| {
             let mut removed = tx.execute(
                 "DELETE FROM families WHERE refresh_exp <= ?1 \
                  OR (absolute_exp IS NOT NULL AND absolute_exp <= ?1)",
@@ -552,17 +659,20 @@ impl FamilyStore {
             }
             Ok(removed)
         })
+        .await
     }
 
     #[cfg(test)]
-    pub fn backdate_rotation(&self, key: &str, seconds: u64) -> Result<(), RPCErrors> {
-        self.write(|tx| {
+    pub async fn backdate_rotation(&self, key: &str, seconds: u64) -> Result<(), RPCErrors> {
+        let key = key.to_string();
+        self.write(move |tx| {
             tx.execute(
                 "UPDATE families SET prev_rotated_at = prev_rotated_at - ?1 WHERE family_key = ?2",
                 params![to_sql_u64(seconds), key],
             )?;
             Ok(())
         })
+        .await
     }
 }
 
@@ -621,8 +731,8 @@ mod tests {
         family
     }
 
-    #[test]
-    fn records_round_trip_and_survive_reopen() {
+    #[tokio::test]
+    async fn records_round_trip_and_survive_reopen() {
         let path = temp_db("reopen");
         let mut family = invite_family("acme", 7, "ei-1");
         family.absolute_exp = Some(NOW + 100);
@@ -632,38 +742,87 @@ mod tests {
         });
         {
             let store = FamilyStore::open(&path).unwrap();
-            store.insert(&family).unwrap();
-            assert_eq!(store.get(&family.key()).unwrap(), Some(family.clone()));
+            store.insert(&family).await.unwrap();
+            assert_eq!(store.get(&family.key()).await.unwrap(), Some(family.clone()));
         }
         let store = FamilyStore::open(&path).unwrap();
-        let loaded = store.get(&family.key()).unwrap().unwrap();
+        let loaded = store.get(&family.key()).await.unwrap().unwrap();
         assert_eq!(loaded, family);
         assert_eq!(
             loaded.session.claims.ceiling(),
             SessionCeiling::for_user_type(UserType::Limited)
         );
-        assert!(store.is_live(&family.key(), NOW).unwrap());
-        assert!(!store.is_live(&family.key(), NOW + 100).unwrap());
-        assert_eq!(store.remove(&family.key()).unwrap(), 1);
-        assert_eq!(store.get(&family.key()).unwrap(), None);
+        assert!(store.is_live(&family.key(), NOW).await.unwrap());
+        assert!(!store.is_live(&family.key(), NOW + 100).await.unwrap());
+        assert_eq!(store.remove(&family.key()).await.unwrap(), 1);
+        assert_eq!(store.get(&family.key()).await.unwrap(), None);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    #[test]
-    fn rotation_is_compare_and_replace_with_grace_and_reuse() {
+    #[tokio::test]
+    async fn reads_see_the_last_commit_while_a_write_is_in_flight() {
+        let path = temp_db("reader");
+        let store = FamilyStore::open(&path).unwrap();
+        let family = record("carol", 1, FamilyClaims::default());
+        store.insert(&family).await.unwrap();
+        let writer = store.writer.lock().unwrap();
+        assert_eq!(
+            writer
+                .pragma_query_value(None, "synchronous", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        writer
+            .execute_batch("BEGIN IMMEDIATE; DELETE FROM families;")
+            .unwrap();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            store.get(&family.key()),
+        )
+        .await;
+        assert_eq!(read.unwrap().unwrap(), Some(family));
+        writer.execute_batch("ROLLBACK").unwrap();
+        drop(writer);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn owner_schema_requires_versioned_family_store() {
+        let path = temp_db("schema");
+        drop(FamilyStore::open(&path).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        conn.pragma_update(None, "user_version", 0).unwrap();
+        assert!(FamilyStore::open(&path).is_err());
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        drop(conn);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rotation_is_compare_and_replace_with_grace_and_reuse() {
         let store = FamilyStore::open_in_memory().unwrap();
         let family = record("alice", 1, FamilyClaims::default());
         let key = family.key();
-        store.insert(&family).unwrap();
+        store.insert(&family).await.unwrap();
         let claims = FamilyClaims::default();
 
         assert!(matches!(
             store
                 .rotate(&key, "r1", &stamp("r2"), &claims, NOW)
+                .await
                 .unwrap(),
             RefreshCommit::Committed
         ));
-        let rotated = store.get(&key).unwrap().unwrap();
+        let rotated = store.get(&key).await.unwrap().unwrap();
         assert_eq!(rotated.stamp, stamp("r2"));
         assert_eq!(rotated.previous.as_ref().unwrap().jti, "r1");
         assert_eq!(
@@ -677,38 +836,41 @@ mod tests {
 
         match store
             .rotate(&key, "r1", &stamp("r2b"), &claims, NOW)
+            .await
             .unwrap()
         {
             RefreshCommit::Grace(current) => assert_eq!(current.stamp.refresh_jti, "r2"),
             other => panic!("expected grace, got {other:?}"),
         }
-        assert_eq!(store.get(&key).unwrap().unwrap().stamp.refresh_jti, "r2");
+        assert_eq!(store.get(&key).await.unwrap().unwrap().stamp.refresh_jti, "r2");
 
         assert!(matches!(
             store
                 .rotate(&key, "r0", &stamp("r3"), &claims, NOW)
+                .await
                 .unwrap(),
             RefreshCommit::Reused
         ));
-        assert_eq!(store.get(&key).unwrap(), None);
+        assert_eq!(store.get(&key).await.unwrap(), None);
         assert!(matches!(
             store
                 .rotate(&key, "r2", &stamp("r4"), &claims, NOW)
+                .await
                 .unwrap(),
             RefreshCommit::LoggedOut
         ));
-        assert_eq!(store.get(&key).unwrap(), None);
+        assert_eq!(store.get(&key).await.unwrap(), None);
     }
 
-    #[test]
-    fn rotation_persists_narrowed_claims() {
+    #[tokio::test]
+    async fn rotation_persists_narrowed_claims() {
         let store = FamilyStore::open_in_memory().unwrap();
         let family = record(
             "bob",
             2,
             FamilyClaims::account(AuthMethod::Password, UserType::User),
         );
-        store.insert(&family).unwrap();
+        store.insert(&family).await.unwrap();
         let narrowed = family
             .session
             .claims
@@ -716,9 +878,10 @@ mod tests {
         assert!(narrowed.restricted);
         store
             .rotate(&family.key(), "r1", &stamp("r2"), &narrowed, NOW)
+            .await
             .unwrap();
         assert_eq!(
-            store.get(&family.key()).unwrap().unwrap().session.claims,
+            store.get(&family.key()).await.unwrap().unwrap().session.claims,
             narrowed
         );
         // A later upgrade never widens what was stored.
@@ -728,34 +891,35 @@ mod tests {
         );
     }
 
-    #[test]
-    fn delegated_families_die_with_their_parent() {
+    #[tokio::test]
+    async fn delegated_families_die_with_their_parent() {
         let store = FamilyStore::open_in_memory().unwrap();
         let parent = invite_family("acme", 1, "ei-1");
         let mut child = invite_family("acme", 2, "ei-1");
         child.session.target = AuthTarget::app("notes@bob".parse().unwrap());
         child.parent_key = Some(parent.key());
 
-        assert!(!store.insert_delegated(&parent.key(), &child, NOW).unwrap());
-        store.insert(&parent).unwrap();
+        assert!(!store.insert_delegated(&parent.key(), &child, NOW).await.unwrap());
+        store.insert(&parent).await.unwrap();
         assert!(!store
             .insert_delegated(&parent.key(), &child, NOW + 3600)
+            .await
             .unwrap());
-        assert!(store.insert_delegated(&parent.key(), &child, NOW).unwrap());
-        assert_eq!(store.remove(&parent.key()).unwrap(), 2);
-        assert_eq!(store.get(&child.key()).unwrap(), None);
+        assert!(store.insert_delegated(&parent.key(), &child, NOW).await.unwrap());
+        assert_eq!(store.remove(&parent.key()).await.unwrap(), 2);
+        assert_eq!(store.get(&child.key()).await.unwrap(), None);
 
-        store.insert(&parent).unwrap();
-        store.insert(&child).unwrap();
+        store.insert(&parent).await.unwrap();
+        store.insert(&child).await.unwrap();
         let mut expired = parent.clone();
         expired.stamp.refresh_exp = NOW;
-        store.insert(&expired).unwrap();
-        assert_eq!(store.gc(NOW).unwrap(), 2);
-        assert_eq!(store.get(&child.key()).unwrap(), None);
+        store.insert(&expired).await.unwrap();
+        assert_eq!(store.gc(NOW).await.unwrap(), 2);
+        assert_eq!(store.get(&child.key()).await.unwrap(), None);
     }
 
-    #[test]
-    fn revoke_matching_keeps_the_current_family_and_other_methods() {
+    #[tokio::test]
+    async fn revoke_matching_keeps_the_current_family_and_other_methods() {
         let store = FamilyStore::open_in_memory().unwrap();
         let current = invite_family("acme", 1, "ei-1");
         let other_invite = invite_family("acme", 2, "ei-2");
@@ -774,19 +938,20 @@ mod tests {
             &stranger,
             &current_child,
         ] {
-            store.insert(family).unwrap();
+            store.insert(family).await.unwrap();
         }
 
         let revoked = store
             .revoke_matching("acme", Some(&current.key()), |family| {
                 family.session.claims.auth_method == Some(AuthMethod::ExclusiveInvite)
             })
+            .await
             .unwrap();
         assert_eq!(revoked, 1);
-        assert!(store.get(&current.key()).unwrap().is_some());
-        assert!(store.get(&current_child.key()).unwrap().is_some());
-        assert!(store.get(&other_invite.key()).unwrap().is_none());
-        assert!(store.get(&password.key()).unwrap().is_some());
-        assert!(store.get(&stranger.key()).unwrap().is_some());
+        assert!(store.get(&current.key()).await.unwrap().is_some());
+        assert!(store.get(&current_child.key()).await.unwrap().is_some());
+        assert!(store.get(&other_invite.key()).await.unwrap().is_none());
+        assert!(store.get(&password.key()).await.unwrap().is_some());
+        assert!(store.get(&stranger.key()).await.unwrap().is_some());
     }
 }

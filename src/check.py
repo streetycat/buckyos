@@ -18,7 +18,7 @@
 #      80, 3180, 3200, 3300, 4020.
 #    - If gateway-related processes or ports are missing, verify whether the cyfs_gateway binary exists.
 # 4. Scan logs under BUCKYOS_ROOT/logs and reuse existing runtime conventions for diagnosis:
-#    - scheduler/node_daemon churn: too many recent log files with different PIDs
+#    - scheduler/node_daemon churn: more than two PIDs wrote logs within the last hour
 #    - permission errors in system_config/control_panel logs
 #    - AICC/provider failures in aicc logs
 #    - Message Center / Telegram failures in msg_center logs
@@ -38,6 +38,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 from contextlib import redirect_stdout
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -49,6 +50,17 @@ DEFAULT_BUCKYOS_ROOT = Path("/opt/buckyos")
 TCP_TIMEOUT_SECS = 1.5
 HTTP_TIMEOUT_SECS = 2.0
 LOG_SCAN_LINE_LIMIT = 200
+LOG_CHURN_WINDOW_SECS = 60 * 60
+LOG_CHURN_MAX_PIDS = 2
+
+# buckyos-kit log_util names a service log <app>.<pid>.log. Past the size limit
+# it renames the file to <app>.<pid>.r<YYYYmmdd_HHMMSS_ffffff>.log, adding
+# .restart-NNNN on a name collision. Older builds wrote <app>_<pid>.log or
+# <app>-<pid>.log.
+LOG_NAME_PID_PATTERNS = (
+    re.compile(r"^.+?\.(\d{1,10})(?:\.r\d{8}_\d{6}_\d{6}(?:\.restart-\d{4})?)?\.log$"),
+    re.compile(r"^[^.]+[_-](\d{1,10})\.log$"),
+)
 
 
 PROCESS_ALIASES = {
@@ -62,6 +74,7 @@ PROCESS_ALIASES = {
     "aicc": ("aicc",),
     "repo_service": ("repo-service", "repo_service"),
     "task_manager": ("task-manager", "task_manager"),
+    "workflow": ("workflow",),
     "opendan": ("opendan",),
 }
 
@@ -72,6 +85,7 @@ ACTIVE_PORTS = {
     "system_config": 3200,
     "verify_hub": 3300,
     "control_panel": 4020,
+    "workflow": 4070,
 }
 
 
@@ -86,6 +100,7 @@ LOG_DIR_CANDIDATES = {
     "aicc": ("aicc",),
     "repo_service": ("repo_service", "repo-service"),
     "task_manager": ("task_manager", "task-manager"),
+    "workflow": ("workflow",),
     "opendan": ("opendan",),
 }
 
@@ -371,9 +386,10 @@ def tail_lines(path: Path, max_lines: int = LOG_SCAN_LINE_LIMIT) -> list[str]:
 
 
 def extract_pid_from_log_name(path: Path) -> str | None:
-    match = re.search(r"[_-](\d+)\.log$", path.name)
-    if match:
-        return match.group(1)
+    for pattern in LOG_NAME_PID_PATTERNS:
+        match = pattern.match(path.name)
+        if match:
+            return match.group(1)
     return None
 
 
@@ -400,18 +416,27 @@ def build_check(name: str, status: str, summary: str, *details: str) -> CheckIte
 
 
 def add_churn_diagnostic(diags: list[Diagnostic], log_dir: Path, service_label: str) -> None:
-    log_files = list_log_files(log_dir)
-    if not log_files:
-        return
+    # A process's log files keep their PID across rotations, and old processes'
+    # files are never cleaned up, so count only PIDs that wrote logs recently.
+    cutoff = time.time() - LOG_CHURN_WINDOW_SECS
+    pids: set[str] = set()
+    for path in list_log_files(log_dir):
+        try:
+            if path.stat().st_mtime < cutoff:
+                continue
+        except OSError:
+            continue
+        pid = extract_pid_from_log_name(path)
+        if pid:
+            pids.add(pid)
 
-    pids = {pid for pid in (extract_pid_from_log_name(path) for path in log_files[:10]) if pid}
-    if len(pids) > 2:
+    if len(pids) > LOG_CHURN_MAX_PIDS:
         diags.append(
             Diagnostic(
                 severity="warn",
                 title=f"{service_label} may be restarting repeatedly",
                 detail=(
-                    f"Recent log files under {log_dir} map to {len(pids)} different PIDs. "
+                    f"Log files under {log_dir} written in the last hour belong to {len(pids)} different PIDs. "
                     "According to the check.py flow, the PID should be stable after boot, so check config and startup errors first."
                 ),
             )
@@ -513,6 +538,7 @@ def analyze_logs(log_root: Path) -> list[Diagnostic]:
         ("aicc", "aicc"),
         ("repo_service", "repo_service"),
         ("task_manager", "task_manager"),
+        ("workflow", "workflow"),
         ("opendan", "opendan"),
     ):
         log_dir = find_log_dir(log_root, service_key)
@@ -661,6 +687,7 @@ def main() -> int:
             ("scheduler Process", "scheduler"),
             ("verify_hub Process", "verify_hub"),
             ("control_panel Process", "control_panel"),
+            ("workflow Process", "workflow"),
         )
         process_presence: dict[str, bool] = {"node_daemon": bool(node_daemon_procs)}
         for label, key in core_proc_specs:
@@ -670,7 +697,7 @@ def main() -> int:
                 pids = ", ".join(str(proc.pid) for proc in procs[:5])
                 checks.append(build_check(label, "ok", f"Found {len(procs)} process(es)", f"PID: {pids}"))
             else:
-                severity = "warn" if key == "control_panel" else "fail"
+                severity = "warn" if key in ("control_panel", "workflow") else "fail"
                 checks.append(build_check(label, severity, f"No {key} process found"))
 
         port_results: dict[int, bool] = {}
@@ -685,7 +712,7 @@ def main() -> int:
                 status = "ok" if not listener or expected_ok else "warn"
                 checks.append(build_check(f"Port {port}", status, f"{port_name} is reachable", *details))
             else:
-                severity = "warn" if port_name == "control_panel" else "fail"
+                severity = "warn" if port_name in ("control_panel", "workflow") else "fail"
                 checks.append(build_check(f"Port {port}", severity, f"{port_name} is not reachable", *details))
 
         cyfs_bin_exists, cyfs_bin_candidates = cyfs_gateway_binary_exists(bin_dir)

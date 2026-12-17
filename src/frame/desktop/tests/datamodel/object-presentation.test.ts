@@ -9,7 +9,7 @@ import {
   resolveImageReference,
   usableImageUrl,
 } from '../../src/presentation/model.ts'
-import { FAILED_RETRY_MS, PresentationStore, fetchDidDocument } from '../../src/presentation/store.ts'
+import { FAILED_RETRY_MS, PresentationStore, didPresentationLoader, didResolverPath, fetchDidDocument } from '../../src/presentation/store.ts'
 import { imageDrawPlan, checkImageFile, ImageFileError } from '../../src/presentation/imageFile.ts'
 
 function assertEquals<T>(actual: T, expected: T, message: string) {
@@ -133,8 +133,8 @@ Deno.test('the cache dedupes loads, retries failures later, and is isolated per 
 
 Deno.test('DID documents are read from the Zone resolver, bare or in a resolution envelope', async () => {
   const responses: Record<string, unknown> = {
-    '/1.0/identifiers/did%3Abns%3Aalice': { didDocument: { id: 'did:bns:alice', display_name: 'Alice' } },
-    '/1.0/identifiers/did%3Abns%3Ahome': { id: 'did:bns:home', oods: [] },
+    '/1.0/identifiers/did:bns:alice': { didDocument: { id: 'did:bns:alice', display_name: 'Alice' } },
+    '/1.0/identifiers/did:bns:home': { id: 'did:bns:home', oods: [] },
   }
   const fetcher = (async (url: string) => {
     const body = responses[url]
@@ -145,6 +145,60 @@ Deno.test('DID documents are read from the Zone resolver, bare or in a resolutio
   let failed = false
   await fetchDidDocument('did:bns:nobody', fetcher).catch(() => { failed = true })
   assertEquals(failed, true, '404 rejects')
+})
+
+Deno.test('a person is read from their published profile, then their OwnerDocument, then the default document', async () => {
+  const asked: string[] = []
+  const resolver = (answers: Record<string, unknown>) => async (did: string, docType?: string) => {
+    asked.push(docType ?? 'default')
+    const answer = answers[docType ?? 'default']
+    if (!answer) throw new Error(`resolve ${did}: HTTP 503`)
+    return answer
+  }
+  const zoneDoc = { id: 'did:bns:bob', oods: ['ood1'], hostname: 'bob.example' }
+  const bob = await didPresentationLoader('did:bns:bob', 'user', 'en', resolver({
+    user: { did: 'did:bns:bob', display_name: 'Bob B.', avatar: 'data:image/jpeg;base64,Qk9C' },
+    owner: { id: 'did:bns:bob', name: 'bob', display_name: 'bob' },
+    default: zoneDoc,
+  }))()
+  assertEquals([bob.kind, bob.title, bob.icons], ['user', 'Bob B.', ['data:image/jpeg;base64,Qk9C']], 'profile')
+  assertEquals(asked, ['user'], 'one request when the profile answers')
+
+  asked.length = 0
+  const owner = await didPresentationLoader('did:bns:bob', 'user', 'en', resolver({
+    owner: { id: 'did:bns:bob', name: 'bob', display_name: 'Bob Owner', avatar: 'https://bob.example/a.png' },
+    default: zoneDoc,
+  }))()
+  assertEquals([owner.kind, owner.title, owner.icons], ['user', 'Bob Owner', ['https://bob.example/a.png']], 'owner document')
+  assertEquals(asked, ['user', 'owner'], 'owner after the profile')
+
+  asked.length = 0
+  const agent = await didPresentationLoader('did:web:jarvis.bob.example', 'user', 'en', resolver({
+    default: { id: 'did:web:jarvis.bob.example', owner: 'did:bns:bob', contact: {}, display_name: 'Jarvis' },
+  }))()
+  assertEquals([agent.kind, agent.title], ['agent', 'Jarvis'], 'an Agent shown as a sender still resolves')
+  assertEquals(asked, ['user', 'owner', 'default'], 'default last')
+
+  asked.length = 0
+  await didPresentationLoader('did:bns:bob', 'zone', 'en', resolver({ default: zoneDoc }))()
+  assertEquals(asked, ['default'], 'other kinds read the default document only')
+
+  const typed: string[] = []
+  const fetcher = (async (url: string) => {
+    typed.push(url)
+    return new Response(JSON.stringify({ didDocument: { did: 'did:bns:bob' } }), { status: 200 })
+  }) as typeof fetch
+  await fetchDidDocument('did:bns:bob', fetcher, 'user')
+  assertEquals(typed, ['/1.0/identifiers/did:bns:bob?type=user'], 'the type goes in the query')
+})
+
+Deno.test('the resolver path carries the DID itself, as the resolver API requires', () => {
+  assertEquals(didResolverPath('did:bns:alice'), '/1.0/identifiers/did:bns:alice', 'colons stay literal')
+  assertEquals(didResolverPath('did:web:example.com%3A8443:user:alice'), '/1.0/identifiers/did:web:example.com%3A8443:user:alice', 'existing percent-encoding is kept')
+  assertEquals(didResolverPath('did:dev:Ab_c-1.2~'), '/1.0/identifiers/did:dev:Ab_c-1.2~', 'unreserved characters stay')
+  assertEquals(didResolverPath('did:x:a/b?c#d e'), '/1.0/identifiers/did:x:a%2Fb%3Fc%23d%20e', 'path breakers are encoded')
+  assertEquals(didResolverPath('did:x:50%'), '/1.0/identifiers/did:x:50%25', 'a stray % is encoded')
+  assertEquals(didResolverPath('did:x:é😀'), '/1.0/identifiers/did:x:%C3%A9%F0%9F%98%80', 'non-ASCII is UTF-8 encoded')
 })
 
 Deno.test('picked images are checked and fitted before encoding', () => {

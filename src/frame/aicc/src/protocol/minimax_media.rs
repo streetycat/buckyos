@@ -1,14 +1,13 @@
-use super::minimax_messages::validate_minimax_response;
 use super::video::{
     generated_video, planned_resource, require_video_parameters, unsupported, video_generate_input,
     video_output, whole_seconds,
 };
 use super::{
-    AdapterDescriptor, AdapterStatus, CodecCall, CodecContext, CodecRegistration, CredentialKind,
-    ExecutionMode, HttpBody, HttpRequest, HttpResponse, MaterializedResource, MultipartBody,
-    MultipartPart, NativeTaskCodec, NativeTaskHandle, NativeTaskInput, NativeTaskOperation,
-    NativeTaskOutput, NativeTaskState, OperationBinding, OperationCodec, OperationDescriptor,
-    ProtocolError, ProtocolErrorKind, ProtocolExecution, ProtocolOutput, ProtocolResultValue,
+    AdapterDescriptor, AdapterStatus, CodecCall, CodecContext, CodecRegistration, ExecutionMode,
+    HttpBody, HttpRequest, HttpResponse, MaterializedResource, MultipartBody, MultipartPart,
+    NativeTaskCodec, NativeTaskHandle, NativeTaskInput, NativeTaskOperation, NativeTaskOutput,
+    NativeTaskState, OperationBinding, OperationCodec, OperationDescriptor, ProtocolError,
+    ProtocolErrorKind, ProtocolExecution, ProtocolOutput, ProtocolResultValue,
 };
 use crate::video::VideoScenario;
 use async_trait::async_trait;
@@ -17,7 +16,7 @@ use buckyos_api::{
     AiArtifact, AiUsage, AiccCall, ApiType, KeyframePosition, ResourceRef,
     TextToImageInvokeRequest, VideoConditionKind, VideoMetadata,
 };
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Method, Url};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -105,11 +104,11 @@ pub(crate) fn minimax_media_adapter() -> (AdapterDescriptor, CodecRegistration) 
             protocol_adapter_id: MINIMAX_MEDIA_ADAPTER_ID.to_owned(),
             interface_generation: "v1".to_owned(),
             base_adapter_id: None,
-            component_adapter_ids: Vec::new(),
             status: AdapterStatus::Stable,
-            probe_priority: 200,
-            probe_path: None,
-            credential: super::AdapterCredentialContract::named_header("x-api-key"),
+            custom_provider_selectable: false,
+            default_base_url: super::DEFAULT_CLIENT_BASE_URL.to_owned(),
+            probe: None,
+            credential: super::AdapterCredentialContract::bearer(),
             operations: operations
                 .into_iter()
                 .map(|operation| (operation.operation_id.clone(), operation))
@@ -285,10 +284,21 @@ impl OperationCodec for MiniMaxImmediateCodec {
                 }
                 ("/v1/t2a_v2", Value::Object(body))
             }
-            (AiccCall::ImagesGenerate(request), ApiType::ImageTextToImage) => (
-                "/v1/image_generation",
-                Value::Object(image_body(request, &model)),
-            ),
+            (AiccCall::ImagesGenerate(request), ApiType::ImageTextToImage) => {
+                call.context.ignore_unsupported_options(
+                    "MiniMax image generation",
+                    &[
+                        ("negative_prompt", request.negative_prompt.is_some()),
+                        ("quality", request.quality.is_some()),
+                        ("style", request.style.is_some()),
+                        ("size", request.size.is_some()),
+                    ],
+                );
+                (
+                    "/v1/image_generation",
+                    Value::Object(image_body(request, &model)),
+                )
+            }
             (AiccCall::ImageToImage(request), ApiType::ImageImageToImage) => {
                 if request.images.len() != 1 {
                     return Err(ProtocolError::new(
@@ -296,11 +306,37 @@ impl OperationCodec for MiniMaxImmediateCodec {
                         "MiniMax image-to-image requires exactly one subject image",
                     ));
                 }
+                // The reference shares the generation schema: `aspect_ratio`
+                // and `seed`, no negative prompt, quality or strength; pixel
+                // `width`/`height` are image-01 only, so `output.size` is
+                // left to the ratio.
+                // https://platform.minimax.io/docs/api-reference/image-generation-i2i
+                call.context.ignore_unsupported_options(
+                    "MiniMax image-to-image",
+                    &[
+                        ("negative_prompt", request.negative_prompt.is_some()),
+                        ("quality", request.quality.is_some()),
+                        ("strength", request.strength.is_some()),
+                        (
+                            "output.size",
+                            request
+                                .output
+                                .as_ref()
+                                .is_some_and(|output| output.size.is_some()),
+                        ),
+                    ],
+                );
                 let mut body = Map::from_iter([
                     ("model".to_string(), json!(model)),
                     ("prompt".to_string(), json!(request.prompt)),
                     ("response_format".to_string(), json!("url")),
                 ]);
+                if let Some(ratio) = &request.aspect_ratio {
+                    body.insert("aspect_ratio".to_string(), json!(ratio));
+                }
+                if let Some(seed) = request.seed {
+                    body.insert("seed".to_string(), json!(seed));
+                }
                 body.insert(
                     "subject_reference".to_string(),
                     json!([{"type":"character","image_file":resource_string(&request.images[0], call.context)?}]),
@@ -704,6 +740,9 @@ fn image_body(request: &TextToImageInvokeRequest, model: &str) -> Map<String, Va
     if let Some(value) = &request.aspect_ratio {
         body.insert("aspect_ratio".to_string(), json!(value));
     }
+    if let Some(value) = request.seed {
+        body.insert("seed".to_string(), json!(value));
+    }
     body
 }
 
@@ -972,46 +1011,16 @@ fn apply_media_credential(
     headers: &mut HeaderMap,
     context: &CodecContext,
 ) -> ProtocolResultValue<()> {
-    let credential = context.credential.as_ref().ok_or_else(|| {
-        ProtocolError::new(
-            ProtocolErrorKind::Authentication,
-            "MiniMax media operation requires a resolved credential",
-        )
-    })?;
-    if credential.audit().kind != CredentialKind::NamedHeader {
-        return Err(ProtocolError::new(
-            ProtocolErrorKind::Authentication,
-            "MiniMax media operation requires the provider API key credential",
-        ));
-    }
-    let mut source = HeaderMap::new();
-    credential.apply(&mut source)?;
-    let secret = source.values().next().ok_or_else(|| {
-        ProtocolError::new(
-            ProtocolErrorKind::Authentication,
-            "MiniMax credential is empty",
-        )
-    })?;
-    let value = HeaderValue::from_bytes(
-        format!(
-            "Bearer {}",
-            secret.to_str().map_err(|_| {
-                ProtocolError::new(
-                    ProtocolErrorKind::Authentication,
-                    "MiniMax credential is invalid",
-                )
-            })?
-        )
-        .as_bytes(),
-    )
-    .map_err(|_| {
-        ProtocolError::new(
-            ProtocolErrorKind::Authentication,
-            "MiniMax credential is invalid",
-        )
-    })?;
-    headers.insert(AUTHORIZATION, value);
-    Ok(())
+    context
+        .credential
+        .as_ref()
+        .ok_or_else(|| {
+            ProtocolError::new(
+                ProtocolErrorKind::Authentication,
+                "MiniMax media operation requires a resolved credential",
+            )
+        })?
+        .apply(headers)
 }
 
 fn provider_model_id(parameters: &BTreeMap<String, Value>) -> ProtocolResultValue<String> {
@@ -1118,6 +1127,72 @@ fn audio_mime(format: &str) -> &'static str {
     }
 }
 
+/// MiniMax's native APIs report failures in `base_resp`, also under HTTP 200.
+fn validate_minimax_response(response: &HttpResponse) -> ProtocolResultValue<()> {
+    if !response.status.is_success() {
+        return Err(minimax_http_error(response));
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(&response.body) else {
+        return Ok(());
+    };
+    let Some(base_resp) = value.get("base_resp") else {
+        return Ok(());
+    };
+    let status_code = base_resp
+        .get("status_code")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| {
+            ProtocolError::invalid_response("MiniMax base_resp.status_code must be an integer")
+                .with_request_id(Some(response.request_id.clone()))
+        })?;
+    if status_code == 0 {
+        return Ok(());
+    }
+    let message = base_resp
+        .get("status_msg")
+        .and_then(Value::as_str)
+        .filter(|message| !message.trim().is_empty())
+        .unwrap_or("MiniMax request failed");
+    let kind = match status_code {
+        1004 => ProtocolErrorKind::Authentication,
+        1001 => ProtocolErrorKind::Timeout,
+        1008 => ProtocolErrorKind::ProviderRejected,
+        1026 | 1027 | 1039 | 1042 | 2013 => ProtocolErrorKind::InvalidRequest,
+        _ => ProtocolErrorKind::Transport,
+    };
+    Err(
+        ProtocolError::new(kind, format!("MiniMax error {status_code}: {message}"))
+            .with_request_id(Some(response.request_id.clone()))
+            .with_retry_after(response.retry_after),
+    )
+}
+
+fn minimax_http_error(response: &HttpResponse) -> ProtocolError {
+    let parsed = serde_json::from_slice::<Value>(&response.body).ok();
+    let message = parsed
+        .as_ref()
+        .and_then(|value| value.pointer("/error/message"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            parsed
+                .as_ref()
+                .and_then(|value| value.pointer("/base_resp/status_msg"))
+                .and_then(Value::as_str)
+        })
+        .filter(|message| !message.trim().is_empty())
+        .unwrap_or("MiniMax request failed");
+    let kind = super::protocol_error_kind_from_http_status(response.status);
+    ProtocolError::new(
+        kind,
+        format!(
+            "MiniMax request failed with status {}: {message}",
+            response.status
+        ),
+    )
+    .with_request_id(Some(response.request_id.clone()))
+    .with_retry_after(response.retry_after)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1134,6 +1209,7 @@ mod tests {
 
     fn context() -> CodecContext {
         CodecContext {
+            state_namespace: None,
             base_url: "https://api.minimax.io".to_owned(),
             state_coordinate: ProviderStateCoordinate {
                 provider_profile_id: "minimax".to_owned(),
@@ -1216,6 +1292,67 @@ mod tests {
         let written = body(Some(false), Some("la la"));
         assert_eq!(written["lyrics"], "la la");
         assert!(written.get("lyrics_optimizer").is_none());
+    }
+
+    #[test]
+    fn image_requests_send_ratio_and_seed_and_drop_what_minimax_lacks() {
+        let descriptor = minimax_media_adapter().0.operations[IMAGE_OPERATION_ID].clone();
+        let context = context();
+        let encode = |api_type: ApiType, canonical_request: AiccCall| {
+            let codec = MiniMaxImmediateCodec {
+                descriptor: descriptor.clone(),
+                api_type,
+            };
+            let input = CodecInput {
+                canonical_request,
+                resolved_parameters: BTreeMap::from([(
+                    "provider_model_id".to_owned(),
+                    json!("image-01"),
+                )]),
+            };
+            let wire = codec
+                .encode(&CodecCall {
+                    api_type,
+                    input: &input,
+                    context: &context,
+                })
+                .unwrap();
+            let HttpBody::Json(body) = wire.body else {
+                panic!("expected JSON")
+            };
+            body
+        };
+        let mut edit = buckyos_api::ImageToImageRequest::new(
+            "ignored",
+            vec![ResourceRef::url(
+                "https://example.com/source.png".into(),
+                Some("image/png".into()),
+            )],
+            "portrait".into(),
+        );
+        edit.aspect_ratio = Some("16:9".into());
+        edit.seed = Some(7);
+        edit.negative_prompt = Some("blur".into());
+        edit.quality = Some("high".into());
+        edit.strength = Some(0.5);
+        edit.output = Some(buckyos_api::AiOutputOptions {
+            size: Some("1600x900".into()),
+            ..Default::default()
+        });
+        let body = encode(ApiType::ImageImageToImage, AiccCall::ImageToImage(edit));
+        assert_eq!(body["aspect_ratio"], "16:9");
+        assert_eq!(body["seed"], 7);
+        assert_eq!(body["subject_reference"][0]["type"], "character");
+        for absent in ["negative_prompt", "quality", "strength", "size", "width", "height"] {
+            assert!(body.get(absent).is_none(), "{absent}");
+        }
+
+        let mut generate = TextToImageInvokeRequest::new("ignored", "portrait");
+        generate.seed = Some(9);
+        generate.size = Some("1024x1024".into());
+        let body = encode(ApiType::ImageTextToImage, AiccCall::ImagesGenerate(generate));
+        assert_eq!(body["seed"], 9);
+        assert!(body.get("size").is_none());
     }
 
     #[test]
@@ -1593,8 +1730,44 @@ mod tests {
             size: Some(VideoSize::short_edge(1080)),
             ..Default::default()
         });
-        assert!(
-            crate::video::plan_video(&contract, &long_1080, &VideoMaterialFacts::new()).is_err()
-        );
+        // 1080P only comes in 6 seconds: the size gives way to the duration.
+        let plan =
+            crate::video::plan_video(&contract, &long_1080, &VideoMaterialFacts::new()).unwrap();
+        assert_eq!(plan.resolution.as_deref(), Some("768P"));
+        assert_eq!(plan.duration_seconds, Some(10.0));
+    }
+
+    #[test]
+    fn base_resp_failures_map_to_error_kinds_even_under_http_200() {
+        for (code, kind) in [
+            (1004, ProtocolErrorKind::Authentication),
+            (1008, ProtocolErrorKind::ProviderRejected),
+            (2013, ProtocolErrorKind::InvalidRequest),
+        ] {
+            let error = validate_minimax_response(&HttpResponse {
+                status: reqwest::StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: bytes::Bytes::from(
+                    serde_json::to_vec(
+                        &json!({"base_resp":{"status_code":code,"status_msg":"failed"}}),
+                    )
+                    .unwrap(),
+                ),
+                request_id: "request-1".to_owned(),
+                retry_after: None,
+            })
+            .unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert!(error.message.contains(&code.to_string()));
+            assert_eq!(error.request_id.as_deref(), Some("request-1"));
+        }
+        assert!(validate_minimax_response(&HttpResponse {
+            status: reqwest::StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: bytes::Bytes::from_static(br#"{"base_resp":{"status_code":0}}"#),
+            request_id: "request-1".to_owned(),
+            retry_after: None,
+        })
+        .is_ok());
     }
 }

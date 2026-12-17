@@ -1,11 +1,13 @@
-export type SessionKind = 'ui' | 'work' | 'self_check' | 'goal'
+export type SessionKind = 'ui' | 'work' | 'goal'
 export type RunState = 'created' | 'ready' | 'running' | 'waiting' | 'finished'
 export type Outcome = 'succeeded' | 'failed' | 'stopped'
 export type Acceptance = 'n/a' | 'pending' | 'accepted' | 'discarded'
-export type WaitingKind = 'input' | 'tool' | 'event' | 'children'
 export type TurnStatus = 'completed' | 'failed' | 'budget_exhausted' | 'stopped'
 export type OutboxStatus = 'pending' | 'sent' | 'failed'
 export type Decision = 'accept' | 'discard'
+/** `user`: the owner; `parent`: with its parent session; `interrupted`: the host restarted; `goal`: with its dormant Goal; `budget`: its Goal's budget ran out. */
+export type PauseSource = 'user' | 'parent' | 'interrupted' | 'goal' | 'budget'
+export type StopScope = 'turn' | 'session'
 
 export interface Touching {
   kind: string
@@ -28,8 +30,13 @@ export interface SessionStatus {
   one_line_status: string
   report_brief: string
   pending_decision?: unknown
-  waiting_for?: WaitingKind
+  /** Waiting, and only someone's input can move it. */
+  needs_input?: boolean
   turn_open?: boolean
+  /** It infers no more until resumed; the value says what paused it. */
+  paused?: PauseSource
+  /** Backing off after retryable errors: it infers again from then on (epoch ms). */
+  retry_not_before_ms?: number
   activity: Activity
   last_runner?: { runner_id: string; host?: string; pid: number; lock_epoch: number; at_ms: number }
   last_error?: unknown
@@ -42,6 +49,8 @@ export interface Origin {
   reason_messages?: string[]
   report?: string
   created_by_call?: string
+  /** The Goal whose activation started this work. */
+  goal?: { goal_id: string; revision?: number; epoch?: number; activation_seq?: number; at_ms?: number }
 }
 
 export interface RegistryEntry {
@@ -63,13 +72,10 @@ export interface RegistryEntry {
   scope?: { objects?: string[]; paths?: string[] }
   status: SessionStatus
   unreachable?: boolean
+  /** The runtime an unfinished session is on, and why it cannot be used now. */
+  runtime_id?: string
+  runtime_unavailable?: string
   location_rev: number
-}
-
-export interface WaitingFor {
-  kind: WaitingKind
-  refs?: string[]
-  deadline_ms?: number
 }
 
 export interface OpenTurn {
@@ -117,7 +123,7 @@ export interface OutboxEntry {
   key: string
   msg: unknown
   turn: number
-  purpose?: 'reply' | 'placeholder' | 'final_edit'
+  purpose?: 'reply' | 'placeholder' | 'final_edit' | 'notice'
   status: OutboxStatus
   msg_id?: string
   deliveries?: string[]
@@ -126,12 +132,33 @@ export interface OutboxEntry {
   updated_at_ms: number
 }
 
+/** An answer that did not come from the usecase's own model (AICC `route_trace.fallback`), once per usecase and model. */
+export interface RouteFallbackNote {
+  /** `coverage`: the usecase has no model, the fallback LLM answered. `unavailable`: its model failed, another one answered. */
+  kind: 'coverage' | 'unavailable'
+  usecase: string
+  model: string
+  replaced?: string
+  turn?: number
+  at_ms: number
+}
+
+/** An AICC routing group of the signed-in user (`routing.groups.list`). */
+export interface RouteGroup {
+  group_id: string
+  name: string
+  version: number
+  updated_at_ms: number
+  app_ids?: string[]
+}
+
 export interface SessionState {
   schema: string
   rev: number
   writer?: { runner_id: string; principal: string; host?: string; pid: number; lock_epoch: number }
   run_state: RunState
-  waiting_for?: WaitingFor
+  /** Sub sessions a waiting session must hear from. */
+  wait_children?: string[]
   outcome?: Outcome
   acceptance: Acceptance
   result?: unknown
@@ -152,6 +179,7 @@ export interface SessionState {
   last_error?: unknown
   pending_decision?: unknown
   stop_requested: boolean
+  route_fallbacks?: RouteFallbackNote[]
   updated_at_ms: number
 }
 
@@ -176,7 +204,8 @@ export interface Binding {
   schema: string
   target: unknown
   runtime_id: string
-  kind: string
+  /** `native | node_executor`: how the working runtime is reached. */
+  connector: string
   workdir: string
   bound_at_ms: number
   bound_by: string
@@ -208,6 +237,8 @@ export interface SessionConfigSummary {
   workspace: unknown
   workspace_binding?: WorkspaceBinding | null
   subscriptions: unknown
+  /** The session's own routing group. */
+  route_group?: string | null
   channels: unknown
   behavior: string
   frozen: { catalog_rev: string; frozen_at_ms: number; frozen_by: string; behaviors: string[] } | null
@@ -226,6 +257,8 @@ export interface SessionDetail {
   lease_holder?: LockInfo | null
   children: string[]
   hosted: HostedStatus | null
+  /** The routing group in force: the session's own or the nearest parent's. */
+  route_group?: { group_id: string; session_id: string } | null
 }
 
 export interface ActiveSession {
@@ -257,30 +290,60 @@ export interface WorkspaceBinding extends WorkspaceRef {
   location: WorkspaceLocation
 }
 
-/** A runtime the agent's sessions and workspaces may use (`state/runtimes/`). */
+/** A runtime the agent's sessions and workspaces may use (`state/runtimes/`, record version 5). */
 export type ComputerAccess = 'none' | 'observe' | 'control'
+
+/** How a runtime is reached: the record's only type tag. */
+export type RuntimeConnector =
+  | { type: 'native'; aliases?: string[]; computer?: { endpoint: string; node_did: string; profile_id: string; access: ComputerAccess } }
+  | { type: 'node_executor'; node_did?: string | null; executor_id?: string | null; profile_id: string }
+  | { type: 'ssh'; host: string; user?: string | null; port?: number | null; identity_file?: string | null }
+
+/** What the machine is (learned when it is checked); what it has installed is never recorded. */
+export interface RuntimeCaps {
+  os: string
+  arch: string
+  shell: string
+  desktop: boolean
+  desktop_error?: string
+  identity_mode?: string | null
+  /** `$BUCKYOS_ROOT` of that machine as its executor reports it. */
+  buckyos_root?: string | null
+}
+
+/** What this runtime allows: its own configuration, with the daemon URL's term. */
+export interface RuntimeGrant {
+  ops: string[]
+  roots: string[]
+  computer: ComputerAccess
+  expires_at_ms?: number | null
+}
+
+export interface RuntimeUsage {
+  sessions_total: number
+  last_used_at_ms?: number | null
+  last_session_id?: string | null
+  workspaces: number
+}
 
 export interface KnownRuntime {
   version: number
   runtime_id: string
-  kind: 'container' | 'host_native' | 'remote_node' | 'remote_ssh'
   name: string
-  description: string
+  desc: string
   runtime_host: string
-  exec: unknown
-  roots: string[]
-  capabilities: unknown
+  connector: RuntimeConnector
+  /** Switched on in the owner's settings. */
+  enabled: boolean
+  caps: RuntimeCaps
+  grant: RuntimeGrant
   availability: 'available' | 'runtime_unavailable' | 'permission_denied'
   builtin: boolean
-  /** The session-runtime new sessions take unless one is named or inherited. */
+  /** The owner's default runtime: the owner's machine; it may also be the private runtime. */
   default: boolean
-  computer: ComputerAccess
-  /** What its registrar declares it provides: decides the sessions' cmd_skills. */
-  baseline: RuntimeBaseline
-  /** Learned when it is checked (`os` linux | macos | windows). */
-  platform?: { os: string; arch: string; shell: string }
-  /** The last check of its standard tools: a hint, never the declaration. */
-  baseline_check?: { checked_at_ms: number; missing: string[]; ok: boolean; error?: string } | null
+  /** `retired`: withdrawn, expired or unregistered; kept for its history. */
+  lifecycle: 'active' | 'retired'
+  usage: RuntimeUsage
   revision: number
   registered_by: string
   registered_at_ms: number
@@ -326,20 +389,39 @@ export interface WorkspaceImportRequest {
   location: WorkspaceLocation
 }
 
-/** `AgentSettings.runtimes` as the owner chose them for this agent. */
-export type RuntimeBaseline = 'standard' | 'extended'
+/** `runtimes.ext_tools`: what the node's reconciler installed under a runtime's `tools/`. An Agent only ever reads this. */
+export interface RuntimeExtTools {
+  runtime_id: string
+  tools_root: string
+  /** `node_volume`: a worker's view of its node's tools volume. */
+  managed_by: 'node' | 'node_volume'
+  packages: Record<string, { version: string; origin: 'seed' | 'desired'; commands: Record<string, string> }>
+}
 
 export interface RuntimeSettings {
-  runtimes: Record<string, { enabled: boolean; computer: ComputerAccess; target: unknown; baseline?: RuntimeBaseline | null }>
+  runtimes: Record<string, { enabled: boolean; target: unknown }>
   default_runtime_id: string
+  /** The owner's choice; it stays while that runtime is switched off. */
+  configured_default_runtime_id: string | null
 }
 
 export interface RuntimeSettingPatch {
   runtime_id: string
   enabled?: boolean
-  computer?: ComputerAccess
-  baseline?: RuntimeBaseline | null
   default?: boolean
+}
+
+/** `runtimes.impact`: what switching a runtime off or removing it touches. */
+export interface RuntimeImpact {
+  runtime_id: string
+  owner_default: boolean
+  /** Sessions that started run on it and it is usable: it cannot be switched off or removed now. */
+  blocking: boolean
+  running_sessions: string[]
+  active_sessions: { session_id: string; kind: SessionKind; class: string; title: string; run_state: string }[]
+  pending_todos: { session_id: string; todo_id: string; title: string; status: string }[]
+  workspaces: { workspace_id: string; name: string; directory: string; lifecycle: string }[]
+  usage: RuntimeUsage
 }
 
 export interface ArtifactHead {
@@ -373,11 +455,25 @@ export interface IdentityText {
   i18n?: Record<string, string>
 }
 
+/** A Memory clue (`libopendan::memory::Hint`), as far as the page shows it. */
 export interface Hint {
+  layer: 'cognition' | 'perception' | 'clarification'
+  /** `item_x@3`, or `<sid>:<seq>` for a note not yet consolidated. */
+  reference: string
   id: string
-  time: string
-  sentence: string
-  kind: string
+  summary: string
+  kind?: string
+  state: string
+  observed_at?: string
+  session_id?: string
+}
+
+/** `cognition.query` (an active Memory query as one session). */
+export interface MemoryQueryResult {
+  status: 'not_triggered' | 'recalled' | 'unchanged'
+  cognitions: Hint[]
+  recent_perceptions: Hint[]
+  pending_in_scope: number
 }
 
 export interface ModuleStatus {
@@ -427,6 +523,10 @@ export interface AgentProfile {
   bio: string
   owner_did: string | null
   desktop_url: string | null
+  /** The control panel's id of this Agent; null outside a Zone. */
+  zone_agent_id: string | null
+  /** A read-only Agent's runtime may not write its profile: the owner's own session asks the control panel. */
+  read_only: boolean
   editable: boolean
 }
 
@@ -434,6 +534,22 @@ export interface ProfilePatch {
   display_name?: string
   avatar?: string
   bio?: string
+}
+
+export type MsgTunnelState = 'none' | 'pending' | 'bound' | 'failed' | 'skipped'
+
+// The agent's external message channel (only Telegram for now). The bot token
+// is never read back. A bot is bound only for an owner whose profile has a
+// Telegram account. A read-only agent's runtime may not change its channel:
+// the owner's own session asks the control panel for it (`agent_id`).
+export interface MsgTunnel {
+  agent_id: string
+  platform: 'telegram'
+  /** The bound bot's Telegram id; null: no bot is bound. */
+  bot_account_id: string | null
+  state: MsgTunnelState
+  owner_identity: boolean
+  read_only: boolean
 }
 
 export interface TokenCount {
@@ -469,7 +585,7 @@ export type GoalLifecycle = 'achieve' | 'maintain'
 export type GoalStatus = 'active' | 'paused' | 'achieved' | 'archived'
 export type EpochStart = 'created' | 'reopened' | 'restarted'
 export type EpochEnd = 'archived' | 'achieved' | 'restarted'
-export type ActivationReasonKind = 'created' | 'scheduled' | 'child' | 'feedback' | 'manual' | 'reopened' | 'restarted' | 'event' | 'answer'
+export type ActivationReasonKind = 'created' | 'scheduled' | 'child' | 'feedback' | 'manual' | 'reopened' | 'restarted' | 'event' | 'answer' | 'guarantee'
 export type ActivationOutcome = 'completed' | 'failed' | 'budget_exhausted' | 'stopped' | 'needs_input'
 export type ActivationDecision = 'no_action' | 'acted' | 'created_work' | 'needs_info' | 'unknown'
 export type GoalQuestionStatus = 'open' | 'answered' | 'dismissed' | 'expired' | 'canceled'
@@ -501,6 +617,7 @@ export interface GoalSkill {
 export interface ActivationBudget {
   max_total_tokens?: number
   max_runs?: number
+  max_wall_secs?: number
 }
 
 export interface PeriodBudget {
@@ -515,10 +632,55 @@ export interface GoalBudget {
   period?: PeriodBudget
 }
 
+/** `state/goals/<id>/checks/<version>.ts`. */
+export interface GoalCheckScript {
+  version: number
+  sha256: string
+  /** `package:<path>` | `owner` | `ui_session:<sid>` | `goal_session:<sid>`. */
+  source: string
+  /** The package script a built-in Goal started from: what "restore" copies again. */
+  package?: string
+  updated_at_ms: number
+}
+
+/** The gates of a run opportunity: hard guarantee, hard interval, period budget (`GoalBudget`) and the check. */
 export interface GoalScheduleSpec {
+  /** Check timetable (at least 60). */
   every_secs?: number
+  cron?: string
+  /** IANA zone of `cron`. */
+  timezone?: string
+  /** Changed through `goals.set_check` only. */
+  check?: GoalCheckScript
+  /** Absent: the agent's default. */
   min_interval_secs?: number
+  /** Absent: the agent's default; 0: off. */
+  guarantee_secs?: number
   start_on_create?: boolean
+  /** Absent: the agent's default. Changed through `goals.set_check` only. */
+  context?: GoalContext
+}
+
+/** What an Activation starts with besides its header: nothing, or the history of the Goal Session. */
+export type GoalContext = 'fresh' | 'carry'
+
+export interface GoalRevise {
+  expected_revision: number
+  reason?: string
+  budget?: GoalBudget
+  schedule?: GoalScheduleSpec
+}
+
+/** A change of the check script, the timetable or the context (not a content revision). */
+export interface GoalCheckChange {
+  script?: string
+  restore_package?: boolean
+  clear_script?: boolean
+  every_secs?: number
+  cron?: string
+  timezone?: string
+  context?: GoalContext
+  reason?: string
 }
 
 export interface GoalEpoch {
@@ -548,7 +710,8 @@ export interface GoalDefinition {
   constraints?: string[]
   initial_skills?: GoalSkill[]
   owner: string
-  created_by: { principal: string; via: string }
+  /** `work`: the Work that created it. */
+  created_by: { principal: string; via: string; work?: string }
   beneficiaries?: string[]
   budget?: GoalBudget
   schedule?: GoalScheduleSpec
@@ -637,6 +800,10 @@ export interface GoalQuestion {
   status?: GoalQuestionStatus
   answer?: string
   candidate_id?: string
+  /** Absent: free text only. */
+  options?: { id: string; label: string }[]
+  /** Free text is taken besides the options. */
+  allow_text?: boolean
 }
 
 export interface GoalWork {
@@ -661,6 +828,7 @@ export interface GoalUsage {
   activations?: number
   works?: number
   work_tokens?: number
+  job_tokens?: number
 }
 
 export interface ConsolidationReceipt {
@@ -725,6 +893,23 @@ export interface MaintenanceState {
   last_error?: string
 }
 
+export type HoldReason = 'min_interval' | 'period_budget' | 'agent_budget'
+
+/** Events waiting for the gate right now. */
+export interface GoalHold {
+  reason: HoldReason
+  since_ms: number
+  until_ms?: number
+  checked_at_ms: number
+}
+
+/** Events the gate held in the current period. */
+export interface GoalHolds {
+  period_start_ms: number
+  min_interval: number
+  budget: number
+}
+
 export interface GoalState {
   schema: string
   goal_id: string
@@ -740,6 +925,14 @@ export interface GoalState {
   recent_works?: RecentWork[]
   current_skills?: GoalSkill[]
   usage: GoalUsage
+  /** Activations in a row that ended `no_action`. */
+  consecutive_no_action: number
+  /** Activations in a row that failed, ran out of budget or left no valid result. */
+  activations_failed_in_a_row: number
+  /** Work taken in that did not succeed, in a row. */
+  works_failed_in_a_row: number
+  holding?: GoalHold
+  holds: GoalHolds
   last_error?: unknown
   maintenance?: MaintenanceState
   updated_at_ms?: number
@@ -751,38 +944,38 @@ export interface PendingFire {
   missed: number
 }
 
-export interface MaintenancePending {
-  new?: number
-  due?: number
-  waiting?: number
-  retry_cleanup?: number
-  next_deadline?: string
-  oldest_at_ms?: number
+export type CheckOutcome = 'true' | 'false' | 'error'
+
+/** The last check the host ran. */
+export interface CheckRecord {
+  at_ms: number
+  outcome: CheckOutcome
+  reason?: string
+  script_version: number
+  elapsed_ms: number
+  /** Title of the notification the check had the host send. */
+  notified?: string
+  /** It ran while the gate held the goal's inferences (`min_interval | period_budget | agent_budget | guarantee | waiting`): a `true` was set aside. */
+  held?: string
 }
 
-/** `no_work | no_change | active | mechanical | paused | disabled | unknown | backoff | period_budget`. */
-export interface MaintenanceGate {
-  status: string
-  last_checked_slot?: number
-  last_baseline_slot?: number
-  last_checked_at_ms?: number
-  last_full_check_at_ms?: number
-  last_skip_reason?: string
-  last_inputs_digest?: string
-  pending?: MaintenancePending
-  due_reviews?: number
-  next_review_at?: string
-  unfinished_receipts?: number
-  last_run_at_ms?: number
-  last_run_slot?: number
-  backoff_until_ms?: number
-  backoff_level?: number
-  last_error?: string
+/** What the gate did in the current period. */
+export interface GateStats {
+  period_start_ms: number
+  skipped_min_interval: number
+  skipped_budget: number
+  checks_true: number
+  checks_false: number
+  checks_error: number
+  guarantees: number
+  /** Notifications the checks had the host send (no inference). */
+  notified: number
 }
 
 export interface SkippedFire {
   slot: number
   at_ms: number
+  /** `paused | not_active | min_interval | period_budget | agent_budget | guarantee | waiting | check_false | check_error`. */
   reason: string
 }
 
@@ -790,7 +983,8 @@ export interface GoalSchedule {
   schema: string
   goal_id: string
   backend: string
-  every_secs?: number
+  /** `every:<secs>` | `cron:<expr>@<zone>`. */
+  timetable?: string
   last_slot?: number
   pending?: PendingFire
   last_posted_key?: string
@@ -798,6 +992,327 @@ export interface GoalSchedule {
   start_posted_epoch?: number
   skipped?: SkippedFire[]
   last_error?: string
-  gate?: MaintenanceGate
+  last_check?: CheckRecord
+  /** Checks in a row that failed. */
+  check_errors: number
+  last_check_error?: string
+  check_state?: unknown
+  stats: GateStats
+  guarantee_posted_for_ms: number
+  /** A built-in Goal switched off in `agent.toml`, or every duty of it by the owner: no session, no checks, no jobs. */
+  switched_off: boolean
   updated_at_ms?: number
+}
+
+/** One statistics period (`goals.stats`; the current one is not over yet). */
+export interface GoalPeriod {
+  start_ms: number
+  end_ms: number
+  start: string
+  activations: number
+  decisions: Record<string, number>
+  outcomes: Record<string, number>
+  reasons: Record<string, number>
+  works_created: number
+  tokens_by_goal: number
+  tokens_by_works: number
+  tokens_by_jobs: number
+  job_runs_ok: number
+  job_runs_failed: number
+  tokens_per_activation: number
+  checks_true: number
+  checks_false: number
+  checks_error: number
+  notifications_by_checks: number
+  skipped_by_interval: number
+  skipped_by_budget: number
+  hard_guarantees: number
+}
+
+export interface GoalStats {
+  goal_id: string
+  period_secs: number
+  /** Oldest first; the last one is the current period. */
+  periods: GoalPeriod[]
+  no_action_in_a_row: number
+  activations_failed_in_a_row: number
+  works_failed_in_a_row: number
+  check_errors_in_a_row: number
+}
+
+// Goal jobs (`state/goals/<goal_id>/jobs/<job_id>/`), mirroring lib_opendan/src/goal_jobs.rs.
+export type JobRunStatus = 'ok' | 'failed' | 'timeout' | 'killed'
+
+export interface GoalJob {
+  schema: string
+  goal_id: string
+  job_id: string
+  title: string
+  /** The installed program. */
+  version: number
+  command: string[]
+  every_secs?: number
+  cron?: string
+  timezone?: string
+  timeout_secs: number
+  enabled: boolean
+  updated_at_ms: number
+  /** `owner | ui_session:<sid> | work_session:<sid> | goal_session:<sid>`. */
+  updated_by: string
+}
+
+export interface JobRun {
+  run_id: string
+  version: number
+  at_ms: number
+  ended_at_ms: number
+  status: JobRunStatus
+  /** Why it failed: `transient | auth | program | budget`. */
+  kind?: string
+  summary: string
+  metrics?: unknown
+  /** `schedule | install | manual`. */
+  trigger: string
+  exit_code?: number
+  attempts: number
+  /** Model tokens it used. */
+  tokens: number
+  request_id?: string
+}
+
+export interface JobRunning {
+  run_id: string
+  version: number
+  at_ms: number
+  trigger: string
+  pid?: number
+}
+
+export interface JobView extends GoalJob {
+  running?: JobRunning
+  last_run?: JobRun
+  /** Runs in a row that failed. */
+  failures: number
+  next_at_ms?: number
+  /** Versions kept, oldest first (the installed one included). */
+  versions: number[]
+}
+
+export interface JobRequest {
+  request_id: string
+  by: string
+  at_ms: number
+}
+
+/** Skills (`libopendan::skills`, `protocol::SkillMeta`). */
+export type SkillKind = 'work' | 'plan' | 'goal'
+export type SkillOrigin = 'package' | 'installed' | 'imported' | 'local'
+
+export interface SkillDisabled {
+  at_ms: number
+  by: string
+  reason?: string
+}
+
+/** How often sessions were created with a manual. */
+export interface SkillUsage {
+  frozen: number
+  last_ms: number
+  recent_sessions?: string[]
+}
+
+export interface SkillInstallState {
+  risk?: { level: string; accepted_by: string; accepted_at_ms: number; plan_digest: string } | null
+}
+
+export type PikgSecurityLevel = 'system' | 'trusted' | 'friend' | 'self_signed' | 'stranger' | 'unsigned'
+export type PikgRiskLevel = 'low' | 'medium' | 'high'
+
+/** What every landing side of a `.pikg` records (AppId, version, levels, who approved it, where it came from). */
+export interface PikgInstallRecord {
+  app_id: string
+  version: string
+  app_doc_object_id: string
+  pikg_digest: string
+  security_level: PikgSecurityLevel
+  risk_level: PikgRiskLevel
+  signer_did?: string | null
+  approved_by: string
+  approved_at: number
+  source?: { kind: string; referrer?: string; curator?: string; note?: string }
+}
+
+export interface SkillInstallRecord {
+  /** Name as shown; a skill package is told from another by `pikg.app_id`. */
+  package: string
+  version: string
+  digest: string
+  installed_at_ms: number
+  installed_by: string
+  imported_from?: unknown
+  /** Installed from a skill package (`.pikg`). */
+  pikg?: PikgInstallRecord | null
+}
+
+export interface SkillMeta {
+  kind: SkillKind
+  name: string
+  /** `ui` | `ui,work`; absent: work. */
+  scope?: string
+  description: string
+  requires?: string
+  origin: SkillOrigin
+  install?: SkillInstallRecord | null
+  platforms?: string[]
+  commands?: string[]
+  /** Bytes of the manual's body. */
+  size: number
+  references?: string[]
+  enabled: boolean
+  disabled?: SkillDisabled | null
+  usage?: SkillUsage | null
+  install_state?: SkillInstallState | null
+}
+
+export interface SkillAudit {
+  at_ms: number
+  by: string
+  action: string
+  skill?: string
+  note?: string
+}
+
+/** `.meta/skills_state.json`. */
+export interface SkillsState {
+  disabled?: Record<string, SkillDisabled>
+  ui_cmd_skills?: string[] | null
+  /** By `<kind>:<name>`; `none`: work created without any manual. */
+  usage?: Record<string, SkillUsage>
+  install?: Record<string, SkillInstallState>
+  audit?: SkillAudit[]
+  /** The owner's switches of the self improvement Goal's duties; a duty that is not there is on. */
+  self_improve?: Record<string, boolean>
+}
+
+/** The manuals every new conversation takes. */
+export interface UiSkills {
+  names: string[]
+  source: 'state' | 'template'
+  total_bytes: number
+  available?: string[]
+}
+
+/** A command a manual names: the extension package that provides it and whether the Zone has that package installed.
+ * No `package`: no extension package provides it. Nothing says whether it is on a machine: that shows when it runs. */
+export interface SkillCommandSource {
+  command: string
+  package?: string
+  installed: boolean
+}
+
+/** One work skill as the owner sees it (`skills.status`); nothing is probed. */
+export interface SkillStatus {
+  name: string
+  scope: 'work' | 'ui' | 'ui,work'
+  enabled: boolean
+  /** Why it is off; `null`: on. */
+  off: string | null
+  requires: string
+  /** Empty: every platform. */
+  platforms: string[]
+  /** The standard commands every runtime has are left out. */
+  commands: SkillCommandSource[]
+}
+
+export interface SkillsStatus {
+  skills: SkillStatus[]
+}
+
+/** What this page installs itself: a draft on the AgentRoot. Skill packages (`.pikg`) go through the system installer. */
+export type SkillSource = { draft: string }
+
+export interface SkillFinding {
+  code: string
+  level: 'error' | 'block' | 'high' | 'medium' | 'low'
+  where: string
+  note: string
+}
+
+export interface PlannedSkill extends SkillMeta {
+  /** Origin of the skill of the same name it would replace. */
+  replaces?: string | null
+}
+
+export interface InstallPlan {
+  package: string
+  version: string
+  digest: string
+  plan_digest: string
+  skills: PlannedSkill[]
+  risk: { level: 'low' | 'medium' | 'high'; findings: SkillFinding[] }
+  /** Where the commands of each work skill in the package come from. */
+  command_sources: { name: string; commands: SkillCommandSource[] }[]
+  /** Skills of the package's earlier version the new one no longer has (`<kind>:<name>`). */
+  removes?: string[]
+  /** Why it cannot be installed as it is. */
+  blockers?: SkillFinding[]
+}
+
+export interface SkillDraft {
+  slug: string
+  /** `draft.json`: `imported_from`, how the text was split, what was verified, the risk text. */
+  draft: unknown
+  skills: SkillMeta[]
+  files: string[]
+  updated_at_ms: number
+  error?: string | null
+}
+
+export interface SkillImportRequest {
+  text: string
+  name?: string
+  scope?: string
+  source?: string
+}
+
+export type MemoryLayer = 'cognition' | 'perception'
+
+/** One line of the owner's view of Memory (`memory.list`, `memory.overview`). */
+export interface MemoryEntry {
+  layer: MemoryLayer
+  reference: string
+  summary: string
+  kind: string
+  /** Cognition: `active | disputed`. Perception: `pending | deferred | absorbed | duplicate | discarded`. */
+  state: string
+  at_ms: number
+  revised_at_ms?: number
+  /** A cognition: its current revision (what a delete expects). */
+  revision?: number
+  subjects: string[]
+  session_id?: string
+  deletable: boolean
+  /** A perception already consolidated: the cognitions that took it in. */
+  absorbed_into?: string[]
+  /** A perception whose body was cleaned. */
+  cleared?: boolean
+}
+
+export interface MemoryOverview {
+  cognitions: { current: number }
+  perceptions: { total: number; pending: number }
+  last_consolidation_at_ms: number | null
+  maintenance_goal_id: string | null
+  recent: { cognitions: MemoryEntry[]; perceptions: MemoryEntry[] }
+}
+
+export interface MemoryPage {
+  entries: MemoryEntry[]
+  next_cursor?: string | null
+}
+
+/** `memory.read`: the entry, its revision (cognition) and the record itself (a cognition with its sources). */
+export interface MemoryDetail {
+  /** What `memory.read` returns, shown as it is. */
+  detail: unknown
 }

@@ -94,6 +94,13 @@ pub fn export_snapshot(doc: &LoroDoc) -> WsResult<Vec<u8>> {
     doc.export(ExportMode::Snapshot).map_err(crdt_err)
 }
 
+/// A snapshot without the edit history before the document's current version (a session's run Workspace starts
+/// from the content, not from how it was written: 第四期规划 §3.1).
+pub fn export_shallow(doc: &LoroDoc) -> WsResult<Vec<u8>> {
+    doc.commit();
+    doc.export(ExportMode::shallow_snapshot(&doc.oplog_frontiers())).map_err(crdt_err)
+}
+
 pub fn export_updates(doc: &LoroDoc, since: &VersionVector) -> WsResult<Vec<u8>> {
     doc.commit();
     doc.export(ExportMode::updates(since)).map_err(crdt_err)
@@ -467,11 +474,15 @@ fn unmoved(old: &Validated, new: &Validated) -> BTreeSet<String> {
 /// `struct_rev` bumped only for new or moved blocks (design doc §3.3.3).
 pub fn next_block_index(old_index: &BlockIndex, old: &Validated, new: &Validated, seq: u64) -> BlockIndex {
     let keep = unmoved(old, new);
+    block_index_with_moves(old_index, new, seq, |id| !keep.contains(id))
+}
+
+pub(crate) fn block_index_with_moves(old_index: &BlockIndex, new: &Validated, seq: u64, moved: impl Fn(&str) -> bool) -> BlockIndex {
     new.blocks
         .iter()
         .map(|(id, (parent, node_type, hash))| {
             let struct_rev = match old_index.get(id) {
-                Some(o) if keep.contains(id) => o.struct_rev,
+                Some(o) if !moved(id) => o.struct_rev,
                 _ => seq,
             };
             (id.clone(), BlockInfo { parent: parent.clone(), node_type: node_type.clone(), hash: hash.clone(), struct_rev })
@@ -823,13 +834,17 @@ fn shallow(node: &Value) -> Value {
 pub fn diff_blocks(entity_id: &str, base: &Value, target: &Value, base_index: &BlockIndex) -> WsResult<Vec<Value>> {
     let b = index_blocks(base);
     let t = index_blocks(target);
-    // survivors: present on both sides, not a re-typed container, with all ancestors surviving on both sides
+    // survivors: present on both sides, not a re-typed container (a re-typed leaf is replaced in place), with all
+    // ancestors surviving on both sides
     let mut alive: BTreeSet<String> = b
         .iter()
         .filter(|(id, bl)| {
             t.get(*id).is_some_and(|tl| {
-                let ty = bl.node["type"].as_str().unwrap_or("");
-                bl.node["type"] == tl.node["type"] && (!is_container_block(ty) || shallow(&bl.node) == shallow(&tl.node))
+                let (bt, tt) = (bl.node["type"].as_str().unwrap_or(""), tl.node["type"].as_str().unwrap_or(""));
+                if !is_container_block(bt) && !is_container_block(tt) {
+                    return true;
+                }
+                bt == tt && shallow(&bl.node) == shallow(&tl.node)
             })
         })
         .map(|(id, _)| id.clone())
@@ -881,8 +896,11 @@ pub fn diff_blocks(entity_id: &str, base: &Value, target: &Value, base_index: &B
             dels.push(json!({ "block_id": id, "expect": expect(id, true, true) }));
         }
     }
-    if !dels.is_empty() {
-        ops.push(json!({ "op": "richtext.delete_blocks", "entity_id": entity_id, "blocks": dels }));
+    // nothing survives: the new blocks go in first, so the document is never empty in between
+    let delete = (!dels.is_empty()).then(|| json!({ "op": "richtext.delete_blocks", "entity_id": entity_id, "blocks": dels }));
+    let delete_last = alive.is_empty();
+    if let Some(d) = delete.clone().filter(|_| !delete_last) {
+        ops.push(d);
     }
     // 2. which survivors keep their place
     let mut keep = BTreeSet::new();
@@ -923,6 +941,9 @@ pub fn diff_blocks(entity_id: &str, base: &Value, target: &Value, base_index: &B
             ops.push(json!({ "op": "richtext.replace_block", "entity_id": entity_id, "block_id": id,
                              "expect": expect(id, true, false), "node": tl.node }));
         }
+    }
+    if let Some(d) = delete.filter(|_| delete_last) {
+        ops.push(d);
     }
     Ok(ops)
 }

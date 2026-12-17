@@ -1,41 +1,62 @@
 mod agent_daemon;
 mod agent_mgr;
+mod agent_signing;
 mod agent_runtimes;
+mod aiws_pkg;
 mod app_install_deployer;
 mod app_login;
 mod app_install_driver;
 mod app_install_engine;
+mod app_install_frontdoor;
 mod app_install_planner;
 mod app_install_resolver;
 mod app_install_runner;
 mod app_installer;
+mod app_did_publication;
 mod app_mutation;
 mod app_package_namespace;
 mod app_servcie_mgr;
+mod app_shelf;
 mod app_staging;
+mod ext_tools_feed;
+mod ext_tools_mgr;
+mod main_agent;
+mod model_apps;
 mod buckets;
 mod cluster_mgr;
+mod config_feed_settings;
 mod dashboard;
 mod desktop_folder;
 mod diagnostic_mgr;
 mod download_mgr;
 mod exclusive_invite;
 mod federation;
+mod federation_context;
+mod share_session;
+mod oauth;
+mod owner;
 mod image_data_url;
+mod invoke;
 mod ndn_download;
-mod pikg;
+use buckyos_api::pikg;
 mod pre_install_reconciler;
 mod product;
 mod redaction;
 mod sso_entry;
+mod resource_share;
 mod sso_identity;
 mod sso_settings;
 mod sys_auth_backend;
 mod sys_log_mgr;
 mod task_ops;
+#[cfg(test)]
+mod test_system_config;
 mod ui_session_mgr;
 mod user_group_mgr;
 mod user_mgr;
+mod user_preferences;
+mod zone_domain;
+mod zone_file;
 mod zone_mgr;
 
 use diagnostic_mgr::DiagnosticBundleEntry;
@@ -147,20 +168,29 @@ impl RpcAuthPrincipal {
                 method,
                 "executor.online.list"
                     | "executor.stream.open"
+                    | "owner.context"
+                    | "owner.resolve"
+                    | "owner.prepare"
+                    | "owner.sharing.discover"
+                    | "owner.sharing.check"
                     | "ui.locale.get"
                     | "ui.dashboard"
                     | "user.list"
                     | "user.get"
                     | "user.profile.get"
                     | "user.invite.get"
+                    | "user.main_agent.get"
                     | "user_group.list"
                     | "agent.check_name"
                     | "agent.list_templates"
+                    | "agent.template.update_plan"
                     | "agent.create.status"
                     | "agent.list"
                     | "agent.get"
                     | "agent.profile.get"
                     | "agent.runtime_directory"
+                    | "agent.runtime_catalog"
+                    | "agent.runtime_enable"
                     | "system.overview"
                     | "system.buckyos_info.get"
                     | "system.product.get"
@@ -177,11 +207,18 @@ impl RpcAuthPrincipal {
                     | "apps.list"
                     | "apps.details"
                     | "apps.status"
+                    | "apps.shelf.list"
                     | "apps.availability.get"
                     | "apps.availability.check"
                     | "apps.staging.status"
                     | "apps.install.status"
+                    | "apps.install.model_failures"
                     | "apps.upgrade.check"
+                    | "ext_tools.catalog"
+                    | "ext_tools.status"
+                    | "ext_tools.download"
+                    | "ext_tools.skills"
+                    | "ext_tools.plan"
                     | "zone.overview"
                     | "zone.devices.list"
                     | "zone.certificates.list"
@@ -479,6 +516,7 @@ struct ControlPanelServer {
     running_download_tasks: Arc<Mutex<HashSet<String>>>,
     metrics_snapshot: Arc<RwLock<SystemMetricsSnapshot>>,
     pending_sso_logins: Arc<Mutex<HashMap<u64, sys_auth_backend::PendingSsoLogin>>>,
+    native_invite_proofs: Arc<Mutex<HashMap<String, share_session::NativeProof>>>,
     pending_did_logins: Arc<Mutex<HashMap<String, federation::PendingDidLogin>>>,
     external_profiles: Arc<std::sync::Mutex<HashMap<String, buckyos_api::FederationProfile>>>,
     registration_limiter: Arc<std::sync::Mutex<sso_entry::RegistrationLimiter>>,
@@ -499,6 +537,7 @@ impl ControlPanelServer {
         Self::start_metrics_sampler(metrics_snapshot.clone());
         let staging_store = Arc::new(app_staging::PikgStagingStore::new());
         let staging_gc = staging_store.clone();
+        app_servcie_mgr::spawn_app_doc_state_checker();
         tokio::spawn(async move {
             if let Err(error) = staging_gc.gc().await {
                 log::warn!("pikg staging startup GC failed: {error}");
@@ -519,6 +558,7 @@ impl ControlPanelServer {
             running_download_tasks: Arc::new(Mutex::new(HashSet::new())),
             metrics_snapshot,
             pending_sso_logins: Arc::new(Mutex::new(HashMap::new())),
+            native_invite_proofs: Arc::default(),
             pending_did_logins: Arc::new(Mutex::new(HashMap::new())),
             external_profiles: Arc::new(std::sync::Mutex::new(HashMap::new())),
             registration_limiter: Arc::new(std::sync::Mutex::new(
@@ -770,6 +810,8 @@ impl ControlPanelServer {
     fn typed_params<T: serde::de::DeserializeOwned>(req: &RPCRequest) -> Result<T, RPCErrors> {
         let mut params = req.params.clone();
         if let Some(object) = params.as_object_mut() {
+            object.remove("__native_proof");
+            object.remove("__oauth_proof");
             object.remove(REQ_HOST_PARAM);
             object.remove(REQ_ORIGIN_PARAM);
             object.remove("session_token");
@@ -1041,6 +1083,10 @@ impl ControlPanelServer {
         let req_origin = get_buckyos_api_runtime().ok().and_then(|runtime| {
             Self::request_origin(&req, !runtime.force_https, runtime.node_gateway_port).ok()
         });
+        // A sibling App must never be able to spend a browser proof on the Zone root.
+        let proof_cookies = req.headers().get(http::header::ORIGIN).and_then(|h| h.to_str().ok())
+            .filter(|origin| Some(*origin) == req_origin.as_deref())
+            .and_then(|_| req.headers().get(http::header::COOKIE)?.to_str().ok()).map(str::to_owned);
         let client_ip = match info.src_addr.as_ref() {
             Some(addr) => match addr.parse::<SocketAddr>() {
                 Ok(socket_addr) => socket_addr.ip(),
@@ -1143,6 +1189,7 @@ impl ControlPanelServer {
             }
         }
 
+        share_session::attach_proofs(&mut rpc_request,proof_cookies.as_deref());
         let req_seq = rpc_request.seq;
         let req_trace_id = rpc_request.trace_id.clone();
         let carries_credentials = rpc_request.method.starts_with("auth.");
@@ -1232,6 +1279,7 @@ impl ControlPanelServer {
     ) -> Result<futures::future::BoxFuture<'a, Result<RPCResponse, RPCErrors>>, RPCErrors> {
         Ok(match req.method.as_str() {
             method if method.starts_with("executor.") => Box::pin(self.handle_agent_daemon_rpc(req, principal)),
+            method if method.starts_with("owner.") => Box::pin(self.handle_owner(req, principal)),
             // UI bootstrap
             "ui.locale.get" => Box::pin(self.handle_ui_locale_get(req)),
             "ui.locale.set" => Box::pin(self.handle_ui_locale_set(req)),
@@ -1243,6 +1291,10 @@ impl ControlPanelServer {
             }
             "auth.current_identity" => Box::pin(self.handle_auth_current_identity(req, principal)),
             "auth.sso_config" => Box::pin(self.handle_auth_sso_config(req)),
+            "resource.share.verify_grant" => Box::pin(self.handle_share_verify_grant(req, principal)),
+            "resource.share.issue" => Box::pin(self.handle_share_issue(req, principal)),
+            "auth.share.describe" => Box::pin(self.handle_share_describe(req)),
+            "apps.share.get" | "apps.share.set" => Box::pin(self.handle_share_policy(req, principal)),
             "auth.entry.describe" => Box::pin(self.handle_auth_entry_describe(req)),
             "auth.register" => Box::pin(self.handle_auth_register(req, ip_from)),
             "auth.invite.describe" => Box::pin(self.handle_auth_invite_describe(req)),
@@ -1254,7 +1306,10 @@ impl ControlPanelServer {
             "auth.invite.set_password" => {
                 Box::pin(self.handle_auth_invite_set_password(req, principal))
             }
+            "auth.oauth.begin" => Box::pin(self.handle_oauth_begin(req)),
+            "auth.share.accept" | "auth.share.identity" => Box::pin(self.handle_share_session(req,principal)),
             "auth.did.begin" => Box::pin(self.handle_auth_did_begin(req)),
+            "auth.federation.consents" | "auth.federation.forget" => Box::pin(self.handle_federation_consents(req, principal)),
             "auth.federation.describe" => {
                 Box::pin(self.handle_auth_federation_describe(req, principal))
             }
@@ -1264,19 +1319,39 @@ impl ControlPanelServer {
             "auth.federation.deny" => Box::pin(self.handle_auth_federation_deny(req, principal)),
             "sso.settings.get" => Box::pin(self.handle_sso_settings_get(req, principal)),
             "sso.settings.set" => Box::pin(self.handle_sso_settings_set(req, principal)),
+            "sso.oauth_source.accounts" => {
+                Box::pin(self.handle_sso_oauth_source_accounts(req, principal))
+            }
+            "config_feed.publishers.get" => {
+                Box::pin(self.handle_config_feed_publishers_get(req, principal))
+            }
+            "config_feed.publishers.set" => {
+                Box::pin(self.handle_config_feed_publishers_set(req, principal))
+            }
+            "config_feed.sources.get" => Box::pin(self.handle_config_feed_sources_get(req, principal)),
+            "config_feed.sources.set" => Box::pin(self.handle_config_feed_sources_set(req, principal)),
 
             // User Mgr
             "user.list" => Box::pin(self.handle_user_list(req, principal)),
             "user.get" => Box::pin(self.handle_user_get(req, principal)),
             "user.create" => Box::pin(self.handle_user_create(req, principal)),
+            "user.did_binding.add" => Box::pin(self.handle_user_did_binding_add(req, principal)),
+            "user.did_binding.remove" => {
+                Box::pin(self.handle_user_did_binding_remove(req, principal))
+            }
+            "user.did_binding.list" => Box::pin(self.handle_user_did_binding_list(req, principal)),
             "user.update" => Box::pin(self.handle_user_update(req, principal)),
             "user.update_contact" => Box::pin(self.handle_user_update_contact(req, principal)),
             "user.profile.get" => Box::pin(self.handle_user_profile_get(req, principal)),
+            "user.preferences.get" => Box::pin(self.handle_user_preferences_get(req, principal)),
+            "user.main_agent.get" => Box::pin(self.handle_user_main_agent_get(req, principal)),
+            "user.main_agent.set" => Box::pin(self.handle_user_main_agent_set(req, principal)),
             "user.profile.set" => Box::pin(self.handle_user_profile_set(req, principal)),
             "user.set_msg_tunnel" => Box::pin(self.handle_user_set_msg_tunnel(req, principal)),
             "user.remove_msg_tunnel" => {
                 Box::pin(self.handle_user_remove_msg_tunnel(req, principal))
             }
+            "user.invite.directory" => Box::pin(self.handle_user_invite_directory(req, principal)),
             "user.invite.create" => Box::pin(self.handle_user_invite_create(req, principal)),
             "user.invite.get" => Box::pin(self.handle_user_invite_get(req, principal)),
             "user.invite.accept" => Box::pin(self.handle_user_invite_accept(req, principal)),
@@ -1325,6 +1400,10 @@ impl ControlPanelServer {
 
             "agent.check_name" => Box::pin(self.handle_agent_check_name(req, principal)),
             "agent.list_templates" => Box::pin(self.handle_agent_list_templates(req, principal)),
+            "agent.template.delete" => Box::pin(self.handle_agent_template_delete(req, principal)),
+            "agent.template.update_plan" => Box::pin(self.handle_agent_template_update_plan(req, principal)),
+            "agent.template.update" => Box::pin(self.handle_agent_template_update(req, principal)),
+            agent_signing::SIGN_APP_DOC_METHOD => Box::pin(self.handle_agent_sign_app_doc(req, principal)),
             "agent.create" => Box::pin(self.handle_agent_create(req, principal)),
             "agent.create.status" => Box::pin(self.handle_agent_create_status(req, principal)),
             "agent.create.retry" => Box::pin(self.handle_agent_create_retry(req, principal)),
@@ -1335,6 +1414,9 @@ impl ControlPanelServer {
             "agent.delete" => Box::pin(self.handle_agent_delete(req, principal)),
             "agent.profile.get" => Box::pin(self.handle_agent_profile_get(req, principal)),
             "agent.runtime_directory" => Box::pin(self.handle_agent_runtime_directory(req, principal)),
+            "agent.runtime_catalog" => Box::pin(self.handle_agent_runtime_catalog(req, principal)),
+            "agent.runtime_enable" => Box::pin(self.handle_agent_runtime_enable(req, principal)),
+            "node.owner_agents_set" => Box::pin(self.handle_node_owner_agents_set(req, principal)),
             "agent.profile.set" => Box::pin(self.handle_agent_profile_set(req, principal)),
             "agent.set_msg_tunnel" => Box::pin(self.handle_agent_set_msg_tunnel(req, principal)),
             "agent.remove_msg_tunnel" => {
@@ -1371,11 +1453,20 @@ impl ControlPanelServer {
             "task.retry" => Box::pin(self.handle_task_retry(req, principal)),
             "diagnostic.collect" => Box::pin(self.handle_diagnostic_collect(req, principal)),
             "diagnostic.export" => Box::pin(self.handle_diagnostic_export(req, principal)),
+            "invoke.resolve" => Box::pin(self.handle_invoke_resolve(req, principal)),
             "download.create" => Box::pin(self.handle_download_create(req, principal)),
             "system.update.check" => Box::pin(self.handle_unimplemented(req, "Check updates")),
             "system.update.apply" => Box::pin(self.handle_unimplemented(req, "Apply update")),
 
             //AppMgr
+            "ext_tools.catalog" => Box::pin(self.handle_ext_tools_catalog(req)),
+            "ext_tools.status" => Box::pin(self.handle_ext_tools_status(req)),
+            "ext_tools.check_feed" => Box::pin(self.handle_ext_tools_check_feed(req, principal)),
+            "ext_tools.plan" => Box::pin(self.handle_ext_tools_plan(req)),
+            "ext_tools.set_desired" => Box::pin(self.handle_ext_tools_set_desired(req, principal)),
+            "ext_tools.download" => Box::pin(self.handle_ext_tools_download(req, principal)),
+            "ext_tools.import" => Box::pin(self.handle_ext_tools_import(req, principal)),
+            "ext_tools.skills" => Box::pin(self.handle_ext_tools_skills(req, principal)),
             "apps.list" => Box::pin(self.handle_apps_list(req, principal)),
             "apps.details" => Box::pin(self.handle_app_detials(req, principal)),
             "apps.status" => Box::pin(self.handle_apps_status(req, principal)),
@@ -1396,6 +1487,10 @@ impl ControlPanelServer {
             "apps.install.retry" => Box::pin(self.handle_apps_install_retry(req, principal)),
             "apps.install.cancel" => Box::pin(self.handle_apps_install_cancel(req, principal)),
             "apps.install.status" => Box::pin(self.handle_apps_install_status(req, principal)),
+            "apps.install.model_failures" => {
+                Box::pin(self.handle_apps_install_model_failures(req, principal))
+            }
+            "apps.install.abandon" => Box::pin(self.handle_apps_install_abandon(req, principal)),
             "apps.upgrade.check" => Box::pin(self.handle_apps_update_availability(req, principal)),
             "apps.upgrade" => Box::pin(self.handle_apps_upgrade_batch(req, principal)),
             "apps.uninstall" => Box::pin(self.handle_apps_uninstall(req, principal)),
@@ -1403,6 +1498,11 @@ impl ControlPanelServer {
             "apps.stop" => Box::pin(self.handle_apps_stop(req, principal)),
             "apps.restart" => Box::pin(self.handle_apps_restart(req, principal)),
             "app.publish" => Box::pin(self.handle_app_publish(req, principal)),
+            "apps.shelf.publish" => Box::pin(self.handle_apps_shelf_publish(req, principal)),
+            "apps.shelf.list" => Box::pin(self.handle_apps_shelf_list(req, principal)),
+            "apps.shelf.unpublish" => Box::pin(self.handle_apps_shelf_unpublish(req, principal)),
+            "apps.rollback" => Box::pin(self.handle_apps_rollback(req, principal)),
+            "apps.reconfigure" => Box::pin(self.handle_apps_reconfigure(req, principal)),
 
             //ZoneMgr
             "zone.overview" => Box::pin(self.handle_zone_overview(req)),
@@ -1410,6 +1510,9 @@ impl ControlPanelServer {
             "zone.certificates.list" => Box::pin(self.handle_zone_certificates_list(req)),
             "zone.presentation.get" => Box::pin(self.handle_zone_presentation_get(req)),
             "zone.presentation.set" => Box::pin(self.handle_zone_presentation_set(req, principal)),
+            method if method.starts_with(zone_domain::ZONE_DOMAIN_PREFIX) => {
+                Box::pin(self.handle_zone_domain(req, principal))
+            }
             "gateway.overview" => Box::pin(self.handle_gateway_overview(req)),
             "gateway.file.get" => Box::pin(self.handle_gateway_file_get(req)),
             "container.overview" => Box::pin(self.handle_container_overview(req)),
@@ -1430,6 +1533,25 @@ impl HttpServer for ControlPanelServer {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
 
+        if matches!(method, Method::GET | Method::HEAD)
+            && matches!(path.as_str(), "/sysdlg/saveas" | "/sysdlg/app_installer")
+        {
+            let index = std::env::current_exe()
+                .map_err(|e| server_err!(ServerErrorCode::InvalidData, "{e}"))?
+                .with_file_name("web")
+                .join("index.html");
+            let page = tokio::fs::read(index)
+                .await
+                .map_err(|e| server_err!(ServerErrorCode::InvalidData, "{e}"))?;
+            return http::Response::builder()
+                .header(CONTENT_TYPE, "text/html; charset=utf-8")
+                .header(CACHE_CONTROL, "no-store")
+                .header("content-security-policy", "frame-ancestors 'none'")
+                .header("referrer-policy", "no-referrer")
+                .body(Self::boxed_http_body(if method == Method::HEAD { vec![] } else { page }))
+                .map_err(|e| server_err!(ServerErrorCode::InvalidData, "{e}"));
+        }
+
         if method == Method::GET && path.starts_with("/kapi/control-panel/executor/") {
             return self.serve_agent_daemon_ws(req).await;
         }
@@ -1437,6 +1559,10 @@ impl HttpServer for ControlPanelServer {
         if method == Method::GET && path == "/sso_callback" {
             return self.serve_sso_callback(req, info).await;
         }
+        if method == Method::GET && path.starts_with("/sso/oauth/") {
+            return self.serve_oauth(req).await;
+        }
+        if method == Method::GET && path == "/sso/did_start" { return self.serve_did_start(req).await; }
         if method == Method::GET && path == federation::DID_CALLBACK_PATH {
             return self.serve_did_callback(req).await;
         }
@@ -1495,6 +1621,9 @@ pub async fn start_control_panel_service() -> anyhow::Result<()> {
         BuckyOSRuntimeType::KernelService,
     )
     .await?;
+    if let Err(error) = runtime.load_device_private_key() {
+        log::warn!("federation app_context signing unavailable: {error}");
+    }
     let login_result = runtime.login().await;
     if login_result.is_err() {
         log::error!(
@@ -1520,8 +1649,16 @@ pub async fn start_control_panel_service() -> anyhow::Result<()> {
         .map_err(|err| anyhow::anyhow!("register control-panel runtime failed: {}", err))?;
 
     let control_panel_server = ControlPanelServer::new();
+    // Every product rule below (install admission, the Agent run slot,
+    // `system.product.get`) reads `system/product`: publish it first.
+    product::publish_installed_product().await.map_err(|error| {
+        log::error!("publish product profile failed: {:?}", error);
+        error
+    })?;
     // Agent 运行时 App 的本地 AppDoc 授权只在内存中，恢复安装任务前先重新注册。
     agent_mgr::register_agent_runtime_authorities().await;
+    // Model Apps resolve through the `local-models` feed: registered before install tasks resume.
+    model_apps::start_model_app_feed().await;
     // 启动安装任务恢复循环；正常路径由业务 RPC 直接执行，TaskManager
     // 启动扫描/低频 sweep 恢复重启前或异常遗漏的非终态安装事务。
     control_panel_server.install_runner.start();
@@ -1538,6 +1675,7 @@ pub async fn start_control_panel_service() -> anyhow::Result<()> {
         "/kapi/control-panel".to_string(),
         control_panel_server.clone(),
     );
+    let _ = runner.add_http_server("/sso/did_start".into(),control_panel_server.clone());
     let _ = runner.add_http_server("/sso_callback".to_string(), control_panel_server.clone());
     let _ = runner.add_http_server("/sso_refresh".to_string(), control_panel_server.clone());
     let _ = runner.add_http_server("/sso_logout".to_string(), control_panel_server.clone());
@@ -1545,8 +1683,12 @@ pub async fn start_control_panel_service() -> anyhow::Result<()> {
         federation::DID_CALLBACK_PATH.to_string(),
         control_panel_server.clone(),
     );
+    let _ = runner.add_http_server("/sso/oauth".to_string(), control_panel_server.clone());
     // Control-panel desktop API endpoints.
     let _ = runner.add_http_server("/api".to_string(), control_panel_server.clone());
+    for page in ["/sysdlg/app_installer", "/sysdlg/saveas"] {
+        let _ = runner.add_http_server(page.to_string(), control_panel_server.clone());
+    }
 
     // 添加 web (best-effort, skip if path cannot be resolved)
     let web_dir = std::env::current_exe()
@@ -1616,7 +1758,7 @@ mod rpc_stack_tests {
                 let accept = server
                     .handle_rpc_call(RPCRequest::new("user.invite.accept", json!({})), ip)
                     .await;
-                assert!(matches!(accept, Err(RPCErrors::InvalidToken(_))));
+                assert!(matches!(accept, Err(RPCErrors::ParseRequestError(_))));
             })
             .await
             .unwrap();

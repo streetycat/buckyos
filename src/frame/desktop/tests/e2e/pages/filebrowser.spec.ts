@@ -15,7 +15,7 @@ test.describe('File browser app panel', () => {
 
     // Top bar tabs are present.
     await expect(
-      page.locator('[data-testid="window-files"]').getByText('Home', { exact: true }).first(),
+      page.locator('[data-testid="window-files"]').getByRole('tab', { name: 'My files', exact: true }),
     ).toBeVisible()
 
     // Sidebar header "AI Topics".
@@ -28,12 +28,8 @@ test.describe('File browser app panel', () => {
       page.getByRole('cell', { name: /^Pictures(\s|$)/ }).first(),
     ).toBeVisible()
 
-    // Navigate to Documents from the sidebar (DFS tree).
-    await page
-      .locator('aside')
-      .getByRole('button', { name: /Documents/ })
-      .first()
-      .click()
+    // Open Documents from My files (the sidebar tree starts collapsed).
+    await page.getByTestId('window-files').getByRole('cell', { name: 'Documents', exact: true }).dblclick()
     await expect(page.getByText('Kyoto Trip Plan.md')).toBeVisible()
 
     // Select Kyoto Trip Plan → preview panel renders AI summary.
@@ -62,7 +58,7 @@ test.describe('File browser app panel', () => {
       .locator('[data-testid="window-files"]')
       .getByRole('button', { name: 'Search', exact: true })
       .click()
-    await page.getByPlaceholder(/Search across files/).fill('trip')
+    await page.getByPlaceholder(/^Search files$/).fill('trip')
     await page.getByRole('combobox', { name: 'Search in' }).selectOption('all')
     await expect(page.getByText('Search results')).toBeVisible()
     await expect(page.getByText(/AI-enhanced matches/)).toBeVisible()
@@ -111,7 +107,7 @@ test.describe('File browser app panel', () => {
     const sidebar = win.locator('aside').first()
 
     // Add a Documents file to the seed collection from the context menu.
-    await sidebar.getByRole('button', { name: /Documents/ }).first().click()
+    await win.getByRole('cell', { name: 'Documents', exact: true }).dblclick()
     await win.getByRole('cell', { name: /2026 Q1 Review/ }).click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Add to Collection' }).click()
     await page.getByRole('menuitem', { name: 'Reading List' }).click()
@@ -143,7 +139,8 @@ test.describe('File browser app panel', () => {
     await expect(reviewRow).toHaveCount(0)
 
     // …the original file is untouched in its folder.
-    await sidebar.getByRole('button', { name: /Documents/ }).first().click()
+    await sidebar.getByRole('button', { name: 'My files', exact: true }).click()
+    await win.getByRole('cell', { name: 'Documents', exact: true }).dblclick()
     await expect(win.getByRole('cell', { name: /2026 Q1 Review/ })).toBeVisible()
   })
 
@@ -156,8 +153,7 @@ test.describe('File browser app panel', () => {
     const win = page.getByTestId('window-files')
     const sidebar = win.locator('aside').first()
 
-    // The diagnostics views live behind advanced mode.
-    await sidebar.getByRole('button', { name: 'Enable advanced mode' }).click()
+    // The diagnostics views are listed in mock runs.
     await sidebar.getByRole('button', { name: 'Unknown total' }).click()
 
     // First cursor page (40 items) leaves the skeleton; status shows "40+".
@@ -194,7 +190,7 @@ test.describe('File browser app panel', () => {
     const win = page.getByTestId('window-files')
 
     await win.getByRole('button', { name: 'Search', exact: true }).click()
-    const input = page.getByPlaceholder(/Search across files/)
+    const input = page.getByPlaceholder(/^Search files$/)
 
     // Deterministic partial scenario: degraded sources surface a banner but
     // results stay usable.
@@ -214,10 +210,10 @@ test.describe('File browser app panel', () => {
     // Broad query pages at 8 hits — the cursor continuation appends more.
     await input.fill('e')
     await expect(page.getByTestId('search-load-more')).toBeVisible()
-    const countBefore = await win.locator('[class*="rounded-[16px]"]').count()
+    const countBefore = await win.getByTestId('search-hit').count()
     await page.getByTestId('search-load-more').click()
     await expect
-      .poll(() => win.locator('[class*="rounded-[16px]"]').count())
+      .poll(() => win.getByTestId('search-hit').count())
       .toBeGreaterThan(countBefore)
   })
 
@@ -242,7 +238,8 @@ test.describe('File browser app panel', () => {
 
     // New folder in a writable location: reserved names are rejected, valid
     // names create a real (mock) folder that shows up after invalidation.
-    await sidebar.getByRole('button', { name: /Documents/ }).first().click()
+    await sidebar.getByRole('button', { name: 'My files', exact: true }).click()
+    await win.getByRole('cell', { name: 'Documents', exact: true }).dblclick()
     await win
       .locator('div.overflow-y-auto')
       .filter({ has: page.locator('[role="table"]') })
@@ -251,6 +248,15 @@ test.describe('File browser app panel', () => {
     await dialog.getByRole('textbox').fill('..')
     await dialog.getByRole('button', { name: 'Create' }).click()
     await expect(dialog.getByText('This name is reserved')).toBeVisible()
+    // A name another host cannot store is explained while it is typed, and is not created.
+    await dialog.getByRole('textbox').fill('a:b')
+    const windowsCharacter = dialog.getByText('Names cannot contain < > : " ? * | or control characters')
+    await expect(windowsCharacter).toBeVisible()
+    await dialog.getByRole('button', { name: 'Create' }).click()
+    await expect(windowsCharacter).toBeVisible()
+    await expect(win.getByRole('cell', { name: /^a:b/ })).toHaveCount(0)
+    await dialog.getByRole('textbox').fill('aux.txt')
+    await expect(dialog.getByText('CON, PRN, AUX, NUL, COM1–COM9 and LPT1–LPT9 are reserved names on Windows')).toBeVisible()
     await dialog.getByRole('textbox').fill('Fixtures')
     await dialog.getByRole('button', { name: 'Create' }).click()
     await expect(win.getByRole('cell', { name: /^Fixtures/ })).toBeVisible()
@@ -271,8 +277,7 @@ test.describe('File browser app panel', () => {
     await page.goto('/?scenario=normal')
     await page.getByTestId('desktop-app-files').click()
     const win = page.getByTestId('window-files')
-    const sidebar = win.locator('aside').first()
-    await sidebar.getByRole('button', { name: /Documents/ }).first().click()
+    await win.getByRole('cell', { name: 'Documents', exact: true }).dblclick()
     await expect(win.getByText('Kyoto Trip Plan.md')).toBeVisible()
 
     // Success path: the committed entry appears in the destination listing.
@@ -307,6 +312,15 @@ test.describe('File browser app panel', () => {
     await failedRow.getByRole('button', { name: 'Retry' }).click()
     await expect(page.getByTestId('transfer-success')).toHaveCount(2, { timeout: 15000 })
     await expect(win.getByRole('cell', { name: /fail-clip\.txt/ })).toBeVisible()
+
+    // A name another host cannot store is fixed on the way in, and the transfer says so.
+    const chooser3 = page.waitForEvent('filechooser')
+    await win.getByRole('button', { name: 'Upload', exact: true }).click()
+    await page.getByRole('menuitem', { name: 'Upload files', exact: true }).click()
+    await (await chooser3).setFiles({ name: 'what?.txt', mimeType: 'text/plain', buffer: Buffer.from('?') })
+    await expect(page.getByTestId('transfer-success')).toHaveCount(3, { timeout: 15000 })
+    await expect(page.getByTestId('transfer-renamed')).toHaveText('Renamed to work on every system: what?.txt → what_.txt')
+    await expect(win.getByRole('cell', { name: /what_\.txt/ })).toBeVisible()
   })
 
   test('desktop: a failing sidebar source stays isolated and retries', async ({ page }) => {
@@ -319,7 +333,7 @@ test.describe('File browser app panel', () => {
     // Topics failed — inline error in that section only; DFS still works.
     const sectionError = sidebar.getByTestId('sidebar-section-error')
     await expect(sectionError).toBeVisible()
-    await expect(sidebar.getByRole('button', { name: /Documents/ }).first()).toBeVisible()
+    await expect(sidebar.getByRole('button', { name: 'Home', exact: true })).toBeVisible()
 
     // Retry recovers the source.
     await sectionError.getByRole('button', { name: 'Retry' }).click()

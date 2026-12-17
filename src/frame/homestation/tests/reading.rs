@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 async fn upload(net: &Net, name: &str, file: &str, mime: &str, data: Vec<u8>) -> Value {
     let (id, object) = net.n(name).station.store_file(&format!("uploads/{file}"), file, mime, data, json!({ "width": 4, "height": 3 })).await.unwrap();
-    json!({ "objId": id, "file": homestation::projection::file_view(&object), "object": object })
+    json!({ "objId": id, "file": object.clone(), "object": object })
 }
 
 async fn reading(net: &Net, name: &str, query: Value) -> Value {
@@ -63,7 +63,7 @@ async fn pipeline_media_and_filters() {
     // The image arrived by ObjId and its chunk was checked into Bob's store.
     let card = page["cards"].as_array().unwrap().iter().find(|c| c["item"]["objId"] == first["objId"]).unwrap().clone();
     assert_eq!(card["resources"], "local", "{card}");
-    assert_eq!(card["item"]["media"][0]["file"]["meta"]["mime"], "image/png");
+    assert_eq!(card["item"]["media"][0]["file"]["mime"], "image/png");
     assert_eq!(card["reading"]["reason"]["code"], "friend");
     assert!(card["reading"]["topics"].as_array().unwrap().contains(&json!("topic-garden")), "{card}");
     let (status, body, _) = net.get(&format!("{}/objects/{photo_id}/content?access={}", bob.home, bob.token), None).await;
@@ -127,7 +127,7 @@ async fn followed_candidates_view() {
     let late = publish(&net, "alice", "late", json!({ "text": "late photo", "attachments": [{ "id": "a", "kind": "image", "name": "late.png", "status": "uploaded", "object": photo["objId"] }], "link": null, "audience": { "kind": "public" } })).await;
     net.rpc("bob", "admin.run", json!({ "task": "pull" })).await;
     let late_card = net.rpc("bob", "item.get", json!({ "objId": late["objId"] })).await;
-    assert_eq!(late_card["item"]["media"][0]["file"]["meta"]["mime"], "image/png");
+    assert_eq!(late_card["item"]["media"][0]["file"]["mime"], "image/png");
     let url = format!("{}/objects/{}/content?access={}", bob.home, photo["objId"].as_str().unwrap(), bob.token);
     let (status, body, _) = net.get(&url, None).await;
     assert_eq!((status, body.len()), (200, 2048));
@@ -143,6 +143,45 @@ async fn followed_candidates_view() {
     bob.station.db.call(|c| Ok(c.execute("DELETE FROM reading WHERE owner=?1", [c.owner])?)).await.unwrap();
     let followed = net.rpc("bob", "candidates.list", json!({ "limit": 50 })).await;
     assert_eq!(followed["entries"].as_array().unwrap().len(), 4);
+}
+
+/// #797: a friend's backfill is listed by publication time, not by when each item was admitted;
+/// what is older than everything a full Feed keeps stays a candidate instead of being trimmed.
+#[tokio::test(flavor = "multi_thread")]
+async fn backfill_keeps_publication_order() {
+    let net = Net::new_zones(&["alice", "bob"], &[], &[], &[], &[("bob", json!({ "reading_window": 4 }))]).await;
+    let mut posts: Vec<String> = Vec::new();
+    for i in 0..7 {
+        if i == 6 {
+            let (alice, bob) = (net.n("alice"), net.n("bob"));
+            alice.add_contact(bob, true, &[]);
+            bob.add_contact(alice, true, &[]);
+            net.deliver_all().await;
+            net.rpc("bob", "admin.run", json!({ "task": "friends" })).await;
+            net.rpc("bob", "admin.run", json!({ "task": "pull" })).await;
+            net.rpc("bob", "admin.run", json!({ "task": "selection" })).await;
+            let page = reading(&net, "bob", all()).await;
+            assert_eq!(page["objIds"], json!([posts[5], posts[4], posts[3], posts[2]]), "{page}");
+            let followed = net.rpc("bob", "candidates.list", json!({ "limit": 50 })).await;
+            let mut older: Vec<&str> = followed["entries"].as_array().unwrap().iter().map(|e| e["objId"].as_str().unwrap()).collect();
+            older.sort();
+            let mut expected = vec![posts[0].as_str(), posts[1].as_str()];
+            expected.sort();
+            assert_eq!(older, expected, "{followed}");
+        }
+        if i > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
+        }
+        let post = publish(&net, "alice", &format!("p{i}"), text_input(&format!("note {i}"), public())).await;
+        posts.push(post["objId"].as_str().unwrap().to_string());
+    }
+    net.deliver_all().await;
+    net.rpc("bob", "admin.run", json!({ "task": "pull" })).await;
+    net.rpc("bob", "admin.run", json!({ "task": "selection" })).await;
+    let page = reading(&net, "bob", all()).await;
+    assert_eq!(page["objIds"], json!([posts[6], posts[5], posts[4], posts[3]]), "{page}");
+    let followed = net.rpc("bob", "candidates.list", json!({ "limit": 50 })).await;
+    assert_eq!(followed["entries"].as_array().unwrap().len(), 2, "{followed}");
 }
 
 /// §14.3, A18: a new user with no friends or follows gets content from a preset collector.

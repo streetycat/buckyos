@@ -119,12 +119,17 @@ async fn load_agent_spec(
     }
 }
 
+/// The Agent's settings; settings that cannot be read are an error, never the defaults.
 pub async fn load_agent_settings(
     source: &dyn ConfigSource,
     owner_user_id: &str,
     agent_id: &AgentId,
 ) -> Result<AgentSettings> {
-    get_or_default(source, &agent_settings_key(owner_user_id, agent_id)).await
+    let key = agent_settings_key(owner_user_id, agent_id);
+    match source.get(&key).await? {
+        Some(raw) => AgentSettings::decode(&raw).map_err(|error| anyhow::anyhow!("{key}: {error}")),
+        None => Ok(AgentSettings::default()),
+    }
 }
 
 /// `Ok(None)` while the Agent has no (valid) spec. Storage errors are
@@ -145,6 +150,16 @@ pub async fn load_zone_agent(
     }))
 }
 
+/// The DID of account `user_id`: the id of its `users/<id>/doc`. `None`
+/// when the document is missing or names no valid DID.
+pub async fn account_did(source: &dyn ConfigSource, user_id: &str) -> Result<Option<DID>> {
+    let key = format!("users/{user_id}/doc");
+    let Some(doc) = source.get(&key).await? else {
+        return Ok(None);
+    };
+    Ok(user_did_from_doc_value(&key, &doc).ok())
+}
+
 /// An Agent belongs to the account it is stored under: the owner its spec
 /// names must be that account's DID (`users/<id>/doc`), never another one.
 pub async fn account_owns_agent(
@@ -152,11 +167,7 @@ pub async fn account_owns_agent(
     owner_user_id: &str,
     owner: &DID,
 ) -> Result<bool> {
-    let key = format!("users/{owner_user_id}/doc");
-    let Some(doc) = source.get(&key).await? else {
-        return Ok(false);
-    };
-    Ok(user_did_from_doc_value(&key, &doc).ok().as_ref() == Some(owner))
+    Ok(account_did(source, owner_user_id).await?.as_ref() == Some(owner))
 }
 
 pub async fn load_zone_agents(source: &dyn ConfigSource) -> Result<Vec<ZoneAgent>> {
@@ -307,6 +318,33 @@ pub mod test_support {
         })
     }
 
+    /// A config source that records every read.
+    #[derive(Default)]
+    pub struct CountingSource {
+        pub config: std::sync::Mutex<BTreeMap<String, String>>,
+        reads: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl CountingSource {
+        pub fn take_reads(&self) -> Vec<String> {
+            std::mem::take(&mut *self.reads.lock().unwrap())
+        }
+    }
+
+    #[async_trait]
+    impl ConfigSource for CountingSource {
+        async fn list(&self, key: &str) -> Result<Vec<String>> {
+            self.reads.lock().unwrap().push(format!("list {key}"));
+            let config = self.config.lock().unwrap().clone();
+            ConfigSource::list(&config, key).await
+        }
+
+        async fn get(&self, key: &str) -> Result<Option<String>> {
+            self.reads.lock().unwrap().push(format!("get {key}"));
+            Ok(self.config.lock().unwrap().get(key).cloned())
+        }
+    }
+
     /// Writes the records of an Agent: `spec` only when `with_spec`.
     pub fn put_agent(
         config: &mut BTreeMap<String, String>,
@@ -327,6 +365,8 @@ pub mod test_support {
                 agent_spec(agent, owner_user_id).to_string(),
             );
         }
+        let mut settings = settings;
+        settings["schema_version"] = json!(buckyos_api::AGENT_SETTINGS_SCHEMA_VERSION);
         config.insert(
             agent_settings_key(owner_user_id, &agent_id),
             settings.to_string(),
@@ -344,6 +384,20 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn settings_that_cannot_be_read_are_an_error() {
+        let alice = DID::new("web", "alice.test.buckyos.io");
+        let ready = agent_document(&DID::new("web", "xiaobai.test.buckyos.io"), &alice);
+        let agent_id = AgentId::from_agent_did(&ready.id).unwrap();
+        let mut config = BTreeMap::new();
+        put_agent(&mut config, "alice", &ready, true, json!({"allow_group": true}), json!({}));
+        assert!(load_agent_settings(&config, "alice", &agent_id).await.unwrap().allow_group);
+        config.insert(agent_settings_key("alice", &agent_id), json!({"allow_group": true}).to_string());
+        let error = load_agent_settings(&config, "alice", &agent_id).await.unwrap_err().to_string();
+        assert!(error.contains(buckyos_api::completed_install::PRE_RELEASE_DATA_HINT), "{error}");
+        assert!(load_zone_agent(&config, "alice", &agent_id).await.is_err());
+    }
 
     #[tokio::test]
     async fn only_agents_with_a_spec_are_recognised() {
@@ -391,32 +445,6 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-    }
-
-    #[derive(Default)]
-    struct CountingSource {
-        config: std::sync::Mutex<BTreeMap<String, String>>,
-        reads: std::sync::Mutex<Vec<String>>,
-    }
-
-    impl CountingSource {
-        fn take_reads(&self) -> Vec<String> {
-            std::mem::take(&mut *self.reads.lock().unwrap())
-        }
-    }
-
-    #[async_trait]
-    impl ConfigSource for CountingSource {
-        async fn list(&self, key: &str) -> Result<Vec<String>> {
-            self.reads.lock().unwrap().push(format!("list {key}"));
-            let config = self.config.lock().unwrap().clone();
-            ConfigSource::list(&config, key).await
-        }
-
-        async fn get(&self, key: &str) -> Result<Option<String>> {
-            self.reads.lock().unwrap().push(format!("get {key}"));
-            Ok(self.config.lock().unwrap().get(key).cloned())
-        }
     }
 
     #[tokio::test]
@@ -534,13 +562,16 @@ mod tests {
 
     #[test]
     fn telegram_tunnel_needs_a_token() {
-        let agent = |settings: serde_json::Value| ZoneAgent {
+        let agent = |mut settings: serde_json::Value| ZoneAgent {
             agent_id: AgentId::parse("xiaobai.test.buckyos.io").unwrap(),
             doc: agent_document(
                 &DID::new("web", "xiaobai.test.buckyos.io"),
                 &DID::new("web", "alice.test.buckyos.io"),
             ),
-            settings: serde_json::from_value(settings).unwrap(),
+            settings: {
+                settings["schema_version"] = json!(buckyos_api::AGENT_SETTINGS_SCHEMA_VERSION);
+                AgentSettings::decode_value(settings).unwrap()
+            },
             profile: AgentProfile::default(),
         };
         assert_eq!(

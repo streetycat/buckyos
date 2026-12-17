@@ -4,45 +4,23 @@ use crate::{ControlPanelServer, RpcAuthPrincipal};
 use ::kRPC::{kRPC, RPCErrors, RPCRequest, RPCResponse, RPCResult};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use buckyos_api::{
-    get_buckyos_api_runtime, AccessDenial, DenyReason, PasswordState, ProfileLink, SchedulerClient,
-    SystemConfigClient, SystemConfigError, UserContactSettings, UserPrivateProfile, UserProfile,
+    did_binding_key, get_buckyos_api_runtime, valid_user_invite_id, AccessDenial, DenyReason,
+    DidBindingRecord, PasswordState, ProfileLink, SchedulerClient, SystemConfigClient,
+    SystemConfigError, UserContactSettings, UserInviteRecord, UserPrivateProfile, UserProfile,
     UserSettings, UserState, UserTunnelBinding, UserType, CONTROL_PANEL_SERVICE_UNIQUE_ID,
-    SCHEDULER_SERVICE_SERVICE_PORT,
+    DID_BINDING_PREFIX, SCHEDULER_SERVICE_SERVICE_PORT, USER_INVITE_PREFIX,
+    USER_INVITE_RECEIPTS_PREFIX,
 };
 use buckyos_kit::{buckyos_get_unix_timestamp, KVAction};
 use jsonwebtoken::jwk::Jwk;
 use log::*;
 use name_lib::{generate_ed25519_key_pair, OwnerDocument, DID};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-const USER_INVITE_PREFIX: &str = "services/control_panel/user_invites";
 const PROFILE_SYSTEM_CONTACT_KEY: &str = "system_contact";
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct UserInviteRecord {
-    invite_id: String,
-    created_by: String,
-    created_at: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    expires_at: Option<u64>,
-    state: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    target_user_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    target_did: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    show_name: Option<String>,
-    default_user_type: UserType,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    groups: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    accepted_at: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    accepted_user_id: Option<String>,
-}
 
 // ─── helpers ────────────────────────────────────────────────────────────────
 
@@ -202,11 +180,13 @@ fn invite_user_type(raw: Option<&str>) -> Result<UserType, RPCErrors> {
 /// `auth.invite.set_password`): a User or Admin re-proves the password with a
 /// sudo session, as the system-config rule it replaces required; a Limited
 /// account cannot sudo and relies on its override. An administrator changes
-/// another account's password with a sudo session.
+/// another account's password with a sudo session, except the Zone owner's:
+/// only the owner changes that one (with the owner key when it is forgotten).
 fn password_change_allowed(
     principal: &RpcAuthPrincipal,
     target: &str,
     settings: &UserSettings,
+    zone_owner: Option<&str>,
 ) -> Result<(), RPCErrors> {
     if principal.session.is_external || !principal.is_control_panel_session {
         return Err(AccessDenial::new(DenyReason::SessionKindNotAllowed)
@@ -231,6 +211,11 @@ fn password_change_allowed(
             ));
         }
         return Ok(());
+    }
+    if zone_owner == Some(target) {
+        return Err(RPCErrors::NoPermission(
+            "only the Zone owner changes the owner's password".to_string(),
+        ));
     }
     if !principal.user_type.is_privileged() || principal.is_restricted() {
         return Err(RPCErrors::NoPermission(
@@ -337,7 +322,7 @@ fn set_profile_system_contact(
 }
 
 /// The locally saved profile is the explicit setting; the DID document only fills fields it leaves empty.
-fn merge_profile_values(local_profile: Option<Value>, did_profile: Option<Value>) -> Value {
+pub(crate) fn merge_profile_values(local_profile: Option<Value>, did_profile: Option<Value>) -> Value {
     let mut merged = match local_profile {
         Some(Value::Object(profile)) => profile,
         _ => serde_json::Map::new(),
@@ -416,27 +401,160 @@ fn apply_profile_text_patch(
     Ok(())
 }
 
-fn public_profile_value(profile: &UserPrivateProfile) -> Value {
+pub(crate) fn public_profile_value(profile: &UserPrivateProfile) -> Value {
     serde_json::to_value(profile.to_public_profile()).unwrap_or_else(|_| json!({}))
 }
 
-fn profile_value_from_doc(doc: &Value) -> Option<Value> {
+pub(crate) fn profile_value_from_doc(doc: &Value) -> Option<Value> {
     doc.get("profile")
         .cloned()
         .or_else(|| doc.get("meta").cloned())
         .filter(|value| value.is_object())
 }
 
-fn parse_owner_config_value(value: &Value) -> Result<OwnerDocument, RPCErrors> {
-    match value {
-        Value::String(raw) => serde_json::from_str(raw)
-            .map_err(|e| RPCErrors::ParseRequestError(format!("Invalid owner_config: {}", e))),
-        Value::Object(_) => serde_json::from_value(value.clone())
-            .map_err(|e| RPCErrors::ParseRequestError(format!("Invalid owner_config: {}", e))),
-        _ => Err(RPCErrors::ParseRequestError(
-            "owner_config must be a JSON object or string".to_string(),
-        )),
+/// Importing an already-mapped DID as a fresh account must not bypass its state or change its privileges.
+async fn require_unmapped_native_did(kv: &dyn AgentKv, did: &DID) -> Result<(), RPCErrors> {
+    let denied = || RPCErrors::NoPermission("This DID already belongs to a Zone account".into());
+    if kv
+        .get(&buckyos_api::native_login_binding_key(&did.to_string()))
+        .await?
+        .is_some()
+    {
+        return Err(denied());
     }
+    for id in kv.list("users").await? {
+        let key = format!("users/{id}/doc");
+        if let Some((raw, _)) = kv.get(&key).await? {
+            if buckyos_api::user_did_from_doc_value(&key, &raw)? == *did {
+                return Err(denied());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A native DID an administrator may bind; an OAuth identity this Zone synthesizes is bound
+/// through its login source instead.
+fn bindable_did(settings: &buckyos_api::SsoSettings, raw: &str) -> Result<DID, RPCErrors> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(RPCErrors::ParseRequestError("Missing did".into()));
+    }
+    if raw.contains('*') || buckyos_api::external_source_for_did(settings, raw).is_some() {
+        return Err(RPCErrors::ParseRequestError(
+            "Bind the native DID of the other Zone (its owner DID), not an OAuth identity".into(),
+        ));
+    }
+    DID::from_str(raw).map_err(|e| RPCErrors::ParseRequestError(format!("invalid DID: {e}")))
+}
+
+/// The records binding `did` to `user_id`, all `Create`: a DID already bound (or an account's
+/// own DID) is refused, and two bindings of one DID cannot both commit.
+async fn did_binding_actions(
+    kv: &dyn AgentKv,
+    did: &DID,
+    user_id: &str,
+    created_by: &str,
+    now: u64,
+) -> Result<(HashMap<String, KVAction>, DidBindingRecord), RPCErrors> {
+    require_unmapped_native_did(kv, did).await?;
+    let record = DidBindingRecord {
+        did: did.to_string(),
+        user_id: user_id.to_string(),
+        created_by: created_by.to_string(),
+        created_at: now,
+    };
+    let actions = HashMap::from([
+        (
+            buckyos_api::native_login_binding_key(&record.did),
+            KVAction::Create(to_json(&record.user_id)?),
+        ),
+        (did_binding_key(&record.did), KVAction::Create(to_json(&record)?)),
+    ]);
+    Ok((actions, record))
+}
+
+/// Bind `did` to an existing account of any type but root that is not deleted; the account must
+/// not change meanwhile.
+async fn bind_did_to_account(
+    kv: &dyn AgentKv,
+    did: &DID,
+    user_id: &str,
+    created_by: &str,
+    now: u64,
+) -> Result<DidBindingRecord, RPCErrors> {
+    let settings_key = format!("users/{user_id}/settings");
+    let (raw, version) = kv
+        .get(&settings_key)
+        .await?
+        .ok_or_else(|| RPCErrors::ReasonError(format!("User '{user_id}' not found")))?;
+    let settings: UserSettings = serde_json::from_str(&raw)
+        .map_err(|e| RPCErrors::ReasonError(format!("Corrupted user settings: {e}")))?;
+    if settings.user_id != user_id
+        || !settings.user_type.can_login()
+        || matches!(settings.state, UserState::Deleted)
+    {
+        return Err(RPCErrors::NoPermission(
+            "Only an account other than root that is not deleted can be bound to a DID".into(),
+        ));
+    }
+    let (actions, record) = did_binding_actions(kv, did, user_id, created_by, now).await?;
+    kv.exec_tx(actions, Some((settings_key, version))).await?;
+    Ok(record)
+}
+
+/// Remove a binding an administrator made; the account itself stays. Sessions it signed in end
+/// at their next refresh (verify-hub checks the binding again).
+async fn unbind_did(kv: &dyn AgentKv, did: &DID) -> Result<DidBindingRecord, RPCErrors> {
+    let did = did.to_string();
+    let record_key = did_binding_key(&did);
+    let (raw, version) = kv.get(&record_key).await?.ok_or_else(|| {
+        RPCErrors::ReasonError("No administrator binding of this DID exists".into())
+    })?;
+    let record: DidBindingRecord = serde_json::from_str(&raw)
+        .map_err(|e| RPCErrors::ReasonError(format!("Corrupted DID binding: {e}")))?;
+    let mut actions = HashMap::from([(record_key.clone(), KVAction::Remove)]);
+    let login_key = buckyos_api::native_login_binding_key(&did);
+    if let Some((raw, _)) = kv.get(&login_key).await? {
+        if serde_json::from_str::<String>(&raw).ok().as_deref() == Some(record.user_id.as_str()) {
+            actions.insert(login_key, KVAction::Remove);
+        }
+    }
+    kv.exec_tx(actions, Some((record_key, version))).await?;
+    Ok(record)
+}
+
+async fn list_did_bindings(
+    kv: &dyn AgentKv,
+    user_id: Option<&str>,
+) -> Result<Vec<DidBindingRecord>, RPCErrors> {
+    let mut records = Vec::new();
+    for name in kv.list(DID_BINDING_PREFIX).await? {
+        let key = format!("{DID_BINDING_PREFIX}/{name}");
+        let Some((raw, _)) = kv.get(&key).await? else {
+            continue;
+        };
+        let record: DidBindingRecord = serde_json::from_str(&raw)
+            .map_err(|e| RPCErrors::ReasonError(format!("Corrupted {key}: {e}")))?;
+        if user_id.map_or(true, |user_id| user_id == record.user_id) {
+            records.push(record);
+        }
+    }
+    records.sort_by(|a, b| (&a.user_id, &a.did).cmp(&(&b.user_id, &b.did)));
+    Ok(records)
+}
+
+async fn verified_owner_document(did: &DID) -> Result<OwnerDocument, RPCErrors> {
+    buckyos_api::resolve_federation_owner(did)
+        .await
+        .map_err(|error| RPCErrors::ReasonError(format!("resolve invited DID: {error}")))
+}
+
+fn invite_key(id: &str) -> Result<String, RPCErrors> {
+    if !valid_user_invite_id(id) {
+        return Err(RPCErrors::ParseRequestError("invalid invite_id".into()));
+    }
+    Ok(format!("{USER_INVITE_PREFIX}/{id}"))
 }
 
 fn require_invite_owner_session(
@@ -457,137 +575,195 @@ fn require_invite_owner_session(
     Ok(())
 }
 
-async fn accept_user_invitation(
+async fn pending_invitation(
     kv: &dyn AgentKv,
-    invite_id: &str,
-    owner_config: &OwnerDocument,
-    password_hash: &str,
+    id: &str,
     now: u64,
-) -> Result<(String, UserInviteRecord), RPCErrors> {
-    let invite_path = format!("{USER_INVITE_PREFIX}/{invite_id}");
+) -> Result<(UserInviteRecord, u64), RPCErrors> {
     let (raw, version) = kv
-        .get(&invite_path)
+        .get(&invite_key(id)?)
         .await?
-        .ok_or_else(|| RPCErrors::ReasonError(format!("Invite '{invite_id}' not found")))?;
-    let mut invite: UserInviteRecord = serde_json::from_str(&raw)
-        .map_err(|error| RPCErrors::ReasonError(format!("Corrupted invite: {error}")))?;
-    if invite.state != "pending" {
-        return Err(RPCErrors::ReasonError(format!(
-            "Invite '{invite_id}' is not pending"
-        )));
-    }
-    if invite
-        .expires_at
-        .map(|expires| expires < now)
-        .unwrap_or(false)
+        .ok_or_else(|| RPCErrors::ReasonError("Invitation not found".into()))?;
+    let record: UserInviteRecord = serde_json::from_str(&raw)
+        .map_err(|e| RPCErrors::ReasonError(format!("Corrupted invitation: {e}")))?;
+    if record.invite_id != id
+        || record.state != "pending"
+        || record.expires_at.is_some_and(|exp| exp <= now)
     {
-        return Err(RPCErrors::ReasonError(format!(
-            "Invite '{invite_id}' has expired"
-        )));
+        return Err(RPCErrors::ReasonError(
+            "Invitation is closed or has expired".into(),
+        ));
     }
-    if let Some(target_did) = invite.target_did.as_ref() {
-        if target_did != &owner_config.id.to_string() {
-            return Err(RPCErrors::ReasonError(format!(
-                "Invite target '{target_did}' does not match owner_config '{}'",
-                owner_config.id.to_string()
-            )));
-        }
-    }
+    Ok((record, version))
+}
 
-    let user_id = invite
-        .target_user_id
-        .clone()
-        .unwrap_or_else(|| owner_config.name.trim().to_lowercase());
+async fn finish_invitation(
+    kv: &dyn AgentKv,
+    mut invite: UserInviteRecord,
+    invite_version: u64,
+    zone: &DID,
+    user_id: String,
+    password: &str,
+    now: u64,
+    mut actions: HashMap<String, KVAction>,
+) -> Result<(String, UserInviteRecord), RPCErrors> {
     validate_username(&user_id)?;
-    if !password_hash.is_empty() {
-        validate_password_hash(password_hash)?;
+    if !password.is_empty() {
+        validate_password_hash(password)?;
     }
-    let settings_path = format!("users/{user_id}/settings");
-    let existing = kv.get(&settings_path).await?;
-    let new_account = existing.is_none();
-    let mut settings = match existing {
-        Some((raw, _)) => {
-            let mut settings: UserSettings = serde_json::from_str(&raw).map_err(|error| {
-                RPCErrors::ReasonError(format!("Corrupted user settings: {error}"))
-            })?;
-            if invite.target_user_id.as_deref() != Some(user_id.as_str())
-                || !matches!(settings.state, UserState::Pending)
-            {
-                return Err(RPCErrors::ReasonError(format!(
-                    "User '{user_id}' already exists or is reserved by another invitation"
-                )));
-            }
-            settings.user_type = invite.default_user_type;
-            settings.groups = invite.groups.clone();
-            if !password_hash.is_empty() {
-                settings.password = password_hash.to_string();
-            }
-            settings.state = UserState::Active;
-            settings.is_local = false;
-            settings
+    let path = invite_key(&invite.invite_id)?;
+    let settings_key = format!("users/{user_id}/settings");
+    let existing = kv.get(&settings_key).await?;
+    let mut guard = (path.clone(), invite_version);
+    let reserved = existing.is_some();
+    if let Some((raw, version)) = existing {
+        let settings: UserSettings = serde_json::from_str(&raw)
+            .map_err(|e| RPCErrors::ReasonError(format!("Corrupted user settings: {e}")))?;
+        if invite.target_user_id.as_ref() != Some(&user_id)
+            || settings.user_id != user_id
+            || !(if invite.bind_existing {
+                settings.is_active()
+                    && matches!(settings.user_type, UserType::User | UserType::Admin)
+            } else {
+                matches!(settings.state, UserState::Pending)
+            })
+        {
+            return Err(RPCErrors::ReasonError(
+                "Account is unavailable for this invitation".into(),
+            ));
         }
-        None => UserSettings {
+        // An administrator can suspend or delete the reservation between this read and activation.
+        // The consumption record below protects the invite when this CAS protects the account.
+        guard = (settings_key.clone(), version);
+    } else if invite.bind_existing || invite.target_user_id.is_some() {
+        return Err(RPCErrors::ReasonError("Reserved account is missing".into()));
+    }
+    if !invite.bind_existing {
+        let settings = UserSettings {
             user_id: user_id.clone(),
             user_type: invite.default_user_type,
-            password: password_hash.to_string(),
+            password: password.to_string(),
             state: UserState::Active,
             res_pool_id: "default".to_string(),
-            is_local: false,
+            is_local: true,
             allow_password_change: None,
             allow_contact_edit: None,
             groups: invite.groups.clone(),
-            password_state: PasswordState::Unset,
-        },
-    };
-    settings.password_state = if settings.password.is_empty() {
-        PasswordState::Unset
-    } else {
-        PasswordState::Set
-    };
-    let mut profile = profile_from_owner_config(owner_config);
-    profile.display_name = Some(
-        invite
-            .show_name
-            .clone()
-            .unwrap_or_else(|| owner_config.display_name.clone()),
-    );
-    set_profile_system_contact(
-        &mut profile,
-        &default_contact_settings(Some(owner_config.id.to_string())),
-    )?;
-    invite.state = "accepted".to_string();
+            password_state: if password.is_empty() {
+                PasswordState::Unset
+            } else {
+                PasswordState::Set
+            },
+        };
+        let (mut account, _) = new_account_actions(
+            &settings,
+            invite.show_name.as_deref().unwrap_or(&user_id),
+            zone,
+            true,
+        )?;
+        if reserved {
+            for key in [&settings_key, &format!("users/{user_id}/profile")] {
+                if let Some(KVAction::Create(record)) = account.remove(key) {
+                    account.insert(key.to_string(), KVAction::Update(record));
+                }
+            }
+        }
+        actions.extend(account);
+    }
+    invite.state = "accepted".into();
     invite.accepted_at = Some(now);
     invite.accepted_user_id = Some(user_id.clone());
-
-    let settings_json = to_json(&settings)?;
-    let profile_json = to_json(&profile)?;
-    let tx = HashMap::from([
-        (
-            settings_path,
-            if new_account {
-                KVAction::Create(settings_json)
-            } else {
-                KVAction::Update(settings_json)
-            },
-        ),
-        (
-            format!("users/{user_id}/doc"),
-            KVAction::Create(to_json(owner_config)?),
-        ),
-        (
-            format!("users/{user_id}/profile"),
-            if new_account {
-                KVAction::Create(profile_json)
-            } else {
-                KVAction::Update(profile_json)
-            },
-        ),
-        (invite_path.clone(), KVAction::Update(to_json(&invite)?)),
-    ]);
-    kv.exec_tx(tx, Some((invite_path, version)))
-        .await
-        .map_err(|error| RPCErrors::ReasonError(format!("Failed to accept invite: {error}")))?;
+    actions.insert(
+        format!("{USER_INVITE_RECEIPTS_PREFIX}/{}", invite.invite_id),
+        KVAction::Create(to_json(&user_id)?),
+    );
+    actions.insert(path, KVAction::Update(to_json(&invite)?));
+    kv.exec_tx(actions, Some(guard)).await?;
     Ok((user_id, invite))
+}
+
+async fn accept_user_invitation(
+    kv: &dyn AgentKv,
+    invite_id: &str,
+    owner: &OwnerDocument,
+    zone: &DID,
+    password: &str,
+    now: u64,
+) -> Result<(String, UserInviteRecord), RPCErrors> {
+    let (invite, version) = pending_invitation(kv, invite_id, now).await?;
+    let did = owner.id.to_string();
+    if invite.oauth_email.is_some() || invite.target_did.as_deref() != Some(&did) {
+        return Err(RPCErrors::NoPermission(
+            "Invitation recipient mismatch".into(),
+        ));
+    }
+    let user_id = invite
+        .target_user_id
+        .clone()
+        .unwrap_or_else(|| owner.name.trim().to_lowercase());
+    let actions = HashMap::from([(
+        buckyos_api::native_login_binding_key(&did),
+        KVAction::Create(to_json(&user_id)?),
+    )]);
+    finish_invitation(kv, invite, version, zone, user_id, password, now, actions).await
+}
+
+pub(crate) async fn oauth_invite_user(
+    kv: &dyn AgentKv,
+    invite_id: &str,
+) -> Result<String, RPCErrors> {
+    let (invite, _) = pending_invitation(kv, invite_id, buckyos_get_unix_timestamp()).await?;
+    invite
+        .target_user_id
+        .ok_or_else(|| RPCErrors::ReasonError("Invitation is missing its reserved user".into()))
+}
+
+pub(crate) async fn accept_oauth_invite(
+    kv: &dyn AgentKv,
+    invite_id: &str,
+    identity: &crate::oauth::VerifiedOAuth,
+) -> Result<String, RPCErrors> {
+    let zone = &get_buckyos_api_runtime()?.zone_id;
+    let user =
+        activate_oauth_invite(kv, invite_id, identity, zone, buckyos_get_unix_timestamp()).await?;
+    if let Err(error) = after_account_created(&user, "user.invite.accept").await {
+        warn!("OAuth account {user} committed; RBAC refresh failed: {error}");
+    }
+    Ok(user)
+}
+
+async fn activate_oauth_invite(
+    kv: &dyn AgentKv,
+    invite_id: &str,
+    identity: &crate::oauth::VerifiedOAuth,
+    zone: &DID,
+    now: u64,
+) -> Result<String, RPCErrors> {
+    let (invite, version) = pending_invitation(kv, invite_id, now).await?;
+    if identity.source_id != "google"
+        || invite.oauth_email.as_deref() != Some(identity.email.as_str())
+    {
+        return Err(RPCErrors::NoPermission(
+            "Invitation recipient mismatch".into(),
+        ));
+    }
+    let user_id = invite
+        .target_user_id
+        .clone()
+        .ok_or_else(|| RPCErrors::ReasonError("Invitation is missing its reserved user".into()))?;
+    let (subject, mut actions) =
+        crate::oauth::subject_actions(kv, identity, Some(&user_id)).await?;
+    if invite.target_did.as_deref() != Some(&subject.did) {
+        return Err(RPCErrors::NoPermission(
+            "Invitation recipient mismatch".into(),
+        ));
+    }
+    actions.insert(
+        format!("services/control_panel/user_login_sources/{user_id}/google"),
+        KVAction::Create(to_json(&subject.did)?),
+    );
+    finish_invitation(kv, invite, version, zone, user_id.clone(), "", now, actions).await?;
+    Ok(user_id)
 }
 
 fn parse_user_profile_payload(
@@ -954,10 +1130,13 @@ impl ControlPanelServer {
             }
         }
 
+        let zone_owner = client.get_zone_owner_user_id().await.ok();
+
         Ok(RPCResponse::new(
             RPCResult::Success(json!({
                 "total": users.len(),
                 "users": users,
+                "zone_owner": zone_owner,
             })),
             req.seq,
         ))
@@ -1034,8 +1213,20 @@ impl ControlPanelServer {
         let user_id = user_id.trim().to_lowercase();
         validate_username(&user_id)?;
 
-        let password_hash = Self::require_param_str(&req, "password_hash")?;
-        validate_password_hash(&password_hash)?;
+        // A DID of another Zone the account is bound to (UserType.md §3.1): that Zone signs it in
+        // here, so a password is optional. The binding is written with the Control Panel identity.
+        let bound_did = Self::param_str(&req, "bound_did").filter(|did| !did.trim().is_empty());
+        if bound_did.is_some() {
+            require_control_panel_admin(principal)?;
+        }
+        let password_hash = match Self::param_str(&req, "password_hash").filter(|h| !h.is_empty()) {
+            Some(hash) => {
+                validate_password_hash(&hash)?;
+                Some(hash)
+            }
+            None if bound_did.is_some() => None,
+            None => return Err(RPCErrors::ParseRequestError("Missing password_hash".to_string())),
+        };
 
         let show_name = Self::param_str(&req, "show_name").unwrap_or_else(|| user_id.clone());
         let user_type = Self::param_str(&req, "user_type")
@@ -1052,25 +1243,47 @@ impl ControlPanelServer {
         }
         let groups = parse_system_groups(&req).await?;
 
-        let kv = ZoneKv::with_client(system_config_client_for_caller(&req).await?);
+        let kv = match bound_did {
+            Some(_) => ZoneKv::connect().await?,
+            None => ZoneKv::with_client(system_config_client_for_caller(&req).await?),
+        };
+        let bound_did = match bound_did {
+            Some(raw) => Some(Self::resolve_bindable_did(&kv, &raw).await?),
+            None => None,
+        };
         let runtime = get_buckyos_api_runtime()?;
         require_user_not_deleted(&kv, &user_id).await?;
         crate::agent_mgr::ensure_name_available(&runtime.zone_id, &user_id).await?;
 
         // Build UserSettings
+        let password_state = match password_hash {
+            Some(_) => buckyos_api::PasswordState::Set,
+            None => buckyos_api::PasswordState::Unset,
+        };
         let new_settings = UserSettings {
             user_id: user_id.clone(),
             user_type,
-            password: password_hash,
+            password: password_hash.unwrap_or_default(),
             state: UserState::Active,
             res_pool_id: "default".to_string(),
             is_local: true,
             allow_password_change,
             allow_contact_edit,
             groups,
-            password_state: buckyos_api::PasswordState::Set,
+            password_state,
         };
-        let (tx, _) = new_account_actions(&new_settings, &show_name, &runtime.zone_id, true)?;
+        let (mut tx, _) = new_account_actions(&new_settings, &show_name, &runtime.zone_id, true)?;
+        if let Some(did) = &bound_did {
+            let (binding, _) = did_binding_actions(
+                &kv,
+                did,
+                &user_id,
+                &principal.username,
+                buckyos_get_unix_timestamp(),
+            )
+            .await?;
+            tx.extend(binding);
+        }
         kv.exec_tx(tx, None)
             .await
             .map_err(|e| RPCErrors::ReasonError(format!("Failed to create user: {}", e)))?;
@@ -1079,12 +1292,100 @@ impl ControlPanelServer {
 
         info!("User '{}' created by '{}'", user_id, principal.username);
 
+        let mut result = user_create_result(&user_id, &new_settings.user_type, refresh_result);
+        if let Some(did) = bound_did {
+            result["bound_did"] = Value::String(did.to_string());
+        }
+        Ok(RPCResponse::new(RPCResult::Success(result), req.seq))
+    }
+
+    /// A DID an administrator may bind: native, resolvable to its canonical Zone (whose devices
+    /// will sign it in), and of another Zone than this one.
+    async fn resolve_bindable_did(kv: &dyn AgentKv, raw: &str) -> Result<DID, RPCErrors> {
+        use crate::federation::{NameServiceDirectory, ZoneDirectory};
+        let settings = crate::sso_settings::load_sso_settings(kv).await?;
+        let did = bindable_did(&settings, raw)?;
+        let host = NameServiceDirectory.canonical_host(&did).await.map_err(|error| {
+            RPCErrors::ReasonError(format!(
+                "Cannot resolve the Zone of {}: {error}",
+                did.to_string()
+            ))
+        })?;
+        let own = Self::sso_zone_host(get_buckyos_api_runtime()?)?;
+        if host.trim_end_matches('.').eq_ignore_ascii_case(own.trim_end_matches('.')) {
+            return Err(RPCErrors::ParseRequestError(
+                "This DID belongs to this Zone; bind a DID of another Zone".into(),
+            ));
+        }
+        Ok(did)
+    }
+
+    // ── user.did_binding.* ──────────────────────────────────────────────
+
+    /// `user.did_binding.add { user_id, did }`: bind a DID of another Zone to an existing account.
+    pub(crate) async fn handle_user_did_binding_add(
+        &self,
+        req: RPCRequest,
+        principal: Option<&RpcAuthPrincipal>,
+    ) -> Result<RPCResponse, RPCErrors> {
+        let principal = Self::require_rpc_principal(principal)?;
+        require_control_panel_admin(principal)?;
+        let user_id = Self::require_param_str(&req, "user_id")?.trim().to_lowercase();
+        validate_username(&user_id)?;
+        let raw = Self::require_param_str(&req, "did")?;
+        let kv = ZoneKv::connect().await?;
+        let did = Self::resolve_bindable_did(&kv, &raw).await?;
+        let record = bind_did_to_account(
+            &kv,
+            &did,
+            &user_id,
+            &principal.username,
+            buckyos_get_unix_timestamp(),
+        )
+        .await?;
+        info!("DID {} bound to '{user_id}' by '{}'", record.did, principal.username);
         Ok(RPCResponse::new(
-            RPCResult::Success(user_create_result(
-                &user_id,
-                &new_settings.user_type,
-                refresh_result,
-            )),
+            RPCResult::Success(json!({ "ok": true, "binding": record })),
+            req.seq,
+        ))
+    }
+
+    /// `user.did_binding.remove { did }`: remove a binding made by `user.did_binding.add` or
+    /// `user.create`; the account stays.
+    pub(crate) async fn handle_user_did_binding_remove(
+        &self,
+        req: RPCRequest,
+        principal: Option<&RpcAuthPrincipal>,
+    ) -> Result<RPCResponse, RPCErrors> {
+        let principal = Self::require_rpc_principal(principal)?;
+        require_control_panel_admin(principal)?;
+        let raw = Self::require_param_str(&req, "did")?;
+        let did = DID::from_str(raw.trim())
+            .map_err(|e| RPCErrors::ParseRequestError(format!("invalid DID: {e}")))?;
+        let kv = ZoneKv::connect().await?;
+        let record = unbind_did(&kv, &did).await?;
+        info!(
+            "DID {} unbound from '{}' by '{}'",
+            record.did, record.user_id, principal.username
+        );
+        Ok(RPCResponse::new(
+            RPCResult::Success(json!({ "ok": true, "binding": record })),
+            req.seq,
+        ))
+    }
+
+    /// `user.did_binding.list { user_id? }`: the bindings administrators made.
+    pub(crate) async fn handle_user_did_binding_list(
+        &self,
+        req: RPCRequest,
+        principal: Option<&RpcAuthPrincipal>,
+    ) -> Result<RPCResponse, RPCErrors> {
+        require_control_panel_admin(Self::require_rpc_principal(principal)?)?;
+        let user_id = Self::param_str(&req, "user_id").map(|id| id.trim().to_lowercase());
+        let kv = ZoneKv::connect().await?;
+        let bindings = list_did_bindings(&kv, user_id.as_deref()).await?;
+        Ok(RPCResponse::new(
+            RPCResult::Success(json!({ "bindings": bindings })),
             req.seq,
         ))
     }
@@ -1293,13 +1594,15 @@ impl ControlPanelServer {
         require_self_or_admin(principal, &target)?;
 
         let platform = Self::require_param_str(&req, "platform")?;
-        let mut account_id = Self::require_param_str(&req, "account_id")?;
-        if platform == "telegram" {
-            account_id = crate::agent_mgr::bare_telegram_account(&account_id).to_string();
-        }
+        let account_id = Self::require_param_str(&req, "account_id")?;
         if account_id.trim().is_empty() {
             return Err(RPCErrors::ParseRequestError(
                 "account_id cannot be empty".to_string(),
+            ));
+        }
+        if platform == "telegram" && account_id.trim().starts_with("user:") {
+            return Err(RPCErrors::ParseRequestError(
+                "a Telegram account_id is the bare Telegram user id".to_string(),
             ));
         }
         let display_id = Self::param_str(&req, "display_id");
@@ -1404,26 +1707,83 @@ impl ControlPanelServer {
         principal: Option<&RpcAuthPrincipal>,
     ) -> Result<RPCResponse, RPCErrors> {
         let principal = Self::require_rpc_principal(principal)?;
-        require_admin(principal)?;
-
-        let invite_id = Self::param_str(&req, "invite_id")
-            .unwrap_or_else(|| Uuid::new_v4().to_string())
-            .trim()
-            .to_string();
-        if invite_id.is_empty() {
-            return Err(RPCErrors::ParseRequestError(
-                "invite_id cannot be empty".to_string(),
-            ));
+        let kv = ZoneKv::connect().await?;
+        let delegated = matches!(
+            principal.principal_kind,
+            buckyos_api::TokenPrincipalKind::System | buckyos_api::TokenPrincipalKind::Device
+        ) && matches!(
+            buckyos_api::AuthTarget::from_canonical_key(&principal.authenticated_app_id),
+            Ok(buckyos_api::AuthTarget::System { .. })
+        );
+        let issuer = if delegated {
+            let granted = kv
+                .get("services/control_panel/system_invite_issuers")
+                .await?
+                .map(|(raw, _)| serde_json::from_str::<Vec<String>>(&raw))
+                .transpose()
+                .map_err(|e| RPCErrors::ReasonError(format!("system_invite_issuers: {e}")))?
+                .unwrap_or_default();
+            if !granted.contains(&principal.authenticated_app_id) || principal.session.is_sudo {
+                return Err(RPCErrors::NoPermission(
+                    "Service may not grant Zone login".into(),
+                ));
+            }
+            principal.authenticated_app_id.clone()
+        } else {
+            require_control_panel_admin(principal)?;
+            principal.username.clone()
+        };
+        let invite_id =
+            Self::param_str(&req, "invite_id").unwrap_or_else(|| Uuid::new_v4().to_string());
+        let invite_path = invite_key(&invite_id)?;
+        let target_user_id = Self::param_str(&req, "user_id").map(|id| id.trim().to_lowercase());
+        if let Some(id) = &target_user_id {
+            validate_username(id)?;
         }
-        let target_user_id = Self::param_str(&req, "user_id")
-            .map(|value| value.trim().to_lowercase())
-            .filter(|value| !value.is_empty());
-        if let Some(user_id) = target_user_id.as_ref() {
-            validate_username(user_id)?;
-        }
-        let target_did = Self::param_str(&req, "target_did");
+        let bind_existing = Self::param_bool(&req, "bind_existing").unwrap_or(false);
+        let raw_did = Self::param_str(&req, "target_did");
+        let raw_email = Self::param_str(&req, "google_email");
+        let runtime = get_buckyos_api_runtime()?;
+        let (target_did, oauth_email) = match (raw_did, raw_email) {
+            (Some(did), None) if !bind_existing => {
+                let settings = crate::sso_settings::load_sso_settings(&kv).await?;
+                if did.contains('*')
+                    || buckyos_api::external_source_for_did(&settings, &did).is_some()
+                {
+                    return Err(RPCErrors::ParseRequestError(
+                        "Invite the native account DID or select Google email".into(),
+                    ));
+                }
+                let parsed = DID::from_str(&did)
+                    .map_err(|e| RPCErrors::ParseRequestError(format!("invalid DID: {e}")))?;
+                use crate::federation::{NameServiceDirectory, ZoneDirectory};
+                NameServiceDirectory.canonical_host(&parsed).await?;
+                (Some(parsed.to_string()), None)
+            }
+            (None, Some(raw)) if target_user_id.is_some() && !(delegated && bind_existing) => {
+                let (email, label) = buckyos_api::oauth_account_label(true, &raw)
+                    .map_err(RPCErrors::ParseRequestError)?;
+                let external = format!("did:web:{label}.google.com");
+                if crate::oauth::resolve_email(&kv, "google", &email).await? != external {
+                    return Err(RPCErrors::ReasonError(
+                        "Google credential already bound to a local account".into(),
+                    ));
+                }
+                (Some(external), Some(email))
+            }
+            _ => {
+                return Err(RPCErrors::ParseRequestError(
+                    "Select a recipient DID or a Google email and local username".into(),
+                ))
+            }
+        };
         let show_name = Self::param_str(&req, "show_name");
         let default_user_type = invite_user_type(Self::param_str(&req, "user_type").as_deref())?;
+        if oauth_email.is_some() && default_user_type != UserType::User {
+            return Err(RPCErrors::ParseRequestError(
+                "Google enrollment requires an ordinary account".into(),
+            ));
+        }
         let now = buckyos_get_unix_timestamp();
         let expires_at = Self::param_u64(&req, "expires_at")
             .or_else(|| Self::param_u64(&req, "ttl_secs").map(|ttl| now.saturating_add(ttl)));
@@ -1436,7 +1796,7 @@ impl ControlPanelServer {
 
         let invite = UserInviteRecord {
             invite_id: invite_id.clone(),
-            created_by: principal.username.clone(),
+            created_by: issuer,
             created_at: now,
             expires_at,
             state: "pending".to_string(),
@@ -1445,31 +1805,37 @@ impl ControlPanelServer {
             show_name: show_name.clone(),
             default_user_type,
             groups: groups.clone(),
+            oauth_email,
+            bind_existing,
             accepted_at: None,
             accepted_user_id: None,
         };
 
-        let client = system_config_client_for_caller(&req).await?;
-        let invite_path = format!("{}/{}", USER_INVITE_PREFIX, invite_id);
-        if client.get(&invite_path).await.is_ok() {
-            return Err(RPCErrors::ReasonError(format!(
-                "Invite '{}' already exists",
-                invite.invite_id
-            )));
-        }
         let invite_json = serde_json::to_string(&invite)
             .map_err(|e| RPCErrors::ReasonError(format!("Serialize error: {}", e)))?;
 
         let mut tx = HashMap::new();
         tx.insert(invite_path.clone(), KVAction::Create(invite_json));
-        if let Some(user_id) = target_user_id.as_ref() {
-            let settings_path = format!("users/{}/settings", user_id);
-            if client.get(&settings_path).await.is_ok() {
-                return Err(RPCErrors::ReasonError(format!(
-                    "User '{}' already exists",
-                    user_id
-                )));
+        if bind_existing {
+            let user = target_user_id
+                .as_deref()
+                .ok_or_else(|| RPCErrors::ParseRequestError("Missing user_id".into()))?;
+            let (raw, _) = kv
+                .get(&format!("users/{user}/settings"))
+                .await?
+                .ok_or_else(|| RPCErrors::ReasonError("Account not found".into()))?;
+            let settings: UserSettings =
+                serde_json::from_str(&raw).map_err(|e| RPCErrors::ReasonError(e.to_string()))?;
+            if !settings.is_active()
+                || !matches!(settings.user_type, UserType::User | UserType::Admin)
+            {
+                return Err(RPCErrors::NoPermission(
+                    "Binding requires an active ordinary account".into(),
+                ));
             }
+        } else if let Some(user_id) = target_user_id.as_ref() {
+            crate::agent_mgr::ensure_name_available(&runtime.zone_id, user_id).await?;
+            let settings_path = format!("users/{user_id}/settings");
             let pending_settings = UserSettings {
                 user_id: user_id.clone(),
                 user_type: default_user_type,
@@ -1510,8 +1876,7 @@ impl ControlPanelServer {
             );
         }
 
-        client
-            .exec_tx(tx, None)
+        kv.exec_tx(tx, None)
             .await
             .map_err(|e| RPCErrors::ReasonError(format!("Failed to create invite: {}", e)))?;
 
@@ -1519,8 +1884,122 @@ impl ControlPanelServer {
             RPCResult::Success(json!({
                 "ok": true,
                 "invite": invite,
-                "invite_url": format!("/users/invite/{}", invite_id),
+                "invite_url": format!("{}/users/invite/{}", Self::zone_root_origin(&req,&Self::sso_zone_host(runtime)?), invite_id),
             })),
+            req.seq,
+        ))
+    }
+
+    /// Administrator directory derived from invitation and acceptance authorities.
+    pub(crate) async fn handle_user_invite_directory(
+        &self,
+        req: RPCRequest,
+        principal: Option<&RpcAuthPrincipal>,
+    ) -> Result<RPCResponse, RPCErrors> {
+        use crate::exclusive_invite::get_json;
+        use buckyos_api::{
+            ResourceShare, ResourceShareAcceptance, ShareAudience, RESOURCE_SHARES_PREFIX,
+            RESOURCE_SHARE_ACCEPTANCES_PREFIX,
+        };
+        use std::collections::BTreeMap;
+        require_control_panel_admin(Self::require_rpc_principal(principal)?)?;
+        let kv = ZoneKv::connect().await?;
+        let mut sources: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        let mut emails: HashMap<String, String> = HashMap::new();
+        let mut accounts: HashMap<String, String> = HashMap::new();
+        for id in kv.list(RESOURCE_SHARES_PREFIX).await? {
+            let Some((share, _)) =
+                get_json::<ResourceShare>(&kv, &buckyos_api::resource_share_key(&id)).await?
+            else {
+                continue;
+            };
+            let source = json!({"invite_id":id,"target":share.target.canonical_key(),"issuer":share.sharer,"title":share.title,"expires_at":share.expires_at});
+            if let ShareAudience::Directed { did } = &share.audience {
+                sources.entry(did.clone()).or_default().push(source.clone());
+                if let Some((recipient, _)) = get_json::<Value>(
+                    &kv,
+                    &format!("{}/{id}", buckyos_api::RESOURCE_SHARE_RECIPIENTS_PREFIX),
+                )
+                .await?
+                {
+                    if let Some(email) = recipient.get("email").and_then(Value::as_str) {
+                        emails.insert(did.clone(), email.into());
+                    }
+                }
+            }
+            let prefix = format!("{RESOURCE_SHARE_ACCEPTANCES_PREFIX}/{id}");
+            for key in kv.list(&prefix).await? {
+                if let Some((accepted, _)) =
+                    get_json::<ResourceShareAcceptance>(&kv, &format!("{prefix}/{key}")).await?
+                {
+                    let records = sources.entry(accepted.did).or_default();
+                    if let Some(existing) = records.iter_mut().find(|item| item["invite_id"] == id)
+                    {
+                        existing["accepted_at"] = json!(accepted.accepted_at);
+                    } else {
+                        let mut record = source.clone();
+                        record["accepted_at"] = json!(accepted.accepted_at);
+                        records.push(record);
+                    }
+                }
+            }
+        }
+        for id in kv.list(USER_INVITE_PREFIX).await? {
+            let Some((invite, _)) = get_json::<UserInviteRecord>(&kv, &invite_key(&id)?).await?
+            else {
+                continue;
+            };
+            if let Some(did) = invite.target_did {
+                if let Some(user) = invite.accepted_user_id.or(invite.target_user_id) {
+                    accounts.insert(did.clone(), user);
+                }
+                if let Some(email) = invite.oauth_email {
+                    emails.insert(did.clone(), email);
+                }
+                sources.entry(did).or_default().push(json!({"invite_id":id,"target":"system:control-panel","title":"Zone login","issuer":invite.created_by,"state":invite.state,"expires_at":invite.expires_at}));
+            }
+        }
+        let prefix = "services/control_panel/oauth/subjects";
+        for key in kv.list(prefix).await? {
+            if let Some((subject, _)) =
+                get_json::<crate::oauth::OAuthSubject>(&kv, &format!("{prefix}/{key}")).await?
+            {
+                emails.insert(subject.did, subject.email);
+            }
+        }
+        for user in kv.list("users").await? {
+            let key = format!("users/{user}/doc");
+            if let Some((raw, _)) = kv.get(&key).await? {
+                accounts.insert(
+                    buckyos_api::user_did_from_doc_value(&key, &raw)?.to_string(),
+                    user,
+                );
+            }
+        }
+        let mut result = Vec::new();
+        for (did, sources) in sources {
+            let user = accounts.get(&did);
+            let account_state = match user {
+                Some(id) => get_json::<UserSettings>(&kv, &format!("users/{id}/settings"))
+                    .await?
+                    .map(|(s, _)| s.state),
+                None => None,
+            };
+            let account_did = match user {
+                Some(id) => {
+                    let key = format!("users/{id}/doc");
+                    kv.get(&key)
+                        .await?
+                        .map(|(raw, _)| buckyos_api::user_did_from_doc_value(&key, &raw))
+                        .transpose()?
+                        .map(|did| did.to_string())
+                }
+                None => None,
+            };
+            result.push(json!({"did":did,"email":emails.get(&did),"user_id":user,"account_did":account_did,"account_state":account_state,"sources":sources}));
+        }
+        Ok(RPCResponse::new(
+            RPCResult::Success(json!({"users":result})),
             req.seq,
         ))
     }
@@ -1533,19 +2012,32 @@ impl ControlPanelServer {
         let invite_id = Self::require_param_str(&req, "invite_id")?;
         let runtime = get_buckyos_api_runtime()?;
         let client = runtime.get_system_config_client().await?;
-        let invite_path = format!("{}/{}", USER_INVITE_PREFIX, invite_id);
+        let invite_path = invite_key(&invite_id)?;
         let invite_val = client.get(&invite_path).await.map_err(|e| {
             RPCErrors::ReasonError(format!("Invite '{}' not found: {}", invite_id, e))
         })?;
-        let invite: UserInviteRecord = serde_json::from_str(&invite_val.value)
+        let mut invite: UserInviteRecord = serde_json::from_str(&invite_val.value)
             .map_err(|e| RPCErrors::ReasonError(format!("Corrupted invite: {}", e)))?;
         let now = buckyos_get_unix_timestamp();
-        let expired = invite.expires_at.map(|exp| exp < now).unwrap_or(false);
+        let expired = invite.expires_at.map(|exp| exp <= now).unwrap_or(false);
 
+        let oauth = invite.oauth_email.take().is_some();
+        let enabled = if oauth {
+            crate::sso_settings::load_sso_settings(&ZoneKv::connect().await?)
+                .await?
+                .oauth_sources
+                .iter()
+                .any(|s| s.id == "google" && s.enabled)
+        } else {
+            true
+        };
         Ok(RPCResponse::new(
             RPCResult::Success(json!({
                 "invite": invite,
                 "expired": expired,
+                "oauth_source": oauth.then_some("google"),
+                "source_enabled": enabled,
+                "verified_did": self.native_invite_identity(&req,"user_invite",&invite_id).await,
                 "zone_did": runtime.zone_id.to_string(),
                 "zone_host": runtime.zone_id.to_host_name(),
             })),
@@ -1559,13 +2051,33 @@ impl ControlPanelServer {
         principal: Option<&RpcAuthPrincipal>,
     ) -> Result<RPCResponse, RPCErrors> {
         let invite_id = Self::require_param_str(&req, "invite_id")?;
-        let owner_config_value = req
-            .params
-            .get("owner_config")
-            .ok_or_else(|| RPCErrors::ParseRequestError("Missing owner_config".to_string()))?;
-        let owner_config = parse_owner_config_value(owner_config_value)?;
-        require_invite_owner_session(principal, &owner_config.id)?;
         let runtime = get_buckyos_api_runtime()?;
+        let kv = ZoneKv::connect().await?;
+        let (record, _) = pending_invitation(&kv, &invite_id, buckyos_get_unix_timestamp()).await?;
+        let target = record
+            .target_did
+            .filter(|_| record.oauth_email.is_none())
+            .ok_or_else(|| {
+                RPCErrors::NoPermission(
+                    "This invite requires its configured identity provider".into(),
+                )
+            })?;
+        let did = DID::from_str(&target)
+            .map_err(|e| RPCErrors::ReasonError(format!("invalid invited DID: {e}")))?;
+        if principal.is_some() {
+            require_invite_owner_session(principal, &did)?;
+        } else if self
+            .native_invite_identity(&req, "user_invite", &invite_id)
+            .await
+            .as_deref()
+            != Some(&target)
+        {
+            return Err(RPCErrors::InvalidToken(
+                "Verify the invited DID before accepting".into(),
+            ));
+        }
+        require_unmapped_native_did(&kv, &did).await?;
+        let owner_config = verified_owner_document(&did).await?;
         if !owner_is_bound_to_zone(&owner_config, &runtime.zone_id) {
             return Err(RPCErrors::ReasonError(format!(
                 "OwnerDocument '{}' is not bound to zone '{}'",
@@ -1574,12 +2086,12 @@ impl ControlPanelServer {
             )));
         }
 
-        let kv = ZoneKv::connect().await?;
         let password_hash = Self::param_str(&req, "password_hash").unwrap_or_default();
         let (user_id, invite) = accept_user_invitation(
             &kv,
             &invite_id,
             &owner_config,
+            &runtime.zone_id,
             &password_hash,
             buckyos_get_unix_timestamp(),
         )
@@ -1650,7 +2162,13 @@ impl ControlPanelServer {
             .ok_or_else(|| RPCErrors::ReasonError(format!("User '{}' not found", target)))?;
         let mut settings: UserSettings = serde_json::from_str(&raw)
             .map_err(|e| RPCErrors::ReasonError(format!("Corrupted user settings: {}", e)))?;
-        password_change_allowed(principal, &target, &settings)?;
+        let zone_owner = match kv.get(buckyos_api::ZONE_OWNER_USER_ID_KEY).await? {
+            Some((raw, _)) => Some(
+                buckyos_api::validate_zone_owner_user_id(&raw).map_err(RPCErrors::ReasonError)?,
+            ),
+            None => None,
+        };
+        password_change_allowed(principal, &target, &settings, zone_owner.as_deref())?;
 
         let first_password = !settings.password_state.is_set();
         settings.password = new_password_hash;
@@ -1839,760 +2357,5 @@ impl ControlPanelServer {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::image_data_url::png_data_url;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Mutex;
-
-    #[derive(Default)]
-    struct InviteKv {
-        data: Mutex<HashMap<String, (String, u64)>>,
-        failed_read: Option<String>,
-        before_commit: Mutex<Option<(String, String)>>,
-        guard: Mutex<Option<(String, u64)>>,
-        tx_calls: AtomicUsize,
-    }
-
-    impl InviteKv {
-        fn put<T: Serialize>(&self, key: &str, value: &T) {
-            self.data
-                .lock()
-                .unwrap()
-                .insert(key.to_string(), (to_json(value).unwrap(), 1));
-        }
-
-        fn snapshot(&self) -> HashMap<String, (String, u64)> {
-            self.data.lock().unwrap().clone()
-        }
-
-        fn read<T: serde::de::DeserializeOwned>(&self, key: &str) -> T {
-            serde_json::from_str(&self.data.lock().unwrap()[key].0).unwrap()
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl AgentKv for InviteKv {
-        async fn get(&self, key: &str) -> Result<Option<(String, u64)>, RPCErrors> {
-            if self.failed_read.as_deref() == Some(key) {
-                return Err(RPCErrors::ReasonError("read unavailable".to_string()));
-            }
-            Ok(self.data.lock().unwrap().get(key).cloned())
-        }
-
-        async fn list(&self, _key: &str) -> Result<Vec<String>, RPCErrors> {
-            unreachable!()
-        }
-
-        async fn exec_tx(
-            &self,
-            actions: HashMap<String, KVAction>,
-            main_key: Option<(String, u64)>,
-        ) -> Result<(), RPCErrors> {
-            self.tx_calls.fetch_add(1, Ordering::SeqCst);
-            *self.guard.lock().unwrap() = main_key.clone();
-            let mut data = self.data.lock().unwrap();
-            if let Some((key, value)) = self.before_commit.lock().unwrap().take() {
-                let version = data.get(&key).map_or(0, |(_, version)| *version) + 1;
-                data.insert(key, (value, version));
-            }
-            if let Some((key, expected)) = main_key {
-                if data.get(&key).map_or(0, |(_, version)| *version) != expected {
-                    return Err(RPCErrors::ReasonError("revision mismatch".to_string()));
-                }
-            }
-            for (key, action) in &actions {
-                if matches!(action, KVAction::Create(_)) && data.contains_key(key) {
-                    return Err(RPCErrors::ReasonError(format!("{key} exists")));
-                }
-            }
-            for (key, action) in actions {
-                let version = data.get(&key).map_or(0, |(_, version)| *version) + 1;
-                match action {
-                    KVAction::Create(value) | KVAction::Update(value) => {
-                        data.insert(key, (value, version));
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            Ok(())
-        }
-    }
-
-    fn invitation_fixture() -> (UserInviteRecord, OwnerDocument) {
-        let owner = generated_owner_config("alice", "Alice", &DID::new("bns", "home"), false)
-            .unwrap()
-            .0;
-        let invite = UserInviteRecord {
-            invite_id: "invite-alice".to_string(),
-            created_by: "admin".to_string(),
-            created_at: 1,
-            expires_at: Some(100),
-            state: "pending".to_string(),
-            target_user_id: None,
-            target_did: Some(owner.id.to_string()),
-            show_name: Some("Invited Alice".to_string()),
-            default_user_type: UserType::User,
-            groups: vec!["family".to_string()],
-            accepted_at: None,
-            accepted_user_id: None,
-        };
-        (invite, owner)
-    }
-
-    #[tokio::test]
-    async fn invite_accept_creates_all_records_and_consumes_invite_in_one_cas() {
-        let (invite, owner) = invitation_fixture();
-        let kv = InviteKv::default();
-        let path = format!("{USER_INVITE_PREFIX}/{}", invite.invite_id);
-        kv.put(&path, &invite);
-        let password = STANDARD.encode([7u8; 32]);
-        let (user_id, accepted) =
-            accept_user_invitation(&kv, &invite.invite_id, &owner, &password, 50)
-                .await
-                .unwrap();
-
-        assert_eq!(user_id, "alice");
-        assert_eq!(kv.tx_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(*kv.guard.lock().unwrap(), Some((path.clone(), 1)));
-        assert_eq!(kv.snapshot().len(), 4);
-        let settings: UserSettings = kv.read("users/alice/settings");
-        assert!(matches!(settings.state, UserState::Active));
-        assert_eq!(settings.password, password);
-        assert!(settings.password_state.is_set());
-        assert!(!settings.is_local);
-        assert_eq!(settings.groups, invite.groups);
-        let document: OwnerDocument = kv.read("users/alice/doc");
-        assert_eq!(document.id, owner.id);
-        let profile: UserPrivateProfile = kv.read("users/alice/profile");
-        assert_eq!(profile.did, owner.id);
-        assert_eq!(profile.display_name.as_deref(), Some("Invited Alice"));
-        assert_eq!(accepted.state, "accepted");
-        assert_eq!(accepted.accepted_at, Some(50));
-        let saved: UserInviteRecord = kv.read(&path);
-        assert_eq!(saved.accepted_user_id.as_deref(), Some("alice"));
-    }
-
-    #[tokio::test]
-    async fn invite_accept_activates_only_its_own_reserved_pending_account() {
-        let (mut invite, owner) = invitation_fixture();
-        invite.target_user_id = Some("reserved".to_string());
-        let kv = InviteKv::default();
-        kv.put(
-            &format!("{USER_INVITE_PREFIX}/{}", invite.invite_id),
-            &invite,
-        );
-        let mut pending = account(UserType::Limited, None, PasswordState::Unset);
-        pending.user_id = "reserved".to_string();
-        pending.state = UserState::Pending;
-        pending.password.clear();
-        kv.put("users/reserved/settings", &pending);
-        kv.put("users/reserved/profile", &profile_from_user_id("reserved"));
-
-        let (user_id, _) = accept_user_invitation(&kv, &invite.invite_id, &owner, "", 50)
-            .await
-            .unwrap();
-        assert_eq!(user_id, "reserved");
-        assert_eq!(kv.snapshot().len(), 4);
-        let settings: UserSettings = kv.read("users/reserved/settings");
-        assert!(matches!(settings.state, UserState::Active));
-        assert_eq!(settings.user_type, UserType::User);
-        assert!(!settings.password_state.is_set());
-        assert_eq!(kv.read::<OwnerDocument>("users/reserved/doc").id, owner.id);
-    }
-
-    #[tokio::test]
-    async fn invite_accept_cannot_claim_another_reservation_or_existing_account() {
-        for reserved_by_this_invite in [false, true] {
-            let (mut invite, owner) = invitation_fixture();
-            if reserved_by_this_invite {
-                invite.target_user_id = Some("alice".to_string());
-            }
-            let kv = InviteKv::default();
-            kv.put(
-                &format!("{USER_INVITE_PREFIX}/{}", invite.invite_id),
-                &invite,
-            );
-            let mut settings = account(UserType::User, None, PasswordState::Unset);
-            settings.user_id = "alice".to_string();
-            settings.state = if reserved_by_this_invite {
-                UserState::Active
-            } else {
-                UserState::Pending
-            };
-            kv.put("users/alice/settings", &settings);
-            let before = kv.snapshot();
-
-            assert!(
-                accept_user_invitation(&kv, &invite.invite_id, &owner, "", 50)
-                    .await
-                    .is_err()
-            );
-            assert_eq!(kv.snapshot(), before);
-            assert_eq!(kv.tx_calls.load(Ordering::SeqCst), 0);
-        }
-    }
-
-    #[tokio::test]
-    async fn invite_accept_preserves_all_records_when_a_read_fails() {
-        let (invite, owner) = invitation_fixture();
-        let path = format!("{USER_INVITE_PREFIX}/{}", invite.invite_id);
-        for key in [&path, "users/alice/settings"] {
-            let kv = InviteKv {
-                failed_read: Some(key.to_string()),
-                ..Default::default()
-            };
-            kv.put(&path, &invite);
-            kv.put(
-                "users/alice/settings",
-                &account(UserType::Admin, None, PasswordState::Set),
-            );
-            let before = kv.snapshot();
-
-            let error = accept_user_invitation(&kv, &invite.invite_id, &owner, "", 50)
-                .await
-                .unwrap_err();
-            assert!(error.to_string().contains("read unavailable"));
-            assert_eq!(kv.snapshot(), before);
-            assert_eq!(kv.tx_calls.load(Ordering::SeqCst), 0);
-        }
-    }
-
-    #[tokio::test]
-    async fn invite_accept_rejects_wrong_did_expiry_replay_and_bad_password_before_writing() {
-        for condition in ["wrong_did", "expired", "accepted", "bad_password"] {
-            let (mut invite, owner) = invitation_fixture();
-            let password = match condition {
-                "wrong_did" => {
-                    invite.target_did = Some("did:bns:bob".to_string());
-                    ""
-                }
-                "expired" => {
-                    invite.expires_at = Some(49);
-                    ""
-                }
-                "accepted" => {
-                    invite.state = "accepted".to_string();
-                    ""
-                }
-                _ => "not-a-password-hash",
-            };
-            let kv = InviteKv::default();
-            kv.put(
-                &format!("{USER_INVITE_PREFIX}/{}", invite.invite_id),
-                &invite,
-            );
-            let before = kv.snapshot();
-
-            assert!(
-                accept_user_invitation(&kv, &invite.invite_id, &owner, password, 50)
-                    .await
-                    .is_err(),
-                "{condition}"
-            );
-            assert_eq!(kv.snapshot(), before, "{condition}");
-            assert_eq!(kv.tx_calls.load(Ordering::SeqCst), 0, "{condition}");
-        }
-    }
-
-    #[tokio::test]
-    async fn invite_accept_record_collision_rolls_back_every_invitation_write() {
-        for suffix in ["settings", "doc", "profile"] {
-            let (invite, owner) = invitation_fixture();
-            let path = format!("{USER_INVITE_PREFIX}/{}", invite.invite_id);
-            let collision_key = format!("users/alice/{suffix}");
-            let collision_value = "concurrently created record".to_string();
-            let kv = InviteKv {
-                before_commit: Mutex::new(Some((collision_key.clone(), collision_value.clone()))),
-                ..Default::default()
-            };
-            kv.put(&path, &invite);
-            let mut expected = kv.snapshot();
-            expected.insert(collision_key, (collision_value, 1));
-
-            assert!(
-                accept_user_invitation(&kv, &invite.invite_id, &owner, "", 50)
-                    .await
-                    .is_err(),
-                "{suffix}"
-            );
-            assert_eq!(kv.snapshot(), expected, "{suffix}");
-            assert_eq!(kv.read::<UserInviteRecord>(&path).state, "pending");
-        }
-    }
-
-    #[tokio::test]
-    async fn invite_accept_cas_rejects_an_invitation_consumed_after_reading() {
-        let (invite, mut owner) = invitation_fixture();
-        owner.name = "second-account".to_string();
-        let path = format!("{USER_INVITE_PREFIX}/{}", invite.invite_id);
-        let mut consumed = invite.clone();
-        consumed.state = "accepted".to_string();
-        consumed.accepted_user_id = Some("first-account".to_string());
-        let kv = InviteKv {
-            before_commit: Mutex::new(Some((path.clone(), to_json(&consumed).unwrap()))),
-            ..Default::default()
-        };
-        kv.put(&path, &invite);
-
-        let error = accept_user_invitation(&kv, &invite.invite_id, &owner, "", 50)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("revision mismatch"));
-        assert_eq!(kv.snapshot().len(), 1);
-        assert_eq!(
-            kv.read::<UserInviteRecord>(&path)
-                .accepted_user_id
-                .as_deref(),
-            Some("first-account")
-        );
-        assert_eq!(*kv.guard.lock().unwrap(), Some((path, 1)));
-    }
-
-    #[test]
-    fn local_profile_fields_win_over_did_document_defaults() {
-        let merged = merge_profile_values(
-            Some(
-                json!({ "did": "did:bns:alice", "avatar": "data:image/png;base64,LOCAL", "bio": " " }),
-            ),
-            Some(
-                json!({ "avatar": "https://doc/a.png", "bio": "From doc", "display_name": "Alice" }),
-            ),
-        );
-        assert_eq!(merged["avatar"], "data:image/png;base64,LOCAL");
-        assert_eq!(merged["bio"], "From doc");
-        assert_eq!(merged["display_name"], "Alice");
-        assert_eq!(merged["did"], "did:bns:alice");
-
-        let cleared = merge_profile_values(
-            Some(json!({ "did": "did:bns:alice" })),
-            Some(json!({ "avatar": "https://doc/a.png" })),
-        );
-        assert_eq!(cleared["avatar"], "https://doc/a.png");
-    }
-
-    #[test]
-    fn profile_patch_distinguishes_keep_set_and_clear() {
-        let mut profile = profile_from_user_id("alice");
-        profile.bio = Some("Old bio".to_string());
-        profile.avatar = Some("https://old/avatar.png".to_string());
-        let avatar = png_data_url(96, 96);
-        let req = RPCRequest::new(
-            "user.profile.set",
-            json!({ "avatar": avatar, "display_name": " Alice ", "website": "https://a.example" }),
-        );
-        apply_profile_text_patch(&mut profile, &req).unwrap();
-        assert_eq!(profile.avatar.as_deref(), Some(avatar.as_str()));
-        assert_eq!(profile.display_name.as_deref(), Some("Alice"));
-        assert_eq!(profile.bio.as_deref(), Some("Old bio"));
-        assert_eq!(profile.links["website"].url, "https://a.example");
-
-        let req = RPCRequest::new(
-            "user.profile.set",
-            json!({ "avatar": null, "bio": "", "website": null }),
-        );
-        apply_profile_text_patch(&mut profile, &req).unwrap();
-        assert_eq!(profile.avatar, None);
-        assert_eq!(profile.bio, None);
-        assert!(!profile.links.contains_key("website"));
-        assert_eq!(profile.display_name.as_deref(), Some("Alice"));
-
-        let req = RPCRequest::new(
-            "user.profile.set",
-            json!({ "avatar": "https://example.com/a.png" }),
-        );
-        assert!(apply_profile_text_patch(&mut profile, &req).is_err());
-        let req = RPCRequest::new("user.profile.set", json!({ "bio": 1 }));
-        assert!(apply_profile_text_patch(&mut profile, &req).is_err());
-    }
-
-    #[test]
-    fn only_assignable_user_types_are_accepted() {
-        assert_eq!(parse_user_type("Admin").unwrap(), UserType::Admin);
-        assert_eq!(parse_user_type("user").unwrap(), UserType::User);
-        assert_eq!(parse_user_type(" limited ").unwrap(), UserType::Limited);
-        for raw in ["root", "guest", "external", ""] {
-            assert!(parse_user_type(raw).is_err(), "{raw}");
-        }
-    }
-
-    #[test]
-    fn account_options_report_overrides_and_effective_values() {
-        let mut settings = UserSettings {
-            user_id: "carol".to_string(),
-            user_type: UserType::Limited,
-            password: String::new(),
-            state: UserState::Active,
-            res_pool_id: "default".to_string(),
-            is_local: true,
-            allow_password_change: None,
-            allow_contact_edit: None,
-            groups: vec!["customer".to_string()],
-            password_state: buckyos_api::PasswordState::Set,
-        };
-        let value = settings_options_value(&settings);
-        assert_eq!(value["groups"], json!(["customer"]));
-        assert_eq!(value["allow_contact_edit"], Value::Null);
-        assert_eq!(value["can_edit_contacts"], false);
-        assert_eq!(value["can_change_password"], false);
-        settings.allow_contact_edit = Some(true);
-        assert_eq!(settings_options_value(&settings)["can_edit_contacts"], true);
-        assert!(default_contact_settings(None).tags.is_empty());
-    }
-
-    #[test]
-    fn invitations_bring_in_user_or_limited_accounts_only() {
-        assert_eq!(invite_user_type(None).unwrap(), UserType::User);
-        assert_eq!(
-            invite_user_type(Some("limited")).unwrap(),
-            UserType::Limited
-        );
-        for raw in ["admin", "Admin", "root"] {
-            assert!(
-                matches!(
-                    invite_user_type(Some(raw)),
-                    Err(RPCErrors::ParseRequestError(_))
-                ),
-                "{raw}"
-            );
-        }
-    }
-
-    fn caller(user: &str, user_type: UserType, sudo: bool) -> RpcAuthPrincipal {
-        RpcAuthPrincipal {
-            username: user.to_string(),
-            owner_user_id: user.to_string(),
-            authenticated_app_id: "control-panel".to_string(),
-            user_type,
-            owner_did: String::new(),
-            is_user_session: true,
-            is_control_panel_session: true,
-            principal_kind: buckyos_api::TokenPrincipalKind::User,
-            agent_permission_mode: None,
-            session: crate::PrincipalSession {
-                ceiling: buckyos_api::SessionCeiling::for_user_type(user_type),
-                is_sudo: sudo,
-                ..Default::default()
-            },
-        }
-    }
-
-    #[test]
-    fn invite_accept_requires_the_document_owners_federated_user_session() {
-        let did = DID::new("bns", "alice");
-        assert!(require_invite_owner_session(None, &did).is_err());
-        let mut principal = caller("alice", UserType::User, false);
-        principal.owner_did = did.to_string();
-        for method in [
-            None,
-            Some(buckyos_api::AuthMethod::Password),
-            Some(buckyos_api::AuthMethod::ExclusiveInvite),
-            Some(buckyos_api::AuthMethod::Assertion),
-        ] {
-            principal.session.auth_method = method;
-            assert!(require_invite_owner_session(Some(&principal), &did).is_err());
-        }
-        principal.session.auth_method = Some(buckyos_api::AuthMethod::DidFederation);
-        assert!(require_invite_owner_session(Some(&principal), &did).is_ok());
-        assert!(require_invite_owner_session(Some(&principal), &DID::new("bns", "bob")).is_err());
-        principal.session.is_external = true;
-        principal.session.ceiling = buckyos_api::SessionCeiling::external();
-        assert!(require_invite_owner_session(Some(&principal), &did).is_ok());
-        principal.is_control_panel_session = false;
-        assert!(require_invite_owner_session(Some(&principal), &did).is_err());
-        principal.is_control_panel_session = true;
-        principal.is_user_session = false;
-        assert!(require_invite_owner_session(Some(&principal), &did).is_err());
-    }
-
-    fn account(user_type: UserType, allow: Option<bool>, state: PasswordState) -> UserSettings {
-        UserSettings {
-            user_id: "carol".to_string(),
-            user_type,
-            password: "x".to_string(),
-            state: UserState::Active,
-            res_pool_id: "default".to_string(),
-            is_local: true,
-            allow_password_change: allow,
-            allow_contact_edit: None,
-            groups: Vec::new(),
-            password_state: state,
-        }
-    }
-
-    #[test]
-    fn password_change_needs_a_control_panel_session_the_override_and_sudo() {
-        let set = PasswordState::Set;
-        let carol = |user_type| caller("carol", user_type, false);
-        // Limited: refused by default, allowed by the override, without sudo.
-        assert!(matches!(
-            password_change_allowed(
-                &carol(UserType::Limited),
-                "carol",
-                &account(UserType::Limited, None, set)
-            ),
-            Err(RPCErrors::NoPermission(_))
-        ));
-        assert!(password_change_allowed(
-            &carol(UserType::Limited),
-            "carol",
-            &account(UserType::Limited, Some(true), set)
-        )
-        .is_ok());
-        // A User re-proves the password with sudo.
-        assert!(matches!(
-            password_change_allowed(
-                &carol(UserType::User),
-                "carol",
-                &account(UserType::User, None, set)
-            ),
-            Err(RPCErrors::NoPermission(_))
-        ));
-        assert!(password_change_allowed(
-            &caller("carol", UserType::User, true),
-            "carol",
-            &account(UserType::User, None, set)
-        )
-        .is_ok());
-        // Never from a session of another target (an App holding the user's session).
-        let mut app_session = caller("carol", UserType::User, true);
-        app_session.is_control_panel_session = false;
-        let error =
-            password_change_allowed(&app_session, "carol", &account(UserType::User, None, set))
-                .unwrap_err();
-        assert_eq!(
-            AccessDenial::from_rpc_error(&error).map(|denial| denial.reason),
-            Some(DenyReason::SessionKindNotAllowed)
-        );
-        assert!(matches!(
-            password_change_allowed(
-                &carol(UserType::User),
-                "carol",
-                &account(UserType::User, Some(false), set)
-            ),
-            Err(RPCErrors::NoPermission(_))
-        ));
-        // The first password is not a change.
-        let error = password_change_allowed(
-            &carol(UserType::Limited),
-            "carol",
-            &account(UserType::Limited, Some(true), PasswordState::Unset),
-        )
-        .unwrap_err();
-        assert_eq!(
-            AccessDenial::from_rpc_error(&error).map(|denial| denial.reason),
-            Some(DenyReason::CredentialState)
-        );
-        // Another account: an admin with a sudo session only.
-        let target = account(UserType::Limited, None, set);
-        assert!(password_change_allowed(
-            &caller("devtest", UserType::Admin, true),
-            "carol",
-            &target
-        )
-        .is_ok());
-        assert!(matches!(
-            password_change_allowed(&caller("devtest", UserType::Admin, false), "carol", &target),
-            Err(RPCErrors::NoPermission(_))
-        ));
-        assert!(matches!(
-            password_change_allowed(&caller("bob", UserType::User, true), "carol", &target),
-            Err(RPCErrors::NoPermission(_))
-        ));
-    }
-
-    #[test]
-    fn password_hash_must_be_a_sha256_digest() {
-        assert!(validate_password_hash("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").is_ok());
-        assert!(validate_password_hash("").is_err());
-        assert!(validate_password_hash("not-base64").is_err());
-        assert!(validate_password_hash("YQ==").is_err());
-    }
-
-    #[test]
-    fn committed_create_reports_pending_rbac_refresh_as_success() {
-        let result = user_create_result(
-            "alice",
-            &UserType::User,
-            Err(RPCErrors::ReasonError("scheduler unavailable".to_string())),
-        );
-        assert_eq!(result["ok"], true);
-        assert_eq!(result["created"], true);
-        assert_eq!(result["rbac_refreshed"], false);
-        assert!(result["warning"]
-            .as_str()
-            .unwrap()
-            .contains("RBAC refresh is pending"));
-    }
-
-    #[tokio::test]
-    async fn deletion_reserves_the_name_and_restoration_preserves_the_account() {
-        let kv = InviteKv::default();
-        let mut original = account(UserType::User, Some(true), PasswordState::Set);
-        original.groups = vec!["family".to_string()];
-        let (actions, _) =
-            new_account_actions(&original, "Carol", &DID::new("bns", "home"), true).unwrap();
-        kv.exec_tx(actions, None).await.unwrap();
-        kv.put("users/carol/apps/notes/spec", &json!({"owner": "carol"}));
-        let before = kv.snapshot();
-        let admin = caller("devtest", UserType::Admin, true);
-
-        let state = save_user_state(&kv, &admin, "carol", UserState::Deleted)
-            .await
-            .unwrap();
-        assert!(matches!(state, UserState::Deleted));
-        assert!(matches!(
-            kv.read::<UserSettings>("users/carol/settings").state,
-            UserState::Deleted
-        ));
-        let error = require_user_not_deleted(&kv, "carol").await.unwrap_err();
-        assert!(error.to_string().contains("user_deleted:"));
-        assert!(error.to_string().contains("user.change_state"));
-        let deleted = kv.snapshot();
-        for (key, value) in &before {
-            if key != "users/carol/settings" {
-                assert_eq!(deleted.get(key), Some(value), "{key}");
-            }
-        }
-        let (replacement, _) =
-            new_account_actions(&original, "New Carol", &DID::new("bns", "home"), true).unwrap();
-        assert!(kv.exec_tx(replacement, None).await.is_err());
-        assert_eq!(kv.snapshot(), deleted);
-
-        let state = save_user_state(&kv, &admin, "carol", UserState::Active)
-            .await
-            .unwrap();
-        assert!(matches!(state, UserState::Active));
-        let restored = kv.snapshot();
-        assert_eq!(restored.len(), before.len());
-        for (key, (value, version)) in before {
-            assert_eq!(restored[&key].0, value, "{key}");
-            assert_eq!(
-                restored[&key].1,
-                version + u64::from(key == "users/carol/settings") * 2,
-                "{key}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn state_changes_require_admin_and_protect_root_and_self() {
-        for target in ["root", "devtest", "owner"] {
-            for state in [
-                UserState::Deleted,
-                UserState::Suspended("test".to_string()),
-                UserState::Banned("test".to_string()),
-                UserState::Pending,
-            ] {
-                let kv = InviteKv::default();
-                let user_type = if target == "devtest" {
-                    UserType::Admin
-                } else {
-                    UserType::Root
-                };
-                let mut settings = account(user_type, None, PasswordState::Set);
-                settings.user_id = target.to_string();
-                kv.put(&format!("users/{target}/settings"), &settings);
-                let before = kv.snapshot();
-                assert!(save_user_state(
-                    &kv,
-                    &caller("devtest", UserType::Admin, true),
-                    target,
-                    state
-                )
-                .await
-                .is_err());
-                assert_eq!(kv.snapshot(), before);
-                assert_eq!(kv.tx_calls.load(Ordering::SeqCst), 0);
-            }
-        }
-        for user_type in [UserType::User, UserType::Limited] {
-            let kv = InviteKv::default();
-            let mut deleted = account(UserType::User, None, PasswordState::Set);
-            deleted.state = UserState::Deleted;
-            kv.put("users/carol/settings", &deleted);
-            let before = kv.snapshot();
-            assert!(save_user_state(
-                &kv,
-                &caller("bob", user_type, true),
-                "carol",
-                UserState::Active
-            )
-            .await
-            .is_err());
-            assert_eq!(kv.snapshot(), before);
-            assert_eq!(kv.tx_calls.load(Ordering::SeqCst), 0);
-        }
-    }
-
-    #[tokio::test]
-    async fn state_change_does_not_overwrite_a_concurrent_account_change() {
-        let mut updated = account(UserType::Limited, Some(false), PasswordState::Set);
-        updated.password = "new password".to_string();
-        let path = "users/carol/settings";
-        let updated_json = to_json(&updated).unwrap();
-        let kv = InviteKv {
-            before_commit: Mutex::new(Some((path.to_string(), updated_json.clone()))),
-            ..Default::default()
-        };
-        kv.put(path, &account(UserType::User, None, PasswordState::Set));
-        let error = save_user_state(
-            &kv,
-            &caller("devtest", UserType::Admin, true),
-            "carol",
-            UserState::Deleted,
-        )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("revision mismatch"));
-        assert_eq!(kv.snapshot()[path], (updated_json, 2));
-    }
-
-    #[tokio::test]
-    async fn state_changes_and_deleted_name_checks_fail_closed_on_read_errors() {
-        let path = "users/carol/settings";
-        let kv = InviteKv {
-            failed_read: Some(path.to_string()),
-            ..Default::default()
-        };
-        kv.put(path, &account(UserType::User, None, PasswordState::Set));
-        let before = kv.snapshot();
-        assert!(save_user_state(
-            &kv,
-            &caller("devtest", UserType::Admin, true),
-            "carol",
-            UserState::Deleted
-        )
-        .await
-        .is_err());
-        assert!(require_user_not_deleted(&kv, "carol").await.is_err());
-        assert_eq!(kv.snapshot(), before);
-        assert_eq!(kv.tx_calls.load(Ordering::SeqCst), 0);
-        assert!(require_user_not_deleted(&InviteKv::default(), "carol")
-            .await
-            .is_ok());
-    }
-
-    #[test]
-    fn committed_state_changes_report_pending_rbac_refresh_as_success() {
-        for state in [UserState::Deleted, UserState::Active] {
-            let result = user_state_result(
-                "carol",
-                &state,
-                Err(RPCErrors::ReasonError("scheduler unavailable".to_string())),
-            );
-            assert_eq!(result["ok"], true);
-            assert_eq!(result["user_id"], "carol");
-            assert_eq!(result["state"], json!(state));
-            assert_eq!(result["rbac_refreshed"], false);
-            let warning = result["warning"].as_str().unwrap();
-            assert!(warning.contains("RBAC refresh is pending"));
-            assert!(warning.contains("scheduler unavailable"));
-            let result = user_state_result("carol", &state, Ok(()));
-            assert_eq!(result["ok"], true);
-            assert_eq!(result["state"], json!(state));
-            assert_eq!(result["rbac_refreshed"], true);
-            assert!(result.get("warning").is_none());
-        }
-    }
-}
+#[path = "user_mgr_tests.rs"]
+mod tests;

@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom'
 
 interface PopoverProps {
   anchor: HTMLElement | null
+  boundary?: Element | null
   open: boolean
   onClose: () => void
   children: ReactNode
@@ -13,9 +14,11 @@ interface PopoverProps {
   label?: string
   className?: string
   testId?: string
+  autoFocus?: boolean
+  returnFocusTo?: HTMLElement | null
 }
 
-export function Popover({ anchor, open, onClose, children, align = 'end', width, role = 'dialog', label, className, testId }: PopoverProps) {
+export function Popover({ anchor, boundary, open, onClose, children, align = 'end', width, role = 'dialog', label, className, testId, autoFocus = true, returnFocusTo }: PopoverProps) {
   const panelRef = useRef<HTMLDivElement>(null)
 
   useLayoutEffect(() => {
@@ -23,12 +26,23 @@ export function Popover({ anchor, open, onClose, children, align = 'end', width,
     if (!open || !anchor || !panel) return
     const place = () => {
       const rect = anchor.getBoundingClientRect()
-      const panelRect = panel.getBoundingClientRect()
       const margin = 8
+      const bounds = boundary?.getBoundingClientRect()
+      const minLeft = Math.max(0, bounds?.left ?? 0) + margin
+      const minTop = Math.max(0, bounds?.top ?? 0) + margin
+      const right = Math.min(window.innerWidth, bounds?.right ?? window.innerWidth) - margin
+      const bottom = Math.min(window.innerHeight, bounds?.bottom ?? window.innerHeight) - margin
+      const gap = 6
+      const spaceAbove = rect.top - gap - minTop
+      const spaceBelow = bottom - rect.bottom - gap
+      if (bounds) {
+        panel.style.maxWidth = `${Math.max(0, right - minLeft)}px`
+        panel.style.maxHeight = `${Math.max(0, spaceAbove, spaceBelow)}px`
+      }
+      const panelRect = panel.getBoundingClientRect()
       let left = align === 'end' ? rect.right - panelRect.width : rect.left
-      left = Math.max(margin, Math.min(left, window.innerWidth - panelRect.width - margin))
-      let top = rect.bottom + 6
-      if (top + panelRect.height > window.innerHeight - margin) top = Math.max(margin, rect.top - panelRect.height - 6)
+      left = Math.max(minLeft, Math.min(left, right - panelRect.width))
+      const top = panelRect.height <= spaceBelow ? rect.bottom + gap : Math.max(minTop, rect.top - gap - panelRect.height)
       panel.style.left = `${left}px`
       panel.style.top = `${top}px`
       panel.style.visibility = 'visible'
@@ -36,7 +50,7 @@ export function Popover({ anchor, open, onClose, children, align = 'end', width,
     place()
     window.addEventListener('resize', place)
     return () => window.removeEventListener('resize', place)
-  }, [anchor, open, align])
+  }, [anchor, boundary, open, align])
 
   useEffect(() => {
     if (!open) return
@@ -49,7 +63,8 @@ export function Popover({ anchor, open, onClose, children, align = 'end', width,
       if (event.key === 'Escape') {
         event.stopPropagation()
         onClose()
-        anchor?.focus()
+        const focusTarget = returnFocusTo ?? anchor
+        focusTarget?.focus()
       }
     }
     const onScroll = (event: Event) => {
@@ -64,13 +79,13 @@ export function Popover({ anchor, open, onClose, children, align = 'end', width,
       document.removeEventListener('keydown', onKeyDown, true)
       window.removeEventListener('scroll', onScroll, true)
     }
-  }, [anchor, open, onClose])
+  }, [anchor, open, onClose, returnFocusTo])
 
   useEffect(() => {
-    if (!open) return
+    if (!open || !autoFocus) return
     const first = panelRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not(:disabled), button:not(:disabled), input, textarea')
     first?.focus({ preventScroll: true })
-  }, [open])
+  }, [open, autoFocus])
 
   if (!open || !anchor) return null
   return createPortal(
@@ -97,10 +112,12 @@ export interface MenuItemSpec {
   hint?: string
   disabled?: boolean
   danger?: boolean
+  current?: boolean
+  testId?: string
   onSelect: () => void
 }
 
-export function Menu({ anchor, open, onClose, items, label, testId }: { anchor: HTMLElement | null; open: boolean; onClose: () => void; items: MenuItemSpec[]; label: string; testId?: string }) {
+export function Menu({ anchor, open, onClose, items, label, testId, align }: { anchor: HTMLElement | null; open: boolean; onClose: () => void; items: MenuItemSpec[]; label: string; testId?: string; align?: 'start' | 'end' }) {
   const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
     const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')]
@@ -110,8 +127,8 @@ export function Menu({ anchor, open, onClose, items, label, testId }: { anchor: 
     event.preventDefault()
   }
   return (
-    <Popover anchor={anchor} open={open} onClose={onClose} role="menu" label={label} width={260} testId={testId}>
-      <div className="py-1" onKeyDown={onKeyDown}>
+    <Popover anchor={anchor} open={open} onClose={onClose} role="menu" label={label} width={280} testId={testId} align={align}>
+      <div className="p-1" onKeyDown={onKeyDown}>
         {items.map(item => (
           <button
             key={item.id}
@@ -119,15 +136,18 @@ export function Menu({ anchor, open, onClose, items, label, testId }: { anchor: 
             role="menuitem"
             disabled={item.disabled}
             className={clsx('hs-menu-item', item.danger && 'is-danger')}
+            aria-current={item.current ? 'page' : undefined}
+            style={item.current ? { fontWeight: 600 } : undefined}
+            data-testid={item.testId}
             onClick={() => {
               onClose()
               item.onSelect()
             }}
           >
-            <span className="flex h-4 w-4 flex-shrink-0 items-center justify-center" style={{ color: item.danger ? undefined : 'var(--cp-muted)' }}>{item.icon}</span>
+            {item.icon ? <span className="flex h-5 w-[18px] flex-shrink-0 items-center justify-center self-start" style={{ color: item.danger ? undefined : 'var(--cp-muted)' }}>{item.icon}</span> : null}
             <span className="min-w-0 flex-1">
               <span className="block">{item.label}</span>
-              {item.hint ? <span className="block text-[11px] leading-4" style={{ color: 'var(--cp-muted)' }}>{item.hint}</span> : null}
+              {item.hint ? <span className="block truncate text-[12px] leading-4" style={{ color: 'var(--cp-muted)' }}>{item.hint}</span> : null}
             </span>
           </button>
         ))}

@@ -199,8 +199,9 @@ fn format_relay_rtcp_url(
     zone_host: &str,
     port: u32,
 ) -> String {
+    let bootstrap_url = format!("{}{}.{}:{}", relay_url, target_node_id, zone_host, port);
     let encoded_relay_url: String =
-        url::form_urlencoded::byte_serialize(relay_url.as_bytes()).collect();
+        url::form_urlencoded::byte_serialize(bootstrap_url.as_bytes()).collect();
     if port == DEFAULT_RTCP_PORT {
         format!(
             "rtcp://{}@{}.{}/",
@@ -240,6 +241,26 @@ fn get_default_zone_gateway_relay(zone_config: &ZoneDocument) -> Option<String> 
         .map(|ood| ood.name.clone())
 }
 
+/// RTCP URL of the Zone's default gateway for nodes that leave the Zone through
+/// it; empty on the gateway itself.
+pub(crate) fn cross_zone_relay_url(
+    this_node_id: &str,
+    zone_config: &ZoneDocument,
+    zone_host: &str,
+    device_list: &HashMap<String, DeviceInfo>,
+) -> String {
+    match zone_config.get_default_zone_gateway() {
+        Some(gateway) if gateway != this_node_id => {
+            let port = device_list
+                .get(gateway.as_str())
+                .map(device_rtcp_port)
+                .unwrap_or(DEFAULT_RTCP_PORT);
+            format_rtcp_did_url(gateway.as_str(), zone_host, port)
+        }
+        _ => String::new(),
+    }
+}
+
 fn net_id_for_planning(device_info: &DeviceInfo) -> &str {
     device_info
         .device_doc
@@ -250,6 +271,10 @@ fn net_id_for_planning(device_info: &DeviceInfo) -> &str {
 
 fn has_signed_wan_ip(device_info: &DeviceInfo) -> bool {
     is_wan_net_id(device_info.device_doc.net_id.as_ref()) && !device_info.device_doc.ips.is_empty()
+}
+
+fn is_fixed_wan(device_info: &DeviceInfo) -> bool {
+    device_info.device_doc.net_id.as_deref() == Some("wan")
 }
 
 fn same_trusted_lan(
@@ -561,7 +586,7 @@ fn did_ip_hints_for_target(
     target_port: u32,
 ) -> Vec<DidIpHint> {
     let mut hints: Vec<DidIpHint> = Vec::new();
-    let mut push_unique = |hint: DidIpHint, hints: &mut Vec<DidIpHint>| {
+    let push_unique = |hint: DidIpHint, hints: &mut Vec<DidIpHint>| {
         if hints
             .iter()
             .any(|existing| existing.ip == hint.ip && existing.source == hint.source)
@@ -701,7 +726,10 @@ pub(crate) fn build_forward_plan(
             ));
         }
 
-        if let Some(sn_host) = zone_config.sn.as_ref() {
+        // A `wan` device neither keeps a tunnel to the SN relay nor goes through it, whether or
+        // not the Zone has an SN account.
+        let uses_sn_relay = !is_fixed_wan(source_device) && !is_fixed_wan(target_device);
+        if let Some(sn_host) = zone_config.sn.as_ref().filter(|_| uses_sn_relay) {
             let relay_is_backup = !candidates.is_empty();
             candidates.push(NodeGatewayRouteCandidate {
                 id: "via-sn".to_string(),
@@ -922,8 +950,8 @@ mod tests {
         let plan = build_forward_plan("ood1", &zone_config, &zone_host, &device_list);
         let ood2_routes = plan.routes.get("ood2").unwrap();
 
-        // routes 收敛到 direct + via-sn 两条；URL 始终是 DID hostname 形态。
-        assert_eq!(ood2_routes.len(), 2);
+        // 固定公网 IP 的 target 只有 direct，Zone 有 SN 也不走 relay；URL 始终是 DID hostname 形态。
+        assert_eq!(ood2_routes.len(), 1);
         assert_eq!(ood2_routes[0].id, "direct");
         assert_eq!(ood2_routes[0].kind, "rtcp_direct");
         assert_eq!(ood2_routes[0].priority, DIRECT_PRIORITY);
@@ -934,15 +962,9 @@ mod tests {
             "signed_wan_ip"
         );
 
-        let via_sn = ood2_routes
-            .iter()
-            .find(|c| c.id == "via-sn")
-            .expect("signed wan IP target should still get SN relay backup");
-        assert!(via_sn.backup);
-        assert!(
-            !via_sn.keep_tunnel,
-            "stable wan target should not need SN keep_tunnel"
-        );
+        // 反方向：固定公网 IP 的 source 复用对端维持的直连隧道，也不经 SN。
+        let reverse = build_forward_plan("ood2", &zone_config, &zone_host, &device_list);
+        assert!(!reverse.routes.contains_key("ood1"));
 
         // 签名 IP 进 did_ip_hints；互斥规则下没有其它来源混入。
         let target_did = format!("ood2.{}", zone_host);
@@ -951,6 +973,38 @@ mod tests {
         assert_eq!(hints[0].ip, "203.0.113.10".parse::<IpAddr>().unwrap());
         assert_eq!(hints[0].source, DidIpHintSource::SignedDeviceDoc);
         assert_eq!(hints[0].confidence, "high");
+    }
+
+    #[test]
+    fn test_sn_relay_depends_on_net_id_not_on_zone_sn() {
+        let relays = |net_id: &str, sn: Option<&str>| {
+            let mut zone_config = create_test_zone_config();
+            zone_config.sn = sn.map(str::to_string);
+            let zone_host = zone_config.id.to_host_name();
+            let mut gateway = create_test_device_info_with_net_id("ood1", Some(net_id));
+            // DeviceInfo carries the discovered addresses in `device_doc.ips` too.
+            gateway.device_doc.ips.push("203.0.113.10".parse().unwrap());
+            let device_list = HashMap::from([
+                ("ood1".to_string(), gateway),
+                (
+                    "node1".to_string(),
+                    create_test_device_info_with_net_id("node1", Some("lan2")),
+                ),
+            ]);
+            [("ood1", "node1"), ("node1", "ood1")].map(|(source, target)| {
+                build_forward_plan(source, &zone_config, &zone_host, &device_list)
+                    .routes
+                    .get(target)
+                    .is_some_and(|routes| routes.iter().any(|route| route.id == "via-sn"))
+            })
+        };
+        for net_id in ["nat", "portmap", "wan_dyn"] {
+            assert_eq!(relays(net_id, Some("sn.test.buckyos.io")), [true, true], "{net_id}");
+        }
+        assert_eq!(relays("wan", Some("sn.test.buckyos.io")), [false, false]);
+        for net_id in ["nat", "portmap", "wan_dyn", "wan"] {
+            assert_eq!(relays(net_id, None), [false, false], "{net_id}");
+        }
     }
 
     #[test]
@@ -1224,7 +1278,78 @@ mod tests {
         assert!(via_gateway.backup);
         assert_eq!(via_gateway.kind, "rtcp_relay");
         assert_eq!(via_gateway.relay_node.as_deref(), Some("ood1"));
-        assert!(via_gateway.url.starts_with("rtcp://rtcp%3A%2F%2Food1."));
+        assert_eq!(
+            relay_bootstrap(&via_gateway.url),
+            format!("rtcp://ood1.{}/ood3.{}:2980", zone_host, zone_host)
+        );
+        let via_sn = ood3_routes
+            .iter()
+            .find(|candidate| candidate.id == "via-sn");
+        assert!(via_sn.is_none(), "test zone has no SN");
+    }
+
+    fn relay_bootstrap(route_url: &str) -> String {
+        let authority = route_url
+            .strip_prefix("rtcp://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+        let (bootstrap, _) = authority.rsplit_once('@').unwrap();
+        url::form_urlencoded::parse(bootstrap.as_bytes())
+            .next()
+            .unwrap()
+            .0
+            .into_owned()
+    }
+
+    // P1-6: the relay hop names the target and its RTCP port.
+    #[test]
+    fn test_via_sn_bootstrap_names_target_and_port() {
+        let mut zone_config = create_test_zone_config();
+        zone_config.sn = Some("sn.example.com".to_string());
+        let zone_host = zone_config.id.to_host_name();
+        let mut device_ood2 = create_test_device_info("ood2");
+        device_ood2.device_doc.rtcp_port = Some(2981);
+        let device_list = HashMap::from([
+            ("ood1".to_string(), create_test_device_info("ood1")),
+            ("ood2".to_string(), device_ood2),
+        ]);
+        let plan = build_forward_plan("ood1", &zone_config, &zone_host, &device_list);
+        let via_sn = plan.routes["ood2"]
+            .iter()
+            .find(|candidate| candidate.id == "via-sn")
+            .unwrap();
+        assert_eq!(
+            relay_bootstrap(&via_sn.url),
+            format!("rtcp://sn.example.com/ood2.{}:2981", zone_host)
+        );
+        assert!(via_sn.url.ends_with(&format!("@ood2.{}:2981/", zone_host)));
+    }
+
+    // P1-9: every node except the default Zone gateway leaves the Zone through it.
+    #[test]
+    fn test_cross_zone_relay_is_the_default_zone_gateway() {
+        let zone_config = create_test_zone_config();
+        let zone_host = zone_config.id.to_host_name();
+        let mut device_ood1 = create_test_device_info("ood1");
+        device_ood1.device_doc.rtcp_port = Some(2981);
+        let device_list = HashMap::from([
+            ("ood1".to_string(), device_ood1),
+            ("node1".to_string(), create_test_device_info("node1")),
+        ]);
+        assert_eq!(
+            cross_zone_relay_url("node1", &zone_config, &zone_host, &device_list),
+            format!("rtcp://ood1.{}:2981/", zone_host)
+        );
+        assert_eq!(
+            cross_zone_relay_url("ood2", &zone_config, &zone_host, &device_list),
+            format!("rtcp://ood1.{}:2981/", zone_host)
+        );
+        assert_eq!(
+            cross_zone_relay_url("ood1", &zone_config, &zone_host, &device_list),
+            ""
+        );
     }
 
     #[test]

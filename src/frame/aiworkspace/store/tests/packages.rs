@@ -1,7 +1,8 @@
-//! Snapshots, packages, fork, privacy, assets, unknown content and URL tables
+//! Snapshots, packages, clone, privacy, assets, unknown content and URL tables
 //! (V04, V05, V14, V20, V22, V24).
 
 mod common;
+use aiworkspace_core::{access::CapSet, Code};
 use aiworkspace_store::urlsource::GeneratedSource;
 use aiworkspace_store::workspace::Caller;
 use aiworkspace_store::Service;
@@ -29,6 +30,127 @@ fn unzip_all(path: &std::path::Path) -> Vec<u8> {
         zip.by_index(i).unwrap().read_to_end(&mut all).unwrap();
     }
     all
+}
+
+#[test]
+fn replica_bootstrap_includes_only_readable_entities_and_their_data() {
+    let env = env();
+    let id = env.svc.create_workspace(&alice(), "Example", None).unwrap()["workspace_id"].as_str().unwrap().to_owned();
+    let handle = env.svc.workspace(&id).unwrap();
+    let mut ws = handle.lock().unwrap();
+    let [public_asset, restricted_asset] = ["public", "restricted"].map(|label| {
+        let source = format!("{label}-table");
+        let body = format!("{label}-body");
+        let asset = ws.stage_asset(&alice(), label.as_bytes()).unwrap()["object_id"].as_str().unwrap().to_owned();
+        ok(&mut ws, &alice(), json!([
+            { "op": "entity.create", "entity_id": source, "type_id": "buckyos.table-source", "parent_id": "data", "order_key": label,
+              "payload": { "fields": [{ "field_id": "title", "name": format!("{label} field"), "type": "text" },
+                                     { "field_id": "extra", "name": "Extra", "type": "text" }] } },
+            { "op": "entity.create", "entity_id": body, "type_id": "buckyos.richtext", "parent_id": source, "order_key": "a",
+              "payload": { "content": { "type": "doc", "content": [{ "type": "paragraph", "attrs": { "block_id": "p1" },
+                           "content": [{ "type": "text", "text": format!("{label} paragraph") }] }] } } },
+            { "op": "table.insert_records", "source_id": source, "records": [
+                { "record_id": "r1", "values": { "title": format!("{label} cell") }, "body_ref": { "entity_id": body } }] },
+            { "op": "entity.create", "entity_id": format!("{label}-attachment"), "type_id": "buckyos.asset-ref",
+              "parent_id": "data", "order_key": label, "payload": { "object_id": asset } }
+        ]));
+        asset
+    });
+    ws.acl_set(&alice(), &json!([
+        { "subject": "bob", "allow": ["read"] },
+        { "subject": "bob", "resource": "restricted-table", "deny": ["read"] },
+        { "subject": "bob", "resource": "restricted-attachment", "deny": ["read"] }
+    ])).unwrap();
+
+    for (caller, can_read_restricted) in [(bob(), false), (alice(), true)] {
+        let replica = ws.replica_bootstrap(&caller).unwrap();
+        let file = fetched(&ws.objects, &replica);
+        let bytes = std::fs::read(&file).unwrap();
+        for marker in ["restricted-table", "restricted-body", "restricted field", "restricted cell", "restricted paragraph",
+                       "restricted-attachment", &restricted_asset] {
+            assert_eq!(contains(&bytes, marker), can_read_restricted, "{marker}");
+        }
+        let db = rusqlite::Connection::open(&file).unwrap();
+        for (table, predicate) in [
+            ("entities", "entity_id = 'public-table'"),
+            ("tree_edges", "parent_id = 'public-table' AND child_id = 'public-body'"),
+            ("table_fields", "source_id = 'public-table' AND field_id = 'title'"),
+            ("table_records", "source_id = 'public-table' AND body_entity_id = 'public-body' AND json_extract(values_json, '$.title') = 'public cell'"),
+            ("richtext_states", "entity_id = 'public-body'"),
+            ("refs", "src_entity_id = 'public-attachment' AND kind = 'asset'"),
+        ] {
+            let query = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {predicate})");
+            assert!(db.query_row(&query, [], |r| r.get::<_, bool>(0)).unwrap(), "{table}");
+        }
+        assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM assets WHERE object_id = ?1)", [&public_asset], |r| r.get::<_, bool>(0)).unwrap());
+    }
+
+    let field = ws.read(&alice(), "restricted-table", Some(&json!({ "kind": "table_field", "field_id": "extra" }))).unwrap();
+    ok(&mut ws, &alice(), json!([{ "op": "table.delete_field", "source_id": "restricted-table", "field_id": "extra",
+                                  "expect": { "rev": field["content"]["def_rev"] } }]));
+    ws.acl_set(&alice(), &json!([{ "subject": "bob", "resource": "public-body", "deny": ["read"] }])).unwrap();
+    let replica = ws.replica_bootstrap(&bob()).unwrap();
+    let file = fetched(&ws.objects, &replica);
+    let bytes = std::fs::read(&file).unwrap();
+    for marker in ["restricted-table", "restricted cell", "public-body", "public paragraph"] {
+        assert!(!contains(&bytes, marker), "{marker}");
+    }
+    let db = rusqlite::Connection::open(&file).unwrap();
+    let body: Option<String> = db.query_row("SELECT body_entity_id FROM table_records WHERE source_id = 'public-table' AND record_id = 'r1'", [], |r| r.get(0)).unwrap();
+    assert_eq!(body, None);
+}
+
+#[test]
+fn annotation_quotes_follow_target_access_in_packages() {
+    let env = env();
+    let id = env.svc.create_workspace(&alice(), "Example", None).unwrap()["workspace_id"].as_str().unwrap().to_owned();
+    let h = env.svc.workspace(&id).unwrap();
+    let mut ws = h.lock().unwrap();
+    ws.grant(&alice(), "bob", None, &caps(&["read", "comment", "export"])).unwrap();
+    ok(&mut ws, &alice(), json!([{ "op": "entity.create", "entity_id": "source", "type_id": "buckyos.annotation", "parent_id": "data",
+        "order_key": "z", "payload": { "kind": "note", "body": "The quoted passage ends here." } }]));
+    let note = |id: &str, scope: &str| json!({ "op": "entity.create", "entity_id": id, "type_id": "buckyos.annotation",
+        "parent_id": "data", "order_key": "a", "scope": scope, "payload": { "kind": "note", "body": id, "target": { "entity_id": "source" },
+        "context": { "label": "Review", "quote": { "prefix": "The ", "exact": "quoted passage", "suffix": " ends here." } } } });
+    let mut label_only = note("label-only", "shared");
+    label_only["payload"]["context"] = json!({ "label": "Copied selection" });
+    ok(&mut ws, &bob(), json!([note("shared-note", "shared"), label_only, note("personal-note", "personal")]));
+    let full = ws.checkpoint(&alice()).unwrap().objects["shared-note"].clone();
+    ws.acl_set(&alice(), &json!([{ "subject": "bob", "resource": "source", "deny": ["read"] }])).unwrap();
+    let restricted = ws.checkpoint(&bob()).unwrap();
+    assert_ne!(restricted.objects["shared-note"], full);
+    assert_eq!(ws.checkpoint(&alice()).unwrap().objects["shared-note"], full);
+    let replica = ws.replica_bootstrap(&bob()).unwrap();
+    let db = fetched(&ws.objects, &replica);
+    assert!(!contains(&std::fs::read(&db).unwrap(), "Copied selection"));
+    let db = rusqlite::Connection::open(&db).unwrap();
+    let note: String = db.query_row("SELECT payload_json FROM entities WHERE entity_id = 'shared-note'", [], |r| r.get(0)).unwrap();
+    let note: Value = serde_json::from_str(&note).unwrap();
+    assert_eq!(note["body"], "shared-note");
+    assert!(note.get("context").is_none());
+
+    let manager = Caller::user("manager");
+    ws.grant(&alice(), "manager", None, &caps(&CapSet::ALL.names())).unwrap();
+    for caller in [bob(), manager] {
+        for mode in ["share", "personal_backup"] {
+            let err = ws.export(&caller, mode, true, None).unwrap_err();
+            assert_eq!((err.code, err.sub.as_deref()), (Code::PermissionDenied, Some("OWNER_ONLY")), "{mode}, {}", caller.principal);
+        }
+    }
+    let doc = rusqlite::Connection::open(ws.dir.join("doc.sqlite")).unwrap();
+    let recorded: bool = doc.query_row("SELECT EXISTS(SELECT 1 FROM snapshots WHERE kind = 'export')", [], |row| row.get(0)).unwrap();
+    assert!(!recorded, "a refused export must not materialize a snapshot");
+
+    let rev = ws.read(&alice(), "source", None).unwrap()["life_rev"].clone();
+    ok(&mut ws, &alice(), json!([{ "op": "entity.delete", "entity_id": "source", "expect": { "rev": rev } }]));
+    drop(ws);
+    let (pkg, manifest) = export(&env, &id, &alice(), "share", true);
+    assert!(contains(&unzip_all(&pkg), "quoted passage"));
+    let other = common::env();
+    let imported = other.svc.import(&alice(), &pkg, "restore", false).unwrap();
+    assert_eq!(imported["content_root"], manifest["content_root"]);
+    let (new_pkg, _) = export(&other, &id, &alice(), "share", true);
+    assert!(!contains(&unzip_all(&new_pkg), "quoted passage"));
 }
 
 /// V04: export at an explicit checkpoint → import elsewhere → same ContentRoot; damaged packages change nothing.
@@ -60,7 +182,7 @@ fn v04_export_import_roundtrip() {
     assert_eq!(ws.read(&bob(), "diagram", None).unwrap()["content"]["availability"], "available");
     assert_eq!(ws.read(&bob(), "notes", None).unwrap()["content"]["content"]["content"][3]["attrs"]["ref"]["entity_id"], "cell-open-tasks");
     assert_eq!(ws.verify_refs().unwrap()["ok"], true);
-    assert_eq!(ws.query(&bob(), &json!({ "view_id": "cell-open-tasks" }), &other.svc.sources).unwrap()["total"], 4);
+    assert_eq!(view_ids(&ws, &bob(), "cell-open-tasks").unwrap().len(), 4);
     let epoch_imported = ws.epoch.clone();
     drop(ws);
     // the importer owns the copy; opening a package grants nothing on the original
@@ -106,9 +228,11 @@ fn v04_export_import_roundtrip() {
     assert_eq!(third.svc.list_workspaces(&bob()).unwrap()["workspaces"], json!([]));
 }
 
-/// V05: a Fork is independent, has the same content root at birth, and carries no session state.
+/// V05: a Clone is a materialized copy: independent, the same content root at birth, no session state, its
+/// `cloned_from` is provenance only (the source can go), and it counts its full content as its own usage.
 #[test]
-fn v05_fork() {
+fn v05_clone() {
+    use aiworkspace_core::materialize::ObjectSource;
     let env = env();
     let id = project(&env);
     {
@@ -119,36 +243,80 @@ fn v05_fork() {
             "order_key": "r", "scope": "personal", "payload": { "target": { "entity_id": "tasks" }, "kind": "note", "body": "私人" } }]));
     }
     let source_root = env.svc.workspace(&id).unwrap().lock().unwrap().checkpoint(&alice()).unwrap().content_root;
-    let f = env.svc.fork(&alice(), &id).unwrap();
-    let fid = f["workspace_id"].as_str().unwrap().to_string();
-    assert_ne!(fid, id);
+    let source_usage = env.svc.workspace(&id).unwrap().lock().unwrap().usage().unwrap();
+    let f = env.svc.clone_workspace(&alice(), &id).unwrap();
+    let cid = f["workspace_id"].as_str().unwrap().to_string();
+    assert_ne!(cid, id);
     assert_eq!(f["content_root"], json!(source_root), "internal references carry no workspace_id, so nothing is rewritten");
-    let (lineage_src, lineage_fork) = {
+    assert_eq!(f["cloned_from"]["workspace_id"], json!(id));
+    assert!(f.get("forked_from").is_none(), "{f}");
+    let source_snapshot = f["cloned_from"]["snapshot"].as_str().unwrap().to_string();
+    let (lineage_src, lineage_copy) = {
         let a = env.svc.workspace(&id).unwrap().lock().unwrap().get_collab_state(&alice(), "notes").unwrap()["lineage_id"].clone();
-        let b = env.svc.workspace(&fid).unwrap().lock().unwrap().get_collab_state(&alice(), "notes").unwrap()["lineage_id"].clone();
+        let b = env.svc.workspace(&cid).unwrap().lock().unwrap().get_collab_state(&alice(), "notes").unwrap()["lineage_id"].clone();
         (a, b)
     };
-    assert_ne!(lineage_src, lineage_fork, "a fork starts new collaboration lineages");
-    let h = env.svc.workspace(&fid).unwrap();
-    let mut fork = h.lock().unwrap();
-    assert_eq!(fork.info(&alice()).unwrap()["forked_from"]["workspace_id"], json!(id));
-    assert!(fork.read(&bob(), "tasks", None).is_err(), "grants are not copied");
-    assert!(fork.read(&alice(), "bob-private", None).is_err(), "personal entities are not copied");
-    assert_eq!(fork.list_grants(&alice()).unwrap()["grants"].as_array().unwrap().len(), 1);
-    assert_eq!(fork.read(&alice(), "note-budget", None).unwrap()["content"]["anchor"]["state"], "resolved");
+    assert_ne!(lineage_src, lineage_copy, "a clone starts new collaboration lineages");
+    let h = env.svc.workspace(&cid).unwrap();
+    let mut copy = h.lock().unwrap();
+    assert_eq!(copy.info(&alice()).unwrap()["cloned_from"], f["cloned_from"]);
+    assert!(copy.read(&bob(), "tasks", None).is_err(), "grants are not copied");
+    assert!(copy.read(&alice(), "bob-private", None).is_err(), "personal entities are not copied");
+    assert_eq!(copy.acl_query(&alice(), &json!({ "by": "entity", "resource": "/" }), None).unwrap()["subjects"].as_array().unwrap().len(), 1, "only @owner");
+    assert_eq!(copy.read(&alice(), "note-budget", None).unwrap()["content"]["anchor"]["state"], "resolved");
+    // C7: the objects are shared in the named store, the usage is not: the copy counts its whole content and every
+    // asset as its own (kernel doc 11), nothing stays staged, nothing counts on the source
+    let usage = copy.usage().unwrap();
+    assert!(usage["content"].as_i64().unwrap() > 0, "{usage}");
+    assert!(source_usage["assets"].as_i64().unwrap() > 0, "{source_usage}");
+    assert_eq!(usage["assets"], source_usage["assets"], "{usage} vs {source_usage}");
+    assert_eq!(usage["staged"].as_i64().unwrap_or(0), 0, "{usage}");
+    assert_eq!(usage["clones"].as_i64().unwrap_or(0), 0, "{usage}");
     // diverge
-    let rv = cell_rev(&fork, &alice(), "task-42", "owner");
-    ok(&mut fork, &alice(), set_cell("task-42", "owner", json!("fork 里改的"), rv));
-    assert_ne!(fork.checkpoint(&alice()).unwrap().content_root, source_root);
-    drop(fork);
+    let rv = cell_rev(&copy, &alice(), "task-42", "owner");
+    ok(&mut copy, &alice(), set_cell("task-42", "owner", json!("副本里改的"), rv));
+    assert_ne!(copy.checkpoint(&alice()).unwrap().content_root, source_root);
+    drop(copy);
     let h = env.svc.workspace(&id).unwrap();
     let mut src = h.lock().unwrap();
     assert_eq!(src.checkpoint(&alice()).unwrap().content_root, source_root, "the source is untouched");
     assert_eq!(src.read(&alice(), "tasks", Some(&json!({ "kind": "table_cell", "record_id": "task-42", "field_id": "owner" }))).unwrap()["content"]["value"], "林");
-    // bob (no manage, has export) may fork what he can read
+    assert_eq!(src.usage().unwrap()["clones"].as_i64().unwrap_or(0), 0, "a Workspace clone does not count on its source");
+    // bob (no manage, has export) may clone what he can read
     drop(src);
-    assert!(env.svc.fork(&bob(), &id).is_ok());
-    assert_eq!(env.svc.fork(&Caller::user("mallory"), &id).unwrap_err().code.as_str(), "NOT_FOUND");
+    assert!(env.svc.clone_workspace(&bob(), &id).is_ok());
+    assert_eq!(env.svc.clone_workspace(&Caller::user("mallory"), &id).unwrap_err().code.as_str(), "NOT_FOUND");
+    // C5: provenance only. Deleting the source leaves the copy whole: readable, writable, its snapshots still
+    // naming where it came from
+    env.svc.delete_workspace(&alice(), &id).unwrap();
+    let h = env.svc.workspace(&cid).unwrap();
+    let mut copy = h.lock().unwrap();
+    assert_eq!(copy.read(&alice(), "tasks", Some(&json!({ "kind": "table_cell", "record_id": "task-42", "field_id": "owner" }))).unwrap()["content"]["value"], "副本里改的");
+    let rv = cell_rev(&copy, &alice(), "task-42", "owner");
+    ok(&mut copy, &alice(), set_cell("task-42", "owner", json!("来源删除之后"), rv));
+    assert_eq!(copy.info(&alice()).unwrap()["cloned_from"]["workspace_id"], json!(id));
+    let cp = copy.checkpoint(&alice()).unwrap();
+    let snap: Value = serde_json::from_str(&copy.objects.get_object(&cp.snapshot_id).unwrap()).unwrap();
+    assert_eq!(snap["lineage"], json!({ "cloned_from": { "workspace_id": id, "snapshot": source_snapshot } }), "{snap}");
+    assert!(copy.objects.get_object(&source_snapshot).is_ok(), "the copy's snapshots retain the one it came from");
+}
+
+/// `ws.import new` records the package's snapshot the same way, and a restore of a clone's package keeps it.
+#[test]
+fn import_new_records_cloned_from() {
+    let env = env();
+    let id = project(&env);
+    let (pkg, manifest) = export(&env, &id, &alice(), "share", true);
+    let other = common::env();
+    let r = other.svc.import(&alice(), &pkg, "new", false).unwrap();
+    let nid = r["workspace_id"].as_str().unwrap().to_string();
+    let cloned = other.svc.workspace(&nid).unwrap().lock().unwrap().info(&alice()).unwrap()["cloned_from"].clone();
+    assert_eq!(cloned, json!({ "workspace_id": id, "snapshot": manifest["snapshot"] }));
+    // its package carries the lineage; restoring that package elsewhere keeps it
+    let (pkg2, _) = export(&other, &nid, &alice(), "share", true);
+    let third = common::env();
+    third.svc.import(&alice(), &pkg2, "restore", false).unwrap();
+    assert_eq!(third.svc.workspace(&nid).unwrap().lock().unwrap().info(&alice()).unwrap()["cloned_from"], cloned);
 }
 
 /// V14: share packages and replicas carry no private drafts, no deleted text, no other people's personal content.
@@ -276,16 +444,23 @@ fn v20_unknown_content_is_preserved() {
     assert_eq!(ws2.read(&alice(), "chart-1", None).unwrap()["content"]["payload"], json!({ "series": [1, 2, 3], "future": { "x": null } }));
     assert_eq!(ws2.read(&alice(), "rec-v9", None).unwrap()["schema_version"], 9);
     drop(ws2);
-    // an unknown storage version is refused and the file is left exactly as it was
+    // A workspace must already carry the current versions in both databases.
     env.svc.close(&id);
-    {
-        let conn = rusqlite::Connection::open(dir.join("doc.sqlite")).unwrap();
-        conn.execute("UPDATE workspace_meta SET value = '99' WHERE key = 'storage_schema_version'", []).unwrap();
-        conn.pragma_update(None, "wal_checkpoint", "TRUNCATE").ok();
+    let doc = dir.join("doc.sqlite");
+    let local = dir.join("local.sqlite");
+    for (storage, local_version) in [("5", 1), ("6", 1), ("99", 1), ("7", 0), ("7", 2)] {
+        {
+            let conn = rusqlite::Connection::open(&doc).unwrap();
+            conn.execute("UPDATE workspace_meta SET value = ?1 WHERE key = 'storage_schema_version'", [storage]).unwrap();
+            let conn = rusqlite::Connection::open(&local).unwrap();
+            conn.pragma_update(None, "user_version", local_version).unwrap();
+        }
+        let before = (std::fs::read(&doc).unwrap(), std::fs::read(&local).unwrap());
+        let e = env.svc.workspace(&id).err().unwrap();
+        assert_eq!(e.code.as_str(), "UNSUPPORTED_VERSION");
+        assert!(e.detail.contains(buckyos_api::completed_install::PRE_RELEASE_DATA_HINT), "{e}");
+        assert_eq!((std::fs::read(&doc).unwrap(), std::fs::read(&local).unwrap()), before);
     }
-    let before = std::fs::read(dir.join("doc.sqlite")).unwrap();
-    assert_eq!(env.svc.workspace(&id).err().unwrap().code.as_str(), "UNSUPPORTED_VERSION");
-    assert_eq!(std::fs::read(dir.join("doc.sqlite")).unwrap(), before);
 }
 
 /// V22: no dangling asset references; history keeps old assets retained; damage is explained.
@@ -472,26 +647,26 @@ fn v24_url_query_table() {
                      "filter": { "op": "cmp", "field_id": "project_id", "operator": "eq", "value": "project-42" } } }]));
     assert_eq!(src.rows_generated.load(Ordering::Relaxed), 0, "saving the definition and the view fetched nothing");
     // on-demand paging through the view; only the requested page is produced
-    let p1 = ws.query(&alice(), &json!({ "view_id": "cell-events", "limit": 20 }), &env.svc.sources).unwrap();
+    let p1 = ws.source_query(&alice(), &json!({ "source_id": "events", "filter": { "op": "cmp", "field_id": "project_id", "operator": "eq", "value": "project-42" }, "limit": 20 }), &env.svc.sources).unwrap();
     assert_eq!(p1["rows"].as_array().unwrap().len(), 20);
     assert_eq!(p1["rows"][0]["values"]["project_id"], "project-42");
     assert_eq!(p1["rows"][0]["record_id"], "ev-000000042");
     assert_eq!((p1["data_mode"].as_str(), p1["consistency"].as_str(), p1["source_revision"].as_str()), (Some("url_query"), Some("snapshot"), Some("snap-1000000")));
     assert_eq!(src.rows_generated.load(Ordering::Relaxed), 20);
-    let p2 = ws.query(&alice(), &json!({ "view_id": "cell-events", "limit": 20, "cursor": p1["next_cursor"], "source_revision": p1["source_revision"], "consistency": "snapshot" }), &env.svc.sources).unwrap();
+    let p2 = ws.source_query(&alice(), &json!({ "source_id": "events", "filter": { "op": "cmp", "field_id": "project_id", "operator": "eq", "value": "project-42" }, "limit": 20, "cursor": p1["next_cursor"], "source_revision": p1["source_revision"], "consistency": "snapshot" }), &env.svc.sources).unwrap();
     assert_eq!(p2["rows"][0]["record_id"], "ev-000001042");
     assert!(src.rows_generated.load(Ordering::Relaxed) < 100, "never a full fetch of the million rows");
     // cache isolation: same URL, different query / different principal
-    let again = ws.query(&alice(), &json!({ "view_id": "cell-events", "limit": 20, "cursor": p1["next_cursor"], "source_revision": p1["source_revision"] }), &env.svc.sources).unwrap();
+    let again = ws.source_query(&alice(), &json!({ "source_id": "events", "filter": { "op": "cmp", "field_id": "project_id", "operator": "eq", "value": "project-42" }, "limit": 20, "cursor": p1["next_cursor"], "source_revision": p1["source_revision"] }), &env.svc.sources).unwrap();
     assert_eq!(again["from_cache"], true);
-    let other_q = ws.query(&alice(), &json!({ "source_id": "events", "limit": 20, "cursor": p1["next_cursor"], "source_revision": p1["source_revision"],
+    let other_q = ws.source_query(&alice(), &json!({ "source_id": "events", "limit": 20, "cursor": p1["next_cursor"], "source_revision": p1["source_revision"],
         "filter": { "op": "cmp", "field_id": "project_id", "operator": "eq", "value": "project-7" } }), &env.svc.sources).unwrap();
     assert!(other_q.get("from_cache").is_none());
     assert_eq!(other_q["rows"][0]["values"]["project_id"], "project-7");
-    assert_eq!(ws.query(&bob(), &json!({ "view_id": "cell-events", "limit": 20, "cursor": p1["next_cursor"], "source_revision": p1["source_revision"] }), &env.svc.sources)
+    assert_eq!(ws.source_query(&bob(), &json!({ "source_id": "events", "filter": { "op": "cmp", "field_id": "project_id", "operator": "eq", "value": "project-42" }, "limit": 20, "cursor": p1["next_cursor"], "source_revision": p1["source_revision"] }), &env.svc.sources)
         .unwrap_err().code.as_str(), "PERMISSION_DENIED", "another principal never gets alice's cached page");
     // filters the source cannot push down are refused, not dropped
-    assert_eq!(ws.query(&alice(), &json!({ "source_id": "events", "filter": { "op": "cmp", "field_id": "amount", "operator": "gt", "value": "5" } }), &env.svc.sources)
+    assert_eq!(ws.source_query(&alice(), &json!({ "source_id": "events", "filter": { "op": "cmp", "field_id": "amount", "operator": "gt", "value": "5" } }), &env.svc.sources)
         .unwrap_err().code.as_str(), "INVALID_OPERATION");
     // read-only in this phase; the definition itself is ordinary versioned document state
     assert_eq!(commit(&mut ws, &alice(), json!([{ "op": "table.insert_records", "source_id": "events", "records": [{ "record_id": "x", "values": {} }] }]))["sub_code"], "SOURCE_READ_ONLY");
@@ -503,16 +678,16 @@ fn v24_url_query_table() {
     url_table(&mut ws, "events-live", "fixture://live?rows=500&row_key=0&snapshot=0", json!({}));
     let caps = ws.source_capabilities(&alice(), "events-live", &env.svc.sources).unwrap();
     assert_eq!((&caps["capabilities"]["consistent_paging"], &caps["capabilities"]["stable_row_key"]), (&json!(false), &json!(false)));
-    let live = ws.query(&alice(), &json!({ "source_id": "events-live", "limit": 5 }), &env.svc.sources).unwrap();
+    let live = ws.source_query(&alice(), &json!({ "source_id": "events-live", "limit": 5 }), &env.svc.sources).unwrap();
     assert_eq!(live["consistency"], "best_effort");
     assert!(live["rows"][0].get("record_id").is_none(), "page positions are never passed off as record ids");
     assert!(live.get("source_revision").is_none());
-    assert_eq!(ws.query(&alice(), &json!({ "source_id": "events-live", "limit": 5, "consistency": "snapshot" }), &env.svc.sources)
+    assert_eq!(ws.source_query(&alice(), &json!({ "source_id": "events-live", "limit": 5, "consistency": "snapshot" }), &env.svc.sources)
         .unwrap_err().code.as_str(), "DEPENDENCY_UNAVAILABLE");
     // unknown scheme: the definition is kept, the source is reported unavailable, nothing is fetched
     url_table(&mut ws, "events-http", "https://data.example.com/datasets/events", json!({}));
     assert_eq!(ws.source_capabilities(&alice(), "events-http", &env.svc.sources).unwrap()["available"], false);
-    assert_eq!(ws.query(&alice(), &json!({ "source_id": "events-http" }), &env.svc.sources).unwrap_err().code.as_str(), "DEPENDENCY_UNAVAILABLE");
+    assert_eq!(ws.source_query(&alice(), &json!({ "source_id": "events-http" }), &env.svc.sources).unwrap_err().code.as_str(), "DEPENDENCY_UNAVAILABLE");
     assert!(commit(&mut ws, &alice(), json!([{ "op": "entity.create", "entity_id": "bad-url", "type_id": "buckyos.table-source", "parent_id": "data", "order_key": "x",
         "payload": { "data_mode": "url_query", "source_ref": { "kind": "url_query", "source_url": "https://user:pw@host/x" } } }]))["status"] == "rejected", "credentials never go into a document");
 
@@ -533,13 +708,13 @@ fn v24_url_query_table() {
     let h2 = other.svc.workspace(r["workspace_id"].as_str().unwrap()).unwrap();
     let mut ws2 = h2.lock().unwrap();
     assert_eq!(ws2.read(&alice(), "events", None).unwrap()["content"]["payload"]["source_ref"]["source_url"], url);
-    assert_eq!(ws2.query(&alice(), &json!({ "view_id": "cell-events", "limit": 3 }), &other.svc.sources).unwrap()["rows"][0]["record_id"], "ev-000000042");
+    assert_eq!(ws2.source_query(&alice(), &json!({ "source_id": "events", "filter": { "op": "cmp", "field_id": "project_id", "operator": "eq", "value": "project-42" }, "limit": 3 }), &other.svc.sources).unwrap()["rows"][0]["record_id"], "ev-000000042");
     // offline: content that was never fetched is not presented as available
     src2.offline.store(true, Ordering::Relaxed);
-    assert_eq!(ws2.query(&alice(), &json!({ "view_id": "cell-events", "limit": 3, "cursor": "999" }), &other.svc.sources).unwrap_err().code.as_str(), "DEPENDENCY_UNAVAILABLE");
+    assert_eq!(ws2.source_query(&alice(), &json!({ "source_id": "events", "filter": { "op": "cmp", "field_id": "project_id", "operator": "eq", "value": "project-42" }, "limit": 3, "cursor": "999" }), &other.svc.sources).unwrap_err().code.as_str(), "DEPENDENCY_UNAVAILABLE");
     src2.offline.store(false, Ordering::Relaxed);
     // materialize just the chosen slice into an embedded table: that slice gets a content identity
-    let page = ws2.query(&alice(), &json!({ "view_id": "cell-events", "limit": 3 }), &other.svc.sources).unwrap();
+    let page = ws2.source_query(&alice(), &json!({ "source_id": "events", "filter": { "op": "cmp", "field_id": "project_id", "operator": "eq", "value": "project-42" }, "limit": 3 }), &other.svc.sources).unwrap();
     let records: Vec<Value> = page["rows"].as_array().unwrap().iter().map(|r| json!({ "record_id": r["record_id"], "values": r["values"] })).collect();
     ok(&mut ws2, &alice(), json!([
         { "op": "entity.create", "entity_id": "events-slice", "type_id": "buckyos.table-source", "parent_id": "data", "order_key": "y",
@@ -551,4 +726,155 @@ fn v24_url_query_table() {
     assert!(cp.objects["events-slice"].starts_with("jobj:"));
     assert_eq!(cp.unresolved.len(), 3, "the URL dependencies are still reported as not fixed");
     let _ = Service::open; // keep the import used on all cfgs
+}
+
+/// Canvas folders (UI 框架 PRD §4.1.1, Q5, K1) travel in a package and a Clone: the folders, the canvas in them, its
+/// path; the folder's grant decides over the canvas.
+#[test]
+fn canvas_folders_travel_in_packages_and_clones() {
+    let env = env();
+    let id = project(&env);
+    {
+        let h = env.svc.workspace(&id).unwrap();
+        let mut ws = h.lock().unwrap();
+        ok(&mut ws, &alice(), json!([
+            { "op": "entity.create", "entity_id": "cf-a", "type_id": "buckyos.container", "parent_id": "surfaces", "order_key": "y", "payload": { "kind": "folder", "title": "归档" } },
+            { "op": "entity.create", "entity_id": "cf-b", "type_id": "buckyos.container", "parent_id": "cf-a", "order_key": "a", "payload": { "kind": "folder", "title": "2026" } },
+            { "op": "entity.create", "entity_id": "sf-deep-content", "type_id": "buckyos.container", "parent_id": "canvas-content", "order_key": "y", "payload": { "kind": "folder", "system": "surface_content", "surface_id": "sf-deep", "title": "深处" } },
+            { "op": "entity.create", "entity_id": "sf-deep", "type_id": "buckyos.container", "parent_id": "cf-b", "order_key": "a", "payload": { "kind": "surface", "layout": { "mode": "flow" }, "title": "深处", "content_folder_id": "sf-deep-content" } },
+        ]));
+        ws.acl_set(&alice(), &json!([{ "subject": "bob", "resource": "/surfaces/归档", "allow": ["read"] }])).unwrap();
+        let r = ws.resolve(&bob(), Some(&json!({ "entity_id": "sf-deep" })), None).unwrap();
+        assert_eq!(r["path"], "~cf-a/2026/深处", "bob reads from the folder down");
+        assert!(ws.read(&bob(), "sf-deep", None).is_ok());
+    }
+    let path_in = |ws: &aiworkspace_store::Workspace| ws.resolve(&alice(), None, Some("/surfaces/归档/2026/深处")).unwrap()["path"].clone();
+    let (pkg, _) = export(&env, &id, &alice(), "share", true);
+    let other = common::env();
+    let r = other.svc.import(&alice(), &pkg, "new", false).unwrap();
+    let imported = r["workspace_id"].as_str().unwrap().to_string();
+    assert_eq!(path_in(&other.svc.workspace(&imported).unwrap().lock().unwrap()), "/surfaces/归档/2026/深处");
+    let f = env.svc.clone_workspace(&alice(), &id).unwrap();
+    let cid = f["workspace_id"].as_str().unwrap().to_string();
+    assert_eq!(path_in(&env.svc.workspace(&cid).unwrap().lock().unwrap()), "/surfaces/归档/2026/深处");
+}
+
+#[test]
+fn a_deleted_canvas_link_roundtrips_through_a_workspace_package() {
+    let env = env();
+    let id = env.svc.create_workspace(&alice(), "Links", None).unwrap()["workspace_id"].as_str().unwrap().to_owned();
+    let handle = env.svc.workspace(&id).unwrap();
+    {
+        let mut ws = handle.lock().unwrap();
+        ok(&mut ws, &alice(), json!([
+            { "op": "entity.create", "entity_id": "s-data", "type_id": "buckyos.container", "parent_id": "canvas-content", "order_key": "s",
+              "payload": { "kind": "folder", "system": "surface_content", "surface_id": "s", "title": "Sketch" } },
+            { "op": "entity.create", "entity_id": "s", "type_id": "buckyos.container", "parent_id": "surfaces", "order_key": "s",
+              "payload": { "kind": "surface", "layout": { "mode": "free" }, "title": "Sketch", "content_folder_id": "s-data" } },
+            { "op": "entity.create", "entity_id": "links", "type_id": "buckyos.table-source", "parent_id": "data", "order_key": "a",
+              "payload": { "fields": [{ "field_id": "canvas", "name": "Canvas", "type": "object_ref", "ref_purpose": "canvas" }] } },
+            { "op": "table.insert_records", "source_id": "links", "records": [{ "record_id": "r1", "values": { "canvas": { "entity_id": "s" } } }] }
+        ]));
+        let rev = ws.read(&alice(), "s", None).unwrap()["life_rev"].clone();
+        ok(&mut ws, &alice(), json!([{ "op": "entity.delete", "entity_id": "s", "expect": { "rev": rev } }]));
+    }
+    let (pkg, _) = export(&env, &id, &alice(), "share", true);
+    let imported = env.svc.import(&alice(), &pkg, "new", false).unwrap();
+    let handle = env.svc.workspace(imported["workspace_id"].as_str().unwrap()).unwrap();
+    let ws = handle.lock().unwrap();
+    let row = ws.read(&alice(), "links", Some(&json!({ "kind": "table_record", "record_id": "r1" }))).unwrap();
+    assert_eq!(row["content"]["values"]["canvas"]["entity_id"], "s");
+    assert_eq!(ws.verify_refs().unwrap()["ok"], true);
+}
+
+#[test]
+fn viewport_content_version_only_changes_on_use() {
+    let env = env();
+    let id = project(&env);
+    let (legacy, before) = export(&env, &id, &alice(), "share", true);
+    assert_eq!(before["format_version"], "1.0");
+    let placement = json!({"viewport":{"anchor":"bottom-left","w":336,"h":56,"role":"toolbar"}});
+    {
+        let h = env.svc.workspace(&id).unwrap();
+        let mut ws = h.lock().unwrap();
+        let mut req = request(&ws, json!([{
+            "op":"entity.create", "entity_id":"bar", "type_id":"buckyos.cell", "parent_id":"surface-main",
+            "order_key":"z", "payload":{"view":{"type":"label"},"title":"Pinned"},"placement":placement
+        }]));
+        req["protocol_version"] = json!("1.3");
+        let r = ws.commit(&req, &alice(), &Default::default());
+        assert_eq!(r["status"], "accepted", "{r}");
+    }
+    let (pkg, after) = export(&env, &id, &alice(), "share", true);
+    assert_eq!(after["format_version"], "1.1");
+    let other = common::env();
+    let read = |svc: &Service, response: Value| {
+        let h = svc.workspace(response["workspace_id"].as_str().unwrap()).unwrap();
+        let ws = h.lock().unwrap();
+        ws.read(&alice(), "bar", None).unwrap()["placement"].clone()
+    };
+    other.svc.import(&alice(), &legacy, "new", false).unwrap();
+    assert_eq!(read(&other.svc, other.svc.import(&alice(), &pkg, "new", false).unwrap()), placement);
+    assert_eq!(read(&env.svc, env.svc.clone_workspace(&alice(), &id).unwrap()), placement);
+    let mut placement = placement;
+    placement["viewport"]["phone"] = json!({"anchor":"bottom-right","dx":12});
+    {
+        let h = env.svc.workspace(&id).unwrap();
+        let mut ws = h.lock().unwrap();
+        let rev = ws.read(&alice(), "bar", None).unwrap()["struct_rev"].clone();
+        let mut req = request(&ws, json!([{
+            "op":"tree.place","entity_id":"bar","placement":placement,"expect":{"rev":rev}
+        }]));
+        req["protocol_version"] = json!("1.3");
+        assert_eq!(ws.commit(&req, &alice(), &Default::default())["status"], "accepted");
+    }
+    let (pkg, after) = export(&env, &id, &alice(), "share", true);
+    assert_eq!(after["format_version"], "1.2");
+    assert_eq!(read(&other.svc, other.svc.import(&alice(), &pkg, "new", false).unwrap()), placement);
+    assert_eq!(read(&env.svc, env.svc.clone_workspace(&alice(), &id).unwrap()), placement);
+}
+
+/// Format 1.2 (record references, people, option looks, trees, base dates) is named only by content that uses it, and
+/// that content travels: a tree table with relative dates exported, imported and cloned reads the same.
+#[test]
+fn format_1_2_content_is_named_by_use_and_travels() {
+    let env = env();
+    let id = project(&env);
+    {
+        let h = env.svc.workspace(&id).unwrap();
+        let mut ws = h.lock().unwrap();
+        ok(&mut ws, &alice(), json!([
+            { "op": "entity.create", "entity_id": "prep", "type_id": "buckyos.table-source", "schema_id": "buckyos.todo@1", "parent_id": "data", "order_key": "zp", "name": "筹备",
+              "payload": { "title_field_id": "title", "tree": { "parent_field": "parent", "order_field": "order" }, "base_date": { "date": "2027-03-24", "name": "出发日", "tz": "Asia/Tokyo" }, "fields": [
+                { "field_id": "title", "name": "Title", "type": "text", "required": true },
+                { "field_id": "status", "name": "Status", "type": "select", "required": true, "options": [
+                    { "option_id": "todo", "label": "To do" }, { "option_id": "doing", "label": "Doing" }, { "option_id": "done", "label": "已预订", "color": "#2e9d5b", "icon": "check" }, { "option_id": "skipped", "label": "不适用" }] },
+                { "field_id": "due", "name": "Due", "type": "date", "nullable": true },
+                { "field_id": "order", "name": "Order", "type": "text", "nullable": true },
+                { "field_id": "done_at", "name": "Done at", "type": "datetime", "nullable": true },
+                { "field_id": "ext", "name": "Ext", "type": "json", "nullable": true },
+                { "field_id": "parent", "name": "Parent", "type": "object_ref", "ref_purpose": "record", "ref_table": "prep", "nullable": true },
+                { "field_id": "assignee", "name": "Assignee", "type": "person", "multiple": true, "nullable": true } ] } },
+            { "op": "table.insert_records", "source_id": "prep", "records": [
+                { "record_id": "fly", "values": { "title": "买机票", "status": "todo", "due": "D-3", "order": "a1" } },
+                { "record_id": "compare", "values": { "title": "比较航班", "status": "done", "parent": "fly", "assignee": ["did:bns:bob"], "order": "a1" } } ] },
+        ]));
+    }
+    let (pkg, manifest) = export(&env, &id, &alice(), "share", true);
+    assert_eq!(manifest["format_version"], "1.2");
+    let read = |svc: &Service, response: Value| -> (Value, Value, Value) {
+        let h = svc.workspace(response["workspace_id"].as_str().unwrap()).unwrap();
+        let ws = h.lock().unwrap();
+        let table = ws.read(&alice(), "prep", None).unwrap();
+        let child = ws.read(&alice(), "prep", Some(&json!({ "kind": "table_record", "record_id": "compare" }))).unwrap();
+        let rows = sql(&ws, &alice(), r#"SELECT _id, "Due", "Due@rel", "Parent", "Assignee" FROM prep ORDER BY _id"#).unwrap();
+        (json!({ "tree": table["content"]["payload"]["tree"], "base": table["content"]["base"], "done": table["content"]["fields"].as_array().unwrap().iter().find(|f| f["field_id"] == "status").unwrap()["options"][2] }), child["content"]["values"].clone(), rows["rows"].clone())
+    };
+    let other = common::env();
+    for copy in [read(&other.svc, other.svc.import(&alice(), &pkg, "new", false).unwrap()), read(&env.svc, env.svc.clone_workspace(&alice(), &id).unwrap())] {
+        assert_eq!(copy.0, json!({ "tree": { "parent_field": "parent", "order_field": "order" }, "base": { "date": "2027-03-24", "tz": "Asia/Tokyo", "name": "出发日" },
+                                   "done": { "option_id": "done", "label": "已预订", "color": "#2e9d5b", "icon": "check" } }));
+        assert_eq!(copy.1["parent"], json!({ "entity_id": "prep", "version": { "mode": "live_head" }, "selector": { "kind": "table_record", "record_id": "fly" } }));
+        assert_eq!(copy.2, json!([["compare", null, null, "fly", "[\"did:bns:bob\"]"], ["fly", "2027-03-21", "D-3", null, null]]));
+    }
 }

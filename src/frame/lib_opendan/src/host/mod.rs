@@ -5,6 +5,7 @@
 
 pub mod goals;
 pub mod maintenance;
+pub mod queue;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -39,6 +40,8 @@ pub struct HostDeps {
     /// Further commands of the host in each session's bin.
     pub session_helpers: Vec<crate::runtime::bin_overlay::SessionHelper>,
     pub app_tools: Vec<String>,
+    /// Where the window of a run's model is looked up.
+    pub context_windows: Option<Arc<dyn crate::runner::ContextWindowSource>>,
     pub options: RunnerOptions,
     /// Sub sessions driven at the same time.
     pub max_child_concurrency: usize,
@@ -58,6 +61,8 @@ pub struct HostDeps {
     /// Binding identity required of the sessions driven directly (not of
     /// their sub sessions).
     pub runtime_id: Option<String>,
+    /// Told of every reported state change of the sessions it drives (the host publishes their object events).
+    pub notifier: Option<Arc<dyn crate::channel::Notifier>>,
 }
 
 impl HostDeps {
@@ -86,18 +91,31 @@ impl HostDeps {
         deps.session_cli = self.session_cli.clone();
         deps.session_helpers = self.session_helpers.clone();
         deps.app_tools = self.app_tools.clone();
+        deps.context_windows = self.context_windows.clone();
         deps.outbound = self.outbound.clone();
         deps.objects = self.objects.clone();
         deps.turn_tasks = self.turn_tasks.clone();
         deps.notify = self.notify.clone();
         deps.share = self.share.clone();
+        if let Some(notifier) = &self.notifier {
+            deps.notifier = notifier.clone();
+        }
         deps.stop = stop;
         Ok(deps)
     }
 
-    async fn drive(&self, sd: &SessionDir, until: StopWhen, stop: StopSignal) -> DriveResult {
+    async fn drive(
+        &self,
+        sd: &SessionDir,
+        until: StopWhen,
+        stop: StopSignal,
+        recovering: Option<Arc<crate::runner::Recovering>>,
+    ) -> DriveResult {
         match self.runner_deps(sd, stop).await {
-            Ok(deps) => drive(sd, &deps, until).await,
+            Ok(mut deps) => {
+                deps.recovering = recovering;
+                drive(sd, &deps, until).await
+            }
             Err(e) => DriveResult::BindFailed { error: e.to_json() },
         }
     }
@@ -109,8 +127,10 @@ struct Child {
 }
 
 /// Whether a session that is not finished is stopped from above: a sub
-/// session with its stopped parent; a Goal's Work with its Goal (archived),
-/// never with the epoch that created it (a restart keeps it running).
+/// session with its stopped parent, a reporting one with its finished
+/// parent (nobody hears it any more); a Goal's Work with its Goal
+/// (archived), never with the epoch that created it (a restart keeps it
+/// running).
 pub async fn stopped_from_above(
     agent: &dyn AgentStateClient,
     e: &RegistryEntry,
@@ -124,12 +144,16 @@ pub async fn stopped_from_above(
             None => true,
         });
     }
+    let reports = e
+        .origin
+        .as_ref()
+        .and_then(|o| o.report)
+        .is_some_and(|r| r != ReportMode::None);
     match e.origin.as_ref().and_then(|o| o.parent_session.clone()) {
-        Some(p) => Ok(agent
-            .sessions()
-            .lookup(&p)
-            .await?
-            .is_some_and(|p| p.status.outcome == Some(Outcome::Stopped))),
+        Some(p) => Ok(agent.sessions().lookup(&p).await?.is_some_and(|p| {
+            p.status.outcome == Some(Outcome::Stopped)
+                || (reports && p.status.run_state == RunState::Finished)
+        })),
         None => Ok(false),
     }
 }
@@ -146,6 +170,8 @@ pub struct ChildDriver {
     /// When a sub session waiting for an answer without a queue was looked
     /// at last.
     checked: Arc<Mutex<HashMap<String, Instant>>>,
+    /// The Work of conversations that run one task at a time.
+    queues: Arc<queue::SerialQueues>,
 }
 
 impl ChildDriver {
@@ -156,6 +182,7 @@ impl ChildDriver {
             running: Arc::new(Mutex::new(HashMap::new())),
             results: Arc::new(Mutex::new(HashMap::new())),
             checked: Arc::new(Mutex::new(HashMap::new())),
+            queues: Arc::new(queue::SerialQueues::default()),
         }
     }
 
@@ -190,6 +217,15 @@ impl ChildDriver {
         if parent_stopped {
             return true;
         }
+        // Backing off after retryable errors: driven again when its retry is
+        // due, not every tick (and it takes no slot meanwhile).
+        if e
+            .status
+            .retry_not_before_ms
+            .is_some_and(|t| crate::now_ms() < t)
+        {
+            return false;
+        }
         match self.results.lock().expect("results").get(&e.session_id) {
             // Blocked for a reason another drive cannot remove.
             Some(
@@ -204,7 +240,7 @@ impl ChildDriver {
             // looked at again every `recheck`.
             _ => {
                 if !(e.status.run_state == RunState::Waiting
-                    && e.status.waiting_for == Some(WaitingKind::Input)
+                    && e.status.needs_input
                     && e.input_queue.is_none())
                 {
                     return true;
@@ -230,7 +266,9 @@ impl ChildDriver {
 
     /// One look at the registry: every sub session of `roots` (transitively)
     /// that this identity drives, is not finished and is not being driven
-    /// gets a drive. `true`: something is running or was started.
+    /// gets a drive — after the queues of the conversations that run one
+    /// task at a time told their Work what to wait for ([`queue`]). `true`:
+    /// something is running or was started.
     pub async fn tick(&self, roots: &[String]) -> Result<bool> {
         self.reap();
         let mut parents: Vec<String> = roots.to_vec();
@@ -246,6 +284,7 @@ impl ChildDriver {
                 }
             }
         }
+        self.queues.look(self.host.agent.as_ref(), &self.host.who, &descendants).await;
         for e in descendants.into_iter().rev() {
             if e.driver.principal != self.host.who {
                 continue;
@@ -281,7 +320,7 @@ impl ChildDriver {
             let child_stop = stop.clone();
             let sid = e.session_id.clone();
             let task = tokio::spawn(async move {
-                let r = host.drive(&sd, StopWhen::Idle, child_stop).await;
+                let r = host.drive(&sd, StopWhen::Idle, child_stop, None).await;
                 results.lock().expect("results").insert(sid, r.clone());
                 r
             });
@@ -382,7 +421,7 @@ pub async fn run_session(
     let started = Instant::now();
     let mut stalled_busy = 0;
     let result = loop {
-        let result = host.drive(sd, until, stop.clone()).await;
+        let result = host.drive(sd, until, stop.clone(), None).await;
         if detach_children
             || !matches!(
                 result,
@@ -495,10 +534,7 @@ fn has_pending_work(sd: &SessionDir) -> bool {
     !state.watched_tasks.is_empty()
         || crate::runner::has_pending_outbound(&state)
         || crate::runner::has_pending_turn_tasks(&state)
-        || state
-            .waiting_for
-            .as_ref()
-            .is_some_and(|w| matches!(w.kind, WaitingKind::Tool | WaitingKind::Children))
+        || state.follows_work()
         || cfg
             .subscriptions
             .iter()
@@ -546,10 +582,12 @@ async fn serve_one(
     stop: StopSignal,
     idle_unload: Option<Duration>,
     observer: Option<Arc<dyn Fn(&DriveResult) + Send + Sync>>,
+    recovering: Option<Arc<crate::runner::Recovering>>,
 ) -> DriveResult {
     let mut bridges: Option<BridgeSet> = None;
     let mut idle_since: Option<Instant> = None;
     let mut backoff = host.options.poll_interval;
+    let mut waiting = false;
     let result = loop {
         if let Ok(cfg) = sd.config() {
             // Bridges live across drives; a changed configuration
@@ -561,10 +599,22 @@ async fn serve_one(
                 bridges = Some(start_bridges(&host, &cfg));
             }
         }
-        let r = host.drive(&sd, StopWhen::Idle, stop.clone()).await;
+        let r = host.drive(&sd, StopWhen::Idle, stop.clone(), recovering.clone()).await;
         if let Some(o) = &observer {
             o(&r);
         }
+        let busy = matches!(
+            r,
+            DriveResult::Busy { .. } | DriveResult::RunBusy { .. } | DriveResult::LeaseLost
+        );
+        if busy && !waiting {
+            log::warn!(
+                "session {}: cannot be advanced yet: {}",
+                sd.sid(),
+                serde_json::to_string(&r).unwrap_or_default()
+            );
+        }
+        waiting = busy;
         let pause = match &r {
             DriveResult::Finished { .. } => {
                 // Controls queued for a finished session (decide) were
@@ -651,7 +701,7 @@ pub async fn serve(
     let mut loops = Vec::new();
     for sd in targets {
         let sid = sd.sid().to_string();
-        let task = tokio::spawn(serve_one(host.clone(), sd, stop.clone(), idle_unload, None));
+        let task = tokio::spawn(serve_one(host.clone(), sd, stop.clone(), idle_unload, None, None));
         loops.push((sid, task));
     }
     let mut out = Vec::new();
@@ -685,6 +735,8 @@ pub struct HostedStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_result: Option<DriveResult>,
     pub last_result_at_ms: u64,
+    /// Drives in a row that ended with an error (rechecks back off).
+    pub errors_in_a_row: u32,
     pub idle_unload_secs: Option<u64>,
     /// Why the loop was started last.
     pub reason: String,
@@ -701,6 +753,13 @@ impl Slot {
     fn running(&self) -> bool {
         self.task.as_ref().is_some_and(|t| !t.is_finished())
     }
+}
+
+/// How long an unloaded session waits for its recheck: `recheck`, doubled
+/// for every error in a row after the first, at most 16 times. New input
+/// ([`Supervisor::ensure_task`]) does not wait.
+fn recheck_after(recheck: Duration, errors_in_a_row: u32) -> Duration {
+    recheck.saturating_mul(1 << errors_in_a_row.saturating_sub(1).min(4))
 }
 
 fn blocked(r: Option<&DriveResult>) -> bool {
@@ -735,6 +794,12 @@ pub struct Supervisor {
     closing: StopSignal,
     /// Goals hosted by this process ([`goals::GoalHost`]).
     goals: Option<Arc<goals::GoalHost>>,
+    /// The first look at the registry after the start is over: sessions
+    /// hosted from now on are advanced as they are.
+    recovered: std::sync::atomic::AtomicBool,
+    started_at_ms: u64,
+    /// The Work of conversations that run one task at a time.
+    queues: queue::SerialQueues,
 }
 
 impl Supervisor {
@@ -748,6 +813,9 @@ impl Supervisor {
             slots: Mutex::new(HashMap::new()),
             closing: StopSignal::default(),
             goals: None,
+            recovered: std::sync::atomic::AtomicBool::new(false),
+            started_at_ms: crate::now_ms(),
+            queues: queue::SerialQueues::default(),
         })
     }
 
@@ -764,11 +832,6 @@ impl Supervisor {
             .expect("configured before use")
             .class_idle
             .insert(class.to_string(), idle);
-        self
-    }
-
-    pub fn with_recheck(mut self: Arc<Self>, recheck: Duration) -> Arc<Self> {
-        Arc::get_mut(&mut self).expect("configured before use").recheck = recheck;
         self
     }
 
@@ -797,6 +860,7 @@ impl Supervisor {
             drives: previous.as_ref().map(|s| s.drives).unwrap_or(0),
             last_result: previous.as_ref().and_then(|s| s.last_result.clone()),
             last_result_at_ms: previous.as_ref().map(|s| s.last_result_at_ms).unwrap_or(0),
+            errors_in_a_row: previous.as_ref().map(|s| s.errors_in_a_row).unwrap_or(0),
             idle_unload_secs: idle.map(|d| d.as_secs()),
             reason: reason.to_string(),
         }));
@@ -808,6 +872,10 @@ impl Supervisor {
         let observer: Arc<dyn Fn(&DriveResult) + Send + Sync> = Arc::new(move |r| {
             let mut s = seen.lock().expect("status");
             s.drives += 1;
+            s.errors_in_a_row = match r {
+                DriveResult::Error { .. } => s.errors_in_a_row.saturating_add(1),
+                _ => 0,
+            };
             s.last_result = Some(r.clone());
             s.last_result_at_ms = crate::now_ms();
         });
@@ -818,6 +886,10 @@ impl Supervisor {
             stop.clone(),
             idle,
             Some(observer),
+            // Until the first look at the registry is over, what is found
+            // working was interrupted by the restart: marked, not advanced.
+            (!stopped && !self.recovered.load(std::sync::atomic::Ordering::SeqCst))
+                .then(|| crate::runner::Recovering::new(self.started_at_ms)),
         ));
         slots.insert(
             sid,
@@ -847,8 +919,54 @@ impl Supervisor {
                 driver: entry.driver.principal,
             });
         }
+        // A Work of a conversation that runs one task at a time is told
+        // whether to wait before it is driven.
+        if entry.kind == SessionKind::Work && entry.status.run_state != RunState::Finished {
+            self.advance_queues(std::slice::from_ref(&entry)).await;
+        }
         let sd = SessionDir::open(&entry.location)?;
         self.start(sd, &entry.class, reason, false);
+        Ok(())
+    }
+
+    /// The queues of the conversations of the unfinished Work among
+    /// `entries` ([`queue`]): what they told is driven now. Not in the first
+    /// look after a start, which marks what the restart interrupted.
+    async fn advance_queues(&self, entries: &[RegistryEntry]) {
+        if !self.recovered() {
+            return;
+        }
+        for e in self.queues.look(self.host.agent.as_ref(), &self.host.who, entries).await {
+            if let Ok(sd) = SessionDir::open(&e.location) {
+                self.start(sd, &e.class, "queue", false);
+            }
+        }
+    }
+
+    pub async fn stop(&self, sid: &str) -> Result<()> {
+        let entry = self
+            .host
+            .agent
+            .sessions()
+            .lookup(sid)
+            .await?
+            .ok_or_else(|| crate::error::OpenDanError::NotFound(format!("session {sid}")))?;
+        if entry.driver.principal != self.host.who {
+            return Err(crate::error::OpenDanError::NotDriver {
+                session_id: sid.to_string(),
+                principal: self.host.who.clone(),
+                driver: entry.driver.principal,
+            });
+        }
+        if entry.status.run_state == RunState::Finished {
+            return Err(crate::error::OpenDanError::SessionFinished(sid.to_string()));
+        }
+        if let Some(slot) = self.slots.lock().expect("slots").get(sid).filter(|s| s.running()) {
+            slot.stop.request();
+            return Ok(());
+        }
+        let sd = SessionDir::open(&entry.location)?;
+        self.start(sd, &entry.class, "stop", true);
         Ok(())
     }
 
@@ -866,9 +984,26 @@ impl Supervisor {
     }
 
     /// One look at the registry: sessions this identity drives that are not
-    /// hosted and can be advanced get a serving loop. The first look after
-    /// a start is the recovery of everything left unfinished.
+    /// hosted and can be advanced get a serving loop, after the queues of
+    /// the conversations that run one task at a time told their Work what to
+    /// wait for ([`queue`]). The first look after a start finds what the
+    /// restart interrupted: a session that was working is paused as
+    /// interrupted by its own drive and waits for a `resume`; everything
+    /// else goes on as it is.
     pub async fn tick(&self) -> Result<()> {
+        let r = self.scan().await;
+        if r.is_ok() {
+            self.recovered.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        r
+    }
+
+    /// The first look at the registry is over.
+    pub fn recovered(&self) -> bool {
+        self.recovered.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn scan(&self) -> Result<()> {
         self.reap();
         let entries = self
             .host
@@ -880,6 +1015,7 @@ impl Supervisor {
                 ..Default::default()
             })
             .await?;
+        self.advance_queues(&entries).await;
         for e in entries {
             if e.unreachable {
                 continue;
@@ -909,7 +1045,22 @@ impl Supervisor {
                         }
                         "pending decision"
                     }
-                    Some(_) if parent_stopped => "parent stopped",
+                    // A stop that could not get in is tried again every
+                    // `recheck`, not on every tick.
+                    Some(s) if parent_stopped => {
+                        let held = matches!(
+                            last,
+                            Some(
+                                DriveResult::Busy { .. }
+                                    | DriveResult::RunBusy { .. }
+                                    | DriveResult::LeaseLost
+                            )
+                        );
+                        if held && s.unloaded_at.is_some_and(|t| t.elapsed() < self.recheck) {
+                            continue;
+                        }
+                        "parent stopped"
+                    }
                     Some(_) if blocked(last.as_ref()) => continue,
                     // Without a queue only its own progress moves it, and
                     // that happens while it is hosted — except an answer
@@ -917,12 +1068,14 @@ impl Supervisor {
                     // deadline): looked at again every `recheck`.
                     Some(_)
                         if e.input_queue.is_none()
-                            && e.status.waiting_for != Some(WaitingKind::Input) =>
+                            && !e.status.needs_input =>
                     {
                         continue
                     }
                     Some(s) => {
-                        if s.unloaded_at.is_some_and(|t| t.elapsed() < self.recheck) {
+                        let errors = s.status.lock().expect("status").errors_in_a_row;
+                        let wait = recheck_after(self.recheck, errors);
+                        if s.unloaded_at.is_some_and(|t| t.elapsed() < wait) {
                             continue;
                         }
                         "recheck"
@@ -974,18 +1127,13 @@ impl Supervisor {
         out
     }
 
-    pub fn is_loaded(&self, sid: &str) -> bool {
-        self.slots
-            .lock()
-            .expect("slots")
-            .get(sid)
-            .is_some_and(Slot::running)
-    }
-
     /// End hosting: no new loops, the running ones are cancelled and waited
     /// for (their leases are released). Sessions keep their committed state.
     pub async fn shutdown(&self) {
         self.closing.request();
+        if let Some(g) = &self.goals {
+            g.jobs.shutdown().await;
+        }
         let tasks: Vec<tokio::task::JoinHandle<DriveResult>> = self
             .slots
             .lock()
@@ -1005,4 +1153,17 @@ fn kind_of(r: &DriveResult) -> String {
         .ok()
         .and_then(|v| v.get("kind").and_then(|k| k.as_str().map(str::to_string)))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rechecks_back_off_after_errors_in_a_row() {
+        let base = Duration::from_secs(30);
+        let secs: Vec<u64> = (0..8).map(|n| recheck_after(base, n).as_secs()).collect();
+        assert_eq!(secs, vec![30, 30, 60, 120, 240, 480, 480, 480]);
+        assert_eq!(recheck_after(base, u32::MAX).as_secs(), 480);
+    }
 }

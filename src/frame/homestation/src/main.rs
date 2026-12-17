@@ -1,7 +1,7 @@
 use buckyos_api::{
     get_buckyos_api_runtime, get_rdb_instance, init_buckyos_api_runtime, set_buckyos_api_runtime, zone_document_hostname, BuckyOSRuntimeType,
-    HomeStationSettings, RdbBackend, ZonePresentationConfig, ZonePresentationFields, HOMESTATION_RDB_INSTANCE_ID, HOMESTATION_SERVICE_NAME,
-    HOMESTATION_SERVICE_PORT, ZONE_PRESENTATION_KEY,
+    HomeStationSettings, RdbBackend, SystemConfigError, ZonePresentationConfig, ZonePresentationFields, HOMESTATION_RDB_INSTANCE_ID,
+    HOMESTATION_SERVICE_NAME, HOMESTATION_SERVICE_PORT, ZONE_PRESENTATION_KEY,
 };
 use clap::{Arg, ArgAction, Command};
 use homestation::auth::{RuntimeAccounts, RuntimeAuth};
@@ -117,11 +117,23 @@ async fn service_main() {
         log::error!("device key unavailable: {e}");
         std::process::exit(1);
     }
-    let settings: HomeStationSettings = match runtime.get_my_settings().await {
-        Ok(v) => serde_json::from_value(v).unwrap_or_default(),
+    let stored = match runtime.get_system_config_client().await {
+        Ok(client) => client.get(&format!("services/{HOMESTATION_SERVICE_NAME}/settings")).await,
         Err(e) => {
-            log::warn!("settings unavailable, using defaults: {e}");
-            HomeStationSettings::default()
+            log::error!("system config unavailable: {e}");
+            std::process::exit(1);
+        }
+    };
+    let settings = match stored.map(|v| HomeStationSettings::parse(&v.value)) {
+        Ok(Ok(settings)) => settings,
+        Ok(Err(e)) => {
+            log::error!("{e}");
+            std::process::exit(1);
+        }
+        Err(SystemConfigError::KeyNotFound(_)) => HomeStationSettings::default(),
+        Err(e) => {
+            log::error!("settings unavailable: {e}");
+            std::process::exit(1);
         }
     };
     let zone_doc = match runtime.get_zone_config().map(|z| z.zone_document()) {
@@ -139,6 +151,15 @@ async fn service_main() {
         Ok(n) => n,
         Err(e) => {
             log::error!("named store unavailable: {e}");
+            std::process::exit(1);
+        }
+    };
+    // Reads and deliveries into other zones (and this one, through the node gateway, which
+    // also serves verify-hub) sign in as the station owner (跨Zone登录断言契约).
+    let cross_zone = match buckyos_api::CrossZoneClient::from_runtime(&runtime) {
+        Ok(client) => Arc::new(client.with_origins(settings.peers.clone())),
+        Err(e) => {
+            log::error!("cross-zone client unavailable: {e}");
             std::process::exit(1);
         }
     };
@@ -178,6 +199,8 @@ async fn service_main() {
     origins.entry(zone.clone()).or_insert_with(|| format!("http://127.0.0.1:{HOMESTATION_SERVICE_PORT}"));
     let directory = Arc::new(NameDirectory::new(&zone, vec![device_did], users.clone(), origins));
     let model: Option<Arc<dyn ModelClient>> = settings.evaluation_model.clone().map(|m| Arc::new(AiccModel { logical_model: m }) as Arc<dyn ModelClient>);
+    // The AI Thread wizard drafts with a model even when the `model` evaluation profile is off.
+    let wizard: Arc<dyn ModelClient> = Arc::new(AiccModel { logical_model: settings.evaluation_model.clone().unwrap_or_else(|| "llm.chat".into()) });
     let store = Arc::new(Storage::zone(ndm));
     let mut template = StationConfig::new(&owner, "", &zone, "");
     template.disclose_admission = settings.disclose_admission;
@@ -185,6 +208,7 @@ async fn service_main() {
     template.reading_window = settings.reading_window;
     let builder = {
         let directory = directory.clone();
+        let cross_zone = cross_zone.clone();
         let owner = owner.clone();
         let collector = settings.collector;
         let db = db.clone();
@@ -198,7 +222,10 @@ async fn service_main() {
             cfg.collector = collector && user.did == owner;
             cfg.agent = user.agent.clone();
             let contacts = CachedContacts::new(Box::new(MsgCenterContacts { owner: user.did.clone() }), Duration::from_secs(30));
-            Ok(Station::new(cfg, db, signer.clone(), directory.clone(), contacts, store.clone(), model.clone()))
+            let station = Station::new(cfg, db, signer.clone(), directory.clone(), cross_zone.clone(), contacts, store.clone(), model.clone());
+            station.set_notifier(Arc::new(homestation::notify::SystemNotify));
+            station.set_wizard_model(wizard.clone());
+            Ok(station)
         })
     };
     let mut host_cfg = HostConfig::new(&zone);
@@ -209,6 +236,7 @@ async fn service_main() {
     host_cfg.zone_feed_writers = settings.zone_feed_writers.clone();
     let zone_feed = ZoneFeed::new(&db);
     let host = Host::new(host_cfg, directory, Arc::new(RuntimeAuth::new(Box::new(RuntimeAccounts), users.clone())), users, zone_feed, builder);
+    host.set_garden_apps(Arc::new(homestation::garden::RuntimeGardenApps));
     {
         let host = host.clone();
         tokio::spawn(async move {
@@ -227,7 +255,7 @@ async fn service_main() {
     }
     tokio::spawn(watch_contact_changes(host.clone()));
     tokio::spawn(host.clone().refresh_loop(USERS_REFRESH));
-    if let Err(e) = serve(AppState { host }, &format!("0.0.0.0:{HOMESTATION_SERVICE_PORT}")).await {
+    if let Err(e) = serve(AppState { host, hub: None }, &format!("0.0.0.0:{HOMESTATION_SERVICE_PORT}")).await {
         log::error!("serve failed: {e}");
         std::process::exit(1);
     }

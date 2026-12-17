@@ -33,6 +33,7 @@ impl ServiceAuthorizer for FakeAuthorizer {
                 mode: buckyos_api::AiccAttributionMode::Direct,
                 run_ref: None,
             },
+            external: None,
         })
     }
 }
@@ -154,7 +155,7 @@ impl ServiceRuntime for FakeRuntime {
             .iter()
             .map(provider_public_view)
             .collect();
-        candidate.routing = settings.settings.session_config.clone().unwrap_or_default();
+        candidate.routing = settings.settings.routing.clone().unwrap_or_default();
         Ok(Box::new(FakePreparedRuntime {
             runtime: Arc::new(Self {
                 snapshot: Mutex::new(self.snapshot.lock().await.clone()),
@@ -198,7 +199,7 @@ impl ServiceRuntime for SharedFakeRuntime {
             .iter()
             .map(provider_public_view)
             .collect();
-        candidate.routing = settings.settings.session_config.clone().unwrap_or_default();
+        candidate.routing = settings.settings.routing.clone().unwrap_or_default();
         Ok(Box::new(FakePreparedRuntime {
             runtime: self.0.clone(),
             expected: settings.revision.saturating_sub(1),
@@ -233,7 +234,9 @@ impl ProviderValidator for FakeValidator {
             errors: Vec::new(),
             error_details: Vec::new(),
             resolved_protocol_adapter_id: request
-                .protocol_adapter_id
+                .protocol_adapters
+                .first()
+                .map(|client| client.id.clone())
                 .or(Some("openai-responses".to_string())),
             ..Default::default()
         })
@@ -265,16 +268,24 @@ impl UsageQueryPort for FakeUsage {
     }
 }
 
-struct FakeQuota;
+struct FakePolicy;
 
 #[async_trait]
-impl QuotaPort for FakeQuota {
+impl PolicyPort for FakePolicy {
     async fn access(
         &self,
         _caller: &AuthorizedCaller,
-        _inventory: &crate::visibility::Inventory,
-    ) -> Result<crate::visibility::Access, RPCErrors> {
-        Ok(crate::visibility::Access::Unrestricted)
+        _inventory: &crate::policy::Inventory,
+    ) -> Result<crate::policy::Access, RPCErrors> {
+        Ok(crate::policy::Access::Unrestricted)
+    }
+
+    async fn model_prices(
+        &self,
+        _caller: &AuthorizedCaller,
+        _inventory: &crate::policy::Inventory,
+    ) -> Result<BTreeMap<String, buckyos_api::ModelCreditPrice>, RPCErrors> {
+        Ok(BTreeMap::new())
     }
 
     async fn handle(
@@ -282,7 +293,7 @@ impl QuotaPort for FakeQuota {
         caller: &AuthorizedCaller,
         method: &str,
         _params: Value,
-        _inventory: &crate::visibility::Inventory,
+        _inventory: &crate::policy::Inventory,
     ) -> Result<Value, RPCErrors> {
         Ok(json!({"method": method, "user_id": caller.user_id}))
     }
@@ -292,19 +303,26 @@ struct FakeMetadata;
 
 #[async_trait]
 impl DriverMetadataPort for FakeMetadata {
-    async fn get(&self) -> Result<DriverMetadataUpdateView, RPCErrors> {
-        Ok(disabled_metadata_view(0).settings)
+    async fn status(&self) -> Result<MetadataFeedStatus, RPCErrors> {
+        Ok(MetadataFeedStatus {
+            generation: 1,
+            feed: json!({}),
+            providers: Vec::new(),
+        })
     }
 
-    async fn set(
-        &self,
-        _token: &str,
-        expected_settings_revision: u64,
-        _request: DriverMetadataUpdateSetReq,
-    ) -> Result<DriverMetadataUpdateSetResponse, RPCErrors> {
-        Ok(disabled_metadata_view(
-            expected_settings_revision.saturating_add(1),
-        ))
+    async fn check_now(&self) -> Result<MetadataFeedCheckNowResponse, RPCErrors> {
+        Ok(MetadataFeedCheckNowResponse {
+            report: json!({}),
+            status: self.status().await?,
+        })
+    }
+
+    async fn items(&self) -> Result<MetadataItemsListResponse, RPCErrors> {
+        Ok(MetadataItemsListResponse {
+            generation: 1,
+            items: Vec::new(),
+        })
     }
 }
 
@@ -348,10 +366,12 @@ impl InferencePort for FakeInference {
             operation: request.api_type.typed_method().to_string(),
             enabled_capabilities: Vec::new(),
             disabled_capabilities: Vec::new(),
-            fallback_attempts: Vec::new(),
+            input_limits: Default::default(),
+            input_mime_types: Default::default(),
             route_trace: RouteTrace {
                 attempts: Vec::new(),
                 final_model: Some("model-a@primary".to_string()),
+                fallback: None,
             },
             inventory_revision: "inventory-1".to_string(),
         })
@@ -409,7 +429,7 @@ fn fixture(deny: bool) -> Fixture {
         Arc::new(SharedFakeRuntime(runtime.clone())),
         validator.clone(),
         usage.clone(),
-        Arc::new(FakeQuota),
+        Arc::new(FakePolicy),
         Arc::new(FakeMetadata),
     )
     .with_inference(inference.clone());
@@ -432,7 +452,6 @@ fn provider_add() -> ProviderAddRequest {
         "https://api.example/v1",
         serde_json::from_value(json!({"api_token": {"inline_secret": "top-secret"}})).unwrap(),
     );
-    request.protocol_adapter_id = Some("openai-responses".to_string());
     request
 }
 
@@ -447,8 +466,7 @@ fn sn_provider(name: &str, auth: Value) -> ProviderSettings {
         provider_instance_name: name.to_string(),
         provider_type: ProviderInstanceType::CloudApi,
         provider_profile_id: "sn".to_string(),
-        protocol_family_id: Some("openai".to_string()),
-        protocol_adapter_id: "sn-openai".to_string(),
+        protocol_adapters: Vec::new(),
         base_url: "https://sn.buckyos.ai/api/v1/ai".to_string(),
         operation_base_urls: BTreeMap::new(),
         credentials: serde_json::from_value(credentials).unwrap(),
@@ -463,6 +481,7 @@ fn sn_provider(name: &str, auth: Value) -> ProviderSettings {
         timeout_ms: None,
         auto_sync_models: None,
         lifecycle: ProviderLifecyclePolicy { non_deletable },
+        marked_faulty: false,
     }
 }
 
@@ -476,10 +495,16 @@ fn provider_public_view(provider: &ProviderSettings) -> ProviderInstanceView {
         provider_instance_name: provider.provider_instance_name.clone(),
         provider_type: provider.provider_type.clone(),
         provider_profile_id: provider.provider_profile_id.clone(),
-        protocol_adapter_id: provider.protocol_adapter_id.clone(),
+        protocol_adapter_id: provider
+            .protocol_adapters
+            .first()
+            .map(|client| client.id.clone())
+            .unwrap_or_default(),
+        protocol_adapters: provider.protocol_adapters.clone(),
         base_url: provider.base_url.clone(),
         operation_base_urls: provider.operation_base_urls.clone(),
         enabled: provider.enabled,
+        marked_faulty: provider.marked_faulty,
         auth: ProviderInstanceAuthView {
             mode: Some(ProviderInstanceAuthMode::ApiKey),
             credential_kind: Some("bearer".to_string()),
@@ -783,22 +808,15 @@ async fn validate_is_side_effect_free() {
 }
 
 #[tokio::test]
-async fn metadata_update_advances_runtime_with_persisted_revision() {
+async fn metadata_feed_check_now_requires_settings_write() {
     let fixture = fixture(false);
     let response = fixture
         .service
-        .handle_driver_metadata_update_set(
-            DriverMetadataUpdateSetReq::new(false, None, None),
-            RPCContext::default(),
-        )
+        .handle_metadata_feed_check_now(RPCContext::default())
         .await
         .unwrap();
-    assert_eq!(response.settings_revision, 5);
-    assert_eq!(fixture.runtime.publishes.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        fixture.runtime.capture().await.unwrap().settings_revision,
-        5
-    );
+    assert_eq!(response.status.generation, 1);
+    assert_eq!(fixture.runtime.publishes.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -885,8 +903,7 @@ async fn provider_list_returns_disabled_instances_revision_and_no_credentials() 
         provider_instance_name: "disabled-provider".to_string(),
         provider_type: ProviderInstanceType::CloudApi,
         provider_profile_id: "openai".to_string(),
-        protocol_family_id: Some("openai".to_string()),
-        protocol_adapter_id: "openai-responses".to_string(),
+        protocol_adapters: Vec::new(),
         base_url: "https://api.example/v1".to_string(),
         operation_base_urls: BTreeMap::new(),
         credentials: serde_json::from_value(
@@ -911,6 +928,7 @@ async fn provider_list_returns_disabled_instances_revision_and_no_credentials() 
         timeout_ms: None,
         auto_sync_models: None,
         lifecycle: Default::default(),
+        marked_faulty: false,
     };
     {
         let mut snapshot = fixture.runtime.snapshot.lock().await;
@@ -960,8 +978,8 @@ async fn routing_update_validates_cas_weights_and_provider_references() {
     {
         let current = fixture.settings.value.lock().await.clone();
         let mut settings = current.settings.as_ref().clone();
-        settings.session_config = Some(buckyos_api::AiccRouteOverlay {
-            revision: Some("keep-me".to_string()),
+        settings.routing = Some(buckyos_api::AiccRouteOverlay {
+            global_exact_model_weights: BTreeMap::from([("keep@me".to_string(), 2.0)]),
             ..Default::default()
         });
         *fixture.settings.value.lock().await =
@@ -978,7 +996,7 @@ async fn routing_update_validates_cas_weights_and_provider_references() {
         .unwrap();
     assert_eq!(response.settings_revision, 6);
     assert_eq!(response.routing.provider_weights["primary"], 0.25);
-    assert_eq!(response.routing.revision.as_deref(), Some("keep-me"));
+    assert_eq!(response.routing.global_exact_model_weights["keep@me"], 2.0);
     assert_eq!(fixture.settings.writes.load(Ordering::SeqCst), 2);
     assert_eq!(fixture.runtime.publishes.load(Ordering::SeqCst), 2);
 
@@ -1052,7 +1070,7 @@ async fn routing_update_validates_cas_weights_and_provider_references() {
         .lock()
         .await
         .settings
-        .session_config
+        .routing
         .as_ref()
         .unwrap()
         .provider_weights
@@ -1060,14 +1078,10 @@ async fn routing_update_validates_cas_weights_and_provider_references() {
 }
 
 fn builtin_tree(inventories: &[ModelProviderInventory]) -> ModelRegistry {
-    ModelRegistry::build(
+    assemble_registry(
         &crate::model::llm_tests::builtin_catalog(),
         inventories,
-        builtin_logical_model_definitions(),
-        RegistryLayers {
-            factory: Some(&builtin_logical_tree_overlay()),
-            ..RegistryLayers::default()
-        },
+        None,
     )
     .unwrap()
 }
@@ -1279,6 +1293,7 @@ async fn sn_discovered_models_populate_catalog_and_builtin_llm_tasks() {
         provider_instance_name: "sn-token".into(),
         provider_profile_id: "sn".into(),
         protocol_adapter_id: "sn-openai".into(),
+        protocol_clients: Vec::new(),
         base_url: "https://sn.example/api/v1/ai".into(),
         operation_base_urls: BTreeMap::new(),
         credential: CredentialReference {
@@ -1311,15 +1326,19 @@ async fn sn_discovered_models_populate_catalog_and_builtin_llm_tasks() {
             models: ids
                 .into_iter()
                 .map(|id| DiscoveredModel {
+                    match_id: None,
                     provider_model_id: id.into(),
                     api_types: None,
                     supported_features: None,
                     unsupported_features: BTreeSet::new(),
+                    identity: None,
+                    variants: None,
                     remote_methods: Some(BTreeSet::from(["responses.create".into()])),
                     availability: ModelAvailability::Available,
                     deprecated: false,
                     pricing: None,
                     video: None,
+                    max_context_tokens: None,
                 })
                 .collect(),
         },
@@ -1336,7 +1355,7 @@ async fn sn_discovered_models_populate_catalog_and_builtin_llm_tasks() {
     );
     assert_eq!(inventory.unavailable_presets[0].effort, "none");
     let registry = ServiceModelAssembler {
-        session: None,
+        system: None,
         events: None,
     }
     .build(catalog.clone(), vec![inventory.as_model_inventory()])
@@ -1397,26 +1416,161 @@ async fn sn_discovered_models_populate_catalog_and_builtin_llm_tasks() {
             .contains(&json!(exact)));
     }
     for (path, expected) in [
-        ("llm.chat", "qwen3.7-plus:reasoning-thinking@sn-token"),
-        ("llm.plan", "kimi-k3:reasoning-max@sn-token"),
-        ("llm.code", "kimi-k3:reasoning-max@sn-token"),
+        ("llm.chat", &["qwen3.7-plus:reasoning-thinking@sn-token"][..]),
+        // Kimi's flagship and Qwen Max share the global default of plan.
+        (
+            "llm.plan",
+            &[
+                "kimi-k3:reasoning-max@sn-token",
+                "qwen3.8-max-0902:reasoning-xhigh@sn-token",
+            ][..],
+        ),
+        ("llm.code", &["kimi-k3:reasoning-max@sn-token"][..]),
     ] {
-        let candidates = registry
+        let mut candidates = registry
             .resolve_candidates(path, buckyos_api::ApiType::Llm)
-            .unwrap();
-        assert_eq!(candidates.candidates.len(), 1, "{path}");
-        assert_eq!(
-            candidates.candidates[0].model.exact_model.as_str(),
-            expected,
-            "{path}"
-        );
+            .unwrap()
+            .candidates
+            .into_iter()
+            .map(|candidate| candidate.model.exact_model.to_string())
+            .collect::<Vec<_>>();
+        candidates.sort();
+        assert_eq!(candidates, expected, "{path}");
     }
+}
+
+#[test]
+fn buckyos_local_qwen_keeps_its_served_window_and_both_reasoning_presets() {
+    use crate::provider::{DiscoveredModel, InventoryBuilder, ModelAvailability};
+
+    let catalog = crate::settings::MetadataSources {
+        builtin: crate::settings::load_builtin_metadata().unwrap(),
+        ..Default::default()
+    }
+    .build_snapshot(
+        crate::settings::BUILTIN_CATALOG_REVISION_SEQ,
+        &Default::default(),
+    )
+    .unwrap();
+    let providers = builtin_provider_registry(&catalog).unwrap();
+    let profile = providers
+        .profiles()
+        .find(|profile| profile.provider_profile_id == "buckyos-local")
+        .unwrap();
+    let config = ProviderInstanceConfig {
+        provider_instance_name: "local".into(),
+        provider_profile_id: "buckyos-local".into(),
+        protocol_adapter_id: "openai-chat-completions".into(),
+        protocol_clients: Vec::new(),
+        base_url: "http://127.0.0.1:3180/kapi/local-models/v1".into(),
+        operation_base_urls: BTreeMap::new(),
+        credential: CredentialReference {
+            reference: "secret://local".into(),
+        },
+        credential_kind: Some(CredentialKind::Bearer),
+        provider_rules_id: Some("buckyos-local".into()),
+        region: None,
+        workspace: None,
+        account: None,
+        request_timeout: Duration::from_secs(900),
+        auto_sync_models: true,
+        instance_rules: None,
+    };
+    let registry = |window: u64| {
+        let inventory = InventoryBuilder::build(
+            profile,
+            &config,
+            ProviderDiscoverySnapshot {
+                revision: None,
+                discovered_at_ms: 1,
+                health: ProviderHealthState::Healthy,
+                models: vec![DiscoveredModel {
+                    match_id: None,
+                    provider_model_id: "qwen3.5-4b".into(),
+                    api_types: None,
+                    supported_features: None,
+                    unsupported_features: BTreeSet::new(),
+                    identity: None,
+                    variants: None,
+                    remote_methods: None,
+                    availability: ModelAvailability::Available,
+                    deprecated: false,
+                    pricing: None,
+                    video: None,
+                    max_context_tokens: Some(window),
+                }],
+            },
+            &catalog,
+            &providers.codecs(),
+        )
+        .unwrap();
+        assert!(inventory.unmatched_models.is_empty());
+        assert!(inventory.unavailable_presets.is_empty());
+        let model = &inventory.models[0];
+        assert_eq!(model.capabilities["max_context_tokens"], window);
+        assert_eq!(model.capabilities["max_output_tokens"], window);
+        crate::service::builtin_registry_for_test(&catalog, &[inventory.as_model_inventory()])
+    };
+    let routes = |registry: &crate::model::ModelRegistry| {
+        [
+            ("llm.fallback", buckyos_api::ApiType::Llm),
+            ("llm.find", buckyos_api::ApiType::Llm),
+            ("llm.summarize", buckyos_api::ApiType::Llm),
+            ("llm.swift", buckyos_api::ApiType::Llm),
+            ("llm.translate", buckyos_api::ApiType::Llm),
+            ("llm.vision", buckyos_api::ApiType::Llm),
+            ("llm.media", buckyos_api::ApiType::Llm),
+            ("vision.caption", buckyos_api::ApiType::VisionCaption),
+        ]
+        .into_iter()
+        .filter_map(|(path, api_type)| {
+            let candidates = registry.resolve_candidates(path, api_type).ok()?;
+            let exact = candidates
+                .candidates
+                .into_iter()
+                .map(|candidate| candidate.model.exact_model.to_string())
+                .collect::<Vec<_>>();
+            (!exact.is_empty()).then(|| format!("{path} -> {}", exact.join(",")))
+        })
+        .collect::<Vec<_>>()
+    };
+
+    let served = registry(16384);
+    let mut exact = served
+        .model_views()
+        .into_iter()
+        .map(|view| view.exact_model)
+        .collect::<Vec<_>>();
+    exact.sort();
+    assert_eq!(
+        exact,
+        [
+            "qwen3.5-4b:reasoning-none@local",
+            "qwen3.5-4b:reasoning-thinking@local",
+            "qwen3.5-4b@local",
+        ]
+    );
+    // llm.vision and llm.media ask for a 32K window.
+    assert_eq!(
+        routes(&served),
+        [
+            "llm.fallback -> qwen3.5-4b:reasoning-thinking@local",
+            "llm.find -> qwen3.5-4b:reasoning-thinking@local",
+            "llm.summarize -> qwen3.5-4b:reasoning-thinking@local",
+            "llm.swift -> qwen3.5-4b:reasoning-none@local",
+            "llm.translate -> qwen3.5-4b:reasoning-thinking@local",
+            "vision.caption -> qwen3.5-4b:reasoning-thinking@local",
+        ]
+    );
+    let routes = routes(&registry(32768));
+    assert!(routes.contains(&"llm.vision -> qwen3.5-4b:reasoning-thinking@local".to_owned()));
+    assert!(routes.contains(&"llm.media -> qwen3.5-4b:reasoning-thinking@local".to_owned()));
 }
 
 #[test]
 fn builtin_plan_and_code_prefer_openai_and_keep_other_vendors_available() {
     let registry = builtin_tree(&[
-        crate::model::llm_tests::inventory("openai", "gpt-6-astra", "astra", "astra", &["high"]),
+        crate::model::llm_tests::inventory("openai", "gpt-6-astra", "astra", "astra", &["xhigh"]),
         crate::model::llm_tests::inventory(
             "openai",
             "gpt-6.1-sol",
@@ -1437,19 +1591,20 @@ fn builtin_plan_and_code_prefer_openai_and_keep_other_vendors_available() {
         (
             "llm.plan",
             &[
-                "astra:reasoning-high@astra",
+                "astra:reasoning-xhigh@astra",
                 "sol:reasoning-high@sol",
-                "sol:reasoning-medium@sol",
                 "fable:reasoning-high@fable",
                 "opus:reasoning-high@opus",
+                "sol:reasoning-medium@sol",
             ][..],
         ),
         (
             "llm.code",
             &[
+                "sol:reasoning-high@sol",
                 "sol:reasoning-xhigh@sol",
-                "sol:reasoning-medium@sol",
                 "opus:reasoning-high@opus",
+                "sol:reasoning-medium@sol",
             ][..],
         ),
     ] {
@@ -1472,9 +1627,26 @@ fn builtin_plan_and_code_prefer_openai_and_keep_other_vendors_available() {
             );
             unavailable.push(*next);
         }
-        assert!(registry
+        let exhausted = registry
             .resolve_available_candidates(path, buckyos_api::ApiType::Llm, &mut |_, candidate| {
                 !unavailable.contains(&candidate.model.exact_model.as_str())
+            })
+            .unwrap();
+        // The registry has no fallback chain: an exhausted usecase is empty.
+        assert_eq!(exhausted.resolved_logical_path, path, "{path}");
+        assert!(exhausted.candidates.is_empty(), "{path}");
+        assert!(exhausted
+            .candidates
+            .iter()
+            .all(|candidate| !unavailable.contains(&candidate.model.exact_model.as_str())));
+        let all = registry
+            .model_views()
+            .into_iter()
+            .map(|model| model.exact_model)
+            .collect::<Vec<_>>();
+        assert!(registry
+            .resolve_available_candidates(path, buckyos_api::ApiType::Llm, &mut |_, candidate| {
+                !all.contains(&candidate.model.exact_model.to_string())
             })
             .unwrap()
             .candidates
@@ -1487,10 +1659,11 @@ fn builtin_logical_tree_rejects_custom_provider_auto_admission() {
     let mut inventory =
         crate::model::llm_tests::inventory("openai", "gpt-5.6-sol", "custom", "primary", &["high"]);
     inventory.models[0].origin_model_id = "unknown-llm".into();
+    let catalog = crate::model::llm_tests::builtin_catalog();
     assert!(ModelRegistry::build(
-        &crate::model::llm_tests::builtin_catalog(),
+        &catalog,
         &[inventory],
-        builtin_logical_model_definitions(),
+        default_logical_tree(&catalog).unwrap().definitions,
         RegistryLayers::default()
     )
     .is_err());
@@ -1512,16 +1685,24 @@ fn builtin_logical_definitions_gate_specs_with_min_line_and_reject_old_mounts() 
     let candidates = registry
         .resolve_candidates("llm.plan", buckyos_api::ApiType::Llm)
         .unwrap();
-    assert!(candidates.candidates.is_empty());
-    assert!(candidates.fallback_chain.is_empty());
     assert!(candidates.admissions.iter().any(|record| record.exact_model
         == "planner:reasoning-high@secondary"
         && !record.admitted
         && record.missing_requirements.contains(&"tool_call".into())));
+    // The small model only serves llm.plan through the fallback LLM, which
+    // the usecase table applies (routing/usecase.rs), not the registry.
+    assert!(candidates.candidates.is_empty());
     assert!(!candidates
         .admissions
         .iter()
         .any(|record| record.exact_model.starts_with("nano")));
+    let fallback = registry
+        .resolve_candidates("llm.fallback", buckyos_api::ApiType::Llm)
+        .unwrap();
+    assert_eq!(
+        fallback.candidates[0].paths[0].logical_paths,
+        vec!["llm.fallback", "llm.gpt-nano", "llm.gpt-5-6-luna:none"]
+    );
 }
 
 #[test]
@@ -1558,13 +1739,23 @@ fn builtin_logical_tree_is_not_an_inventory_snapshot() {
         dir_item(&directory, "llm.chat", "qwen_plus")["target"],
         "llm.qwen-plus"
     );
-    assert_eq!(dir_item(&directory, "llm.plan", "gpt_pro")["weight"], 3.1);
-    for path in ["llm", "llm.plan", "llm.gpt-standard"] {
+    assert_eq!(dir_item(&directory, "llm.plan", "gpt_pro")["weight"], 4.8);
+    assert_eq!(
+        dir_item(&directory, "llm.plan", "gpt_max")["target"],
+        "llm.gpt-max:xhigh"
+    );
+    for path in ["llm", "llm.fallback", "llm.gpt-standard"] {
         let set = registry
             .resolve_candidates(path, buckyos_api::ApiType::Llm)
             .unwrap();
         assert!(set.candidates.is_empty());
-        assert!(set.fallback_chain.is_empty());
+    }
+    for path in llm_usecases() {
+        let set = registry
+            .resolve_candidates(&path, buckyos_api::ApiType::Llm)
+            .unwrap();
+        assert!(set.candidates.is_empty(), "{path}");
+        assert_eq!(set.resolved_logical_path, path, "{path}");
     }
     let catalog = crate::model::llm_tests::builtin_catalog();
     assert_eq!(
@@ -1572,59 +1763,42 @@ fn builtin_logical_tree_is_not_an_inventory_snapshot() {
             .model_drivers()
             .map(|driver| driver.specs.len())
             .sum::<usize>(),
-        53
+        58
     );
-    let mut task = None;
+    // The directory carries every LLM item of the default tree unchanged.
+    let tree = crate::model::llm_tests::builtin_logical_tree();
     let mut count = 0;
-    for line in include_str!("model_defaults.rs").lines() {
-        if let Some(label) = line
-            .strip_prefix("// │   ├── ")
-            .or_else(|| line.strip_prefix("// │   └── "))
-        {
-            task = [
-                "plan",
-                "code",
-                "chat",
-                "summarize",
-                "swift",
-                "translate",
-                "vision",
-            ]
-            .iter()
-            .find(|name| label == **name)
-            .map(|name| format!("llm.{name}"));
-        }
-        let Some(task) = task.as_deref() else {
-            continue;
-        };
-        let Some((left, right)) = line.split_once(" -> ") else {
-            continue;
-        };
-        let mut fields = right.split_whitespace();
-        let target = fields.next().unwrap();
-        if !target.starts_with("llm.") {
-            continue;
-        }
-        let name = left.split_whitespace().last().unwrap();
-        let weight: f64 = fields
-            .next()
+    for path in llm_usecases().into_iter().chain(["llm.fallback".to_owned()]) {
+        let (namespace, task) = path.split_once('.').unwrap();
+        for item in tree.overlay.logical_tree[namespace].children[task]
+            .items
+            .as_ref()
             .unwrap()
-            .trim_matches(['(', ')'])
-            .parse()
-            .unwrap();
-        assert_eq!(
-            dir_item(&directory, task, name)["target"],
-            target,
-            "{task}/{name}"
-        );
-        assert_eq!(
-            dir_item(&directory, task, name)["weight"],
-            json!(weight),
-            "{task}/{name}"
-        );
-        count += 1;
+        {
+            assert_eq!(
+                dir_item(&directory, &path, &item.name)["target"],
+                item.target.as_str(),
+                "{path}/{}",
+                item.name
+            );
+            assert_eq!(
+                dir_item(&directory, &path, &item.name)["weight"],
+                json!(item.weight),
+                "{path}/{}",
+                item.name
+            );
+            count += 1;
+        }
     }
-    assert_eq!(count, 95);
+    assert_eq!(
+        count,
+        llm_usecases()
+            .into_iter()
+            .chain(["llm.fallback".to_owned()])
+            .map(|path| directory[&path].as_array().unwrap().len())
+            .sum::<usize>()
+    );
+    assert_eq!(count, 225);
     for driver in catalog.model_drivers() {
         for spec in &driver.specs {
             let path = format!("llm.{}", spec.id);
@@ -1644,17 +1818,17 @@ fn builtin_logical_tree_is_not_an_inventory_snapshot() {
         document.models.reverse();
         document.specs.reverse();
     }
-    let catalog = crate::model::llm_tests::compile(reversed).unwrap();
-    let second = ModelRegistry::build(
-        &catalog,
-        &[],
-        builtin_logical_model_definitions(),
-        RegistryLayers {
-            factory: Some(&builtin_logical_tree_overlay()),
+    let catalog = crate::catalog::CatalogSnapshot::build(
+        100,
+        crate::catalog::CatalogDocuments {
+            model_drivers: reversed,
+            logical_trees: vec![crate::model::llm_tests::builtin_logical_tree()],
             ..Default::default()
         },
+        &Default::default(),
     )
     .unwrap();
+    let second = assemble_registry(&catalog, &[], None).unwrap();
     assert_eq!(
         model_directory_json(&registry),
         model_directory_json(&second)
@@ -1665,11 +1839,371 @@ fn builtin_logical_tree_is_not_an_inventory_snapshot() {
     );
 }
 
+fn llm_usecases() -> Vec<String> {
+    crate::model::llm_tests::builtin_logical_tree()
+        .tasks
+        .into_iter()
+        .filter(|task| {
+            task.usecase
+                && task.api_type == buckyos_api::ApiType::Llm
+                && task.path != "llm.fallback"
+        })
+        .map(|task| task.path)
+        .collect()
+}
+
+fn executable_spec_efforts(
+    catalog: &crate::catalog::CatalogSnapshot,
+    driver: &str,
+    origin: &str,
+) -> Vec<&'static str> {
+    let specs = &catalog.model_driver(driver).unwrap().specs;
+    let mut efforts = catalog
+        .llm_model(driver, origin)
+        .unwrap()
+        .semantics
+        .spec_bindings()
+        .filter(|(spec, _, _)| {
+            !specs
+                .iter()
+                .any(|declared| declared.id == *spec && declared.direct_only)
+        })
+        .map(|(_, effort, _)| effort)
+        .collect::<Vec<_>>();
+    efforts.sort();
+    efforts.dedup();
+    efforts.into_iter().map(|effort| effort.as_str()).collect()
+}
+
+fn single_llm_inventory(driver: &str, origin: &str, efforts: &[&str]) -> ModelProviderInventory {
+    let variants = efforts
+        .iter()
+        .copied()
+        .filter(|effort| *effort != "native")
+        .collect::<Vec<_>>();
+    crate::model::llm_tests::inventory(driver, origin, "single", "single", &variants)
+}
+
+#[test]
+fn builtin_single_llm_serves_every_usecase_it_is_capable_of() {
+    let catalog = crate::model::llm_tests::builtin_catalog();
+    let usecases = llm_usecases();
+    assert_eq!(usecases.len(), 12);
+    let mut gaps = Vec::new();
+    let mut checked = 0;
+    for (driver, origin, _) in catalog.llm_models() {
+        let efforts = executable_spec_efforts(&catalog, driver, origin);
+        let isolated = catalog
+            .llm_model(driver, origin)
+            .unwrap()
+            .semantics
+            .spec_bindings()
+            .map(|(_, effort, _)| effort.as_str())
+            .collect::<Vec<_>>();
+        let registry = builtin_tree(&[single_llm_inventory(
+            driver,
+            origin,
+            if efforts.is_empty() {
+                &isolated
+            } else {
+                &efforts
+            },
+        )]);
+        // With the fallback LLM on, a usecase without its own model is
+        // served by llm.fallback.
+        let fallback = registry
+            .resolve_candidates("llm.fallback", buckyos_api::ApiType::Llm)
+            .unwrap();
+        for usecase in usecases.iter().chain([&"llm.fallback".to_owned()]) {
+            let own = registry
+                .resolve_candidates(usecase, buckyos_api::ApiType::Llm)
+                .unwrap();
+            let set = if own.candidates.is_empty() {
+                fallback.clone()
+            } else {
+                own.clone()
+            };
+            if efforts.is_empty() {
+                if !set.candidates.is_empty() || !set.admissions.is_empty() {
+                    gaps.push(format!(
+                        "{driver}/{origin} direct_only leaked into {usecase}"
+                    ));
+                }
+                continue;
+            }
+            checked += 1;
+            let rejected = own
+                .admissions
+                .iter()
+                .any(|record| !record.admitted && !record.missing_requirements.is_empty());
+            if set.candidates.is_empty() && !rejected {
+                gaps.push(format!("{driver}/{origin} unreachable from {usecase}"));
+            }
+            if set
+                .candidates
+                .iter()
+                .any(|candidate| candidate.model.identity.origin_model_id != origin)
+            {
+                gaps.push(format!("{driver}/{origin} {usecase} picked another model"));
+            }
+        }
+    }
+    assert!(checked > 700, "{checked}");
+    assert!(gaps.is_empty(), "{gaps:#?}");
+}
+
+#[test]
+fn builtin_section_2_1_models_reach_every_usecase_alone() {
+    for (driver, origin, effort, direct, fallback) in [
+        (
+            "openai",
+            "gpt-5.5",
+            "medium",
+            &["llm.chat", "llm.plan", "llm.code", "llm.write", "llm.vision"][..],
+            &[
+                "llm.find",
+                "llm.research",
+                "llm.explore",
+                "llm.translate",
+                "llm.summarize",
+                "llm.swift",
+                "llm.media",
+            ][..],
+        ),
+        (
+            "claude",
+            "claude-sonnet-5",
+            "high",
+            &[
+                "llm.chat",
+                "llm.plan",
+                "llm.code",
+                "llm.write",
+                "llm.explore",
+                "llm.vision",
+                "llm.media",
+            ][..],
+            &[
+                "llm.find",
+                "llm.research",
+                "llm.translate",
+                "llm.summarize",
+                "llm.swift",
+            ][..],
+        ),
+        (
+            "gemini",
+            "gemini-3.8-flash",
+            "high",
+            &[
+                "llm.chat",
+                "llm.write",
+                "llm.explore",
+                "llm.translate",
+                "llm.vision",
+            ][..],
+            // media takes Gemini Flash at :low, which this inventory lacks.
+            &[
+                "llm.plan",
+                "llm.code",
+                "llm.find",
+                "llm.research",
+                "llm.summarize",
+                "llm.swift",
+                "llm.media",
+            ][..],
+        ),
+    ] {
+        let registry = builtin_tree(&[single_llm_inventory(driver, origin, &[effort])]);
+        let exact = format!("single:reasoning-{effort}@single");
+        for path in direct {
+            let set = registry
+                .resolve_candidates(path, buckyos_api::ApiType::Llm)
+                .unwrap();
+            assert_eq!(set.candidates.len(), 1, "{origin} {path}");
+            assert_eq!(set.candidates[0].model.exact_model.as_str(), exact);
+            assert_eq!(set.scheduler_profile, registry_profile(&registry, path));
+        }
+        // These need the fallback LLM: the usecase itself has no model.
+        for path in fallback {
+            let set = registry
+                .resolve_candidates(path, buckyos_api::ApiType::Llm)
+                .unwrap();
+            assert!(set.candidates.is_empty(), "{origin} {path}");
+        }
+        let set = registry
+            .resolve_candidates("llm.fallback", buckyos_api::ApiType::Llm)
+            .unwrap();
+        assert_eq!(set.candidates.len(), 1, "{origin}");
+        assert_eq!(set.candidates[0].model.exact_model.as_str(), exact);
+    }
+}
+
+fn registry_profile(registry: &ModelRegistry, path: &str) -> buckyos_api::AiccSchedulerProfile {
+    registry
+        .logical_model_views()
+        .into_iter()
+        .find(|view| view.path == path)
+        .and_then(|view| view.scheduler_profile)
+        .unwrap()
+}
+
+#[test]
+fn builtin_fallback_prefers_the_cheap_tier_and_keeps_existing_tiers() {
+    let nano = single_llm_inventory("openai", "gpt-5.4-nano", &["none"]);
+    let mut standard = single_llm_inventory("openai", "gpt-5.5", &["medium"]);
+    standard.provider_instance_name = "standard".into();
+    let mut pro = single_llm_inventory("openai", "gpt-5.5-pro", &["high"]);
+    pro.provider_instance_name = "pro".into();
+    let select = |inventories: &[ModelProviderInventory], path: &str| {
+        builtin_tree(inventories)
+            .resolve_candidates(path, buckyos_api::ApiType::Llm)
+            .unwrap()
+            .candidates
+            .into_iter()
+            .map(|candidate| candidate.model.exact_model.to_string())
+            .collect::<Vec<_>>()
+    };
+    let all = [nano.clone(), standard.clone(), pro.clone()];
+    assert_eq!(
+        select(&all, "llm.fallback"),
+        ["single:reasoning-none@single"]
+    );
+    // Summaries may use the nano line (batch work).
+    assert_eq!(
+        select(&all, "llm.summarize"),
+        ["single:reasoning-none@single"]
+    );
+    // Usecases without a model of their own get nothing from the registry;
+    // with the fallback LLM on they are served by llm.fallback above.
+    assert!(select(&all, "llm.translate").is_empty());
+    assert_eq!(select(&all, "llm.plan"), ["single:reasoning-high@pro"]);
+    let without_cheap = [standard.clone(), pro.clone()];
+    assert_eq!(
+        select(&without_cheap, "llm.fallback"),
+        ["single:reasoning-medium@standard"]
+    );
+    assert!(select(&without_cheap, "llm.swift").is_empty());
+    assert_eq!(
+        select(&[pro.clone()], "llm.fallback"),
+        ["single:reasoning-high@pro"]
+    );
+    assert!(select(&[pro.clone()], "llm.translate").is_empty());
+    let registry = builtin_tree(&[]);
+    let set = registry
+        .resolve_candidates("llm.swift", buckyos_api::ApiType::Llm)
+        .unwrap();
+    assert!(set.candidates.is_empty());
+    assert!(!set
+        .expansions
+        .iter()
+        .any(|step| step.logical_path == "llm.fallback"));
+}
+
+#[test]
+fn builtin_fallback_keeps_usecase_requirements_and_explicit_isolation() {
+    let text_only = single_llm_inventory("deepseek", "deepseek-v4-pro", &["high"]);
+    let registry = builtin_tree(&[text_only]);
+    let vision = registry
+        .resolve_candidates("llm.vision", buckyos_api::ApiType::Llm)
+        .unwrap();
+    assert!(vision.candidates.is_empty());
+    assert!(vision.admissions.iter().all(
+        |record| !record.admitted && record.missing_requirements.contains(&"vision".to_owned())
+    ));
+    assert!(registry
+        .resolve_candidates("llm.chat", buckyos_api::ApiType::Llm)
+        .unwrap()
+        .candidates
+        .is_empty());
+    assert_eq!(
+        registry
+            .resolve_candidates("llm.fallback", buckyos_api::ApiType::Llm)
+            .unwrap()
+            .candidates
+            .len(),
+        1
+    );
+
+    let mut no_schema = single_llm_inventory("openai", "gpt-5.4-nano", &["none"]);
+    no_schema.models[0].capabilities.remove("json_schema");
+    let registry = builtin_tree(&[no_schema]);
+    for path in ["llm.plan", "llm.code"] {
+        let set = registry
+            .resolve_candidates(path, buckyos_api::ApiType::Llm)
+            .unwrap();
+        assert!(set.candidates.is_empty(), "{path}");
+    }
+    // The fallback LLM carries only the request's own requirements: a
+    // request that needs JSON Schema filters the model out there.
+    assert_eq!(
+        registry
+            .resolve_candidates("llm.fallback", buckyos_api::ApiType::Llm)
+            .unwrap()
+            .candidates
+            .len(),
+        1
+    );
+
+    let registry = builtin_tree(&[single_llm_inventory("openai", "gpt-5.4-nano", &["none"])]);
+    for overlay in [
+        json!({"logical_tree": {"llm.plan": {"items": [{"name": "gpt_pro", "target": "llm.gpt-pro", "weight": 1.0}]}}}),
+        json!({"logical_tree": {"llm.fallback": {"items": []}}}),
+    ] {
+        let overlay: buckyos_api::AiccRouteOverlay = serde_json::from_value(overlay).unwrap();
+        assert!(registry
+            .with_overlay(&overlay)
+            .unwrap()
+            .resolve_candidates("llm.plan", buckyos_api::ApiType::Llm)
+            .unwrap()
+            .candidates
+            .is_empty());
+    }
+    let weight_only: buckyos_api::AiccRouteOverlay = serde_json::from_value(json!({
+        "logical_tree": {"llm.plan": {"item_overrides": {"gpt_pro": {"weight": 5.0}}}}
+    }))
+    .unwrap();
+    assert_eq!(
+        registry
+            .with_overlay(&weight_only)
+            .unwrap()
+            .resolve_candidates("llm.plan", buckyos_api::ApiType::Llm)
+            .unwrap()
+            .candidates
+            .len(),
+        0
+    );
+    for path in ["llm.gpt-mini", "llm.gpt-5-6-luna", "llm.gpt-5-4-nano:low"] {
+        let set = registry
+            .resolve_candidates(path, buckyos_api::ApiType::Llm)
+            .unwrap();
+        assert!(set.candidates.is_empty(), "{path}");
+    }
+    let direct_only: buckyos_api::AiccRouteOverlay = serde_json::from_value(json!({
+        "logical_tree": {"llm.fallback": {"items": [{"name": "glm_x", "target": "llm.glm-x", "weight": 1.0}]}}
+    }))
+    .unwrap();
+    assert!(registry.with_overlay(&direct_only).is_err());
+    let catalog = crate::model::llm_tests::builtin_catalog();
+    let directory = model_directory_json(&registry);
+    for item in directory["llm.fallback"].as_array().unwrap() {
+        let spec = item["target"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("llm.")
+            .unwrap();
+        assert!(catalog
+            .model_drivers()
+            .flat_map(|driver| &driver.specs)
+            .any(|declared| declared.id == spec && !declared.direct_only));
+    }
+}
+
 #[tokio::test]
 async fn service_assembler_builds_with_only_builtin_model_metadata() {
     use crate::runtime::ModelRegistryAssembler;
     let assembler = ServiceModelAssembler {
-        session: None,
+        system: None,
         events: None,
     };
     let registry = assembler
@@ -1861,8 +2395,7 @@ async fn management_reads_and_krpc_dispatch_use_one_runtime_view() {
             provider_instance_name: "primary".to_string(),
             provider_type: ProviderInstanceType::CloudApi,
             provider_profile_id: "openai".to_string(),
-            protocol_family_id: Some("openai".to_string()),
-            protocol_adapter_id: "openai-responses".to_string(),
+            protocol_adapters: Vec::new(),
             base_url: "https://api.example/v1".to_string(),
             operation_base_urls: BTreeMap::new(),
             credentials: serde_json::from_value(
@@ -1880,12 +2413,13 @@ async fn management_reads_and_krpc_dispatch_use_one_runtime_view() {
             timeout_ms: None,
             auto_sync_models: None,
             lifecycle: Default::default(),
+            marked_faulty: false,
         })];
         snapshot
             .provider_health
             .insert("model-a@primary".to_string(), json!({"state": "available"}));
         snapshot.provider_catalog = ProviderCatalogResponse {
-            catalog_revision: 12,
+            generation: 12,
             providers: vec![buckyos_api::ProviderCatalogEntry {
                 provider_profile_id: "openai".to_string(),
                 display_name: "OpenAI".to_string(),
@@ -1893,7 +2427,9 @@ async fn management_reads_and_krpc_dispatch_use_one_runtime_view() {
                 region_base_urls: BTreeMap::new(),
                 operation_base_urls: BTreeMap::new(),
                 protocol_adapter_id: "openai-responses".to_string(),
-                discovery_behavior_id: "openai-models".to_string(),
+                extra_protocol_adapters: Vec::new(),
+                state_namespace: None,
+                discovery_behavior_id: "standard-models".to_string(),
                 dynamic_login_behavior_id: None,
                 connection_behavior_id: None,
                 provider_rules_id: Some("openai".to_string()),
@@ -1909,7 +2445,7 @@ async fn management_reads_and_krpc_dispatch_use_one_runtime_view() {
         .handle_provider_catalog(ProviderCatalogRequest::new(), RPCContext::default())
         .await
         .unwrap();
-    assert_eq!(catalog.catalog_revision, 12);
+    assert_eq!(catalog.generation, 12);
     assert!(fixture
         .service
         .handle_list_protocol_adapters(ProtocolAdapterListRequest::new(), RPCContext::default(),)
@@ -2124,15 +2660,16 @@ async fn model_metadata_sources_replace_whole_documents_and_publish_trees_atomic
     }
     #[async_trait]
     impl RuntimeInputs for Inputs {
-        async fn metadata_target_seq(&self) -> Result<u64, SettingsError> {
-            Ok(self.target.load(Ordering::SeqCst) as u64)
-        }
-        async fn load_catalog(&self, seq: u64) -> Result<Arc<CatalogSnapshot>, SettingsError> {
+        async fn load_catalog(&self) -> Result<Arc<CatalogSnapshot>, SettingsError> {
+            let seq = self.target.load(Ordering::SeqCst) as u64;
             self.sources
                 .lock()
                 .await
                 .clone()
                 .build_snapshot(seq, &CatalogBuildOptions::default())
+        }
+        async fn reload_local(&self) -> Result<(), SettingsError> {
+            Ok(())
         }
     }
     struct MetadataOnlyBackend;
@@ -2148,7 +2685,7 @@ async fn model_metadata_sources_replace_whole_documents_and_publish_trees_atomic
             _: ConvergenceTrigger,
         ) -> Result<RuntimePreparedState, RuntimeError> {
             let models = ServiceModelAssembler {
-                session: None,
+                system: None,
                 events: None,
             }
             .build(catalog.clone(), vec![])
@@ -2189,7 +2726,7 @@ async fn model_metadata_sources_replace_whole_documents_and_publish_trees_atomic
         .unwrap()
     };
     let base_seq = crate::settings::BUILTIN_CATALOG_REVISION_SEQ as usize;
-    let mut document = crate::model::llm_tests::openai_document();
+    let mut document = crate::model::llm_tests::openai_document_without_prices();
     let inputs = Arc::new(Inputs {
         target: AtomicUsize::new(base_seq),
         sources: Mutex::new(MetadataSources {
@@ -2201,6 +2738,12 @@ async fn model_metadata_sources_replace_whole_documents_and_publish_trees_atomic
                         &serde_json::to_value(document).unwrap(),
                     )
                 })
+                .chain([MetadataFile::parse(
+                    MetadataSource::Builtin,
+                    CatalogKind::LogicalTree,
+                    serde_json::to_vec(&crate::model::llm_tests::builtin_logical_tree()).unwrap(),
+                )
+                .unwrap()])
                 .collect(),
             ..Default::default()
         }),
@@ -2215,11 +2758,9 @@ async fn model_metadata_sources_replace_whole_documents_and_publish_trees_atomic
     let initial = runtime.capture().await;
     assert!(initial.models.model_views().is_empty());
     for (seq, source, marker) in [
-        (base_seq + 1, MetadataSource::Cloud, "cloud"),
         (base_seq + 2, MetadataSource::Local, "local"),
         (base_seq + 3, MetadataSource::SystemConfig, "system"),
     ] {
-        document["revision_seq"] = json!(seq);
         document["defaults"] = json!({"parameter_scale": marker});
         document["models"]
             .as_array_mut()
@@ -2227,7 +2768,6 @@ async fn model_metadata_sources_replace_whole_documents_and_publish_trees_atomic
             .retain(|model| model["id"] != "gpt-5.6-sol");
         let mut sources = inputs.sources.lock().await;
         let target = match source {
-            MetadataSource::Cloud => &mut sources.cloud,
             MetadataSource::Local => &mut sources.local,
             _ => &mut sources.system_config,
         };
@@ -2256,7 +2796,6 @@ async fn model_metadata_sources_replace_whole_documents_and_publish_trees_atomic
         assert_eq!(snapshot.metadata_target_seq, seq as u64);
     }
     let last_good = runtime.capture().await;
-    document["revision_seq"] = json!(base_seq + 4);
     for spec in document["specs"].as_array_mut().unwrap() {
         if spec["id"] == "gpt-pro" {
             spec["id"] = json!("gpt-renamed");
@@ -2267,17 +2806,35 @@ async fn model_metadata_sources_replace_whole_documents_and_publish_trees_atomic
         if model["llm"]["spec"] == "gpt-pro" {
             model["llm"]["spec"] = json!("gpt-renamed");
         }
+        if let Some(bindings) = model
+            .pointer_mut("/llm/additional_specs")
+            .and_then(Value::as_array_mut)
+        {
+            for binding in bindings {
+                if binding["spec"] == "gpt-pro" {
+                    binding["spec"] = json!("gpt-renamed");
+                }
+            }
+        }
     }
     inputs.sources.lock().await.system_config = vec![file(MetadataSource::SystemConfig, &document)];
     inputs.target.store(base_seq + 4, Ordering::SeqCst);
-    assert!(runtime.before_inference().await.is_err());
-    assert!(Arc::ptr_eq(&last_good, &runtime.capture().await));
-    assert!(model_directory_json(&last_good.models)
-        .get("llm.gpt-renamed")
-        .is_none());
+    // The default tree still names llm.gpt-pro: those items are left out
+    // (and reported), the tree does not stop the update.
+    let renamed = runtime.before_inference().await.unwrap();
+    assert!(!Arc::ptr_eq(&last_good, &renamed));
+    let directory = model_directory_json(&renamed.models);
+    assert!(directory.get("llm.gpt-renamed").is_some());
+    assert!(directory.get("llm.gpt-pro").is_none());
+    assert!(directory["llm.plan"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["target"] != "llm.gpt-pro"));
     assert!(model_directory_json(&initial.models)
         .get("llm.gpt-pro")
         .is_some());
+    let last_good = renamed;
     document["models"][0]["llm"]["spec"] = json!("missing");
     inputs.sources.lock().await.system_config = vec![file(MetadataSource::SystemConfig, &document)];
     assert!(runtime.before_inference().await.is_err());
@@ -2367,6 +2924,55 @@ fn deepseek_flash_vision_apis_are_explicitly_routable() {
 }
 
 #[test]
+fn audio_caption_resolves_only_to_models_that_declare_it() {
+    use buckyos_api::ApiType;
+    // Only a speech recognizer: describing music has no candidate.
+    let mut asr = crate::model::llm_tests::inventory(
+        "deepseek",
+        "deepseek-v4.1-flash",
+        "deepseek-flash",
+        "asr-main",
+        &[],
+    );
+    asr.models[0].api_types = vec![ApiType::AudioSpeechRecognition];
+    asr.models[0].logical_mounts = vec!["audio.asr".into()];
+    let registry = builtin_tree(&[asr.clone()]);
+    assert!(registry
+        .resolve_candidates("audio.caption", ApiType::AudioCaption)
+        .unwrap()
+        .candidates
+        .is_empty());
+    assert_eq!(
+        registry
+            .resolve_candidates("audio.asr", ApiType::AudioSpeechRecognition)
+            .unwrap()
+            .candidates
+            .len(),
+        1
+    );
+
+    let mut caption = crate::model::llm_tests::inventory(
+        "deepseek",
+        "deepseek-v4.1-flash",
+        "deepseek-flash",
+        "caption-main",
+        &[],
+    );
+    caption.models[0].api_types = vec![ApiType::AudioCaption];
+    caption.models[0].logical_mounts = vec!["audio.caption".into()];
+    let registry = builtin_tree(&[asr, caption]);
+    let candidates = registry
+        .resolve_candidates("audio.caption", ApiType::AudioCaption)
+        .unwrap()
+        .candidates;
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(
+        candidates[0].model.exact_model.as_str(),
+        "deepseek-flash@caption-main"
+    );
+}
+
+#[test]
 fn media_family_preferences_remain_static_and_cannot_be_bypassed_by_auto_mounts() {
     let empty = builtin_tree(&[]);
     let directory = model_directory_json(&empty);
@@ -2382,35 +2988,29 @@ fn media_family_preferences_remain_static_and_cannot_be_bypassed_by_auto_mounts(
         }));
     }
     assert_eq!(media_count, 43);
+    let tree = crate::model::llm_tests::builtin_logical_tree();
     let mut contract_count = 0;
-    for line in include_str!("model_defaults.rs").lines() {
-        let Some((left, right)) = line.split_once(" -> ") else {
-            continue;
-        };
-        let mut fields = right.split_whitespace();
-        let target = fields.next().unwrap();
-        if !target.starts_with("image.") && !target.starts_with("video.") {
-            continue;
-        }
-        let name = left.split_whitespace().last().unwrap();
-        let task = target.rsplit_once('.').unwrap().0;
-        let weight: f64 = fields
-            .next()
+    for task in ["image.txt2img", "image.img2img", "video.generate"] {
+        let (namespace, name) = task.split_once('.').unwrap();
+        for item in tree.overlay.logical_tree[namespace].children[name]
+            .items
+            .as_ref()
             .unwrap()
-            .trim_matches(['(', ')'])
-            .parse()
-            .unwrap();
-        assert_eq!(
-            dir_item(&directory, task, name)["target"],
-            target,
-            "{task}/{name}"
-        );
-        assert_eq!(
-            dir_item(&directory, task, name)["weight"],
-            json!(weight),
-            "{task}/{name}"
-        );
-        contract_count += 1;
+        {
+            assert_eq!(
+                dir_item(&directory, task, &item.name)["target"],
+                item.target.as_str(),
+                "{task}/{}",
+                item.name
+            );
+            assert_eq!(
+                dir_item(&directory, task, &item.name)["weight"],
+                json!(item.weight),
+                "{task}/{}",
+                item.name
+            );
+            contract_count += 1;
+        }
     }
     assert_eq!(contract_count, 43);
 
@@ -2505,10 +3105,12 @@ async fn provider_list_hides_editable_rule_catalogs_from_non_managers() {
 fn protocol_adapter_views_export_the_runtime_default_operations() {
     let catalog = crate::model::llm_tests::builtin_catalog();
     let codecs = builtin_provider_registry(&catalog).unwrap().codecs();
-    let view = protocol_adapter_response(&codecs, &catalog.custom_provider_adapter_ids());
+    let view = protocol_adapter_response(&codecs);
     let openai = view.adapters.iter().find(|adapter| adapter.protocol_adapter_id == "openai-responses").unwrap();
-    assert_eq!(openai.default_operations["image.txt2img"], "images.generate");
+    assert_eq!(openai.default_operations["image.txt2img"], "responses.create");
     assert_eq!(openai.default_operations["llm"], "responses.create");
+    let images = view.adapters.iter().find(|adapter| adapter.protocol_adapter_id == "openai-images").unwrap();
+    assert_eq!(images.default_operations["image.txt2img"], "images.generate");
     for adapter in view.adapters {
         for (api_type, operation) in adapter.default_operations {
             assert!(adapter.operations.iter().any(|item| item.operation_id == operation
@@ -2527,4 +3129,981 @@ async fn rule_preview_requires_settings_write_permission() {
         assert_eq!(result.is_err(), denied);
         assert_eq!(fixture.authorizer.calls.lock().await.as_slice(), &[("write", RESOURCE_SETTINGS)]);
     }
+}
+
+mod body_limit {
+    use super::*;
+    use crate::execution::canonical_body_fingerprint;
+
+    fn body(bytes: impl Into<Bytes>) -> BoxBody<Bytes, ServerError> {
+        BoxBody::new(http_body_util::Full::new(bytes.into()).map_err(|never| match never {}))
+    }
+
+    fn rpc_body(padding: usize) -> Vec<u8> {
+        let mut request = RPCRequest::new(
+            buckyos_api::ai_methods::CHAT_COMPLETIONS_CREATE,
+            serde_json::json!({"exact_model": "model-a@primary", "pad": "p".repeat(padding)}),
+        );
+        request.token = Some("caller-token".to_string());
+        serde_json::to_vec(&request).unwrap()
+    }
+
+    async fn serve(server: &AiccHttpServer, request: http::Request<BoxBody<Bytes, ServerError>>) -> (StatusCode, Bytes) {
+        let response = server
+            .serve_request(request, StreamInfo::new("127.0.0.1:12345".to_string()))
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, bytes)
+    }
+
+    #[tokio::test]
+    async fn serve_request_accepts_a_body_over_the_shared_default() {
+        let fixture = fixture(false);
+        let server = AiccHttpServer::new(fixture.service);
+        let body_bytes = rpc_body(2 * 1024 * 1024);
+        assert!(body_bytes.len() > buckyos_http_server::DEFAULT_MAX_RPC_BODY_SIZE);
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("http://localhost/kapi/aicc")
+            .header(http::header::CONTENT_LENGTH, body_bytes.len())
+            .body(body(body_bytes))
+            .unwrap();
+        let (status, bytes) = serve(&server, request).await;
+        assert_ne!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        // The whole body was read and parsed: a JSON kRPC response (result
+        // or structured error) came back instead of a transport-level text.
+        let response: Value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| panic!("not a kRPC response: {:?}", String::from_utf8_lossy(&bytes)));
+        assert!(response.is_object(), "{response}");
+        assert_ne!(response["code"], "parse_request_error", "{response}");
+    }
+
+    #[tokio::test]
+    async fn serve_request_rejects_a_body_over_the_aicc_limit() {
+        let fixture = fixture(false);
+        let server = AiccHttpServer::new(fixture.service);
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("http://localhost/kapi/aicc")
+            .header(http::header::CONTENT_LENGTH, AICC_MAX_RPC_BODY_SIZE + 1)
+            .body(body(rpc_body(16)))
+            .unwrap();
+        let (status, bytes) = serve(&server, request).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(bytes, Bytes::from("Payload Too Large"));
+        assert!(fixture.inference.calls.lock().await.is_empty());
+    }
+
+    #[test]
+    fn task_input_of_a_large_request_stays_under_task_mgr_limit() {
+        let mut messages = Vec::new();
+        for i in 0..40 {
+            messages.push(serde_json::json!({"role": if i % 2 == 0 { "user" } else { "assistant" }, "content": "t".repeat(32 * 1024)}));
+        }
+        let canonical = serde_json::json!({"exact_model": "model-a@primary", "messages": messages, "tools": [{"name": "read_file"}]});
+        assert!(serde_json::to_vec(&canonical).unwrap().len() > buckyos_http_server::DEFAULT_MAX_RPC_BODY_SIZE);
+        let fingerprint = canonical_body_fingerprint(&canonical).unwrap();
+        let input = ports::task_input_json("tenant-a", Some("trace-9"), task_request_view(canonical, &fingerprint));
+        let serialized = serde_json::to_vec(&input).unwrap();
+        assert!(serialized.len() < 4 * 1024, "task input is {} bytes", serialized.len());
+        assert_eq!(input["request"]["version"], 1);
+        assert_eq!(input["request"]["tenant_id"], "tenant-a");
+        assert_eq!(input["request"]["trace_id"], "trace-9");
+        assert!(input["request"].get("request").is_none());
+        assert_eq!(input["request"]["request_summary"]["fingerprint"], fingerprint);
+        assert_eq!(input["request"]["request_summary"]["messages"]["count"], 40);
+        assert_eq!(input["request"]["request_summary"]["tools"], serde_json::json!(["read_file"]));
+        let typed: buckyos_api::AiccComputeTaskData = serde_json::from_value(input["request"].clone()).map(|request| buckyos_api::AiccComputeTaskData { request, progress: None, result: None, error: None }).unwrap();
+        assert!(typed.request.request.is_none());
+        assert!(typed.request.request_summary.is_some());
+
+        let small = serde_json::json!({"exact_model": "model-a@primary", "messages": [{"role": "user", "content": "hi"}]});
+        let fingerprint = canonical_body_fingerprint(&small).unwrap();
+        let input = ports::task_input_json("tenant-a", None, task_request_view(small.clone(), &fingerprint));
+        assert_eq!(input["request"]["request"], small);
+        assert!(input["request"].get("request_summary").is_none());
+    }
+}
+
+/// A sub-account API Token of alice (an external caller).
+struct ExternalAuthorizer;
+
+#[async_trait]
+impl ServiceAuthorizer for ExternalAuthorizer {
+    async fn authorize(
+        &self,
+        _context: &RPCContext,
+        _action: &'static str,
+        _resource: &'static str,
+    ) -> Result<AuthorizedCaller, RPCErrors> {
+        Err(RPCErrors::NoPermission("management needs a session".to_string()))
+    }
+
+    async fn authorize_opened(
+        &self,
+        _context: &RPCContext,
+        _action: &'static str,
+        _resource: &'static str,
+    ) -> Result<AuthorizedCaller, RPCErrors> {
+        Ok(AuthorizedCaller {
+            tenant_id: "alice".to_string(),
+            user_id: "alice".to_string(),
+            app_id: Some(identity::EXTERNAL_CALLER_APP.to_string()),
+            token: "bkai_0123456789abcdef_00".to_string(),
+            principal: CallerPrincipal::Account {
+                user_type: buckyos_api::UserType::User,
+                groups: Vec::new(),
+                operator_id: Some("token:0123456789abcdef".to_string()),
+                caller: identity::EXTERNAL_CALLER_APP.to_string(),
+                mode: buckyos_api::AiccAttributionMode::Direct,
+                run_ref: None,
+            },
+            external: Some(ExternalVia::ApiToken {
+                token_id: "0123456789abcdef".to_string(),
+            }),
+        })
+    }
+}
+
+/// Every model is visible and free.
+struct FreePolicy;
+
+#[async_trait]
+impl PolicyPort for FreePolicy {
+    async fn access(
+        &self,
+        _caller: &AuthorizedCaller,
+        _inventory: &crate::policy::Inventory,
+    ) -> Result<crate::policy::Access, RPCErrors> {
+        Ok(crate::policy::Access::Unrestricted)
+    }
+
+    async fn model_prices(
+        &self,
+        _caller: &AuthorizedCaller,
+        inventory: &crate::policy::Inventory,
+    ) -> Result<BTreeMap<String, buckyos_api::ModelCreditPrice>, RPCErrors> {
+        Ok(inventory
+            .models()
+            .map(|model| {
+                (
+                    model.exact_model.clone(),
+                    buckyos_api::ModelCreditPrice {
+                        state: buckyos_api::CreditPriceState::Free,
+                        source: None,
+                        entry_key: None,
+                        pricing: None,
+                        provider_cost_currency: None,
+                        credit_rate: None,
+                        provider_coefficient: 0.0,
+                        model_coefficient: 1.0,
+                    },
+                )
+            })
+            .collect())
+    }
+
+    async fn handle(
+        &self,
+        _caller: &AuthorizedCaller,
+        method: &str,
+        _params: Value,
+        _inventory: &crate::policy::Inventory,
+    ) -> Result<Value, RPCErrors> {
+        Ok(json!({"method": method}))
+    }
+}
+
+fn view_entry(exact_model: &str, profile: &str) -> ProviderViewEntry {
+    let (pmid, instance) = exact_model.rsplit_once('@').unwrap();
+    ProviderViewEntry {
+        provider_profile_id: profile.to_string(),
+        available: true,
+        exact_model: exact_model.to_string(),
+        provider_instance_name: instance.to_string(),
+        provider_model_id: pmid.to_string(),
+        variant: None,
+        model_driver_id: "openai".to_string(),
+        origin_model_id: "gpt-5.1".to_string(),
+        api_types: vec![buckyos_api::ApiType::Llm],
+        operations: vec![buckyos_api::AiccProviderViewOperation {
+            api_type: buckyos_api::ApiType::Llm,
+            execution_modes: vec![buckyos_api::ProtocolExecutionMode::Immediate],
+        }],
+        capabilities: BTreeMap::new(),
+        canonical_fields: BTreeMap::new(),
+    }
+}
+
+async fn external_fixture(authorizer: Arc<dyn ServiceAuthorizer>) -> (AiccService, Arc<FakeInference>) {
+    let runtime = FakeRuntime::new();
+    {
+        let mut snapshot = runtime.snapshot.lock().await;
+        for (name, profile) in [("openai-main", "openai"), ("zone-b", "zone-aicc")] {
+            let mut provider = sn_provider(name, json!({"mode": "api_key", "credential_ref": "api_token"}));
+            provider.provider_profile_id = profile.to_string();
+            snapshot.providers.push(provider_public_view(&provider));
+        }
+        snapshot.models = json!({"models": [
+            {"exact_model": "gpt-5.1@openai-main", "provider_instance_name": "openai-main", "provider_model_id": "gpt-5.1"},
+            {"exact_model": "openai-main/gpt-5.1@zone-b", "provider_instance_name": "zone-b", "provider_model_id": "openai-main/gpt-5.1"},
+        ]});
+        snapshot.provider_view = vec![
+            view_entry("gpt-5.1@openai-main", "openai"),
+            view_entry("openai-main/gpt-5.1@zone-b", "zone-aicc"),
+        ];
+    }
+    let inference = Arc::new(FakeInference {
+        calls: Mutex::new(Vec::new()),
+        execution_modes: Mutex::new(Vec::new()),
+    });
+    let service = AiccService::new(
+        authorizer,
+        Arc::new(FakeSettingsStore::new()),
+        Arc::new(SharedFakeRuntime(runtime)),
+        Arc::new(FakeValidator {
+            calls: AtomicUsize::new(0),
+        }),
+        Arc::new(FakeUsage {
+            tenant: Mutex::new(None),
+            usage_request: Mutex::new(None),
+        }),
+        Arc::new(FreePolicy),
+        Arc::new(FakeMetadata),
+    )
+    .with_inference(inference.clone());
+    (service, inference)
+}
+
+fn aicc_code(error: RPCErrors) -> AiccErrorCode {
+    AiccError::from_krpc_error(&error).expect("AICC error").code
+}
+
+#[tokio::test]
+async fn z1_external_callers_call_exact_models_only_and_never_stream() {
+    let (service, inference) = external_fixture(Arc::new(ExternalAuthorizer)).await;
+    let ctx = RPCContext::default;
+    let error = service
+        .handle_route_resolve(RouteResolveRequest::new(buckyos_api::ApiType::Llm, "llm.chat"), ctx())
+        .await
+        .unwrap_err();
+    assert_eq!(aicc_code(error), AiccErrorCode::PolicyDenied);
+    let error = service
+        .handle_helper_llm_chat(LlmChatHelperRequest::new("llm.chat", Vec::new()), ctx())
+        .await
+        .unwrap_err();
+    assert_eq!(aicc_code(error), AiccErrorCode::PolicyDenied);
+    let mut streaming = LlmChatInvokeRequest::new("gpt-5.1@openai-main", Vec::new());
+    streaming.execution_mode = buckyos_api::AiccExecutionMode::Stream;
+    let error = service
+        .handle_chat_completions_create(streaming, ctx())
+        .await
+        .unwrap_err();
+    assert_eq!(aicc_code(error), AiccErrorCode::UnsupportedExecutionMode);
+    service
+        .handle_chat_completions_create(LlmChatInvokeRequest::new("gpt-5.1@openai-main", Vec::new()), ctx())
+        .await
+        .unwrap();
+    assert_eq!(inference.calls.lock().await.len(), 1);
+
+    for method in [
+        buckyos_api::policy_methods::POLICY_EFFECTIVE,
+        buckyos_api::policy_methods::PRICE_GET,
+        buckyos_api::policy_methods::CREDIT_LEDGER_LIST,
+    ] {
+        let error = service.handle_policy_rpc(method, json!({}), ctx()).await.unwrap_err();
+        assert_eq!(aicc_code(error), AiccErrorCode::PolicyDenied, "{method}");
+    }
+    for method in [
+        buckyos_api::policy_methods::POLICY_STATUS,
+        buckyos_api::policy_methods::CREDIT_ACCOUNT_GET,
+    ] {
+        service.handle_policy_rpc(method, json!({}), ctx()).await.unwrap();
+    }
+    let error = service
+        .handle_api_token_rpc(buckyos_api::api_token_methods::API_TOKEN_LIST, json!({}), ctx())
+        .await
+        .unwrap_err();
+    assert_eq!(aicc_code(error), AiccErrorCode::PolicyDenied);
+    let error = service
+        .handle_usecase_rpc(buckyos_api::routing_methods::ROUTING_USECASES, json!({}), ctx())
+        .await
+        .unwrap_err();
+    assert_eq!(aicc_code(error), AiccErrorCode::PolicyDenied);
+    assert!(service.handle_list_providers(ProviderListRequest::new(None), ctx()).await.is_err());
+}
+
+#[tokio::test]
+async fn z1_provider_view_lists_usable_exact_models_and_never_chained_ones() {
+    let (service, _) = external_fixture(Arc::new(ExternalAuthorizer)).await;
+    let request = ListModelsRequest {
+        view: Some(buckyos_api::AiccListView::Provider),
+    };
+    let view: buckyos_api::AiccProviderView = serde_json::from_value(
+        service.handle_list_models(request.clone(), RPCContext::default()).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(view.contract_version, buckyos_api::AICC_CONTRACT_VERSION);
+    assert_eq!(view.revision.len(), 32);
+    assert_eq!(
+        view.models.iter().map(|model| model.exact_model.as_str()).collect::<Vec<_>>(),
+        ["gpt-5.1@openai-main"]
+    );
+    assert_eq!(view.models[0].credit_price.state, buckyos_api::CreditPriceState::Free);
+    let again: buckyos_api::AiccProviderView = serde_json::from_value(
+        service.handle_list_models(request, RPCContext::default()).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(again.revision, view.revision);
+    let listed = service
+        .handle_list_models(ListModelsRequest::new(), RPCContext::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        listed["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["exact_model"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["gpt-5.1@openai-main"]
+    );
+
+    // An account of this Zone still sees the chained model in its own list.
+    let local = Arc::new(FakeAuthorizer {
+        deny: false,
+        tenant: "tenant-a",
+        calls: Mutex::new(Vec::new()),
+    });
+    let (service, _) = external_fixture(local).await;
+    let listed = service
+        .handle_list_models(ListModelsRequest::new(), RPCContext::default())
+        .await
+        .unwrap();
+    assert_eq!(listed["models"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn z4_contract_version_is_a_reserved_parameter() {
+    let fixture = fixture(false);
+    let server = AiccHttpServer::new(fixture.service);
+    let mut params = serde_json::to_value(LlmChatInvokeRequest::new("model-a@primary", Vec::new())).unwrap();
+    params[buckyos_api::AICC_CONTRACT_VERSION_PARAM] = json!(1);
+    server
+        .handle_rpc_call(
+            RPCRequest {
+                method: buckyos_api::ai_methods::CHAT_COMPLETIONS_CREATE.to_string(),
+                params: params.clone(),
+                seq: 1,
+                token: Some("caller-token".to_string()),
+                trace_id: None,
+            },
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+    params[buckyos_api::AICC_CONTRACT_VERSION_PARAM] = json!("one");
+    assert!(server
+        .handle_rpc_call(
+            RPCRequest {
+                method: buckyos_api::ai_methods::CHAT_COMPLETIONS_CREATE.to_string(),
+                params,
+                seq: 2,
+                token: Some("caller-token".to_string()),
+                trace_id: None,
+            },
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .is_err());
+}
+
+fn http_request(method: Method, path: &str, body: Value) -> http::Request<BoxBody<Bytes, ServerError>> {
+    http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header(AUTHORIZATION, format!("Bearer bkai_0123456789abcdef_{}", "ab".repeat(32)))
+        .header(CONTENT_TYPE, "application/json")
+        .body(BoxBody::new(
+            http_body_util::Full::new(Bytes::from(serde_json::to_vec(&body).unwrap()))
+                .map_err(|never| match never {}),
+        ))
+        .unwrap()
+}
+
+async fn http_json(server: &AiccHttpServer, request: http::Request<BoxBody<Bytes, ServerError>>) -> (StatusCode, Value) {
+    let response = server
+        .serve_request(request, StreamInfo::new("127.0.0.1:9".to_string()))
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn z2_openai_endpoints_are_served_next_to_krpc() {
+    let (service, inference) = external_fixture(Arc::new(ExternalAuthorizer)).await;
+    let server = AiccHttpServer::new(service);
+    let (status, body) = http_json(
+        &server,
+        http_request(Method::POST, "/kapi/aicc/openai/v1/chat/completions", json!({
+            "model": "gpt-5.1@openai-main",
+            "messages": [{"role": "user", "content": "hi"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["object"], "chat.completion");
+    assert_eq!(body["model"], "gpt-5.1@openai-main");
+    assert_eq!(inference.calls.lock().await[0].0, "chat.completions.create");
+
+    let (status, body) = http_json(
+        &server,
+        http_request(Method::POST, "/kapi/aicc/openai/v1/chat/completions", json!({
+            "model": "gpt-5.1@openai-main", "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["param"], "stream");
+
+    let (status, body) = http_json(&server, http_request(Method::GET, "/kapi/aicc/openai/v1/models", Value::Null)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["data"].as_array().unwrap().iter().map(|model| model["id"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["gpt-5.1@openai-main"]
+    );
+    let (status, _) = http_json(&server, http_request(Method::GET, "/kapi/aicc/openai/v1/responses", Value::Null)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = http_json(&server, http_request(Method::GET, "/kapi/aicc/openai/v1/chat/completions", Value::Null)).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn z2_anthropic_endpoints_take_x_api_key_and_answer_in_anthropic_form() {
+    let (service, inference) = external_fixture(Arc::new(ExternalAuthorizer)).await;
+    let server = AiccHttpServer::new(service);
+    let anthropic = |method: Method, path: &str, body: Value| {
+        let mut request = http_request(method, path, body);
+        let key = request.headers_mut().remove(AUTHORIZATION).unwrap();
+        let key = key.to_str().unwrap().trim_start_matches("Bearer ").to_string();
+        request.headers_mut().insert("x-api-key", key.parse().unwrap());
+        request.headers_mut().insert("anthropic-version", "2023-06-01".parse().unwrap());
+        request
+    };
+    let (status, body) = http_json(
+        &server,
+        anthropic(Method::POST, "/kapi/aicc/anthropic/v1/messages?beta=true", json!({
+            "model": "gpt-5.1@openai-main", "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["type"], "message");
+    assert_eq!(body["model"], "gpt-5.1@openai-main");
+    assert_eq!(inference.calls.lock().await[0].0, "chat.completions.create");
+
+    let (status, body) = http_json(
+        &server,
+        anthropic(Method::POST, "/kapi/aicc/anthropic/v1/messages", json!({
+            "model": "gpt-5.1@openai-main", "max_tokens": 64, "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+
+    let (status, body) = http_json(&server, anthropic(Method::GET, "/kapi/aicc/anthropic/v1/models", Value::Null)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["first_id"], "gpt-5.1@openai-main");
+    let (status, body) = http_json(
+        &server,
+        anthropic(Method::POST, "/kapi/aicc/anthropic/v1/messages/count_tokens", Value::Null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["type"], "not_found_error");
+}
+
+#[test]
+fn z3_another_aicc_signed_in_across_zones_stays_deletable() {
+    let auth = serde_json::from_value::<ProviderAuthSettings>(json!({
+        "mode": "dynamic_login", "login_profile": "zone-aicc", "login_endpoint": "https://bob.example"
+    }))
+    .unwrap();
+    let mut request = ProviderAddRequest::new(
+        "zone-b",
+        ProviderInstanceType::CloudApi,
+        ZONE_AICC_PROVIDER_PROFILE_ID,
+        "https://bob.example/kapi/aicc",
+        BTreeMap::new(),
+    );
+    request.auth = Some(auth.clone());
+    assert!(!provider_from_add(request).unwrap().lifecycle.non_deletable);
+    let mut sn = ProviderAddRequest::new(
+        "sn",
+        ProviderInstanceType::CloudApi,
+        "sn",
+        "https://sn.buckyos.ai/api/v1/ai",
+        BTreeMap::new(),
+    );
+    sn.auth = Some(auth);
+    assert!(provider_from_add(sn).unwrap().lifecycle.non_deletable);
+}
+
+/// Z4-2, the upstream half: what `aicc-krpc` of contract version 1 sends
+/// (`protocol/testdata/aicc_contract/v1/requests`) is accepted by this AICC
+/// with the token it carries in `sys[1]`.
+#[tokio::test]
+async fn z4_contract_v1_requests_are_accepted_by_this_aicc() {
+    let (service, inference) = external_fixture(Arc::new(ExternalAuthorizer)).await;
+    let server = AiccHttpServer::new(service);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/protocol/testdata/aicc_contract/v1/requests");
+    let mut methods = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let mut golden: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        golden["sys"][1] = json!(format!("bkai_0123456789abcdef_{}", "ab".repeat(32)));
+        let request: RPCRequest = serde_json::from_value(golden).unwrap();
+        assert_eq!(request.token.as_deref().map(|token| token.starts_with("bkai_")), Some(true));
+        let method = request.method.clone();
+        server
+            .handle_rpc_call(request, "127.0.0.1".parse().unwrap())
+            .await
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        methods.push(method);
+    }
+    assert_eq!(methods.len(), 20);
+    assert_eq!(inference.calls.lock().await.len(), 20);
+}
+
+/// Answers like an upstream AICC and records who called it.
+struct UpstreamInference {
+    calls: Mutex<Vec<(AuthorizedCaller, AiccCall)>>,
+}
+
+#[async_trait]
+impl InferencePort for UpstreamInference {
+    async fn resolve_route(
+        &self,
+        _caller: &AuthorizedCaller,
+        _request: RouteResolveRequest,
+    ) -> Result<RouteResolveResponse, RPCErrors> {
+        Err(RPCErrors::ReasonError("not used".into()))
+    }
+
+    async fn preview_routes(
+        &self,
+        _caller: &AuthorizedCaller,
+        _request: RoutingPreviewRequest,
+    ) -> Result<RoutingPreviewResponse, RPCErrors> {
+        Err(RPCErrors::ReasonError("not used".into()))
+    }
+
+    async fn invoke(&self, caller: &AuthorizedCaller, call: AiccCall) -> Result<Value, RPCErrors> {
+        self.calls.lock().await.push((caller.clone(), call));
+        Ok(json!({
+            "task_id": "upstream-task-1",
+            "status": "succeeded",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "pong"}]},
+            "finish_reason": "stop",
+            "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4,
+                      "cost": {"amount": 0.25, "currency": "CREDIT"}},
+            "cost": {"amount": 0.25, "currency": "CREDIT"},
+            "event_ref": "event-1"
+        }))
+    }
+}
+
+struct PeersDirectory;
+
+#[async_trait]
+impl UserDirectory for PeersDirectory {
+    async fn account(&self, _user_id: &str) -> Result<Option<identity::AccountFacts>, RPCErrors> {
+        Ok(None)
+    }
+    async fn agent_owner(&self, _agent_did: &str) -> Result<Option<(String, String)>, RPCErrors> {
+        Ok(None)
+    }
+    async fn accounts(&self) -> Result<Vec<identity::AccountFacts>, RPCErrors> {
+        Ok(Vec::new())
+    }
+    async fn defined_groups(&self) -> Result<BTreeSet<String>, RPCErrors> {
+        Ok(BTreeSet::from(["peers".to_string()]))
+    }
+    async fn user_apps(&self, _user_id: &str) -> Result<BTreeSet<String>, RPCErrors> {
+        Ok(BTreeSet::new())
+    }
+}
+
+/// §8 合同测试: this AICC as the upstream on a real local port (API Token
+/// checked for real), and the downstream's `aicc-models` discovery and
+/// `aicc-krpc` client talking to it over HTTP.
+#[tokio::test]
+async fn z3_a_downstream_aicc_lists_and_calls_an_upstream_aicc_over_http() {
+    use crate::protocol::{
+        CodecContext, CodecInput, CodecLimits, HttpTransport, HttpTransportConfig,
+        ProtocolExecution, ResolvedCredential,
+    };
+    let catalog = crate::settings::MetadataSources {
+        builtin: crate::settings::load_builtin_metadata().unwrap(),
+        ..Default::default()
+    }
+    .build_snapshot(
+        crate::settings::BUILTIN_CATALOG_REVISION_SEQ,
+        &crate::catalog::CatalogBuildOptions::default(),
+    )
+    .unwrap();
+    let (driver, model) = catalog
+        .llm_models()
+        .map(|(driver, model, _)| (driver.to_string(), model.to_string()))
+        .next()
+        .unwrap();
+
+    // Upstream: a group token of `peers`, one model of `openai-main`.
+    let storage = Arc::new(AiccStorage::open("sqlite::memory:", buckyos_api::RdbBackend::Sqlite).await.unwrap());
+    let secret = "cd".repeat(32);
+    storage
+        .insert_api_token(&crate::storage::ApiTokenRecord {
+            policy_required: false,
+            token_id: "0123456789abcdef".into(),
+            kind: buckyos_api::ApiTokenKind::Group,
+            group_id: Some("peers".into()),
+            owner_user_id: None,
+            name: "zone-a".into(),
+            secret_hash: identity::api_token_secret_hash(&secret),
+            created_by: "alice".into(),
+            created_at_ms: 1,
+            expires_at_ms: None,
+            revoked_at_ms: None,
+            last_used_at_ms: None,
+        })
+        .await
+        .unwrap();
+    let api_key = buckyos_api::format_api_token("0123456789abcdef", &secret);
+    let runtime = FakeRuntime::new();
+    {
+        let mut snapshot = runtime.snapshot.lock().await;
+        let mut provider = sn_provider("openai-main", json!({"mode": "api_key", "credential_ref": "api_token"}));
+        provider.provider_profile_id = "openai".to_string();
+        snapshot.providers.push(provider_public_view(&provider));
+        let exact = format!("{model}@openai-main");
+        snapshot.models = json!({"models": [{"exact_model": exact, "provider_instance_name": "openai-main", "provider_model_id": model}]});
+        let mut entry = view_entry(&exact, "openai");
+        entry.model_driver_id = driver.clone();
+        entry.origin_model_id = model.clone();
+        snapshot.provider_view = vec![entry];
+    }
+    let inference = Arc::new(UpstreamInference { calls: Mutex::new(Vec::new()) });
+    let service = AiccService::new(
+        Arc::new(RuntimeAuthorizer::new(Arc::new(PeersDirectory)).with_api_tokens(storage)),
+        Arc::new(FakeSettingsStore::new()),
+        Arc::new(SharedFakeRuntime(runtime)),
+        Arc::new(FakeValidator { calls: AtomicUsize::new(0) }),
+        Arc::new(FakeUsage { tenant: Mutex::new(None), usage_request: Mutex::new(None) }),
+        Arc::new(FreePolicy),
+        Arc::new(FakeMetadata),
+    )
+    .with_inference(inference.clone());
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let runner = Runner::with_addr(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+    runner
+        .add_http_server("/kapi/aicc".to_string(), Arc::new(AiccHttpServer::new(service)))
+        .unwrap();
+    let server = tokio::spawn(async move { runner.run().await });
+    let base_url = format!("http://127.0.0.1:{port}/kapi/aicc");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Downstream discovery: the upstream's Provider view, by original identity.
+    let registry = crate::provider::builtin_provider_registry(&catalog).unwrap();
+    let binding = registry
+        .resolve(crate::provider::BuiltinProviderRequest {
+            provider_profile_id: ZONE_AICC_PROVIDER_PROFILE_ID,
+            protocol_clients: &[],
+            auth_mode: crate::provider::ProviderAuthMode::ApiKey,
+            credential_kind: None,
+            configured_inventory: None,
+        })
+        .unwrap();
+    let instance = crate::provider::ProviderInstanceConfig {
+        provider_instance_name: "zone-b".into(),
+        provider_profile_id: ZONE_AICC_PROVIDER_PROFILE_ID.into(),
+        protocol_adapter_id: crate::protocol::AICC_KRPC_ADAPTER_ID.into(),
+        protocol_clients: Vec::new(),
+        base_url: base_url.clone(),
+        operation_base_urls: BTreeMap::new(),
+        credential: crate::provider::CredentialReference { reference: "secret://zone-b".into() },
+        credential_kind: None,
+        provider_rules_id: Some(ZONE_AICC_PROVIDER_PROFILE_ID.into()),
+        region: None,
+        workspace: None,
+        account: None,
+        request_timeout: Duration::from_secs(60),
+        auto_sync_models: true,
+        instance_rules: None,
+    };
+    let credential = ResolvedCredential::bearer("secret://zone-b", &api_key).unwrap();
+    let transport = Arc::new(HttpTransport::new(HttpTransportConfig::default()).unwrap());
+    let discovery =
+        crate::provider::AiccModelsDiscovery::new(HttpTransport::new(HttpTransportConfig::default()).unwrap());
+    let snapshot = crate::provider::ProviderDiscovery::discover(
+        &discovery,
+        &crate::provider::DiscoveryContext {
+            profile: &binding.profile,
+            instance: &instance,
+            credential: &credential,
+        },
+    )
+    .await
+    .unwrap();
+    let listed = snapshot
+        .models
+        .iter()
+        .find(|item| item.provider_model_id == format!("openai-main/{model}"))
+        .unwrap_or_else(|| panic!("{:?}", snapshot.models));
+    assert_eq!(listed.identity.as_ref().map(|identity| identity.model_driver_id.as_str()), Some(driver.as_str()));
+
+    // Downstream call: encoded by aicc-krpc, executed upstream, decoded back.
+    let codecs = crate::provider::builtin_provider_codecs().unwrap();
+    let request = LlmChatInvokeRequest::new(
+        format!("openai-main/{model}@zone-b"),
+        vec![buckyos_api::AiMessage::text(buckyos_api::AiRole::User, "ping".to_string())],
+    );
+    let input = CodecInput {
+        canonical_request: AiccCall::ChatCompletionsCreate(request),
+        resolved_parameters: BTreeMap::from([
+            (crate::protocol::AICC_ATTEMPT_KEY_PARAMETER.to_owned(), json!("downstream-task:0:1")),
+            (crate::protocol::AICC_UPSTREAM_BASE_URL_PARAMETER.to_owned(), json!(base_url)),
+        ]),
+    };
+    let context = |credential: ResolvedCredential| CodecContext {
+        base_url: base_url.clone(),
+        state_coordinate: buckyos_api::ProviderStateCoordinate {
+            provider_profile_id: ZONE_AICC_PROVIDER_PROFILE_ID.into(),
+            adapter_type: crate::protocol::AICC_KRPC_ADAPTER_ID.into(),
+            origin_provider: driver.clone(),
+            origin_model: model.clone(),
+        },
+        state_namespace: None,
+        credential: Some(credential),
+        resources: BTreeMap::new(),
+        limits: CodecLimits {
+            request_timeout: Duration::from_secs(60),
+            max_request_bytes: 32 * 1024 * 1024,
+            max_response_bytes: 32 * 1024 * 1024,
+        },
+    };
+    let call = |credential: ResolvedCredential| {
+        let codecs = codecs.clone();
+        let transport = transport.clone();
+        let input = input.clone();
+        let context = context(credential);
+        async move {
+            let method = buckyos_api::ai_methods::CHAT_COMPLETIONS_CREATE;
+            let http = codecs.encode(crate::protocol::AICC_KRPC_ADAPTER_ID, method, buckyos_api::ApiType::Llm, &input, &context)?;
+            let response = transport.send(http).await?;
+            codecs
+                .decode_with_input(crate::protocol::AICC_KRPC_ADAPTER_ID, method, buckyos_api::ApiType::Llm, response, &input)
+                .await
+        }
+    };
+    let ProtocolExecution::Immediate(output) = call(credential.clone()).await.unwrap() else {
+        panic!("aicc-krpc is immediate")
+    };
+    assert_eq!(output.value["message"]["content"][0]["text"], "pong");
+    assert_eq!(output.usage.as_ref().and_then(|usage| usage.reported_cost), Some(0.25));
+    {
+        let calls = inference.calls.lock().await;
+        let (caller, AiccCall::ChatCompletionsCreate(sent)) = &calls[0] else {
+            panic!("chat")
+        };
+        assert_eq!(sent.exact_model, format!("{model}@openai-main"));
+        assert_eq!(sent.idempotency_key.as_deref(), Some("downstream-task:0:1"));
+        assert_eq!(caller.user_id, "token:0123456789abcdef");
+        assert!(matches!(caller.principal, CallerPrincipal::GroupToken { .. }));
+    }
+
+    // A wrong key is the upstream refusing the credential.
+    let forged = ResolvedCredential::bearer(
+        "secret://zone-b",
+        &buckyos_api::format_api_token("0123456789abcdef", &"ef".repeat(32)),
+    )
+    .unwrap();
+    let error = call(forged).await.err().expect("refused");
+    assert_eq!(error.kind, crate::protocol::ProtocolErrorKind::Authentication, "{error:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_usecase_profile_is_set_only_in_the_zone_layer() {
+    let fixture = fixture(false);
+    let set = |params: Value| {
+        fixture.service.handle_usecase_rpc(
+            buckyos_api::routing_methods::ROUTING_USECASE_SET,
+            params,
+            RPCContext::default(),
+        )
+    };
+    let profile_of = |settings: &SettingsDocument| {
+        settings
+            .settings
+            .routing
+            .as_ref()
+            .and_then(|routing| routing.logical_tree.get("llm"))
+            .and_then(|node| node.children.get("code"))
+            .and_then(|node| node.policy.as_ref())
+            .and_then(|policy| policy.profile.clone())
+    };
+    let response = set(json!({
+        "target": "zone",
+        "usecase": "llm.code",
+        "profile": {"value": "strict_local", "locked": true},
+        "revision": 4
+    }))
+    .await
+    .unwrap();
+    assert_eq!(response["revision"], 5);
+    assert_eq!(
+        profile_of(&*fixture.settings.value.lock().await),
+        Some(buckyos_api::LockedValue::locked(
+            buckyos_api::AiccSchedulerProfile::StrictLocal
+        ))
+    );
+
+    for (target, params) in [
+        ("user", json!({"profile": "local_first"})),
+        ("group:rg_1", json!({"clear": ["profile"]})),
+    ] {
+        let mut params = params;
+        params["target"] = json!(target);
+        params["usecase"] = json!("llm.code");
+        params["revision"] = json!(0);
+        let error = set(params).await.unwrap_err();
+        assert_eq!(aicc_code(error), AiccErrorCode::InvalidRequest, "{target}");
+    }
+
+    set(json!({"target": "zone", "usecase": "llm.code", "clear": ["profile"], "revision": 5}))
+        .await
+        .unwrap();
+    let settings = fixture.settings.value.lock().await.clone();
+    assert_eq!(profile_of(&settings), None);
+    assert!(settings
+        .settings
+        .routing
+        .as_ref()
+        .unwrap()
+        .logical_tree
+        .is_empty());
+}
+
+fn video_record(user_id: &str, method: &str, state: crate::execution::ExecutionState) -> crate::execution::ExecutionRecord {
+    crate::execution::ExecutionRecord {
+        scope: crate::execution::IdempotencyScope::new("tenant-a", method, "key-1").unwrap(),
+        usage_event_id: "usage-1".into(),
+        trace_id: None,
+        user_id: user_id.into(),
+        caller_app_id: None,
+        attribution: None,
+        principal: None,
+        request_model: "sora-2@openai-main".into(),
+        body_fingerprint: "fingerprint".into(),
+        task_id: "task-v1".into(),
+        event_ref: "event-1".into(),
+        state,
+        binding: None,
+        output: None,
+        error: None,
+        created_at_ms: 42_000,
+        expires_at_ms: 100_000_000,
+    }
+}
+
+#[test]
+fn video_tasks_are_visible_only_to_their_user_and_only_for_video_methods() {
+    use crate::execution::{ExecutionOutput, ExecutionState};
+    use crate::protocol_server::VideoTaskState;
+    use buckyos_api::ai_methods;
+
+    let mut done = video_record("user-a", ai_methods::VIDEO_EDIT, ExecutionState::Succeeded);
+    done.output = Some(ExecutionOutput {
+        value: json!({"videos": [{"resource": {"kind": "url", "url": "https://cdn.example/v.mp4"}, "media_type": "video/mp4"}]}),
+        usage: Default::default(),
+        cost: None,
+        artifacts: Vec::new(),
+    });
+    let task = video_task_from_record(done, "user-a").unwrap().unwrap();
+    assert_eq!(task.task_id, "task-v1");
+    assert_eq!(task.model, "sora-2@openai-main");
+    assert_eq!(task.state, VideoTaskState::Completed);
+    assert_eq!(task.created_at_ms, 42_000);
+    assert_eq!(task.videos.len(), 1);
+    assert_eq!(task.videos[0].media_type.as_deref(), Some("video/mp4"));
+    assert_eq!(task.error, None);
+
+    // Another user of the same tenant, or a task that is not a video.
+    assert!(video_task_from_record(
+        video_record("user-b", ai_methods::VIDEO_GENERATE, ExecutionState::Running),
+        "user-a"
+    )
+    .unwrap()
+    .is_none());
+    assert!(video_task_from_record(
+        video_record("user-a", ai_methods::CHAT_COMPLETIONS_CREATE, ExecutionState::Succeeded),
+        "user-a"
+    )
+    .unwrap()
+    .is_none());
+
+    for (state, expected) in [
+        (ExecutionState::Submitted, VideoTaskState::Queued),
+        (ExecutionState::Queued, VideoTaskState::Queued),
+        (ExecutionState::Running, VideoTaskState::InProgress),
+        (ExecutionState::Failed, VideoTaskState::Failed),
+    ] {
+        let task = video_task_from_record(video_record("user-a", ai_methods::VIDEO_GENERATE, state), "user-a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.state, expected);
+        assert!(task.videos.is_empty());
+    }
+    let cancelled = video_task_from_record(
+        video_record("user-a", ai_methods::VIDEO_EXTEND, ExecutionState::Cancelled),
+        "user-a",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(cancelled.state, VideoTaskState::Failed);
+    assert_eq!(cancelled.error.unwrap().code, AiccErrorCode::Cancelled);
+}
+
+#[tokio::test]
+async fn protocol_server_replies_carry_bytes_and_streams_as_they_are() {
+    use crate::protocol_server::{ReplyBody, ServerReply};
+    let response = protocol_server_response(ServerReply::bytes("audio/mpeg", b"ID3".to_vec())).unwrap();
+    assert_eq!(response.headers()[CONTENT_TYPE], "audio/mpeg");
+    assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+    assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), Bytes::from_static(b"ID3"));
+
+    let chunks: Vec<crate::protocol::ProtocolResultValue<Bytes>> = vec![Ok(Bytes::from_static(b"MP4")), Ok(Bytes::from_static(b"DATA"))];
+    let reply = ServerReply {
+        status: StatusCode::OK,
+        headers: Vec::new(),
+        body: ReplyBody::Stream(crate::protocol::ArtifactUrlReader {
+            content_type: Some("video/mp4".into()),
+            content_length: Some(7),
+            body: Box::pin(futures_util::stream::iter(chunks)),
+        }),
+    };
+    let response = protocol_server_response(reply).unwrap();
+    assert_eq!(response.headers()[CONTENT_TYPE], "video/mp4");
+    assert_eq!(response.headers()[CONTENT_LENGTH], "7");
+    assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), Bytes::from_static(b"MP4DATA"));
 }

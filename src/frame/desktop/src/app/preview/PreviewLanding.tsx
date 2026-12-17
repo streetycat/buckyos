@@ -1,14 +1,20 @@
 /**
  * Landing view of the Preview App when launched without content (§13.2):
- * open a CYFS path / Object ID, drop files, reopen the last session, or —
- * in the mock runtime — browse the generated sample gallery.
+ * open a CYFS path / Object ID, drop files of this device or Zone files (from
+ * Files, a conversation or another App), reopen the last session, or — in the
+ * mock runtime — browse the generated sample gallery.
  */
 
 import { FolderOpen, History, ScanEye, Settings2, Upload } from 'lucide-react'
-import { useEffect, useRef, useState, type DragEvent } from 'react'
+import '../../components/preview/files.css'
+import { useEffect, useState, type DragEvent } from 'react'
+import type { SelectedContent } from 'buckyos/content'
+import { CONTENT_REFS_FORMAT, mayCarryContentRefs, transferTypes } from 'buckyos/transfer'
 import type { ContentRef, PreviewSessionContext, PreviewSessionItemInput } from '../../components/preview/types'
 import { useI18n } from '../../i18n/provider'
 import { isMockRuntime } from '../../runtime'
+import { useSelectContent } from '../../sysdlg'
+import { isEditableTarget, readTransferEvent } from '../../transfer'
 import { usePreviewSettings } from './settings'
 import type { PreviewOpenRequest } from './types'
 import { previewWindowManager } from './windowManager'
@@ -23,17 +29,29 @@ function parseReference(input: string): ContentRef {
   return { kind: 'cyfs-path', path: value }
 }
 
-function filesToRequest(files: File[]): PreviewOpenRequest | null {
-  if (!files.length) return null
-  const refs: ContentRef[] = files.map((file) => ({ kind: 'blob', value: { blob: file, name: file.name } }))
-  if (refs.length === 1) return { source: refs[0], origin: ORIGIN }
-  const session: PreviewSessionContext = {
-    kind: 'list',
-    items: refs.map((source, i) => ({ source, title: files[i].name })),
-    currentIndex: 0,
-    navigation: 'wrap',
-  }
-  return { source: refs[0], session, origin: ORIGIN }
+function itemsToRequest(items: Array<{ source: ContentRef; title: string }>): PreviewOpenRequest | null {
+  if (!items.length) return null
+  if (items.length === 1) return { source: items[0].source, origin: ORIGIN }
+  const session: PreviewSessionContext = { kind: 'list', items, currentIndex: 0, navigation: 'wrap' }
+  return { source: items[0].source, session, origin: ORIGIN }
+}
+
+const filesToRequest = (files: File[]) => itemsToRequest(files.map((file) => ({ source: { kind: 'blob', value: { blob: file, name: file.name } }, title: file.name })))
+
+/** Zone items are opened by reference (the Preview reads them with the user's session); files of this device as blobs. */
+function selectedToRequest(items: SelectedContent[]): PreviewOpenRequest | null {
+  return itemsToRequest(items.flatMap((item): Array<{ source: ContentRef; title: string }> => {
+    if (item.origin === 'zone') {
+      if (item.kind === 'folder') return []
+      if (item.source.kind === 'object-id') {
+        const { objectId, innerPath } = item.source
+        return [{ source: { kind: 'object-id', objectId, ...(innerPath ? { innerPath } : {}) }, title: item.hints.name ?? (innerPath ?? objectId).split('/').pop() ?? objectId }]
+      }
+      return [{ source: { kind: 'cyfs-path', path: item.source.path }, title: item.hints.name ?? item.source.path.slice(item.source.path.lastIndexOf('/') + 1) }]
+    }
+    if (item.kind === 'file') return [{ source: { kind: 'blob', value: { blob: item.file, name: item.file.name } }, title: item.file.name }]
+    return []
+  }))
 }
 
 export function PreviewLanding({ onOpen, onOpenSettings }: { onOpen: (request: PreviewOpenRequest) => void; onOpenSettings: () => void }) {
@@ -41,8 +59,9 @@ export function PreviewLanding({ onOpen, onOpenSettings }: { onOpen: (request: P
   const settings = usePreviewSettings()
   const [value, setValue] = useState('')
   const [dragOver, setDragOver] = useState(false)
+  const [notice, setNotice] = useState<string | null>(null)
   const [lastSession] = useState(() => (settings.restoreLastSession ? previewWindowManager.lastSession() : null))
-  const fileInput = useRef<HTMLInputElement | null>(null)
+  const selectContent = useSelectContent()
   // The sample gallery only exists in the mock runtime; load it lazily so the
   // mock provider stays out of the production chunk.
   const [samples, setSamples] = useState<{ container: ContentRef; items: PreviewSessionItemInput[] } | null>(null)
@@ -61,31 +80,52 @@ export function PreviewLanding({ onOpen, onOpenSettings }: { onOpen: (request: P
     if (!value.trim()) return
     onOpen({ source: parseReference(value), origin: ORIGIN })
   }
-  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
-    event.preventDefault()
-    setDragOver(false)
-    const request = filesToRequest([...event.dataTransfer.files])
+  const chooseFiles = async () => {
+    const result = await selectContent({ mode: 'open', multiple: true, allowLocal: true }, { id: 'preview' })
+    const request = result.action === 'selected' ? selectedToRequest(result.items) : null
     if (request) onOpen(request)
+  }
+  // Zone files dropped here open like opening them from Files (by reference, read with the user's session); the
+  // files of this device as blobs. Folders are not content to preview.
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    setDragOver(false)
+    const reader = readTransferEvent(event.dataTransfer)
+    const refs = reader.contentRefs()
+    // A text dropped on the address field stays text there.
+    if (!refs && !reader.files.length && isEditableTarget(event.target)) return
+    event.preventDefault()
+    const request = refs ? selectedToRequest(refs.items) : filesToRequest(reader.files)
+    if (request) onOpen(request)
+    else if (refs) setNotice(t('previewApp.landing.dropFolder', 'Folders cannot be previewed. Open them in Files.'))
+  }
+  const acceptsDrag = (event: DragEvent) => {
+    const types = transferTypes(event.dataTransfer)
+    if (types.includes('files') || types.includes(CONTENT_REFS_FORMAT)) return true
+    return mayCarryContentRefs(types) && !isEditableTarget(event.target)
   }
 
   return (
     <div
-      className="flex h-full w-full flex-col items-center overflow-y-auto bg-[color:var(--cp-bg)] px-6 py-10"
+      className="files-ui flex h-full w-full flex-col items-center overflow-y-auto bg-[color:var(--cp-surface-opaque)] px-4 pb-12 sm:px-6"
+      style={{ paddingTop: 'calc(var(--buckyos-inset-top, 0px) + 48px)' }}
       data-testid="preview-landing"
       onDragOver={(event) => {
+        if (!acceptsDrag(event)) return
         event.preventDefault()
+        event.dataTransfer.dropEffect = 'copy'
         setDragOver(true)
+        setNotice(null)
       }}
       onDragLeave={() => setDragOver(false)}
       onDrop={handleDrop}
     >
       <div className="flex w-full max-w-xl flex-col items-center gap-5 text-center">
-        <div className="flex h-16 w-16 items-center justify-center rounded-[22px] bg-[color:color-mix(in_srgb,var(--cp-accent-soft)_28%,var(--cp-surface))] text-[color:var(--cp-accent)]">
-          <ScanEye size={30} />
+        <div className="text-[color:var(--cp-muted)]">
+          <ScanEye size={32} strokeWidth={1.5} />
         </div>
         <div>
-          <h1 className="font-display text-[20px] font-semibold text-[color:var(--cp-text)]">{t('apps.preview', 'Preview')}</h1>
-          <p className="mt-1 text-[13px] leading-6 text-[color:var(--cp-muted)]">
+          <h1 className="text-[20px] font-medium text-[color:var(--cp-text)]">{t('apps.preview', 'Preview')}</h1>
+          <p className="mt-1 text-[14px] leading-6 text-[color:var(--cp-muted)]">
             {t('previewApp.landing.body', 'Quick look at any file, CYFS path or Object ID. Content first — the toolbar appears when you move.')}
           </p>
         </div>
@@ -103,12 +143,12 @@ export function PreviewLanding({ onOpen, onOpenSettings }: { onOpen: (request: P
             placeholder={t('previewApp.landing.placeholder', 'cyfs:///home/… or an Object ID')}
             aria-label={t('previewApp.landing.placeholder', 'cyfs:///home/… or an Object ID')}
             data-testid="preview-landing-input"
-            className="h-10 flex-1 rounded-full border border-[color:var(--cp-border)] bg-[color:var(--cp-surface-opaque)] px-4 font-mono text-[12px] text-[color:var(--cp-text)] outline-none focus:border-[color:var(--cp-accent)]"
+            className="files-input !min-h-10 flex-1 !rounded-[10px] font-[family-name:var(--files-mono)] !text-[13px]"
           />
           <button
             type="submit"
             data-testid="preview-landing-open"
-            className="h-10 rounded-full bg-[color:var(--cp-accent)] px-4 text-[13px] font-semibold text-white disabled:opacity-40"
+            className="files-btn files-btn-primary files-btn-lg"
             disabled={!value.trim()}
           >
             {t('common.open', 'Open')}
@@ -116,32 +156,22 @@ export function PreviewLanding({ onOpen, onOpenSettings }: { onOpen: (request: P
         </form>
 
         <div
-          className={`flex w-full flex-col items-center gap-2 rounded-[20px] border border-dashed px-6 py-6 text-[12px] text-[color:var(--cp-muted)] transition-colors ${
-            dragOver ? 'border-[color:var(--cp-accent)] bg-[color:color-mix(in_srgb,var(--cp-accent-soft)_18%,var(--cp-surface))]' : 'border-[color:var(--cp-border)]'
+          className={`flex w-full flex-col items-center gap-3 rounded-[12px] border border-dashed px-6 py-8 text-[13px] text-[color:var(--cp-muted)] transition-colors ${
+            dragOver ? 'border-[color:var(--cp-accent)] bg-[color:var(--files-selected)]' : 'border-[color:var(--cp-border)]'
           }`}
           data-testid="preview-landing-dropzone"
         >
-          <Upload size={18} />
+          <Upload size={20} strokeWidth={1.5} />
           <span>{t('previewApp.landing.drop', 'Drop files here to preview them (several files become one session)')}</span>
+          {notice ? <span role="status" className="text-[color:var(--cp-text)]" data-testid="preview-landing-notice">{notice}</span> : null}
           <button
             type="button"
-            onClick={() => fileInput.current?.click()}
-            className="mt-1 inline-flex items-center gap-1.5 rounded-full border border-[color:var(--cp-border)] px-3 py-1 text-[12px] text-[color:var(--cp-text)] hover:border-[color:var(--cp-accent)]"
+            onClick={() => void chooseFiles()}
+            data-testid="preview-landing-choose"
+            className="files-btn"
           >
-            <FolderOpen size={13} /> {t('previewApp.landing.chooseFiles', 'Choose files…')}
+            <FolderOpen size={16} /> {t('previewApp.landing.chooseFiles', 'Choose files…')}
           </button>
-          <input
-            ref={fileInput}
-            type="file"
-            multiple
-            className="hidden"
-            data-testid="preview-landing-file-input"
-            onChange={(event) => {
-              const request = filesToRequest([...(event.target.files ?? [])])
-              event.target.value = ''
-              if (request) onOpen(request)
-            }}
-          />
         </div>
 
         <div className="flex flex-wrap items-center justify-center gap-2">
@@ -149,27 +179,27 @@ export function PreviewLanding({ onOpen, onOpenSettings }: { onOpen: (request: P
             <button
               type="button"
               onClick={() => onOpen(lastSession)}
-              className="inline-flex items-center gap-1.5 rounded-full border border-[color:var(--cp-border)] px-3 py-1.5 text-[12px] text-[color:var(--cp-text)] hover:border-[color:var(--cp-accent)]"
+              className="files-btn files-btn-ghost"
             >
-              <History size={13} /> {t('previewApp.landing.restore', 'Reopen last session')}
+              <History size={16} /> {t('previewApp.landing.restore', 'Reopen last session')}
             </button>
           ) : null}
           <button
             type="button"
             onClick={onOpenSettings}
-            className="inline-flex items-center gap-1.5 rounded-full border border-[color:var(--cp-border)] px-3 py-1.5 text-[12px] text-[color:var(--cp-text)] hover:border-[color:var(--cp-accent)]"
+            className="files-btn files-btn-ghost"
             data-testid="preview-landing-settings"
           >
-            <Settings2 size={13} /> {t('previewApp.action.settings', 'Preview settings…')}
+            <Settings2 size={16} /> {t('previewApp.action.settings', 'Preview settings…')}
           </button>
         </div>
 
         {samples?.items.length ? (
           <div className="w-full text-left">
-            <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-[color:var(--cp-muted)]">
+            <p className="files-label mb-2">
               {t('previewApp.landing.samples', 'Sample gallery (mock runtime)')}
             </p>
-            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
               {samples.items.map((item) => (
                 <button
                   key={item.title}
@@ -182,7 +212,7 @@ export function PreviewLanding({ onOpen, onOpenSettings }: { onOpen: (request: P
                       origin: ORIGIN,
                     })
                   }
-                  className="truncate rounded-xl border border-[color:var(--cp-border)] bg-[color:var(--cp-surface-opaque)] px-3 py-2 text-left font-mono text-[11px] text-[color:var(--cp-text)] hover:border-[color:var(--cp-accent)]"
+                  className="fb-row h-9 truncate rounded-[8px] border border-[color:var(--files-hairline)] px-3 text-left font-[family-name:var(--files-mono)] text-[12px] text-[color:var(--cp-text)] transition-colors hover:bg-[color:var(--files-hover)]"
                   title={item.title}
                 >
                   {item.title}

@@ -1,7 +1,9 @@
+import { readAppWindowDeclaration } from 'buckyos/open-app'
 import type { AppSummary } from '../api/app_mgr'
 import type { AppDefinition, AppDisplayText } from '../models/ui'
 import { isLauncherApp } from '../models/ui'
 import { DEFAULT_PRESENTATION_LOCALE, didDisplayName, firstText, pickLocalized, resolveImageReference } from '../presentation/model'
+import { windowManifestOf } from './windowDeclaration'
 
 export const DESKTOP_BUILTIN_APP_IDS = new Set([
   'ai-center',
@@ -14,6 +16,7 @@ export const DESKTOP_BUILTIN_APP_IDS = new Set([
   'users-agents',
   'my-network',
   'my-content',
+  'agent-browser',
   'app-service',
   'preview',
   'aiworkspace',
@@ -77,7 +80,7 @@ export function createBackendAppDefinitionMapper(catalog: AppDefinition[], optio
       iconKey: summary.app_id,
       labelKey: summary.app_id,
       summaryKey: '',
-      accent: 'var(--cp-accent)',
+      accent: 'var(--cp-app-blue)',
       tier: webHosts.length > 0 ? 'sdk' : 'external',
       manifest: {
         defaultMode: 'windowed',
@@ -85,21 +88,23 @@ export function createBackendAppDefinitionMapper(catalog: AppDefinition[], optio
         allowMaximize: true,
         allowClose: true,
         allowFullscreen: true,
-        mobileFullscreenBehavior: 'cover_dead_zone',
-        mobileStatusBarMode: 'standard',
+        mobileStatusBarMode: 'immersive',
         titleBarMode: 'system',
         placement: webHosts.length > 0 ? 'inplace' : 'new-container',
         ...(webHosts.length > 0 ? { contentPadding: 'none' as const } : {}),
       },
     }
-    const definition = catalogEntry ?? fallback
+    const base = catalogEntry ?? fallback
+    const definition: AppDefinition = summary.window
+      ? { ...base, manifest: { ...base.manifest, ...windowManifestOf(readAppWindowDeclaration(summary.window)) } }
+      : base
     const text = backendAppText(summary, Boolean(catalogEntry))
     const iconBase = webHosts[0] && options.zoneHost
       ? `${options.protocol ?? 'https:'}//${webHosts[0]}.${options.zoneHost}/`
       : undefined
     const iconUrl = resolveImageReference(summary.app_icon_url, iconBase) ?? definition.iconUrl
-    // An Agent's constructed App opens from that Agent's entries, never as a launcher icon.
-    const hiddenFromLauncher = summary.runtime_type === 'agent'
+    // An Agent's constructed App opens from that Agent's entries, a model App from AI Center: never as a launcher icon.
+    const hiddenFromLauncher = summary.runtime_type === 'agent' || summary.runtime_type === 'model'
     return {
       ...definition,
       ...(hiddenFromLauncher ? { manifest: { ...definition.manifest, showInLauncher: false } } : {}),

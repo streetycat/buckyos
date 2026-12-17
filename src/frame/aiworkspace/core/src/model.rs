@@ -30,6 +30,12 @@ pub const TYPE_SHOW_PATH: &str = "buckyos.show-path";
 /// directories — isomorphic with the cyfs-ndn DirObject it materializes to. A value-type container: a
 /// member name is a version cell, renaming is remove + add. Not the data tree's `container(kind=folder)`.
 pub const TYPE_DIR: &str = "buckyos.dir";
+/// A task of a presentation session (第四期规划 §5.2, Q07): what participants are asked to answer, by whom, how many.
+pub const TYPE_TASK: &str = "buckyos.task";
+/// One participant's answer to a task (participant scope, Q07).
+pub const TYPE_RESPONSE: &str = "buckyos.response";
+/// A result the presenter published for a task (§4: a version made public on purpose, not the raw answers).
+pub const TYPE_RESULT: &str = "buckyos.result";
 pub const ROOT_ID: &str = "root";
 /// System nodes of the two trees (phase two §4): the data tree root, the Surface collection and the
 /// canvas content area (a system folder under `data` holding one folder per Surface).
@@ -38,15 +44,42 @@ pub const SURFACES_ID: &str = "surfaces";
 pub const CANVAS_CONTENT_ID: &str = "canvas-content";
 /// System folder under `data` holding the presentation paths and Viewports (third phase §6.2).
 pub const SHOWS_ID: &str = "shows";
+/// System folder under `data` holding a session's feeds, tasks, responses and results (第四期规划 §5.3, Q20). It is
+/// not one of the seq-0 nodes: the internal operation `system.ensure` creates it the first time it is needed.
+pub const SESSION_ID: &str = "session";
 pub const SCOPE_SHARED: &str = "shared";
+/// Readable by the presenters and managers of a session Workspace only (第四期规划 §4: notes, all responses).
+pub const SCOPE_PRESENTER: &str = "presenter";
+/// `participant:<principal>`: that participant's own data, also readable by presenters (Q07).
+pub const PARTICIPANT_PREFIX: &str = "participant:";
 pub const POLICY_OPEN: &str = "open";
 pub const POLICY_LOCK: &str = "lock_required";
 /// Reserved key of `key_revs` holding `source.members_rev`.
 pub const MEMBERS_KEY: &str = "#members";
-pub const FORMAT_VERSION: &str = "1.0";
+/// The document format this release writes. 1.1: viewport placements. 1.2 (基础控件 TODO §5, 树形表格 TODO §5, 待办与日历
+/// TODO §5): record reference fields (`ref_table`), `person` fields, option `color` / `icon`, a table's `tree` and
+/// `base_date`, a table view's `tree`, relative dates and times (`D<n>`, `D<n>T<HH:MM>`). 1.3: canvas parameters. 1.4
+/// (Table 内核与扩展 TODO E7): a table's view part (`view`, `data_mode: "view"`) and its own display defaults
+/// (`config`); a cell no longer holds a formula (`{ "$formula" }` of the older formats reads as an empty cell). A
+/// content root says the lowest format that can read it ([`FORMAT_PARAMS`], [`FORMAT_RECORDS`], [`FORMAT_VIEWPORT`],
+/// [`BASE_FORMAT`]): content that uses none of the additions still loads on an older release.
+pub const FORMAT_VERSION: &str = "1.4";
+pub const FORMAT_PARAMS: &str = "1.3";
+/// Content with what 1.2 added and nothing newer.
+pub const FORMAT_RECORDS: &str = "1.2";
+/// Content with a viewport placement and nothing of 1.2.
+pub const FORMAT_VIEWPORT: &str = "1.1";
+pub const BASE_FORMAT: &str = "1.0";
+
+/// A content root or a package of `version` is read by this release.
+pub fn format_supported(version: &str) -> bool {
+    matches!(version, FORMAT_VERSION | FORMAT_PARAMS | FORMAT_RECORDS | FORMAT_VIEWPORT | BASE_FORMAT)
+}
 /// 1.1: Block-controls (`mindmap` containers, `"auto"` placement components, Blocks under Blocks inside a control,
-/// `slot`; 脑图方案 R12). A minor version only adds: requests of an older minor are still accepted.
-pub const PROTOCOL_VERSION: &str = "1.1";
+/// `slot`; 脑图方案 R12). 1.2: finding, reading and querying (核心 API 调整): `doc.list`, `doc.find`, `doc.read { as,
+/// path }`, `doc.query` takes `text` or `sql` only (the table query moved to SQL, URL tables to `doc.source_query`),
+/// every entity has a name. Commit requests of an older minor are still accepted.
+pub const PROTOCOL_VERSION: &str = "1.3";
 
 /// Requests speaking `version` are understood: the same major version, a minor not newer than ours.
 pub fn supports_protocol(version: &str) -> bool {
@@ -58,7 +91,13 @@ pub fn supports_protocol(version: &str) -> bool {
 }
 
 pub fn is_known_type(t: &str) -> bool {
-    matches!(t, TYPE_CONTAINER | TYPE_RECORD | TYPE_RICHTEXT | TYPE_TABLE | TYPE_CELL | TYPE_ASSET | TYPE_ANNOTATION | TYPE_WISH | TYPE_BLOCK_DEF | TYPE_VIEWPORT | TYPE_SHOW_PATH | TYPE_DIR)
+    matches!(t, TYPE_CONTAINER | TYPE_RECORD | TYPE_RICHTEXT | TYPE_TABLE | TYPE_CELL | TYPE_ASSET | TYPE_ANNOTATION | TYPE_WISH | TYPE_BLOCK_DEF | TYPE_VIEWPORT | TYPE_SHOW_PATH | TYPE_DIR | TYPE_TASK | TYPE_RESPONSE | TYPE_RESULT)
+}
+
+/// The session entity types: they live only in the `session` system folder and are written only by the session
+/// service (origin `session`).
+pub fn is_session_type(t: &str) -> bool {
+    matches!(t, TYPE_TASK | TYPE_RESPONSE | TYPE_RESULT)
 }
 
 /// The business Schema versions this build understands of a built-in type (内核架构改进 D01). An entity of
@@ -80,7 +119,7 @@ pub fn is_data_type(t: &str) -> bool {
 
 /// Fixed entities every Workspace has; they cannot be created, deleted, moved or renamed by operations.
 pub fn is_system_id(id: &str) -> bool {
-    matches!(id, ROOT_ID | DATA_ID | SURFACES_ID | CANVAS_CONTENT_ID | SHOWS_ID)
+    matches!(id, ROOT_ID | DATA_ID | SURFACES_ID | CANVAS_CONTENT_ID | SHOWS_ID | SESSION_ID)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -101,6 +140,10 @@ pub struct EntityRow {
     /// which input versions it read. Entity-level metadata, not part of the type's payload.
     #[serde(default)]
     pub derived: Option<Value>,
+    /// Who created it (权限需求 R6): the principal the creating Commit was judged as; `@creator` entries apply to them.
+    /// Kept by this deployment only (never part of the content); `None` for the system nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
     pub created_seq: u64,
     pub meta_rev: u64,
     pub content_rev: u64,
@@ -131,6 +174,10 @@ impl EntityRow {
     }
     pub fn owner(&self) -> Option<&str> {
         self.scope.strip_prefix("user:")
+    }
+    /// The participant a `participant:` scoped entity belongs to.
+    pub fn participant(&self) -> Option<&str> {
+        self.scope.strip_prefix(PARTICIPANT_PREFIX)
     }
 }
 
@@ -210,7 +257,7 @@ impl RefEdge {
     }
     /// The frozen reference catalogue (内核架构改进 D05, §5.2): every kind names its version selection
     /// (`live` follows the target, `fixed` names a content) and its integrity (`strong` keeps the target
-    /// alive, `weak` may dangle). `REF_KINDS` is what `schemas/references.json` and the README mirror.
+    /// alive, `weak` may dangle). `REF_KINDS` is what the README (“References”) mirrors.
     pub const KINDS: &'static [(&'static str, &'static str, &'static str, &'static str)] = REF_KINDS;
 
     pub fn mode(&self) -> &'static str {
@@ -234,10 +281,14 @@ pub const REF_KINDS: &[(&str, &str, &str, &str)] = &[
     ("owns", "live", "strong", "the data was created with this Block on a canvas: it follows the Block when the last bind goes (D05)"),
     ("embed", "live", "strong", "a rich text block embeds this entity (object_embed)"),
     ("value", "live", "strong", "a table cell or record property holds an object_ref to this entity"),
+    ("value_link", "live", "weak", "an image or canvas field links to its target"),
     ("body", "live", "strong", "a table record's body rich text"),
     ("def", "live", "strong", "a Block uses this Block definition"),
     ("asset", "fixed", "strong", "an AssetRef or a directory member names this content object"),
+    ("log", "fixed", "strong", "a wish's run record keeps this macro output log (read with update on the wish)"),
     ("member", "live", "strong", "a resource directory holds this child directory"),
+    ("def_source", "live", "strong", "a Block definition's build source snapshot (a resource directory; extension controls P0)"),
+    ("def_dep", "live", "strong", "a control definition builds on this definition (deps; extension controls P1)"),
     ("object_link", "live", "weak", "an inline link in a rich text (dead when the target goes)"),
     ("input", "live", "weak", "a wish reads this entity"),
     ("derived", "fixed", "weak", "a result was generated from this version of the entity"),
@@ -287,8 +338,25 @@ pub struct RichTextState {
     pub doc: LoroDoc,
 }
 
+/// How a page of a table's rows is cut (`doc.read` with a table selector).
+#[derive(Debug, Clone, Default)]
+pub struct TablePage {
+    pub limit: usize,
+    pub offset: usize,
+    /// The reader's IANA zone: relative times without a zone of their own are its wall clock.
+    pub tz: Option<String>,
+}
+
 /// Read-only view used while planning. One instance sees one consistent state.
 pub trait ReadCtx {
+    fn record_creator(&self, seq: u64) -> WsResult<Option<String>> { Ok(self.commit_info(seq)?.map(|(principal, _)| principal)) }
+    fn commit_info(&self, _seq: u64) -> WsResult<Option<(String, i64)>> { Ok(None) }
+    /// The rows a view of `table` selects, read through its logical table: `{ rows, total, as_tree, groups?,
+    /// diagnostics }`, `groups` (`[{ key, count }]`) in key order. Only a context over SQLite answers (Table 内核与扩展
+    /// TODO P0.5: every table query runs SQL); a replica runs the compiled SQL on its own SQLite.
+    fn table_page(&self, _access: &crate::access::Access, _table: &EntityRow, _view: &crate::sqlview::ViewDef, _page: &TablePage) -> WsResult<Value> {
+        Err(crate::WsError::new(crate::Code::DependencyUnavailable, "table queries run on SQLite"))
+    }
     fn entity(&self, id: &str) -> WsResult<Option<EntityRow>>;
     fn edge(&self, child: &str) -> WsResult<Option<TreeEdge>>;
     /// All edges under `parent`, ordered by `(order_key, child_id)`; includes deleted entities.
@@ -299,11 +367,27 @@ pub trait ReadCtx {
     fn record(&self, source: &str, record: &str) -> WsResult<Option<RecordRow>>;
     /// Visit every record row (including tombstones) in `record_id` order; return `false` to stop.
     fn scan_records(&self, source: &str, visit: &mut dyn FnMut(&RecordRow) -> WsResult<bool>) -> WsResult<()>;
+    /// Like `scan_records`, from the first record whose id is `>= from` (`""`: all of them).
+    fn scan_records_from(&self, source: &str, from: &str, visit: &mut dyn FnMut(&RecordRow) -> WsResult<bool>) -> WsResult<()> {
+        self.scan_records(source, &mut |r| if r.record_id.as_str() < from { Ok(true) } else { visit(r) })
+    }
+    /// The live records of a table (a store counts them without decoding each: `doc.read` of a 100 000-record table).
+    fn record_count(&self, source: &str) -> WsResult<u64> {
+        let mut n = 0u64;
+        self.scan_records(source, &mut |r| {
+            n += r.alive() as u64;
+            Ok(true)
+        })?;
+        Ok(n)
+    }
     fn richtext(&self, id: &str) -> WsResult<Option<RichTextState>>;
     fn refs_to(&self, dst_entity: &str) -> WsResult<Vec<RefEdge>>;
     fn refs_from(&self, src_entity: &str) -> WsResult<Vec<RefEdge>>;
     /// A verified, available asset (already referenced or staged by an upload).
     fn asset(&self, object_id: &str) -> WsResult<Option<AssetInfo>>;
+    fn verify_footprint_jwt(&self, _actor: &str, _id: &str, _jwt: &str) -> WsResult<bool> {
+        Ok(false)
+    }
 }
 
 /// Candidate state of one Commit: writes produced so far, layered over the base.
@@ -550,7 +634,7 @@ impl MemStore {
     }
 }
 
-fn system_container(id: &str, kind: &str, name: Option<&str>, title: Option<&str>) -> EntityRow {
+pub fn system_container(id: &str, kind: &str, name: Option<&str>, title: Option<&str>) -> EntityRow {
     let mut payload = Map::new();
     payload.insert("kind".into(), Value::String(kind.into()));
     if let Some(t) = title {
@@ -561,6 +645,9 @@ fn system_container(id: &str, kind: &str, name: Option<&str>, title: Option<&str
     }
     if id == SHOWS_ID {
         payload.insert("system".into(), Value::String("shows".into()));
+    }
+    if id == SESSION_ID {
+        payload.insert("system".into(), Value::String("session".into()));
     }
     let mut key_revs = BTreeMap::new();
     for k in payload.keys() {
@@ -577,6 +664,7 @@ fn system_container(id: &str, kind: &str, name: Option<&str>, title: Option<&str
         payload,
         key_revs,
         derived: None,
+        created_by: None,
         created_seq: 0,
         meta_rev: 0,
         content_rev: 0,
@@ -635,7 +723,10 @@ impl ReadCtx for MemStore {
         Ok(self.records.get(&(source.to_string(), record.to_string())).cloned())
     }
     fn scan_records(&self, source: &str, visit: &mut dyn FnMut(&RecordRow) -> WsResult<bool>) -> WsResult<()> {
-        let lo = (source.to_string(), String::new());
+        self.scan_records_from(source, "", visit)
+    }
+    fn scan_records_from(&self, source: &str, from: &str, visit: &mut dyn FnMut(&RecordRow) -> WsResult<bool>) -> WsResult<()> {
+        let lo = (source.to_string(), from.to_string());
         for (_, r) in self.records.range(lo..).take_while(|((s, _), _)| s == source) {
             if !visit(r)? {
                 break;

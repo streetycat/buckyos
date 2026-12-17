@@ -1,9 +1,11 @@
 import { Bot, FolderLock, Globe, Inbox, LayoutGrid, Lock, MessageCircle, RefreshCw, ShieldBan, Users } from 'lucide-react'
 import { IconButton, Tooltip } from '@mui/material'
 import type { ReactNode } from 'react'
+import { workspaceLinkForLocale } from '../../aiworkspace/links'
 import { useI18n } from '../../../i18n/provider'
 import { pickLocalized } from '../../../presentation/model'
 import type { LocalizedText } from '../../../presentation/model'
+import { NOTIFY_PERMISSION } from '../../../shared/permissions.ts'
 import { useSettingsResource, useSettingsStore } from '../hooks/use-settings-store'
 import { ListCard, Section, SectionNote, StatusBadge } from '../components/shared/Section'
 import type { AppAccessEntry, AppAudience, AppMount, PrivacyOverview, Section as DataSection } from '../data/privacy'
@@ -16,6 +18,7 @@ const permissionLabels: Record<string, [string, string]> = {
   'kapi/task-manager': ['settings.privacy.perm.taskManager', 'Background tasks'],
   'kapi/workflow': ['settings.privacy.perm.workflow', 'Workflows'],
   'kapi/msg-center': ['settings.privacy.perm.msgCenter', 'Messages'],
+  [NOTIFY_PERMISSION]: ['permission.notify', 'Send you notifications'],
   'kapi/kmsg': ['settings.privacy.perm.kmsg', 'Message queue'],
   'kapi/repo-service': ['settings.privacy.perm.repo', 'Package repository'],
   wan: ['settings.privacy.perm.wan', 'Internet access'],
@@ -47,12 +50,14 @@ function accessLabel(access: string, t: Translate): string {
   }
 }
 
-/** The host folder of a mount, relative to the data root when it lives there. */
+/** The Zone folder of a mount (`cyfs:///<path>`) as its path; a cache mount has none and shows the path in the App. */
 function mountTarget(mount: AppMount): string {
-  const target = mount.target.replace(/\\/g, '/')
-  const index = target.indexOf('/data/')
-  if (target.startsWith('/') && index >= 0) return target.slice(index + '/data'.length)
-  return target ? (target.startsWith('/') ? target : `/${target}`) : mount.path
+  if (!mount.target.startsWith('cyfs://')) return mount.target || mount.path
+  try {
+    return decodeURI(mount.target.slice('cyfs://'.length))
+  } catch {
+    return mount.target
+  }
 }
 
 function audienceBadge(audience: AppAudience, sharedUsers: string[], sharedGroups: string[], t: Translate) {
@@ -79,7 +84,7 @@ function SectionState<T>({ value, children, empty }: { value: DataSection<T> | n
   return <>{children(value.data)}</>
 }
 
-function ExposureRow({ icon, title, detail, url, badge }: { icon: ReactNode; title: string; detail: ReactNode; url?: string; badge?: ReactNode }) {
+function ExposureRow({ icon, title, detail, url, href = url, badge }: { icon: ReactNode; title: string; detail: ReactNode; url?: string; href?: string; badge?: ReactNode }) {
   return (
     <ListCard>
       <div className="flex items-start gap-3">
@@ -90,7 +95,7 @@ function ExposureRow({ icon, title, detail, url, badge }: { icon: ReactNode; tit
             {badge}
           </div>
           {url ? (
-            <a className="mt-1 block break-all font-mono text-xs underline-offset-2 hover:underline" style={{ color: 'var(--cp-accent)' }} href={url} target="_blank" rel="noreferrer">
+            <a className="mt-1 block break-all font-mono text-xs underline-offset-2 hover:underline" style={{ color: 'var(--cp-accent)' }} href={href} target="_blank" rel="noreferrer">
               {url}
             </a>
           ) : null}
@@ -161,6 +166,7 @@ function PublicAccessSection({ data, actions }: { data: PrivacyOverview; actions
                   icon={<LayoutGrid size={16} />}
                   title={workspace.title || workspace.workspaceId}
                   url={workspace.url}
+                  href={workspaceLinkForLocale(workspace.url, locale)}
                   badge={publicBadge}
                   detail={t('settings.privacy.publicWorkspaceDesc', 'AI Workspace with a public link: anyone with the link can open it.')}
                 />
@@ -336,7 +342,7 @@ function AppRow({ app, userId }: { app: AppAccessEntry; userId: string }) {
                   title={permission.scope}
                 >
                   {permissionLabel(permission.scope, t)}
-                  {permission.actions.length > 0 ? ` · ${permission.actions.join('/')}` : ''}
+                  {permission.actions.length > 0 ? ` · ${permission.actions.map((action) => t(`settings.privacy.action.${action}`, action)).join('/')}` : ''}
                 </span>
               ))}
             </div>

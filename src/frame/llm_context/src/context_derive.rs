@@ -1,8 +1,8 @@
 //! Deriving a child context from a parent snapshot.
 //!
 //! Two constructions, both pure (the parent snapshot is only read) and both
-//! valid whatever the parent is doing — running, suspended on a tool
-//! (`PendingTool`), or in the middle of a tool batch / behavior step:
+//! valid whatever the parent is doing — running, suspended on the context
+//! limit, or in the middle of a tool batch / behavior step:
 //!
 //! - [`derive_child`] — *create-sub-context*: the child has its own request
 //!   (system, model, tools, budget) and takes from the parent only what the
@@ -16,15 +16,20 @@
 //! of its own. What it inherited is reported as an [`InheritBoundary`] so
 //! the host records only what the child adds.
 //!
-//! Nothing here relaxes [`crate::LLMContext::inject`] or
-//! [`crate::snapshot_overrides::rebuild_with_inherit`]: the parent still has
+//! Nothing here relaxes [`crate::LLMContext::inject`]: the parent still has
 //! to be resumed through its own fill.
+//!
+//! The way back of a sub context a tool call ran is
+//! [`replace_tool_result`]: its result becomes the result of that call in
+//! the caller's history.
 
-use buckyos_api::{AiMessage, AiRole};
+use buckyos_api::{AiContent, AiMessage, AiRole, AiToolResultContent};
 use serde::{Deserialize, Serialize};
 
 use crate::behavior_loop::StepRecord;
-use crate::request::{BudgetSpec, ContextOwnerRef, LLMContextRequest, OutputSpec, ToolPolicy};
+use serde_json::Value;
+
+use crate::request::{BudgetSpec, LLMContextRequest, OutputSpec, ToolPolicy};
 use crate::state::{LLMContextSnapshot, LLMContextState};
 use crate::suspension::{check_paired, strip_step_thinking, strip_thinking, unanswered_tool_calls};
 
@@ -173,7 +178,7 @@ pub fn derive_child(
 /// loop mode are the parent's and cannot be changed here.
 #[derive(Debug, Clone, Default)]
 pub struct ForkOptions {
-    pub owner: Option<ContextOwnerRef>,
+    pub owner: Option<Value>,
     pub trace: Option<String>,
     pub objective: Option<String>,
     /// Tool set of the branch. A different tool definition is allowed but
@@ -202,8 +207,7 @@ pub struct ForkOptions {
 /// The request keeps `behavior_name`, model and output so the inherited
 /// history renders exactly as it did for the parent. In function call mode
 /// the inherited history becomes the branch's `request.input`; in behavior
-/// mode `request.input`, steps, hot step and history inputs are kept as they
-/// are.
+/// mode `request.input`, steps and hot step are kept as they are.
 pub fn fork_snapshot(
     parent: &LLMContextSnapshot,
     options: ForkOptions,
@@ -218,7 +222,7 @@ pub fn fork_snapshot(
             ));
         }
     }
-    let open_batch = pstate.has_continuation() || !pstate.pending_calls().is_empty();
+    let open_batch = pstate.has_continuation();
     let behavior = !request.behavior_name.is_empty();
     let prefix = request.input.len();
     let extends_input =
@@ -286,7 +290,6 @@ pub fn fork_snapshot(
     state.steps = pstate.steps.clone();
     state.last_step = pstate.last_step.clone();
     state.history_summaries = pstate.history_summaries.clone();
-    state.history_inputs = pstate.history_inputs.clone();
     state.last_report = None;
     state.report_end = false;
     state.next_step_index = pstate.next_step_index;
@@ -308,11 +311,75 @@ pub fn fork_snapshot(
     })
 }
 
+/// The return of a sub context a tool call ran (xAgent §3.6, T4): the
+/// caller's result for `call_id` — the placeholder the call answered with
+/// at once — becomes `content`. The caller then reads the sub context's
+/// result as the result of its own call.
+///
+/// Only a result the model has not read: the history is a function call
+/// history, `call_id` is a call of its last tool batch, nothing but that
+/// batch's results follows the batch, and no batch is in progress (the
+/// host stops a run at the inference boundary after the batch that called
+/// a sub context). Replacing it again with the same content changes
+/// nothing, so a return redone after a crash lands the same way.
+pub fn replace_tool_result(
+    snapshot: &mut LLMContextSnapshot,
+    call_id: &str,
+    content: Vec<AiToolResultContent>,
+    is_error: bool,
+) -> Result<(), DeriveError> {
+    if !snapshot.request.behavior_name.is_empty() {
+        return Err(refused(
+            "a call's result is replaced only in a function call history",
+        ));
+    }
+    let state = &mut snapshot.state;
+    if state.has_continuation() || state.suspended.is_some() {
+        return Err(refused(
+            "the context has a tool batch in progress or is suspended",
+        ));
+    }
+    let batch = state
+        .accumulated
+        .iter()
+        .rposition(|m| {
+            m.role == AiRole::Assistant
+                && m.content.iter().any(|c| matches!(c, AiContent::ToolUse { .. }))
+        })
+        .ok_or_else(|| refused("the history has no tool call"))?;
+    let called = state.accumulated[batch]
+        .content
+        .iter()
+        .any(|c| matches!(c, AiContent::ToolUse { call_id: id, .. } if id == call_id));
+    if !called {
+        return Err(refused(format!(
+            "call `{call_id}` is not in the last tool batch"
+        )));
+    }
+    let results = &mut state.accumulated[batch + 1..];
+    if results.iter().any(|m| m.role != AiRole::Tool) {
+        return Err(refused(format!(
+            "the history went on after the batch of call `{call_id}`"
+        )));
+    }
+    let block = results
+        .iter_mut()
+        .flat_map(|m| m.content.iter_mut())
+        .find(|c| matches!(c, AiContent::ToolResult { call_id: id, .. } if id == call_id))
+        .ok_or_else(|| refused(format!("call `{call_id}` has no result to replace")))?;
+    *block = AiContent::ToolResult {
+        call_id: call_id.to_string(),
+        content,
+        is_error,
+    };
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observation::PendingToolCall;
-    use crate::request::{ErrorPolicy, HumanPolicy, ModelPolicy};
+    use crate::outcome::ContextLimitKind;
+    use crate::request::{ErrorPolicy, ModelPolicy};
     use crate::state::{ActionStep, Suspension, ToolBatch};
     use buckyos_api::{AiContent, AiResponse, AiToolCall};
     use serde_json::json;
@@ -356,9 +423,7 @@ mod tests {
 
     fn request(behavior: &str, input: Vec<AiMessage>) -> LLMContextRequest {
         LLMContextRequest {
-            owner: ContextOwnerRef::Agent {
-                session_id: "s".into(),
-            },
+            owner: json!({"session_id": "s"}),
             trace: None,
             objective: String::new(),
             behavior_name: behavior.into(),
@@ -367,7 +432,6 @@ mod tests {
             tool_policy: ToolPolicy::default(),
             output: OutputSpec::default(),
             budget: BudgetSpec::default(),
-            human_policy: HumanPolicy::default(),
             error_policy: ErrorPolicy::default(),
             forbid_next_behavior: false,
         }
@@ -432,16 +496,8 @@ mod tests {
         p.state.accumulated.push(tool_use(&["first", "fork", "other"]));
         p.state.accumulated.push(tool_result("first", "done"));
         p.state.tool_batch = Some(ToolBatch {
-            remaining: vec![call("other")],
+            remaining: vec![call("fork"), call("other")],
             batch_error: None,
-        });
-        p.state.suspended = Some(Suspension::PendingTool {
-            pending: vec![PendingToolCall {
-                call: call("fork"),
-                task_id: "t1".into(),
-                until_ms: None,
-            }],
-            at_ms: 5,
         });
         let d = fork_snapshot(&p, ForkOptions::default()).unwrap();
         // H = history before the triggering batch; nothing of the batch.
@@ -478,7 +534,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_of_a_behavior_parent_keeps_steps_hot_step_and_inputs() {
+    fn fork_of_a_behavior_parent_keeps_steps_and_hot_step() {
         let mut p = snap(
             "plan",
             vec![msg(AiRole::System, "S"), msg(AiRole::User, "task")],
@@ -486,11 +542,6 @@ mod tests {
         );
         p.state.steps = vec![step("plan", 0, "s0")];
         p.state.last_step = Some(step("plan", 1, "hot"));
-        p.state.history_inputs = vec![crate::behavior_loop::HistoryInputRecord {
-            source: "x".into(),
-            text: "in".into(),
-            at_ms: 1,
-        }];
         p.state.next_step_index = 3;
         p.state.next_action_id = 7;
         p.state.action_step = Some(ActionStep {
@@ -502,7 +553,6 @@ mod tests {
         assert_eq!(d.snapshot.request.behavior_name, "plan");
         assert_eq!(s.steps.len(), 1);
         assert_eq!(s.last_step.as_ref().unwrap().assistant_text, "hot");
-        assert_eq!(s.history_inputs.len(), 1);
         assert!(s.action_step.is_none(), "the step in progress is not inherited");
         assert_eq!(s.accumulated, p.request.input, "inner transcript dropped");
         assert_eq!((s.next_step_index, s.next_action_id), (3, 7));
@@ -569,12 +619,9 @@ mod tests {
             step: step("plan", 2, "in progress"),
             response: AiResponse::default(),
         });
-        p.state.suspended = Some(Suspension::PendingTool {
-            pending: vec![PendingToolCall {
-                call: call("c"),
-                task_id: "t".into(),
-                until_ms: None,
-            }],
+        p.state.suspended = Some(Suspension {
+            which: ContextLimitKind::ApproachingWindow,
+            estimated_tokens: Some(10),
             at_ms: 1,
         });
         let child = request("do", vec![msg(AiRole::System, "DO")]);
@@ -591,5 +638,92 @@ mod tests {
         // Function call children cannot take structured steps.
         let fc = request("", vec![msg(AiRole::System, "DO")]);
         assert!(derive_child(&p, fc, InheritHistory::Steps).is_err());
+    }
+
+    fn result_of(s: &LLMContextSnapshot, id: &str) -> (String, bool) {
+        s.state
+            .accumulated
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .find_map(|c| match c {
+                AiContent::ToolResult {
+                    call_id,
+                    content,
+                    is_error,
+                } if call_id == id => Some((
+                    content
+                        .iter()
+                        .filter_map(|b| match b {
+                            buckyos_api::AiToolResultContent::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<String>(),
+                    *is_error,
+                )),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    fn caller() -> LLMContextSnapshot {
+        snap(
+            "",
+            vec![msg(AiRole::System, "S"), msg(AiRole::User, "task")],
+            vec![
+                tool_use(&["a"]),
+                tool_result("a", "a-result"),
+                tool_use(&["b", "sub"]),
+                tool_result("b", "b-result"),
+                tool_result("sub", "registered"),
+            ],
+        )
+    }
+
+    fn text(t: &str) -> Vec<buckyos_api::AiToolResultContent> {
+        vec![buckyos_api::AiToolResultContent::text(t.to_string())]
+    }
+
+    #[test]
+    fn a_sub_context_result_replaces_the_placeholder_of_its_call() {
+        let mut s = caller();
+        replace_tool_result(&mut s, "sub", text("the analysis"), false).unwrap();
+        assert_eq!(result_of(&s, "sub"), ("the analysis".to_string(), false));
+        // The other results of the batch, and the history, stay.
+        assert_eq!(result_of(&s, "b").0, "b-result");
+        assert_eq!(s.state.accumulated.len(), caller().state.accumulated.len());
+        // Again, with the same result: the same history.
+        let once = serde_json::to_value(&s).unwrap();
+        replace_tool_result(&mut s, "sub", text("the analysis"), false).unwrap();
+        assert_eq!(serde_json::to_value(&s).unwrap(), once);
+        replace_tool_result(&mut s, "sub", text("failed"), true).unwrap();
+        assert_eq!(result_of(&s, "sub"), ("failed".to_string(), true));
+    }
+
+    #[test]
+    fn only_a_result_the_model_has_not_read_is_replaced() {
+        // A call of an earlier batch.
+        let mut s = caller();
+        assert!(replace_tool_result(&mut s, "a", text("x"), false).is_err());
+        // The history went on after the batch.
+        let mut s = caller();
+        s.state.accumulated.push(msg(AiRole::User, "<<budget>>"));
+        assert!(replace_tool_result(&mut s, "sub", text("x"), false).is_err());
+        let mut s = caller();
+        s.state.accumulated.push(msg(AiRole::Assistant, "a reply"));
+        assert!(replace_tool_result(&mut s, "sub", text("x"), false).is_err());
+        // A call without a result, a batch in progress, the behavior loop.
+        let mut s = caller();
+        s.state.accumulated.pop();
+        assert!(replace_tool_result(&mut s, "sub", text("x"), false).is_err());
+        let mut s = caller();
+        s.state.tool_batch = Some(ToolBatch {
+            remaining: vec![call("c")],
+            ..Default::default()
+        });
+        assert!(replace_tool_result(&mut s, "sub", text("x"), false).is_err());
+        let mut s = caller();
+        s.request.behavior_name = "b".into();
+        assert!(replace_tool_result(&mut s, "sub", text("x"), false).is_err());
+        assert_eq!(result_of(&s, "sub").0, "registered");
     }
 }

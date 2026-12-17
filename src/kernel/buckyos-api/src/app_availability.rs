@@ -26,6 +26,12 @@ pub const TOKEN_PRINCIPAL_KIND_AGENT: &str = "agent";
 /// this Zone (External). The principal kind stays `user`, so a service that
 /// does not know External looks the account up, finds none and refuses.
 pub const TOKEN_EXTERNAL_CLAIM: &str = "external";
+/// DID of the Zone whose verify-hub signed the token; services refuse tokens of other Zones.
+pub const TOKEN_ZONE_CLAIM: &str = "zone";
+/// Device that vouched for a cross-Zone login (`auth_method=cross_zone_assertion`).
+pub const TOKEN_SRC_DEVICE_CLAIM: &str = "src_device";
+/// App the cross-Zone caller declared in its assertion; informational.
+pub const TOKEN_SRC_APP_CLAIM: &str = "src_app";
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -72,10 +78,13 @@ pub struct ValidatedTokenClaims {
     pub target: AuthTarget,
 }
 
-const SYSTEM_LOGIN_TARGETS: &[&str] = &["control-panel", "kernel", "system-config", "aiworkspace"];
+const SYSTEM_LOGIN_TARGETS: &[&str] =
+    &["control-panel", "kernel", "system-config", "aiworkspace", "msg-center"];
 /// System services a Control Panel user session may be delegated to without a password (the Desktop opening a
-/// page on the service's own origin): AI Workspace pages live on `aiws-<id>.<zone>` (内核架构改进 D21).
-const SYSTEM_DELEGATION_TARGETS: &[&str] = &["aiworkspace"];
+/// page on the service's own origin): AI Workspace pages live on `aiws-<id>.<zone>` (内核架构改进 D21), and the
+/// Desktop itself on `sys.<zone>` when the session was signed in on the Zone root (a DID or OAuth login, or a
+/// Zone whose root is given to an App).
+const SYSTEM_DELEGATION_TARGETS: &[&str] = &["aiworkspace", "control-panel"];
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -236,6 +245,20 @@ pub fn bind_token_external(token: &mut RPCSessionToken) {
         TOKEN_EXTERNAL_CLAIM.to_string(),
         serde_json::Value::Bool(true),
     );
+}
+
+pub fn bind_token_zone(token: &mut RPCSessionToken, zone: &str) {
+    token.extra.insert(
+        TOKEN_ZONE_CLAIM.to_string(),
+        serde_json::Value::String(zone.to_string()),
+    );
+}
+
+pub fn token_zone(token: &RPCSessionToken) -> Option<&str> {
+    token
+        .extra
+        .get(TOKEN_ZONE_CLAIM)
+        .and_then(serde_json::Value::as_str)
 }
 
 pub fn token_is_external(token: &RPCSessionToken) -> bool {
@@ -842,6 +865,22 @@ mod tests {
         assert_eq!(parsed.1, "alice");
         assert!(parse_app_instance_id("Notes@alice").is_err());
         assert!(parse_app_instance_id("../../spec@alice").is_err());
+    }
+
+    #[test]
+    fn pages_on_a_services_own_origin_sign_in_by_delegation() {
+        for service in ["aiworkspace", "control-panel"] {
+            assert!(is_system_login_target(service), "{service}");
+            assert!(is_system_delegation_target(service), "{service}");
+        }
+        for service in ["kernel", "system-config", "messagehub"] {
+            assert!(is_system_login_target(service), "{service}");
+            assert!(!is_system_delegation_target(service), "{service}");
+        }
+        for service in ["verify-hub", "scheduler", "opendan", "nfs-server"] {
+            assert!(!is_system_login_target(service), "{service}");
+            assert!(!is_system_delegation_target(service), "{service}");
+        }
     }
 
     #[test]

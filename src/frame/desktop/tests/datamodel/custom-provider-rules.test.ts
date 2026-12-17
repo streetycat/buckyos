@@ -1,6 +1,6 @@
 import {
-  applyModelRuleEdits, createCustomRulesDraft, disabledRuleModels, setRuleModelEnabled, modelRuleDraft, paginateRuleModels,
-  parseProviderRulesFile, providerRulesFile, previewRules, ruleObject, rulesJson, toProviderRuleOptions, ruleModelDefinition, replaceScopedRequestRules, validateRuleEditor,
+  applyModelRuleEdits, bindingChoice, bindingChoices, bindingLabel, createCustomRulesDraft, defaultRuleBinding, disabledRuleModels, setRuleModelEnabled, modelRuleDraft, paginateRuleModels,
+  parseProviderRulesFile, providerProtocolClients, providerRulesFile, previewRules, ruleClients, ruleObject, rulesJson, toProviderRuleOptions, ruleModelDefinition, replaceScopedRequestRules, validateRuleEditor,
 } from '../../src/api/custom_provider_rules.ts'
 
 function assert(value: unknown, message: string): asserts value {
@@ -13,18 +13,17 @@ Deno.test('model edits round-trip all categories and preserve unrelated rules', 
   const changed = applyModelRuleEdits(base, { local: {
     alias: 'openai/gpt-6-astra', routes: 'llm.chat, llm.reason, llm.chat',
     operations: '{"llm":"chat.completions"}', variants: '[]',
-    pricing: '{"currency":"USD","input_token":0.1,"output_token":0.2}',
   } }, resolved)
   const parsed = parseProviderRulesFile(rulesJson(providerRulesFile(changed)), base)
   const row = modelRuleDraft(parsed, 'local')
   assert(row.alias === 'openai/gpt-6-astra', 'alias must survive')
   assert(row.routes === 'llm.chat, llm.reason', 'tasks must be explicit and deduplicated')
   assert(row.variants === '[]', 'empty variants must override inherited variants')
-  assert(JSON.parse(row.pricing).input_token === 0.1, 'price must survive')
+  assert(row.pricing === 'null', 'rules carry no price')
+  assert(!('model_pricing' in ruleObject(parsed.instance_rules.catalog)), 'a saved catalog never carries model_pricing')
   const exact = (ruleObject(parsed.instance_rules.catalog).models as Record<string, unknown>[])[0]
   assert(JSON.stringify(exact.request_rules) === '[{"remove":["/temperature"]}]', 'editing operations must preserve request rules')
   assert(parsed.instance_rules.policy_region === 'unknown', 'unrelated instance rules must remain')
-  assert((previewRules(parsed, 'pricing') as unknown[]).length === 1, 'price preview must contain the edit')
   assert(JSON.stringify(ruleObject(base.instance_rules.catalog).models) === '[]', 'original document must remain unchanged')
 })
 
@@ -42,7 +41,8 @@ Deno.test('import rejects secrets, malformed versions and invalid task lists', (
     (file: Record<string, unknown>) => { file.api_key = 'secret' },
     (file: Record<string, unknown>) => { file.format = 'buckyos.aicc.custom-provider-rules' },
     (file: Record<string, unknown>) => { file.schema_version = 99 },
-    (file: Record<string, unknown>) => { file.revision_seq = Number.MAX_SAFE_INTEGER + 1 },
+    // Catalogs no longer carry `revision_seq`; AICC refuses unknown fields.
+    (file: Record<string, unknown>) => { file.revision_seq = 1 },
     (file: Record<string, unknown>) => { file.credentials = {} },
     (file: Record<string, unknown>) => { file.server_default_routes = { local: ['image.txt2img'] } },
     (file: Record<string, unknown>) => { file.models = {} },
@@ -98,7 +98,6 @@ Deno.test('enabling a model overrides inherited exclusions without discarding it
 Deno.test('custom rules are populated from the instance inventory without unbound preset prices', () => {
   const builtin = ruleObject(createCustomRulesDraft({}).instance_rules.catalog)
   builtin.models = [{ id: 'unrelated-gemini', operations: { llm: 'interactions.create' } }]
-  builtin.model_pricing = [{ id: 'gemini-4-argon', pricing: { currency: 'USD', input_token: 0.000002 } }]
   const actual = {
     'gemini-4-argon': {
       operations: { llm: 'interactions.background' },
@@ -116,8 +115,6 @@ Deno.test('custom rules are populated from the instance inventory without unboun
   assert(row.operations === '{}', 'adapter defaults must not become explicit operation mappings')
   assert(row.pricing === 'null', 'missing instance prices must remain empty')
   assert(JSON.parse(modelRuleDraft(file, 'priced-by-instance', actual['priced-by-instance']).pricing).input_token === 0.0000003, 'the instance discovery price must remain visible')
-  const prices = previewRules(file, 'pricing') as Record<string, unknown>[]
-  assert(prices.length === 0, 'unconfigured prices must not be written merely by previewing')
   const models = ruleObject(file.instance_rules.catalog).models as Record<string, unknown>[]
   assert(models.length === 0, 'unbound built-in models and automatic mappings must not enter the configuration')
   const saved = parseProviderRulesFile(rulesJson(providerRulesFile(applyModelRuleEdits(file, {}, actual))), file)
@@ -126,9 +123,17 @@ Deno.test('custom rules are populated from the instance inventory without unboun
 
 Deno.test('an explicitly selected preset remains an instance rule source', () => {
   const preset = ruleObject(createCustomRulesDraft({}).instance_rules.catalog)
-  preset.model_pricing = [{ id: 'configured-model', pricing: { currency: 'USD', input_token: 0.0000002 } }]
+  preset.models = [{ id: 'configured-model', operations: { llm: 'responses.create' } }]
   const file = createCustomRulesDraft({ provider_rules_id: 'chosen-provider', rules_catalog: preset })
-  assert(JSON.parse(modelRuleDraft(file, 'configured-model').pricing).input_token === 0.0000002, 'explicitly bound rules must remain editable')
+  assert(modelRuleDraft(file, 'configured-model').operations === '{\n  "llm": "responses.create"\n}', 'explicitly bound rules must remain editable')
+})
+
+Deno.test('imported rules with static prices are rejected like the AICC schema rejects them', () => {
+  const catalog = ruleObject(createCustomRulesDraft({}).instance_rules.catalog)
+  catalog.model_pricing = [{ id: 'm', pricing: { currency: 'USD', input_token: 0.000001 } }]
+  let failed = false
+  try { parseProviderRulesFile(rulesJson(catalog)) } catch { failed = true }
+  assert(failed, 'model_pricing is not a Provider rules field')
 })
 
 function editorOptions() {
@@ -163,7 +168,7 @@ Deno.test('structured editor choices use model metadata, finite LLM tasks and ad
   assert(ruleModelDefinition('endpoint', row, {}, options)?.apiTypes.includes('llm'), 'the selected built-in model must drive API choices')
   const edits = { endpoint: { alias: row.alias, routes: 'llm.chat', operations: '{}', variants: '[]' } }
   const saved = applyModelRuleEdits(file, edits, {})
-  validateRuleEditor(saved, edits, {}, options, 'gemini-interactions')
+  validateRuleEditor(saved, edits, {}, options, ['gemini-interactions'])
   assert(modelRuleDraft(saved, 'endpoint').operations === '{}', 'using a default must not create an operation override')
   for (const invalid of [
     { ...edits.endpoint, routes: 'llm.spec' },
@@ -171,7 +176,7 @@ Deno.test('structured editor choices use model metadata, finite LLM tasks and ad
     { ...edits.endpoint, variants: '[{"model_driver":"gemini","variant":"reasoning-max","match":"*","provider_options":{}}]' },
   ]) {
     let rejected = false
-    try { const data = { endpoint: invalid }; validateRuleEditor(applyModelRuleEdits(file, data, {}), data, {}, options, 'gemini-interactions') } catch { rejected = true }
+    try { const data = { endpoint: invalid }; validateRuleEditor(applyModelRuleEdits(file, data, {}), data, {}, options, ['gemini-interactions']) } catch { rejected = true }
     assert(rejected, 'unsupported tasks, operations and efforts must be rejected')
   }
 })
@@ -199,7 +204,7 @@ Deno.test('effort configuration distinguishes an explicit empty object from an u
     scoped_request_rules: { llm: '[{"remove":["/temperature"]}]' },
   } }
   const changed = applyModelRuleEdits(file, edits, {})
-  validateRuleEditor(changed, edits, {}, options, 'gemini-interactions')
+  validateRuleEditor(changed, edits, {}, options, ['gemini-interactions'])
   const variants = JSON.parse(modelRuleDraft(changed, 'endpoint').variants)
   assert(variants.length === 1 && Object.keys(variants[0].provider_options).length === 0, 'an explicit empty provider_options mapping must remain enabled')
   const disabled = applyModelRuleEdits(changed, { endpoint: { variants: '[]', effort_options: { low: '{' } } }, {})
@@ -267,4 +272,69 @@ Deno.test('per-model effort edits export standard variants without changing othe
   let rejected = false
   try { parseProviderRulesFile(rulesJson(invalid)) } catch { rejected = true }
   assert(rejected, 'the file importer must reject the nonstandard field')
+})
+
+function clientOptions() {
+  return toProviderRuleOptions({
+    revision: 1, vendors: [{ id: 'openai', revision: 1, specs: [], models: [{
+      id: 'gpt-image', providers: [], metadata: { api_types: ['llm', 'image.txt2img'] },
+    }] }],
+  }, [], [
+    { protocol_adapter_id: 'openai-responses', default_operations: { llm: 'responses.create' },
+      operations: [{ operation_id: 'responses.create', api_types: ['llm'] }] },
+    { protocol_adapter_id: 'openai-images', default_operations: { 'image.txt2img': 'images.generate' },
+      operations: [{ operation_id: 'images.generate', api_types: ['image.txt2img'] }] },
+  ])
+}
+
+Deno.test('qualified bindings and the rule-level client round-trip through the rules file', () => {
+  const options = clientOptions()
+  const clients = ['openai-responses', 'openai-images']
+  const file = createCustomRulesDraft({})
+  const edits = { local: { alias: 'openai/gpt-image', protocol_adapter_id: 'openai-images', operations: '{"llm":"openai-responses/responses.create","image.txt2img":"images.generate"}' } }
+  const changed = applyModelRuleEdits(file, edits, {})
+  validateRuleEditor(changed, edits, {}, options, clients)
+  const exported = providerRulesFile(changed)
+  assert(exported.schema_revision === 2, 'naming a client requires schema revision 2')
+  const rule = (exported.models as Record<string, unknown>[]).find((item) => item.id === 'local')!
+  assert(rule.protocol_adapter_id === 'openai-images', 'the rule-level client must be written')
+  assert(ruleObject(rule.operations).llm === 'openai-responses/responses.create', 'qualified bindings must be written unchanged')
+  const imported = parseProviderRulesFile(rulesJson(exported), file)
+  const row = modelRuleDraft(imported, 'local')
+  assert(row.protocol_adapter_id === 'openai-images' && row.operations.includes('openai-responses/responses.create'), 'the client and bindings must survive import')
+  const cleared = providerRulesFile(applyModelRuleEdits(imported, { local: { protocol_adapter_id: '' } }, {}))
+  const kept = (cleared.models as Record<string, unknown>[]).find((item) => item.id === 'local')!
+  assert(!('protocol_adapter_id' in kept) && ruleObject(kept.operations).llm === 'openai-responses/responses.create', 'clearing the client must keep the other fields')
+  assert(providerRulesFile(createCustomRulesDraft({})).schema_revision === 1, 'files that name no client keep their revision')
+  for (const invalid of [
+    { ...edits.local, protocol_adapter_id: 'claude-messages' },
+    { ...edits.local, operations: '{"image.txt2img":"openai-responses/images.generate"}' },
+    { ...edits.local, protocol_adapter_id: '', operations: '{"image.txt2img":"images.generate"}' },
+  ]) {
+    let rejected = false
+    try { const data = { local: invalid }; validateRuleEditor(applyModelRuleEdits(file, data, {}), data, {}, options, clients) } catch { rejected = true }
+    assert(rejected, 'clients outside the instance and operations of the wrong client must be rejected')
+  }
+})
+
+Deno.test('bindings display as client and operation and choices span the client set', () => {
+  assert(bindingLabel('openai-images/images.generate') === 'openai-images · images.generate', 'qualified bindings show the client')
+  assert(bindingLabel('responses.create') === 'responses.create', 'bare bindings have no client part')
+  const clients = ruleClients(clientOptions(), ['openai-responses', 'openai-images', 'missing'], 'openai-responses')
+  assert(clients.map((client) => client.id).join() === 'openai-responses,openai-images', 'unknown clients are skipped')
+  assert(JSON.stringify(bindingChoices(clients, 'openai-responses', 'image.txt2img')) === '["openai-images/images.generate"]', 'other clients are qualified')
+  assert(bindingChoice('openai-responses/responses.create', 'openai-responses') === 'responses.create', 'the primary client is bare')
+  const row = modelRuleDraft(createCustomRulesDraft({}), 'local')
+  assert(defaultRuleBinding(row, {}, clients, 'openai-responses', 'image.txt2img') === 'openai-images/images.generate', 'defaults come from the client set')
+  const resolved = { operations: { 'image.txt2img': 'openai-images/images.generate', llm: 'openai-responses/responses.create' } }
+  assert(defaultRuleBinding(row, resolved, clients, 'openai-responses', 'llm') === 'openai-responses/responses.create', 'the server binding is the default')
+})
+
+Deno.test('provider client sets follow the catalog for Known Providers and their own list for custom ones', () => {
+  const catalog = {
+    providers: [{ provider_profile_id: 'glm', protocol_adapter_id: 'legacy-openai-chat-completions', extra_protocol_adapters: ['openai-embeddings', 'glm-video'] }],
+  } as unknown as Parameters<typeof providerProtocolClients>[1]
+  assert(providerProtocolClients({ provider_profile_id: 'glm', protocol_adapter_id: 'legacy-openai-chat-completions' }, catalog).join() === 'legacy-openai-chat-completions,openai-embeddings,glm-video', 'Known Providers list their declared clients in order')
+  assert(providerProtocolClients({ provider_profile_id: 'custom', protocol_adapter_id: 'openai-responses', protocol_adapters: [{ id: 'openai-responses' }, { id: 'claude-messages' }, { id: 'openai-images' }] }, catalog).join() === 'openai-responses,claude-messages,openai-images', 'custom instances list exactly their own clients')
+  assert(providerProtocolClients({ provider_profile_id: 'custom', protocol_adapter_id: 'claude-messages' }, null).join() === 'claude-messages', 'without a list only the default client is known')
 })

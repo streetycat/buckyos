@@ -2,6 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { readFileSync } from 'node:fs'
 import { defaultRequest, fieldDefault, importRequest, PLAYGROUND_APIS, record, resourceUrl, taskResponse, validateRequest, type JsonObject, type PlaygroundField } from '../../src/app/ai-center/datamodel/playground'
 import type { ApiType } from '../../src/app/ai-center/mock/types'
+import { openFromAllApps } from './fixtures/desktop'
 
 const apis = Object.keys(PLAYGROUND_APIS) as ApiType[]
 const resource = { kind: 'url', url: 'https://example.com/input.png' }
@@ -66,9 +67,10 @@ async function serviceFixture(page: Page, mode = 'success') {
 async function openPlayground(page: Page, chinese = false) {
   await page.addInitScript((locale) => localStorage.setItem('buckyos.prototype.locale.v1', locale), chinese ? 'zh-CN' : 'en')
   await page.goto('/?aiccScenario=populated')
-  if ((page.viewportSize()?.width ?? 1280) < 768) await page.getByTestId('desktop-app-ai-center').tap()
-  else await page.getByTestId('desktop-app-ai-center').click()
-  await page.getByRole('button', { name: 'Playground', exact: true }).click()
+  const phone = (page.viewportSize()?.width ?? 1280) < 768
+  await openFromAllApps(page, 'ai-center')
+  // A phone's pages are tabs in the title row's second row.
+  await page.getByRole(phone ? 'tab' : 'button', { name: chinese ? '测试台' : 'Playground', exact: true }).click()
 }
 async function llmInput(page: Page) {
   await page.getByRole('combobox', { name: 'Exact model', exact: true }).selectOption('llm@test-provider')
@@ -149,7 +151,7 @@ test('all API forms import and submit canonical parameters without losing extens
     const params = { ...sample(api), session_id: 'session-keep' }
     await page.getByRole('textbox', { name: 'Request JSON to import' }).fill(JSON.stringify({ method: PLAYGROUND_APIS[api].method, params }))
     await page.getByRole('button', { name: 'Extract parameters', exact: true }).click()
-    await expect(page.getByRole('combobox', { name: 'API Type', exact: true })).toHaveValue(api)
+    await expect(page.getByRole('combobox', { name: 'API type', exact: true })).toHaveValue(api)
     await page.getByRole('button', { name: 'Run request', exact: true }).click()
     await expect(page.getByRole('region', { name: 'Call result' })).toContainText('Succeeded')
     const submitted = await page.evaluate(() => (globalThis as unknown as { playgroundLastRequest: unknown }).playgroundLastRequest)
@@ -187,7 +189,7 @@ test('internet search checkbox submits explicit opt-in and round-trips imported 
   await page.getByRole('textbox', { name: 'Request JSON to import' }).fill(JSON.stringify({ method: 'chat.completions.create', params: { ...sample('llm'), web_search: true } }))
   await page.getByRole('button', { name: 'Extract parameters', exact: true }).click()
   await expect(search).toBeChecked()
-  await page.getByRole('combobox', { name: 'API Type', exact: true }).selectOption('decision')
+  await page.getByRole('combobox', { name: 'API type', exact: true }).selectOption('decision')
   await expect(search).toHaveCount(0)
 })
 
@@ -221,7 +223,7 @@ test('guided chat, validation, navigation persistence and full result details', 
 test('URL, data URL and file input, plus invalid import leaves the form intact', async ({ page }) => {
   await serviceFixture(page)
   await openPlayground(page)
-  await page.getByRole('combobox', { name: 'API Type', exact: true }).selectOption('image.inpaint')
+  await page.getByRole('combobox', { name: 'API type', exact: true }).selectOption('image.inpaint')
   await page.getByRole('combobox', { name: 'Exact model', exact: true }).selectOption('image.inpaint@test-provider')
   await page.getByRole('textbox', { name: 'image URL', exact: true }).fill('https://example.com/photo.png')
   await page.getByRole('combobox', { name: 'mask Input mode', exact: true }).selectOption('base64')
@@ -280,7 +282,7 @@ test('empty models and model-load retry', async ({ page }) => {
   await page.unroute('**/src/api/aicc_playground.ts*')
   await serviceFixture(page, 'empty')
   await page.reload()
-  await page.getByTestId('desktop-app-ai-center').click()
+  await openFromAllApps(page, 'ai-center')
   await page.getByRole('button', { name: 'Playground', exact: true }).click()
   await expect(page.getByText('No connected model supports', { exact: false })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Run request', exact: true })).toBeDisabled()
@@ -297,7 +299,7 @@ test('mobile Chinese page fits the viewport', async ({ page }, testInfo) => {
   await page.getByRole('textbox', { name: 'messages[0].content[0].text', exact: true }).fill('你好')
   await page.getByRole('button', { name: '发起调用', exact: true }).click()
   await expect(page.getByRole('region', { name: '调用结果' })).toContainText('调用成功')
-  const main = page.locator('main').filter({ has: page.getByRole('heading', { name: 'Playground', exact: true }) }).last()
+  const main = page.locator('main').filter({ has: page.getByRole('heading', { name: '测试台', exact: true }) }).last()
   expect(await main.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
   await page.screenshot({ path: testInfo.outputPath('playground-mobile.png') })
 })
@@ -320,7 +322,7 @@ test('file completion preserves recent edits and cannot overwrite another API fo
   await serviceFixture(page)
   await openPlayground(page)
   await page.evaluate(() => { (globalThis as unknown as { deferResourceImport: boolean }).deferResourceImport = true })
-  await page.getByRole('combobox', { name: 'API Type', exact: true }).selectOption('image.inpaint')
+  await page.getByRole('combobox', { name: 'API type', exact: true }).selectOption('image.inpaint')
   await page.getByRole('combobox', { name: 'image Input mode', exact: true }).selectOption('file')
   const file = { name: 'image.png', mimeType: 'image/png', buffer: Buffer.from('image') }
   await page.getByLabel('image Choose file', { exact: true }).setInputFiles(file)
@@ -331,7 +333,7 @@ test('file completion preserves recent edits and cannot overwrite another API fo
   await expect(page.getByRole('textbox', { name: 'prompt', exact: true })).toHaveValue('Latest prompt')
   await page.getByLabel('image Choose file', { exact: true }).setInputFiles({ ...file, name: 'next.png' })
   await expect(page.getByText('Importing file…', { exact: false })).toBeVisible()
-  await page.getByRole('combobox', { name: 'API Type', exact: true }).selectOption('audio.tts')
+  await page.getByRole('combobox', { name: 'API type', exact: true }).selectOption('audio.tts')
   await page.getByRole('textbox', { name: 'text', exact: true }).fill('Keep this text')
   await page.evaluate(() => (globalThis as unknown as { resumeFileRead: () => void }).resumeFileRead())
   await page.getByText('Request preview', { exact: true }).click()

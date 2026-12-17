@@ -2,6 +2,7 @@ import { fetchCurrentAccount } from '../../../api/account.ts'
 import { parseUserType, userTypeCanCreateAgents } from '../../../api/user_type.ts'
 import { fetchAppList } from '../../../api/app_mgr.ts'
 import {
+  callControlPanel,
   fetchAgentList,
   fetchUserDetail,
   fetchUserGroups,
@@ -16,7 +17,9 @@ import {
   mockSelf,
 } from '../mock/seed'
 import type {
+  AgentEntity,
   LocalUserEntity,
+  MainAgentChoice,
   UserGroupsInfo,
   UsersAgentsSnapshot,
 } from './types'
@@ -66,6 +69,39 @@ async function forEachWithConcurrency<T>(
     }
   })
   await Promise.all(runners)
+}
+
+interface MainAgentView {
+  agent_id: string | null
+  did: string | null
+  explicit: boolean
+}
+
+function toMainAgentChoice(view: MainAgentView): MainAgentChoice {
+  return { agentId: view.agent_id ?? null, explicit: Boolean(view.explicit) }
+}
+
+/** `user.main_agent.set`; `agentId: null` goes back to the earliest Agent. */
+export async function setMainAgent(userId: string, agentId: string | null): Promise<{ data: MainAgentChoice | null; error: unknown }> {
+  const { data, error } = await callControlPanel<MainAgentView>('user.main_agent.set', { user_id: userId, agent_id: agentId })
+  return { data: data ? toMainAgentChoice(data) : null, error }
+}
+
+/** `user.main_agent.get` of one user; null when it cannot be read. */
+export async function fetchMainAgent(userId: string): Promise<MainAgentChoice | null> {
+  const { data } = await callControlPanel<MainAgentView>('user.main_agent.get', { user_id: userId })
+  return data ? toMainAgentChoice(data) : null
+}
+
+/** The main Agent of every owner in the list; an owner whose answer fails is left out. */
+async function loadMainAgents(agents: AgentEntity[]): Promise<Record<string, MainAgentChoice>> {
+  const owners = [...new Set(agents.map((agent) => agent.ownerUserId))]
+  const out: Record<string, MainAgentChoice> = {}
+  await forEachWithConcurrency(owners, APP_LIST_CONCURRENCY, async (owner) => {
+    const choice = await fetchMainAgent(owner)
+    if (choice) out[owner] = choice
+  })
+  return out
 }
 
 /** Groups and projection rules are for admins only; anyone else (or a failed read) gets null. */
@@ -119,13 +155,15 @@ export async function fetchUsersAgentsSnapshot(): Promise<UsersAgentsSnapshot> {
   const self = toSelfEntity(selfDetail, selfApps, empty.self)
   const now = new Date().toISOString()
   const localUsers = usersResult.data
-    ? toVisibleLocalUserEntities(usersResult.data.users, appsByUser, self.id, now)
+    ? toVisibleLocalUserEntities(usersResult.data.users, appsByUser, self.id, now, usersResult.data.zone_owner ?? null)
     : []
   const userType = viewerType || String(selfDetail?.user_type ?? '')
+  const agents = (agentsResult.data?.agents ?? []).map(toAgentEntity)
 
   return {
     self,
-    agents: (agentsResult.data?.agents ?? []).map(toAgentEntity),
+    agents,
+    mainAgents: await loadMainAgents(agents),
     localUsers,
     entityGroups: [],
     canCreateAgents: Boolean(userType) && userTypeCanCreateAgents(userType),
@@ -135,12 +173,13 @@ export async function fetchUsersAgentsSnapshot(): Promise<UsersAgentsSnapshot> {
 }
 
 /** The mock keeps its seed people and takes the account facts (type, groups, permissions) from the mock control panel. */
-function withAccountFacts(user: LocalUserEntity, listed: UserInfo | undefined, now: string): LocalUserEntity {
+function withAccountFacts(user: LocalUserEntity, listed: UserInfo | undefined, now: string, zoneOwner: string | null): LocalUserEntity {
   if (!listed) return user
-  const facts = toLocalUserEntity(listed, [], now)
+  const facts = toLocalUserEntity(listed, [], now, zoneOwner)
   return {
     ...user,
     role: facts.role,
+    isZoneOwner: facts.isZoneOwner,
     groups: facts.groups,
     passwordChangeAllowed: facts.passwordChangeAllowed,
     passwordChangeOverride: facts.passwordChangeOverride,
@@ -162,11 +201,13 @@ export async function fetchMockUsersAgentsSnapshot(): Promise<UsersAgentsSnapsho
   if (!usersResult.data) throw usersResult.error ?? new Error('user.list failed')
   const userGroups = await loadUserGroups(viewerIsAdmin)
   const listed = new Map((usersResult.data?.users ?? []).map((user) => [user.user_id, user]))
+  const zoneOwner = usersResult.data.zone_owner ?? null
   const now = new Date().toISOString()
   const base = createMockUsersAgentsSnapshot()
   const contact = (selfResult.data?.local_profile?.private_extra?.system_contact ?? {}) as UserContactSettings
   const profile = (selfResult.data?.profile ?? {}) as Record<string, unknown>
   const avatarUrl = usableImageUrl(profile.avatar)
+  const agents = (agentsResult.data?.agents ?? []).map(toAgentEntity)
   return {
     ...base,
     self: {
@@ -174,14 +215,16 @@ export async function fetchMockUsersAgentsSnapshot(): Promise<UsersAgentsSnapsho
       id: account?.user_id ?? base.self.id,
       role: parseUserType(selfResult.data?.user_type ?? account?.user_type) ?? 'unknown',
       socialAccounts: toSocialAccounts(contact.bindings),
+      canChangePassword: selfResult.data?.allow_password_change === true,
       ...(avatarUrl ? { avatarUrl } : {}),
       ...(typeof profile.bio === 'string' ? { bio: profile.bio } : {}),
     },
-    agents: (agentsResult.data?.agents ?? []).map(toAgentEntity),
-    localUsers: toVisibleLocalUserEntities(usersResult.data.users, new Map(), account?.user_id ?? base.self.id, now)
+    agents,
+    mainAgents: await loadMainAgents(agents),
+    localUsers: toVisibleLocalUserEntities(usersResult.data.users, new Map(), account?.user_id ?? base.self.id, now, zoneOwner)
       .map((user) => {
         const seed = base.localUsers.find((item) => item.id === user.id)
-        return seed ? { ...withAccountFacts(seed, listed.get(user.id), now), status: user.status, isOnline: user.isOnline } : user
+        return seed ? { ...withAccountFacts(seed, listed.get(user.id), now, zoneOwner), status: user.status, isOnline: user.isOnline } : user
       }),
     canCreateAgents: userTypeCanCreateAgents(account?.user_type),
     viewerIsAdmin,
@@ -200,12 +243,12 @@ export function createEmptyUsersAgentsSnapshot(): UsersAgentsSnapshot {
     createdAt,
     info: {},
     settings: {},
-    twoFactorEnabled: false,
-    lastLogin: 'Unknown',
+    canChangePassword: false,
   }
   return {
     self,
     agents: [],
+    mainAgents: {},
     localUsers: [],
     entityGroups: [],
     canCreateAgents: false,
@@ -218,6 +261,7 @@ export function createMockUsersAgentsSnapshot(): UsersAgentsSnapshot {
   return {
     self: structuredClone(mockSelf),
     agents: [],
+    mainAgents: {},
     localUsers: structuredClone(mockLocalUsers),
     entityGroups: [],
     canCreateAgents: true,

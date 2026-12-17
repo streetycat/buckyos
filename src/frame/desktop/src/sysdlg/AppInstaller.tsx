@@ -28,7 +28,12 @@ import type {
 import { DetailPage } from '../app/app-service/pages/DetailPage'
 import { RuntimeSummary } from '../app/app-service/components/RuntimeSummary'
 import { isMockRuntime } from '../runtime'
-import { cancelInstallTask, getInstallTaskStatus, type InstallTaskSnapshot } from '../api/app_install'
+import { NOTIFY_PERMISSION } from '../shared/permissions.ts'
+import { useWindowDialog } from '../desktop/windows/dialogs'
+import { readZoneFiles } from './select/zoneFiles'
+import { RealInstaller } from './app_installer/RealInstaller'
+import { pickPackage } from './app_installer/pick'
+import type { AppInstallerDialogResult, PikgInstalledResult, PikgInstallerLaunch } from './app_installer/launch'
 
 const targetSchema = z
   .object({
@@ -105,6 +110,7 @@ export function parseAppInstallerLaunchQuery(
     }
   }
   if (
+    isMockRuntime() &&
     options?.target &&
     !targets.some(
       (n) =>
@@ -281,11 +287,11 @@ function CheckStep({
           {t('app22.check.identity')}
         </summary>
         <dl>
-          <Row label="AppDID">{app.did}</Row>
-          <Row label="AppDoc Object ID">{app.object_id}</Row>
+          <Row label={t('app22.identity.appDid')}>{app.did}</Row>
+          <Row label={t('app22.identity.appDocId')}>{app.object_id}</Row>
           <Row label={t('app22.check.objectOwner')}>{app.owner}</Row>
-          <Row label="controller">{app.controller}</Row>
-          <Row label="author">{app.author}</Row>
+          <Row label={t('app22.identity.controller')}>{app.controller}</Row>
+          <Row label={t('app22.identity.author')}>{app.author}</Row>
           {draft.source.referrer && (
             <Row label={t('app22.referrer')}>{draft.source.referrer}</Row>
           )}
@@ -640,7 +646,21 @@ function PlanStep({
           )}
           <section data-testid="app-installer-permissions">
             <h3 className="text-sm font-semibold">{t('app22.permissions')}</h3>
-            {draft.app.permissions.map((permission) => (
+            {draft.app.permissions.some(item => item.scope_path === 'sso/share/directed') && <label className="block text-sm">
+              {t('sso.share.level', 'Resource invitations')}
+              <select className="ml-2" value={p.permissions.some(item => item.scope_path === 'sso/share/open') ? 'open' : p.permissions.some(item => item.scope_path === 'sso/share/directed') ? 'directed' : 'disabled'}
+                onChange={e => {
+                  const level=e.target.value
+                  const selected=draft.app.permissions.filter(item => item.scope_path === 'sso/share/directed' && level !== 'disabled' || item.scope_path === 'sso/share/open' && level === 'open')
+                  form.setValue('install_params.permissions',[...p.permissions.filter(item=>!['sso/share/directed','sso/share/open'].includes(item.scope_path)),...selected])
+                  update()
+                }}>
+                <option value="disabled">{t('sso.share.disabled','Disabled')}</option>
+                <option value="directed">{t('sso.share.directed','Directed only')}</option>
+                {draft.app.permissions.some(item => item.scope_path === 'sso/share/open') && <option value="open">{t('sso.share.open','Directed and open')}</option>}
+              </select>
+            </label>}
+            {draft.app.permissions.filter(item=>!['sso/share/directed','sso/share/open'].includes(item.scope_path)).map((permission) => (
               <label
                 key={permission.scope_path}
                 className="flex min-h-14 items-center gap-3 text-sm"
@@ -664,10 +684,20 @@ function PlanStep({
                     update()
                   }}
                 />
-                <span className="min-w-0 break-all">
-                  {permission.scope_path} · {permission.actions.join(', ')} ·{' '}
-                  {t(permission.required ? 'app22.required' : 'app22.optional')}
-                </span>
+                {permission.scope_path === NOTIFY_PERMISSION ? (
+                  <span className="min-w-0" data-testid="app-installer-permission-notify">
+                    {t('permission.notify', 'Send you notifications')} ·{' '}
+                    {t(permission.required ? 'app22.required' : 'app22.optional')}
+                    <span className="block text-xs leading-5 text-[var(--cp-muted)]">
+                      {t('permission.notifyHint', 'You can turn this off later in Settings → Notifications.')}
+                    </span>
+                  </span>
+                ) : (
+                  <span className="min-w-0 break-all">
+                    {permission.scope_path} · {permission.actions.join(', ')} ·{' '}
+                    {t(permission.required ? 'app22.required' : 'app22.optional')}
+                  </span>
+                )}
               </label>
             ))}
           </section>
@@ -858,7 +888,7 @@ function PlanStep({
             </Row>
             <Row label={t('app22.permissions')}>
               {p.permissions
-                .map((v) => `${v.scope_path} (${v.actions.join(', ')})`)
+                .map((v) => v.scope_path === NOTIFY_PERMISSION ? t('permission.notify', 'Send you notifications') : `${v.scope_path} (${v.actions.join(', ')})`)
                 .join('; ')}
             </Row>
             <Row label={t('app22.autoStart')}>
@@ -916,118 +946,6 @@ function PlanStep({
     </div>
   )
 }
-function LiveInstallTask(
-  { taskId, onBackground }: { taskId: string; onBackground: () => void },
-) {
-  const { t } = useI18n()
-  const [snapshot, setSnapshot] = useState<InstallTaskSnapshot | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [busy, setBusy] = useState(false)
-  const busyRef = useRef(false)
-  const [refresh, setRefresh] = useState(0)
-  const [cleanupPending, setCleanupPending] = useState(false)
-  useEffect(() => {
-    let active = true
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const load = async () => {
-      let terminal = false
-      try {
-        const status = await getInstallTaskStatus(taskId)
-        if (!active) return
-        setSnapshot(status)
-        setError(null)
-        terminal = status.task_phase === 'Terminal'
-        if (terminal) window.dispatchEvent(new Event('buckyos-apps-changed'))
-      } catch (cause) {
-        if (active) {
-          setError(cause instanceof Error ? cause.message : String(cause))
-        }
-      }
-      if (active && !terminal) timer = setTimeout(() => void load(), 5000)
-    }
-    void load()
-    return () => {
-      active = false
-      clearTimeout(timer)
-    }
-  }, [taskId, refresh])
-  const cancel = async (force: boolean) => {
-    if (busyRef.current) return
-    busyRef.current = true
-    setBusy(true)
-    setError(null)
-    try {
-      const result = await cancelInstallTask(taskId, force)
-      setCleanupPending(result.cleanup_pending)
-      setRefresh((value) => value + 1)
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      busyRef.current = false
-      setBusy(false)
-    }
-  }
-  return (
-    <div className='space-y-5' data-testid='app-installer-live-task'>
-      <h2 className='text-lg font-semibold'>
-        {t(
-          snapshot?.task_outcome === 'Canceled'
-            ? 'app22.installCanceled'
-            : snapshot?.task_outcome === 'Succeeded'
-            ? 'app22.installComplete'
-            : snapshot?.task_outcome === 'Failed'
-            ? 'app22.installFailed'
-            : snapshot?.task_phase === 'Waiting'
-            ? 'app22.installWaiting'
-            : 'app22.executing',
-        )}
-      </h2>
-      <p data-testid='app-installer-task-id' className='break-all text-xs'>
-        {taskId}
-      </p>
-      {snapshot
-        ? (
-          <section role='status'>
-            <p>{snapshot.app_name} {snapshot.app_version}</p>
-            <p>
-              {snapshot.progress?.message ?? (snapshot.stage
-                ? t(`app22.stage.${snapshot.stage}`, snapshot.stage)
-                : snapshot.task_phase)}
-            </p>
-          </section>
-        )
-        : <Loader2 className='animate-spin' size={24} />}
-      {error && <p role='alert' className='break-all text-sm'>{error}</p>}
-      {snapshot?.error && snapshot.task_outcome !== 'Canceled' && (
-        <p role='alert' className='break-all text-sm'>
-          {snapshot.error.message}
-        </p>
-      )}
-      {cleanupPending && <p role='status'>{t('app22.cleanupPending')}</p>}
-      <footer className='flex flex-wrap gap-2 border-t border-[var(--cp-border)] pt-4'>
-        {snapshot?.available_actions?.includes('cancel') &&
-          snapshot.task_phase !== 'Terminal' && (
-          <>
-            <Button disabled={busy} onClick={() => void cancel(false)}>
-              {t('app22.cancelTask')}
-            </Button>
-            <Button disabled={busy} onClick={() => void cancel(true)}>
-              {t('app22.forceCancelTask')}
-            </Button>
-          </>
-        )}
-        <Button
-          disabled={busy}
-          onClick={() => setRefresh((value) => value + 1)}
-        >
-          {t('app22.recheck')}
-        </Button>
-        <Button onClick={onBackground}>{t('app22.background')}</Button>
-      </footer>
-    </div>
-  )
-}
-
 function TaskStep({
   task,
   onFollowTask,
@@ -1149,7 +1067,7 @@ function TaskStep({
           <dl>
             <Row label={t('app22.version')}>{task.result.version}</Row>
             <Row label={t('app22.owner')}>{task.owner_user_id}</Row>
-            <Row label="AppInstanceId">{task.app_instance_id}</Row>
+            <Row label={t('app22.identity.instanceId')}>{task.app_instance_id}</Row>
             <Row label={t('app22.address')}>
               {task.result.address ?? t('app22.assigned')}
             </Row>
@@ -1159,13 +1077,13 @@ function TaskStep({
               {t('app22.diagnostics')}
             </summary>
             <dl>
-              <Row label="AppName">
+              <Row label={t('app22.identity.name')}>
                 {task.result.app_name ?? t('app22.assigned')}
               </Row>
-              <Row label="AppHostName">
+              <Row label={t('app22.identity.hostname')}>
                 {task.result.app_host_name ?? t('app22.assigned')}
               </Row>
-              <Row label="AppIndex">
+              <Row label={t('app22.identity.index')}>
                 {task.result.app_index ?? t('app22.assigned')}
               </Row>
             </dl>
@@ -1185,8 +1103,8 @@ function TaskStep({
           <Row label={t('app22.components')}>
             {task.plan.input.install_params.selected_components.join(', ')}
           </Row>
-          <Row label="AppDID">{task.app.did}</Row>
-          <Row label="AppDoc Object ID">{task.app.object_id}</Row>
+          <Row label={t('app22.identity.appDid')}>{task.app.did}</Row>
+          <Row label={t('app22.identity.appDocId')}>{task.app.object_id}</Row>
         </dl>
       </details>
       <footer className="flex flex-wrap gap-2 border-t border-[var(--cp-border)] pt-4">
@@ -1268,13 +1186,23 @@ function TaskStep({
     </div>
   )
 }
-export interface AppInstallerProps {
+interface InstallerContentProps {
   launchParams: AppInstallerInternalParams
   onBackground: () => void
   onChangeSource: () => void
   onClose: () => void
   onViewApp: (id: string) => void
   onTaskCreated?: (id: string) => void
+}
+/** The dialog's parameters: the public ones, an internal draft (prototype), or what a Desktop caller opens it with. */
+export type AppInstallerDialogParams = AppInstallerInternalParams | PikgInstallerLaunch
+export interface AppInstallerProps extends Omit<InstallerContentProps, 'launchParams'> {
+  launchParams: AppInstallerDialogParams
+  onInstalled?: (result: PikgInstalledResult) => void
+  /** `page`: a page of a phone window, whose title row names it and closes it. */
+  presentation?: 'card' | 'page'
+  /** False on a page without the Desktop (a standalone App's embed): nothing opens other windows from it. */
+  shell?: boolean
 }
 function InstallerContent({
   launchParams,
@@ -1283,7 +1211,7 @@ function InstallerContent({
   onClose,
   onViewApp,
   onTaskCreated,
-}: AppInstallerProps) {
+}: InstallerContentProps) {
   const store = useSharedAppServiceStore()
   const { t } = useI18n()
   const [state, setState] = useState<{
@@ -1392,7 +1320,6 @@ function InstallerContent({
   }, [launchKey, scopeKey, store])
   const draft = state.draft_id ? store.getDraft(state.draft_id) : null
   const task = state.task_id ? store.getTask(state.task_id) : null
-  const liveTaskId = !isMockRuntime() ? state.task_id : undefined
   const exit = (callback: () => void) => {
     if (draft) store.releaseDraft(draft.draft_id)
     callback()
@@ -1403,7 +1330,7 @@ function InstallerContent({
   }
   const error =
     state.error ??
-    (state.task_id && !task && !liveTaskId
+    (state.task_id && !task
       ? store.taskReadError(state.task_id)
       : state.draft_id && !draft
         ? 'DRAFT_NOT_FOUND'
@@ -1411,11 +1338,11 @@ function InstallerContent({
   return (
     <section
       data-testid="app-installer-dialog"
-      className="min-w-0 rounded-[22px] border border-[var(--cp-border)] bg-[var(--cp-surface)] text-[var(--cp-text)] shadow-[var(--cp-window-shadow)]"
+      className="min-w-0 rounded-[16px] border border-[var(--cp-border)] bg-[var(--cp-surface)] text-[var(--cp-text)] shadow-[var(--cp-window-shadow)]"
     >
       <header className="flex items-start justify-between gap-3 border-b border-[var(--cp-border)] p-5">
         <div>
-          <h1 className="font-display text-lg font-semibold">
+          <h1 className="text-lg font-medium">
             {t('app22.title')}
           </h1>
           <p className="mt-1 text-xs text-[var(--cp-muted)]">
@@ -1440,8 +1367,6 @@ function InstallerContent({
               <Button onClick={() => exit(onClose)}>{t('common.close')}</Button>
             </div>
           </div>
-        ) : liveTaskId ? (
-          <LiveInstallTask key={liveTaskId} taskId={liveTaskId} onBackground={onBackground} />
         ) : task ? (
           <TaskStep
             key={task.task_id}
@@ -1483,6 +1408,88 @@ function InstallerContent({
     </section>
   )
 }
+const PACKAGE_LAUNCH_KEYS = ['zonePath', 'file', 'object', 'pick', 'reconfigure', 'rollback', 'taskId'] as const
+const isPackageLaunch = (params: AppInstallerDialogParams): boolean => PACKAGE_LAUNCH_KEYS.some((key) => key in params)
+
+/** The real backend's launch for any dialog parameter; a prototype draft has no real counterpart. */
+function realLaunch(params: AppInstallerDialogParams): PikgInstallerLaunch | null {
+  if (isPackageLaunch(params)) return params as PikgInstallerLaunch
+  if ('draft_id' in params) return null
+  if ('task_id' in params) return { taskId: params.task_id }
+  const { identifier, ref } = params as { identifier: string; ref?: string }
+  return { identifier, ...(ref ? { ref } : {}) }
+}
+
+/**
+ * The prototype runtime opens a package by its bytes: a Zone file is read, a picked one taken as it is, and the mock
+ * store makes a draft of it the way the App Service source page does.
+ */
+function MockPackageLaunch({ launch, ...props }: Omit<InstallerContentProps, 'launchParams'> & { launch: PikgInstallerLaunch }) {
+  const store = useSharedAppServiceStore()
+  const windowDialog = useWindowDialog()
+  const { t } = useI18n()
+  const [state, setState] = useState<{ draft_id?: string; task_id?: string; error?: string }>({})
+  const started = useRef(false)
+  useEffect(() => {
+    if (started.current) return
+    started.current = true
+    const resolve = async () => {
+      if ('taskId' in launch) return setState({ task_id: launch.taskId })
+      let file: File | null = null
+      if ('file' in launch) file = launch.file
+      else if ('zonePath' in launch) file = (await readZoneFiles([{ origin: 'zone', kind: 'file', source: { kind: 'cyfs-path', path: `cyfs://${launch.zonePath}` }, hints: {} }]))[0]
+      else if ('pick' in launch) {
+        const picked = await pickPackage(windowDialog, t('appInstaller.pick.title', 'Choose an application package'))
+        if (!picked) return props.onClose()
+        file = picked.kind === 'file' ? picked.file
+          : picked.kind === 'zone' ? (await readZoneFiles([{ origin: 'zone', kind: 'file', source: { kind: 'cyfs-path', path: `cyfs://${picked.path}` }, hints: { name: picked.name } }]))[0]
+          : null
+      }
+      if (!file) return setState({ error: 'PIKG_BRIDGE_REQUIRED' })
+      const result = await store.analyzeInstallSource({ location: 'device', name: file.name, sizeBytes: file.size, file })
+      if (!result.ok) return setState({ error: result.code })
+      setState({ draft_id: store.createDraft(result.source) })
+    }
+    void resolve().catch(() => setState({ error: 'IMPORT_FAILED' }))
+  }, [launch, props, store, t, windowDialog])
+  if (state.error)
+    return (
+      <div data-testid="app-installer-launch-error" className="rounded-xl bg-[var(--cp-surface)] p-5">
+        <ErrorCard code={state.error} />
+        <div className="mt-4"><Button onClick={props.onClose}>{t('common.close')}</Button></div>
+      </div>
+    )
+  if (state.draft_id) return <InstallerContent {...props} launchParams={{ draft_id: state.draft_id }} />
+  if (state.task_id) return <InstallerContent {...props} launchParams={{ task_id: state.task_id }} />
+  return (
+    <p role="status" className="flex items-center gap-2 p-5">
+      <Loader2 className="animate-spin" size={17} />
+      {t('app22.check.inspecting')}
+    </p>
+  )
+}
+
+function InstallerBody({ launchParams, onInstalled, presentation, shell = true, ...props }: AppInstallerProps) {
+  if (!isMockRuntime()) {
+    const launch = realLaunch(launchParams)
+    if (launch) {
+      const onResult = (result: AppInstallerDialogResult) => {
+        switch (result.action) {
+          case 'background': return props.onBackground()
+          case 'change-source': return props.onChangeSource()
+          case 'view-app': return props.onViewApp(result.serviceId)
+          case 'installed': return onInstalled ? onInstalled(result) : props.onClose()
+          default: return props.onClose()
+        }
+      }
+      return <RealInstaller launch={launch} onResult={onResult} onTaskCreated={props.onTaskCreated} page={presentation === 'page'} shell={shell} />
+    }
+  } else if (isPackageLaunch(launchParams)) {
+    return <MockPackageLaunch {...props} launch={launchParams as PikgInstallerLaunch} />
+  }
+  return <InstallerContent {...props} launchParams={launchParams as AppInstallerInternalParams} />
+}
+
 export function AppInstaller(props: AppInstallerProps) {
   const mobile = useMediaQuery('(max-width: 767px)')
   return (
@@ -1490,11 +1497,11 @@ export function AppInstaller(props: AppInstallerProps) {
       permissions={{ fullscreen: true }}
       surface={mobile ? 'mobile' : 'desktop'}
     >
-      <InstallerContent {...props} />
+      <InstallerBody {...props} />
     </WindowDialogProvider>
   )
 }
-export function AppInstallerRoute() {
+export function AppInstallerRoute({ switchZone }: { switchZone?: ReactNode } = {}) {
   const location = useLocation()
   const navigate = useNavigate()
   const { t } = useI18n()
@@ -1518,6 +1525,7 @@ export function AppInstallerRoute() {
   return (
     <main className="relative z-10 min-h-dvh overflow-x-hidden px-3 py-5 sm:p-6">
       <div className="mx-auto w-full max-w-3xl">
+        {!detailId && switchZone && <div className="mb-3 text-end">{switchZone}</div>}
         {detailId ? (
           <AppServiceStoreProvider>
             <DetailPage

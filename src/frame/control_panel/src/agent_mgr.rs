@@ -9,6 +9,7 @@
 use crate::app_installer::{register_app_doc_authority, AppInstaller, InternalInstall};
 use crate::buckets::{BucketKeys, ZoneBucket};
 use crate::image_data_url::{validate_image_data_url, MAX_AVATAR_PX};
+use crate::main_agent::{require_not_main, require_writable_main};
 use crate::pikg::{preferred_archive_name, PikgBuilder, PikgReader};
 use crate::pre_install_reconciler::{
     canonical_pikg_path, INSTALL_SETTINGS_KEY, PREINSTALL_PIKG_DIR,
@@ -19,17 +20,18 @@ use ::kRPC::{RPCErrors, RPCRequest, RPCResponse, RPCResult};
 use async_trait::async_trait;
 use buckyos_api::bucket_client::PutRequest;
 use buckyos_api::{
-    agent_info_key, agent_install_record_key, agent_key_path, agent_profile_key,
+    agent_info_key, agent_install_record_key, agent_key_path, agent_name_reservation_key, agent_profile_key,
+    AgentNameReservation, AGENT_NAME_RESERVATIONS_KEY,
     agent_settings_key, agent_short_name, agent_spec_key, agent_template_record_key,
     get_buckyos_api_runtime, user_app_spec_key, AgentCreateError, AgentSlot, AGENT_SLOT_KEY, AgentCreateStep, AgentId,
     AgentInstallRecord, AgentInstallState, AgentMsgTunnelSettings, AgentPermissionMode,
-    AgentProfile, AgentRuntimeInfo, AgentServiceBinding, AgentSettings, AgentSpec,
+    AgentProfile, AgentRuntimeInfo, AgentServiceBinding, AgentSettings, AgentSpec, GroupChatSettings,
     AgentTemplateConfig, AgentTemplateRecord, AgentTemplateSource, AgentTunnelState,
-    AppDataDisposition, AppDoc, AppId, AppInstallTaskData, AppInstanceId, AppRegistry,
-    AppServiceSpec, AppType, AppUpdateTaskData, InstallError, InstallErrorCode, InstallInspection,
+    AppDataDisposition, AppDoc, AppId, AppInstallTaskData, AppInstanceId, AppRegistry, AuthTarget,
+    AppServiceSpec, AppType, AppUpdateTaskData, DeploymentError, InstallError, InstallErrorCode, InstallInspection,
     InstallSource, InstallSourceIdentity, InstallStage, PermissionItem, PikgStagingPurpose,
-    PreInstallPlanSeed, SystemConfigClient, SystemConfigError, SystemInstallSettings, TaskOutcome,
-    TaskPhase, UserPrivateProfile, UserType, AGENT_SPEC_SCHEMA_VERSION, APP_INSTALL_TASK_SCHEMA_ID,
+    PreInstallPlanSeed, ServiceInstanceReportInfo, SystemConfigClient, SystemConfigError, SystemInstallSettings, TaskOutcome,
+    TaskPhase, TokenPrincipalKind, UserPrivateProfile, UserType, AGENT_SPEC_SCHEMA_VERSION, APP_INSTALL_TASK_SCHEMA_ID,
     APP_PERMISSION_USER_HOME, APP_REGISTRY_KEY, APP_UNINSTALL_TASK_SCHEMA_ID,
     APP_UPDATE_TASK_SCHEMA_ID, CONTROL_PANEL_AGENT_TEMPLATES_BUCKET, MSG_CENTER_SERVICE_NAME,
 };
@@ -49,8 +51,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-const AGENT_NAME_PREFIX: &str = "services/control_panel/agent_names";
-const GATEWAY_SETTINGS_KEY: &str = "services/gateway/settings";
 const DEFAULT_TEMPLATE_APP_ID: &str = "jarvis.buckyos.bns.did";
 const AGENT_SERVICE_NAME: &str = "www";
 const AGENT_LOADER: &str = "opendan";
@@ -164,8 +164,32 @@ pub(crate) async fn get_value<T: DeserializeOwned>(kv: &dyn AgentKv, key: &str) 
     }
 }
 
+/// `key` decoded; `None`: not written. A value that cannot be read is an error.
+pub(crate) async fn get_typed<T: DeserializeOwned>(
+    kv: &dyn AgentKv,
+    key: &str,
+) -> Result<Option<T>, RPCErrors> {
+    Ok(get_json(kv, key).await?.map(|(value, _)| value))
+}
+
+/// The Agent's settings; `None`: not written.
+pub(crate) async fn load_agent_settings(
+    kv: &dyn AgentKv,
+    owner: &str,
+    agent_id: &AgentId,
+) -> Result<Option<AgentSettings>, RPCErrors> {
+    let key = agent_settings_key(owner, agent_id);
+    kv.get(&key)
+        .await?
+        .map(|(raw, _)| {
+            AgentSettings::decode(&raw)
+                .map_err(|error| RPCErrors::ReasonError(format!("`{key}`: {error}")))
+        })
+        .transpose()
+}
+
 fn reservation_key(agent_id: &AgentId) -> String {
-    format!("{AGENT_NAME_PREFIX}/{agent_id}")
+    agent_name_reservation_key(agent_id)
 }
 
 /// Adds the run slot to an Agent's reservation: `Create` fails the whole
@@ -203,7 +227,7 @@ async fn load_record(
     get_json(kv, &agent_install_record_key(owner, agent_id)).await
 }
 
-async fn list_records(
+pub(crate) async fn list_records(
     kv: &dyn AgentKv,
     owners: Option<&str>,
 ) -> Result<Vec<(String, AgentInstallRecord)>, RPCErrors> {
@@ -316,7 +340,7 @@ pub(crate) struct AgentNameIndex {
 impl AgentNameIndex {
     pub(crate) async fn load(kv: &dyn AgentKv, zone: &DID) -> Result<Self, RPCErrors> {
         let users: HashSet<String> = kv.list("users").await?.into_iter().collect();
-        let mut agents: HashSet<String> = kv.list(AGENT_NAME_PREFIX).await?.into_iter().collect();
+        let mut agents: HashSet<String> = kv.list(AGENT_NAME_RESERVATIONS_KEY).await?.into_iter().collect();
         for user in &users {
             agents.extend(kv.list(&format!("users/{user}/agents")).await?);
         }
@@ -332,11 +356,10 @@ impl AgentNameIndex {
                 );
             }
         }
-        if let Some((settings, _)) = get_json::<Value>(kv, GATEWAY_SETTINGS_KEY).await? {
-            if let Some(shortcuts) = settings.get("shortcuts").and_then(Value::as_object) {
-                for name in shortcuts.keys() {
-                    hostnames.insert(name.clone(), None);
-                }
+        if let Some((raw, _)) = kv.get(buckyos_api::ZONE_GATEWAY_SETTINGS_KEY).await? {
+            let settings = buckyos_api::ZoneGatewaySettings::parse(&raw).map_err(RPCErrors::ReasonError)?;
+            for name in settings.shortcuts.into_keys() {
+                hostnames.insert(name, None);
             }
         }
         Ok(Self {
@@ -563,9 +586,15 @@ impl InstalledTemplates {
             .transpose()
             .map_err(template_error)?
             .ok_or_else(|| reason("template_unavailable", &record.bucket_key))?;
-        PikgReader::open_named(self.store.clone(), &obj_id, Some(&record.digest))
+        let reader = PikgReader::open_named(self.store.clone(), &obj_id, Some(&record.digest))
             .await
-            .map_err(template_error)
+            .map_err(template_error)?;
+        if reader.inspection().app_doc_object_id != record.app_doc_object_id {
+            return Err(template_error(
+                "the bound template PIKG is not the registered AppDoc",
+            ));
+        }
+        Ok(reader)
     }
 }
 
@@ -602,12 +631,56 @@ pub(crate) async fn load_agent_template(
     })
 }
 
+/// One of the owner's Agents as a template's user.
+struct TemplateUser {
+    record: AgentInstallRecord,
+    follows: bool,
+    display_name: String,
+}
+
+async fn template_users(kv: &dyn AgentKv, owner: &str) -> Result<Vec<TemplateUser>, RPCErrors> {
+    let mut users = Vec::new();
+    for (_, record) in list_records(kv, Some(owner)).await? {
+        if record.state == AgentInstallState::Removed {
+            continue;
+        }
+        let follows = load_agent_settings(kv, owner, &record.agent_id)
+            .await?
+            .unwrap_or_default()
+            .template_auto_update;
+        let display_name = get_value::<AgentProfile>(kv, &agent_profile_key(owner, &record.agent_id))
+            .await
+            .unwrap_or_default()
+            .resolved_display_name(&record.agent_id);
+        users.push(TemplateUser { record, follows, display_name });
+    }
+    Ok(users)
+}
+
+/// Which of the owner's Agents a template builds, at which version, and whether they follow it.
+fn used_by(users: &[TemplateUser], template_id: &str, current: Option<&ObjId>) -> Vec<Value> {
+    users
+        .iter()
+        .filter(|user| user.record.template_id == template_id)
+        .map(|user| {
+            json!({
+                "agent_id": user.record.agent_id,
+                "display_name": user.display_name,
+                "version": user.record.template_version,
+                "follows_template": user.follows,
+                "update_available": current.is_some_and(|id| *id != user.record.template_app_doc_object_id),
+            })
+        })
+        .collect()
+}
+
 pub(crate) async fn list_agent_templates(
     kv: &dyn AgentKv,
     templates: &InstalledTemplates,
     root: &Path,
     owner: &str,
 ) -> Result<Vec<Value>, RPCErrors> {
+    let users = template_users(kv, owner).await?;
     let mut bundled = load_install_settings(kv)
         .await?
         .agent_templates
@@ -619,27 +692,115 @@ pub(crate) async fn list_agent_templates(
         let app_id = AppId::parse(&raw_app_id).map_err(template_error)?;
         let reader = open_bundled_template(root, &config).await?;
         validate_template(&reader, &app_id)?;
-        summaries.push(
-            AgentTemplate {
-                source: AgentTemplateSource::Bundled,
-                app_id,
-                reader,
-            }
-            .summary(),
-        );
+        let template = AgentTemplate {
+            source: AgentTemplateSource::Bundled,
+            app_id,
+            reader,
+        };
+        let mut summary = template.summary();
+        summary["used_by"] = json!(used_by(&users, &template.template_id(), Some(template.object_id())));
+        summary["deletable"] = json!(false);
+        summaries.push(summary);
     }
     let mut installed = kv.list(&format!("users/{owner}/agent_templates")).await?;
     installed.sort();
     for raw_app_id in installed {
         let app_id = AppId::parse(&raw_app_id).map_err(template_error)?;
         let template_id = template_id_of(AgentTemplateSource::Installed, &app_id);
-        summaries.push(
-            load_agent_template(kv, templates, root, owner, &template_id)
-                .await?
-                .summary(),
-        );
+        let Some((record, _)) =
+            get_json::<AgentTemplateRecord>(kv, &agent_template_record_key(owner, &app_id)).await?
+        else {
+            continue;
+        };
+        let opened = match templates.reader(&record).await {
+            Ok(reader) => validate_template(&reader, &app_id).map(|_| reader),
+            Err(error) => Err(error),
+        };
+        let mut summary = match opened {
+            Ok(reader) => AgentTemplate {
+                source: AgentTemplateSource::Installed,
+                app_id: app_id.clone(),
+                reader,
+            }
+            .summary(),
+            // Listed so that it can be deleted; never offered for a new Agent.
+            Err(error) => json!({
+                "template_id": template_id,
+                "source": AgentTemplateSource::Installed,
+                "app_id": app_id,
+                "app_did": record.app_did.to_string(),
+                "name": app_id.as_str().split('.').next().unwrap_or_default(),
+                "show_name": "",
+                "description": "",
+                "version": record.version,
+                "is_default": false,
+                "error": error.to_string(),
+            }),
+        };
+        let users_of = used_by(&users, &template_id, Some(&record.app_doc_object_id));
+        summary["deletable"] = json!(users_of.is_empty());
+        summary["used_by"] = json!(users_of);
+        summary["owner_user_id"] = json!(owner);
+        summary["installed_at"] = json!(record.installed_at);
+        summary["pikg"] = json!(record.pikg);
+        summaries.push(summary);
     }
     Ok(summaries)
+}
+
+/// The template an Agent's `template_id` names now: its AppDoc object id and version. `None` when it is gone.
+async fn current_template(kv: &dyn AgentKv, owner: &str, template_id: &str) -> Option<(ObjId, String)> {
+    match parse_template_id(template_id).ok()? {
+        (AgentTemplateSource::Bundled, app_id) => {
+            let settings = load_install_settings(kv).await.ok()?;
+            let config = settings.agent_templates.get(app_id.as_str())?;
+            let reader = open_bundled_template(&get_buckyos_root_dir(), config).await.ok()?;
+            let inspection = reader.inspection();
+            Some((inspection.app_doc_object_id.clone(), inspection.app_doc.version.clone()))
+        }
+        (AgentTemplateSource::Installed, app_id) => {
+            get_value::<AgentTemplateRecord>(kv, &agent_template_record_key(owner, &app_id))
+                .await
+                .map(|record| (record.app_doc_object_id, record.version))
+        }
+    }
+}
+
+/// XA3: an installed template leaves the owner's library; refused while any of the owner's Agents (being created
+/// included) is built from it.
+pub(crate) async fn delete_agent_template(
+    kv: &dyn AgentKv,
+    templates: &InstalledTemplates,
+    owner: &str,
+    app_id: &AppId,
+) -> Result<AgentTemplateRecord, RPCErrors> {
+    let template_id = template_id_of(AgentTemplateSource::Installed, app_id);
+    let users: Vec<String> = template_users(kv, owner)
+        .await?
+        .into_iter()
+        .filter(|user| user.record.template_id == template_id)
+        .map(|user| user.record.agent_id.to_string())
+        .collect();
+    if !users.is_empty() {
+        return Err(reason(
+            "template_in_use",
+            format!("{template_id} is used by {}", users.join(", ")),
+        ));
+    }
+    let key = agent_template_record_key(owner, app_id);
+    let (record, version) = get_json::<AgentTemplateRecord>(kv, &key)
+        .await?
+        .ok_or_else(|| reason("template_not_found", &template_id))?;
+    kv.exec_tx(
+        HashMap::from([(key.clone(), KVAction::Remove)]),
+        Some((key, version)),
+    )
+    .await
+    .map_err(|error| reason("template_busy", format!("the template changed concurrently ({error}); try again")))?;
+    if let Err(error) = templates.bucket.delete(&record.bucket_key).await {
+        warn!("unbind deleted Agent template {}: {error}", record.bucket_key);
+    }
+    Ok(record)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -670,6 +831,7 @@ pub(crate) async fn store_agent_template(
     digest: &str,
     source: &ObjId,
     now: u64,
+    pikg: Option<&buckyos_api::pikg_trust::PikgInstallRecord>,
 ) -> Result<TemplateStoreAction, RPCErrors> {
     let app_id = AppId::from_app_did(app_doc.app_did()).map_err(template_error)?;
     let key = agent_template_record_key(owner, &app_id);
@@ -710,6 +872,7 @@ pub(crate) async fn store_agent_template(
         bucket_key: bucket_key.clone(),
         bucket_version: bound.version,
         installed_at: now,
+        pikg: pikg.cloned(),
     };
     let raw = to_json(&record)?;
     let (action_kv, main_key) = match existing.as_ref() {
@@ -726,6 +889,207 @@ pub(crate) async fn store_agent_template(
         }
     }
     Ok(action)
+}
+
+// ---------------------------------------------------------------------------
+// template packages: unpacked, checked by the Loader, compared with an AgentRoot
+// ---------------------------------------------------------------------------
+
+const AGENT_SUB_PKG: &str = "agent";
+const SKILLS_SUB_PKG: &str = "agent_skills";
+const OPENDAN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// A template's `agent` sub package and, when it has one, its `agent_skills` sub package, unpacked the way
+/// node-daemon deploys them.
+pub(crate) struct UnpackedTemplate {
+    pub agent: PathBuf,
+    pub skills: Option<PathBuf>,
+}
+
+async fn unpack_sub_pkg(reader: &PikgReader, name: &str, dir: &Path) -> Result<Option<PathBuf>, RPCErrors> {
+    let Some((digest, entry)) = reader
+        .inspection()
+        .package_meta
+        .content_index
+        .iter()
+        .find(|(_, entry)| entry.sub_pkg_name == name)
+    else {
+        return Ok(None);
+    };
+    if entry.format != crate::pikg::PIKG_CONTENT_FORMAT_TAR_GZ {
+        return Err(template_error(format!("sub package `{name}` is `{}`, not tar.gz", entry.format)));
+    }
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|error| reason("template_unpack_failed", error))?;
+    let archive = dir.join(preferred_archive_name(name));
+    reader
+        .copy_content_to_file(digest, &archive)
+        .await
+        .map_err(template_error)?;
+    let target = dir.join(name);
+    let into = target.clone();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        std::fs::create_dir_all(&into)?;
+        tar::Archive::new(flate2::read::GzDecoder::new(std::fs::File::open(&archive)?)).unpack(&into)?;
+        std::fs::remove_file(&archive)
+    })
+    .await
+    .map_err(|error| reason("template_unpack_failed", error))?
+    .map_err(|error| reason("template_unpack_failed", format!("sub package `{name}`: {error}")))?;
+    Ok(Some(target))
+}
+
+pub(crate) async fn unpack_template(reader: &PikgReader, dir: &Path) -> Result<UnpackedTemplate, RPCErrors> {
+    let agent = unpack_sub_pkg(reader, AGENT_SUB_PKG, dir)
+        .await?
+        .ok_or_else(|| template_error(format!("the template has no `{AGENT_SUB_PKG}` sub package")))?;
+    Ok(UnpackedTemplate {
+        agent,
+        skills: unpack_sub_pkg(reader, SKILLS_SUB_PKG, dir).await?,
+    })
+}
+
+fn template_work_dir(label: &str) -> PathBuf {
+    crate::app_install_driver::work_root().join(format!(".agent-{label}-{}", uuid::Uuid::new_v4().simple()))
+}
+
+/// The Agent Loader of this node; its own checks and sync planning are what a template is held to.
+fn opendan_program() -> PathBuf {
+    get_buckyos_root_dir()
+        .join("bin")
+        .join("opendan")
+        .join(format!("opendan{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// `opendan <args>`: its exit status and JSON output. `None` when this node has no opendan.
+async fn run_opendan(args: &[&std::ffi::OsStr]) -> Result<Option<(i32, Value)>, RPCErrors> {
+    let program = opendan_program();
+    if !program.is_file() {
+        return Ok(None);
+    }
+    let output = tokio::time::timeout(
+        OPENDAN_TIMEOUT,
+        tokio::process::Command::new(&program).args(args).kill_on_drop(true).output(),
+    )
+    .await
+    .map_err(|_| reason("opendan_failed", format!("{} did not answer in time", program.display())))?
+    .map_err(|error| reason("opendan_failed", format!("run {}: {error}", program.display())))?;
+    let code = output.status.code().unwrap_or(-1);
+    match serde_json::from_slice::<Value>(&output.stdout) {
+        Ok(value) if code == 0 || code == 1 => Ok(Some((code, value))),
+        _ => Err(reason(
+            "opendan_failed",
+            format!(
+                "{} exited with {code}: {}",
+                program.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        )),
+    }
+}
+
+/// M8: the result of the Loader's start-up checks on a template's `agent` package.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct AgentPackageCheck {
+    /// `false`: an Agent built from it would not start.
+    pub ok: bool,
+    /// Why the checks did not run (`opendan_unavailable`: this node has no opendan); `ok` is then true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
+    /// `[{file, message}]`, package-relative files.
+    pub problems: Vec<Value>,
+}
+
+/// M8: `opendan check-package` on the template's unpacked `agent` sub package — the checks the Loader runs on
+/// `agent.toml` at start-up, plus every behavior. Run before a template is registered.
+pub(crate) async fn check_agent_template_package(reader: &PikgReader) -> Result<AgentPackageCheck, RPCErrors> {
+    let dir = template_work_dir("check");
+    let result = async {
+        let unpacked = unpack_template(reader, &dir).await?;
+        Ok::<_, RPCErrors>(
+            match run_opendan(&["check-package".as_ref(), unpacked.agent.as_os_str()]).await? {
+                None => AgentPackageCheck {
+                    ok: true,
+                    skipped: Some("opendan_unavailable".to_string()),
+                    problems: Vec::new(),
+                },
+                Some((code, output)) => AgentPackageCheck {
+                    ok: code == 0,
+                    skipped: None,
+                    problems: output
+                        .get("problems")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default(),
+                },
+            },
+        )
+    }
+    .await;
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    result
+}
+
+/// The AgentRoot of an Agent when it is on this node.
+fn agent_root_of(owner: &str, agent_id: &AgentId) -> PathBuf {
+    get_buckyos_root_dir()
+        .join("data")
+        .join("home")
+        .join(owner)
+        .join("agents")
+        .join(agent_id.as_str())
+}
+
+/// XA6: what the Loader's sync would do to the Agent's AgentRoot with this template — files added, updated, kept
+/// because the Agent changed them, removed (`opendan rootfs-plan`). `available: false` with a reason when the
+/// AgentRoot is not on this node or there is no opendan to ask.
+pub(crate) async fn template_change_plan(reader: &PikgReader, agent_root: &Path) -> Result<Value, RPCErrors> {
+    if !agent_root.join(".meta").is_dir() {
+        return Ok(json!({ "available": false, "reason": "agent_root_elsewhere" }));
+    }
+    let dir = template_work_dir("plan");
+    let result = async {
+        let unpacked = unpack_template(reader, &dir).await?;
+        let mut args: Vec<&std::ffi::OsStr> = vec![
+            "rootfs-plan".as_ref(),
+            "--agent-root".as_ref(),
+            agent_root.as_os_str(),
+            "--package".as_ref(),
+            unpacked.agent.as_os_str(),
+        ];
+        if let Some(skills) = unpacked.skills.as_deref() {
+            args.extend(["--skills-package".as_ref(), skills.as_os_str()]);
+        }
+        Ok::<_, RPCErrors>(match run_opendan(&args).await? {
+            None => json!({ "available": false, "reason": "opendan_unavailable" }),
+            Some((0, mut plan)) => {
+                plan["available"] = json!(true);
+                plan
+            }
+            Some((code, output)) => {
+                return Err(reason("opendan_failed", format!("rootfs-plan exited with {code}: {output}")))
+            }
+        })
+    }
+    .await;
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    result
+}
+
+/// Binds `agent.template.update` to the summary it confirms: the Agent, the template it is on and the one it moves to.
+fn template_update_digest(record: &AgentInstallRecord, template: &AgentTemplate) -> String {
+    build_named_object_by_json(
+        "agenttplupdate",
+        &json!({
+            "agent_id": record.agent_id,
+            "from": record.template_app_doc_object_id,
+            "template_id": template.template_id(),
+            "to": template.object_id(),
+        }),
+    )
+    .0
+    .to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -860,7 +1224,7 @@ pub(crate) async fn build_agent_runtime_pikg(
     })
 }
 
-fn new_agent_spec(
+pub(crate) fn new_agent_spec(
     agent_id: &AgentId,
     owner: &str,
     owner_did: DID,
@@ -921,13 +1285,19 @@ fn validate_bot_token(token: &str) -> Result<(), RPCErrors> {
     }
 }
 
-/// Telegram account ids are stored bare; older writers used a `user:` prefix.
-pub(crate) fn bare_telegram_account(account_id: &str) -> &str {
+/// A stored Telegram account id: the bare user id.
+fn telegram_account(account_id: &str) -> Result<&str, RPCErrors> {
     let account_id = account_id.trim();
-    account_id
-        .strip_prefix("user:")
-        .unwrap_or(account_id)
-        .trim()
+    if account_id.starts_with("user:") {
+        return Err(RPCErrors::ReasonError(
+            buckyos_api::completed_install::pre_release_data(
+                "Telegram account of the profile",
+                account_id,
+                "a bare Telegram user id",
+            ),
+        ));
+    }
+    Ok(account_id)
 }
 
 /// Online check of a bot token; returns the bot's own Telegram id.
@@ -1075,7 +1445,7 @@ impl AgentCreateRequest {
                 .unwrap_or_default()
                 .trim()
                 .to_string(),
-            allow_group: flag("allow_group", false)?,
+            allow_group: flag("allow_group", true)?,
             allow_other_users: flag("allow_other_users", false)?,
             template_id: required("template_id")?,
             template_auto_update: flag("template_auto_update", true)?,
@@ -1122,6 +1492,7 @@ impl AgentCreateRequest {
         crate::agent_runtimes::apply_update(
             kv,
             owner,
+            None,
             &mut settings,
             self.runtimes.as_ref(),
             self.default_runtime_id.as_ref(),
@@ -1228,7 +1599,9 @@ pub(crate) fn reservation_actions(
         ),
         (
             reservation_key(agent_id),
-            KVAction::Create(json!({ "owner_user_id": owner }).to_string()),
+            KVAction::Create(to_json(&AgentNameReservation {
+                owner_user_id: owner.to_string(),
+            })?),
         ),
     ]))
 }
@@ -1314,6 +1687,54 @@ pub(crate) async fn begin_agent_removal(
         .map(|key| (key, KVAction::Remove))
         .collect();
         if commit_record(kv, owner, &record, version, actions)
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+    }
+    Err(reason(
+        "agent_busy",
+        "the Agent changed concurrently; try again",
+    ))
+}
+
+/// `agent.delete`. Cancelling a creation is not a deletion: `agent.create.cancel`
+/// goes to `begin_agent_removal` directly.
+pub(crate) async fn delete_agent(
+    kv: &dyn AgentKv,
+    owner: &str,
+    agent_id: &AgentId,
+    now: u64,
+) -> Result<(), RPCErrors> {
+    require_not_main(kv, owner, agent_id).await?;
+    begin_agent_removal(kv, owner, agent_id, now).await
+}
+
+/// After creation the install record shows whether a message tunnel is bound;
+/// during creation the tunnel step sets it.
+async fn record_tunnel_state(
+    kv: &dyn AgentKv,
+    owner: &str,
+    agent_id: &AgentId,
+    bound: bool,
+    now: u64,
+) -> Result<(), RPCErrors> {
+    let state = if bound {
+        AgentTunnelState::Bound
+    } else {
+        AgentTunnelState::None
+    };
+    for _ in 0..3 {
+        let Some((mut record, version)) = load_record(kv, owner, agent_id).await? else {
+            return Ok(());
+        };
+        if record.state != AgentInstallState::Ready || record.tunnel_state == state {
+            return Ok(());
+        }
+        record.tunnel_state = state;
+        record.updated_at = now;
+        if commit_record(kv, owner, &record, version, HashMap::new())
             .await?
             .is_some()
         {
@@ -1676,8 +2097,8 @@ async fn step_tunnel(
     version: u64,
 ) -> Result<bool, RPCErrors> {
     let settings_key = agent_settings_key(owner, &record.agent_id);
-    let mut settings = get_value::<AgentSettings>(ops.kv(), &settings_key)
-        .await
+    let mut settings = load_agent_settings(ops.kv(), owner, &record.agent_id)
+        .await?
         .unwrap_or_default();
     record.tunnel_state = AgentTunnelState::Skipped;
     if let Some(tunnel) = settings
@@ -1781,20 +2202,57 @@ async fn step_start(
             return Ok(true);
         }
         if ops.now() >= record.updated_at.saturating_add(ops.start_timeout_secs()) {
-            let failure = AgentFailure::new(
-                "start_timeout",
-                format!(
-                    "the Agent runtime did not report the Agent loaded within {} seconds",
-                    ops.start_timeout_secs()
-                ),
-                true,
+            let mut message = format!(
+                "the Agent runtime did not report the Agent loaded within {} seconds",
+                ops.start_timeout_secs()
             );
+            if let Some(reported) =
+                runtime_start_failure(ops.kv(), &record.target_app_instance_id, record.updated_at)
+                    .await
+            {
+                message.push_str("; ");
+                message.push_str(&reported);
+            }
+            let failure = AgentFailure::new("start_timeout", message, true);
             return fail_step(ops, owner, record, version, AgentCreateStep::Start, failure).await;
         }
         if !still_current(ops, owner, &record.agent_id, version).await? {
             return Ok(true);
         }
     }
+}
+
+/// Why a node last said the Agent's runtime did not start since `since`, so a
+/// start timeout carries the cause rather than only the wait (#763).
+async fn runtime_start_failure(
+    kv: &dyn AgentKv,
+    runtime: &AppInstanceId,
+    since: u64,
+) -> Option<String> {
+    let root = format!("services/{runtime}/instances");
+    let mut latest: Option<(ServiceInstanceReportInfo, DeploymentError)> = None;
+    for node in kv.list(&root).await.ok()? {
+        let Some(mut report) =
+            get_value::<ServiceInstanceReportInfo>(kv, &format!("{root}/{node}")).await
+        else {
+            continue;
+        };
+        let Some(error) = report.deployment_error.take() else {
+            continue;
+        };
+        if report.observed_at >= since
+            && latest
+                .as_ref()
+                .is_none_or(|(newest, _)| report.observed_at > newest.observed_at)
+        {
+            latest = Some((report, error));
+        }
+    }
+    let (report, error) = latest?;
+    Some(format!(
+        "node {} reported {}: {}",
+        report.node_id, error.code, error.message
+    ))
 }
 
 async fn step_runtime_update(
@@ -1903,8 +2361,8 @@ async fn finish_removal(
     ]);
     // The runtime App is uninstalled and its instances stopped: the run
     // slot is free for another Agent.
-    if get_value::<AgentSlot>(ops.kv(), AGENT_SLOT_KEY)
-        .await
+    if get_typed::<AgentSlot>(ops.kv(), AGENT_SLOT_KEY)
+        .await?
         .is_some_and(|slot| slot.holds(owner, record.agent_id.as_str()))
     {
         actions.insert(AGENT_SLOT_KEY.to_string(), KVAction::Remove);
@@ -2167,6 +2625,7 @@ fn settings_view(settings: &AgentSettings) -> Value {
         "auto_start": settings.auto_start,
         "allow_other_users": settings.allow_other_users,
         "allow_group": settings.allow_group,
+        "group_chat": settings.group_chat,
         "role_supplement": settings.role_supplement,
         "template_auto_update": settings.template_auto_update,
         "desktop_entry": settings.desktop_entry,
@@ -2222,6 +2681,27 @@ fn agent_key(owner: &str, agent_id: &AgentId) -> String {
     format!("{owner}/{agent_id}")
 }
 
+/// An App session changes only the Agent it is (`app:<agent_id>@<owner>`).
+fn require_own_agent_for_app(
+    principal: &RpcAuthPrincipal,
+    agent_id: &AgentId,
+) -> Result<(), RPCErrors> {
+    if principal.principal_kind != TokenPrincipalKind::App {
+        return Ok(());
+    }
+    match AuthTarget::from_canonical_key(&principal.authenticated_app_id) {
+        Ok(AuthTarget::App { app_instance_id })
+            if app_instance_id.app_id().as_str() == agent_id.as_str() =>
+        {
+            Ok(())
+        }
+        _ => Err(RPCErrors::NoPermission(format!(
+            "{} may change only its own Agent's message tunnels",
+            principal.authenticated_app_id
+        ))),
+    }
+}
+
 impl ControlPanelServer {
     fn require_agent_creator(
         principal: Option<&RpcAuthPrincipal>,
@@ -2251,15 +2731,10 @@ impl ControlPanelServer {
         include_removed: bool,
     ) -> Result<(String, AgentInstallRecord, u64), RPCErrors> {
         let not_found = || reason("agent_not_found", agent_id);
-        let owner = get_value::<Value>(kv, &reservation_key(agent_id))
-            .await
-            .and_then(|value| {
-                value
-                    .get("owner_user_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .ok_or_else(not_found)?;
+        let owner = get_typed::<AgentNameReservation>(kv, &reservation_key(agent_id))
+            .await?
+            .ok_or_else(not_found)?
+            .owner_user_id;
         if owner != principal.owner_user_id && !Self::principal_admin(principal) {
             return Err(not_found());
         }
@@ -2500,6 +2975,7 @@ impl ControlPanelServer {
         req: &RPCRequest,
         principal: &RpcAuthPrincipal,
         inspection: &InstallInspection,
+        pikg: &buckyos_api::pikg_trust::PikgInstallRecord,
     ) -> Result<Value, RPCErrors> {
         let InstallSource::LocalPikg { staging_handle } = Self::parse_install_source(req)? else {
             return Err(reason(
@@ -2560,6 +3036,7 @@ impl ControlPanelServer {
             pikg_digest,
             &staged,
             buckyos_get_unix_timestamp(),
+            Some(pikg),
         )
         .await?;
         info!(
@@ -2610,10 +3087,9 @@ impl ControlPanelServer {
             if record.state != AgentInstallState::Ready || record.runtime_task_id.is_some() {
                 continue;
             }
-            let settings =
-                get_value::<AgentSettings>(&kv, &agent_settings_key(&owner, &record.agent_id))
-                    .await
-                    .unwrap_or_default();
+            let settings = load_agent_settings(&kv, &owner, &record.agent_id)
+                .await?
+                .unwrap_or_default();
             if !settings.template_auto_update {
                 continue;
             }
@@ -2633,11 +3109,11 @@ impl ControlPanelServer {
                         }
                     }
                     Ok((AgentTemplateSource::Installed, app_id)) => {
-                        get_value::<AgentTemplateRecord>(
+                        get_typed::<AgentTemplateRecord>(
                             &kv,
                             &agent_template_record_key(&owner, &app_id),
                         )
-                        .await
+                        .await?
                         .map(|template| template.app_doc_object_id)
                     }
                     Err(_) => None,
@@ -2733,8 +3209,8 @@ impl ControlPanelServer {
         record: &AgentInstallRecord,
     ) -> Result<Value, RPCErrors> {
         let agent_id = &record.agent_id;
-        let settings = get_value::<AgentSettings>(kv, &agent_settings_key(owner, agent_id))
-            .await
+        let settings = load_agent_settings(kv, owner, agent_id)
+            .await?
             .unwrap_or_default();
         let profile = get_value::<AgentProfile>(kv, &agent_profile_key(owner, agent_id))
             .await
@@ -2754,6 +3230,7 @@ impl ControlPanelServer {
             .filter(AppServiceSpec::is_installed)
             .map(|spec| runtime_view(&spec))
             .unwrap_or(Value::Null);
+        let latest = current_template(kv, owner, &record.template_id).await;
         Ok(json!({
             "agent_id": agent_id,
             "agent_did": agent_id.agent_did().to_string(),
@@ -2772,22 +3249,28 @@ impl ControlPanelServer {
                 "app_did": record.template_app_did.to_string(),
                 "version": record.template_version,
                 "loaded_version": info.and_then(|info| info.template_version),
+                "latest_version": latest.as_ref().map(|(_, version)| version),
+                "update_available": latest
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id != record.template_app_doc_object_id),
             },
             "runtime": runtime,
         }))
     }
 
-    async fn owner_has_telegram(kv: &dyn AgentKv, owner: &str) -> bool {
-        get_value::<UserPrivateProfile>(kv, &format!("users/{owner}/profile"))
+    async fn owner_has_telegram(kv: &dyn AgentKv, owner: &str) -> Result<bool, RPCErrors> {
+        let Some(contact) = get_value::<UserPrivateProfile>(kv, &format!("users/{owner}/profile"))
             .await
             .as_ref()
             .and_then(profile_system_contact)
-            .is_some_and(|contact| {
-                contact.bindings.iter().any(|binding| {
-                    binding.platform == TELEGRAM
-                        && !bare_telegram_account(&binding.account_id).is_empty()
-                })
-            })
+        else {
+            return Ok(false);
+        };
+        let mut found = false;
+        for binding in contact.bindings.iter().filter(|binding| binding.platform == TELEGRAM) {
+            found |= !telegram_account(&binding.account_id)?.is_empty();
+        }
+        Ok(found)
     }
 
     // ── agent.check_name ────────────────────────────────────────────────
@@ -2840,6 +3323,190 @@ impl ControlPanelServer {
         .await?;
         Ok(RPCResponse::new(
             RPCResult::Success(json!({ "templates": templates })),
+            req.seq,
+        ))
+    }
+
+    // ── agent.template.delete / update_plan / update ────────────────────
+
+    /// XA3: removes an installed template from a library (the caller's; an admin names another with
+    /// `owner_user_id`). Package removal is an administrator's, in a sudo session.
+    pub(crate) async fn handle_agent_template_delete(
+        &self,
+        req: RPCRequest,
+        principal: Option<&RpcAuthPrincipal>,
+    ) -> Result<RPCResponse, RPCErrors> {
+        let principal = Self::require_rpc_principal(principal)?;
+        use crate::app_install_frontdoor::{require_package_actor, PackageChange};
+        let actor = require_package_actor(principal, PackageChange::COMMIT)?;
+        let template_id = Self::require_param_str(&req, "template_id")?;
+        let owner = optional_text(req.params.get("owner_user_id"))
+            .unwrap_or_else(|| principal.owner_user_id.clone());
+        let (source, app_id) = parse_template_id(&template_id)?;
+        if source == AgentTemplateSource::Bundled {
+            return Err(reason("template_bundled", "a built-in template cannot be deleted"));
+        }
+        let kv = ZoneKv::connect().await?;
+        if actor.acting_agent.is_some() {
+            let installed = get_json::<AgentTemplateRecord>(&kv, &agent_template_record_key(&owner, &app_id)).await?;
+            let recorded = installed.as_ref().and_then(|(record, _)| record.pikg.as_ref());
+            require_package_actor(principal, PackageChange::recorded(recorded))?;
+        }
+        let record = delete_agent_template(&kv, &InstalledTemplates::open().await?, &owner, &app_id).await?;
+        info!(
+            "Agent template {template_id} {} of {owner} deleted by {}{}",
+            record.version,
+            actor.owner_user_id,
+            actor.acting_agent.as_deref().map(|agent| format!(" (its Agent {agent})")).unwrap_or_default()
+        );
+        Ok(RPCResponse::new(
+            RPCResult::Success(json!({
+                "ok": true,
+                "template_id": template_id,
+                "owner_user_id": owner,
+                "version": record.version,
+            })),
+            req.seq,
+        ))
+    }
+
+    async fn template_for_update(
+        &self,
+        kv: &dyn AgentKv,
+        req: &RPCRequest,
+        owner: &str,
+        record: &AgentInstallRecord,
+    ) -> Result<AgentTemplate, RPCErrors> {
+        let template_id = optional_text(req.params.get("template_id")).unwrap_or_else(|| record.template_id.clone());
+        load_agent_template(
+            kv,
+            &InstalledTemplates::open().await?,
+            &get_buckyos_root_dir(),
+            owner,
+            &template_id,
+        )
+        .await
+    }
+
+    /// XA6 / M10: what moving an Agent to its template's current version (or to another template, `template_id`)
+    /// does: the versions, the change summary of its AgentRoot, and the `plan_digest` `agent.template.update` binds.
+    pub(crate) async fn handle_agent_template_update_plan(
+        &self,
+        req: RPCRequest,
+        principal: Option<&RpcAuthPrincipal>,
+    ) -> Result<RPCResponse, RPCErrors> {
+        let principal = Self::require_rpc_principal(principal)?;
+        let agent_id = Self::param_agent_id(&req)?;
+        let kv = ZoneKv::connect().await?;
+        let (owner, record, _) = Self::locate_agent(&kv, principal, &agent_id, false).await?;
+        let template = self.template_for_update(&kv, &req, &owner, &record).await?;
+        let satisfied = template.object_id() == &record.template_app_doc_object_id
+            && template.template_id() == record.template_id;
+        let changes = if satisfied {
+            json!({ "available": false, "reason": "satisfied" })
+        } else {
+            template_change_plan(&template.reader, &agent_root_of(&owner, &agent_id)).await?
+        };
+        Ok(RPCResponse::new(
+            RPCResult::Success(json!({
+                "agent_id": agent_id,
+                "from": {
+                    "template_id": record.template_id,
+                    "version": record.template_version,
+                    "app_doc_object_id": record.template_app_doc_object_id,
+                },
+                "to": {
+                    "template_id": template.template_id(),
+                    "source": template.source,
+                    "version": template.app_doc().version,
+                    "app_doc_object_id": template.object_id(),
+                },
+                "satisfied": satisfied,
+                "changes": changes,
+                "plan_digest": template_update_digest(&record, &template),
+            })),
+            req.seq,
+        ))
+    }
+
+    /// XA6 / M10: rebuilds the Agent from its template's current version, or from another template
+    /// (`template_id`), as `agent.template.update_plan` summarized it (`plan_digest`). Works for pinned Agents too:
+    /// it is the owner's explicit update. The Loader syncs the AgentRoot when the rebuilt App starts.
+    pub(crate) async fn handle_agent_template_update(
+        &self,
+        req: RPCRequest,
+        principal: Option<&RpcAuthPrincipal>,
+    ) -> Result<RPCResponse, RPCErrors> {
+        let principal = Self::require_rpc_principal(principal)?;
+        let agent_id = Self::param_agent_id(&req)?;
+        let plan_digest = Self::require_param_str(&req, "plan_digest")?;
+        let kv = ZoneKv::connect().await?;
+        let (owner, mut record, version) = Self::locate_agent(&kv, principal, &agent_id, false).await?;
+        if record.state != AgentInstallState::Ready || record.runtime_task_id.is_some() {
+            return Err(reason(
+                "agent_busy",
+                "the Agent is being created, updated or removed; try again once it is ready",
+            ));
+        }
+        let template = self.template_for_update(&kv, &req, &owner, &record).await?;
+        // Rule A: an Agent moves an Agent to a template version its owner's password is not needed for.
+        if crate::app_install_frontdoor::session_agent(principal).is_some() {
+            let risk = match template.source {
+                AgentTemplateSource::Bundled => buckyos_api::pikg_trust::PikgRiskLevel::Low,
+                AgentTemplateSource::Installed => crate::app_install_frontdoor::recorded_risk(
+                    get_json::<AgentTemplateRecord>(&kv, &agent_template_record_key(&owner, &template.app_id))
+                        .await?
+                        .as_ref()
+                        .and_then(|(record, _)| record.pikg.as_ref()),
+                ),
+            };
+            crate::app_install_frontdoor::require_agent_risk(principal, risk)?;
+        }
+        if template_update_digest(&record, &template) != plan_digest {
+            return Err(reason(
+                "plan_changed",
+                "the template or the Agent changed since the summary was made; look at it again",
+            ));
+        }
+        let done = |action: &str, record: &AgentInstallRecord| {
+            json!({
+                "action": action,
+                "agent_id": agent_id,
+                "template_id": record.template_id,
+                "version": template.app_doc().version,
+                "runtime_task_id": record.runtime_task_id,
+            })
+        };
+        if template.object_id() == &record.template_app_doc_object_id && template.template_id() == record.template_id {
+            return Ok(RPCResponse::new(RPCResult::Success(done("satisfied", &record)), req.seq));
+        }
+        if template.template_id() != record.template_id {
+            record.template_id = template.template_id();
+            record.template_source = template.source;
+            record.template_app_did = template.app_doc().app_did().clone();
+            record.updated_at = buckyos_get_unix_timestamp();
+            commit_record(&kv, &owner, &record, version, HashMap::new())
+                .await?
+                .ok_or_else(|| reason("agent_busy", "the Agent changed concurrently; try again"))?;
+        }
+        self.start_agent_template_update(&kv, &owner, &agent_id).await?;
+        let (record, _) = load_record(&kv, &owner, &agent_id)
+            .await?
+            .ok_or_else(|| reason("agent_not_found", &agent_id))?;
+        if record.runtime_task_id.is_none() && &record.template_app_doc_object_id != template.object_id() {
+            return Err(reason("agent_busy", "the Agent is busy; try again"));
+        }
+        info!(
+            "Agent {agent_id} moves to template {} {} (asked by {})",
+            record.template_id,
+            template.app_doc().version,
+            principal.username
+        );
+        Ok(RPCResponse::new(
+            RPCResult::Success(done(
+                if record.runtime_task_id.is_some() { "template_update_started" } else { "template_updated" },
+                &record,
+            )),
             req.seq,
         ))
     }
@@ -2900,6 +3567,7 @@ impl ControlPanelServer {
                 ));
             }
         }
+        require_writable_main(&kv, &owner, None, request.permission_mode).await?;
 
         let agent_id = AgentNameIndex::load(&kv, &runtime.zone_id)
             .await?
@@ -2913,7 +3581,7 @@ impl ControlPanelServer {
             &request.template_id,
         )
         .await?;
-        if request.bot_token.is_some() && !Self::owner_has_telegram(&kv, &owner).await {
+        if request.bot_token.is_some() && !Self::owner_has_telegram(&kv, &owner).await? {
             return Err(reason(
                 "owner_identity_missing",
                 "add your Telegram account to your profile before binding a Telegram bot",
@@ -3033,7 +3701,7 @@ impl ControlPanelServer {
         let (owner, mut record, version) =
             Self::locate_agent(&kv, principal, &agent_id, false).await?;
         let settings_key = agent_settings_key(&owner, &agent_id);
-        let settings = get_value::<AgentSettings>(&kv, &settings_key).await;
+        let settings = load_agent_settings(&kv, &owner, &agent_id).await?;
         let mut actions = HashMap::new();
         if let Some(settings) = prepare_retry(
             &mut record,
@@ -3134,26 +3802,64 @@ impl ControlPanelServer {
         let allow_group = flag("allow_group")?;
         let homestation = flag("homestation")?;
         let auto_share_results = flag("auto_share_results")?;
+        let template_auto_update = flag("template_auto_update")?;
         let runtimes = req.params.get("runtimes");
         let default_runtime_id = req.params.get("default_runtime_id");
+        let role_supplement = match req.params.get("role_supplement") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(text.trim().to_string()),
+            Some(_) => {
+                return Err(RPCErrors::ParseRequestError(
+                    "role_supplement must be a string".to_string(),
+                ))
+            }
+        };
+        let permission_mode = match req.params.get("permission_mode") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                serde_json::from_value::<AgentPermissionMode>(value.clone()).map_err(|_| {
+                    RPCErrors::ParseRequestError(
+                        "permission_mode must be read_write or read_only".to_string(),
+                    )
+                })?,
+            ),
+        };
+        // `null` goes back to the default conditions.
+        let group_chat = match req.params.get("group_chat") {
+            None => None,
+            Some(Value::Null) => Some(GroupChatSettings::default()),
+            Some(value) => Some(
+                serde_json::from_value::<GroupChatSettings>(value.clone()).map_err(|error| {
+                    RPCErrors::ParseRequestError(format!("group_chat: {error}"))
+                })?,
+            ),
+        };
         if allow_group.is_none()
+            && group_chat.is_none()
             && homestation.is_none()
             && auto_share_results.is_none()
+            && template_auto_update.is_none()
+            && role_supplement.is_none()
+            && permission_mode.is_none()
             && runtimes.is_none()
             && default_runtime_id.is_none()
         {
             return Err(RPCErrors::ParseRequestError(
-                "agent.update changes allow_group, homestation, auto_share_results, runtimes or default_runtime_id".to_string(),
+                "agent.update changes allow_group, group_chat, homestation, auto_share_results, template_auto_update, role_supplement, permission_mode, runtimes or default_runtime_id".to_string(),
             ));
         }
         let kv = ZoneKv::connect().await?;
         let (owner, record, _) = Self::locate_agent(&kv, principal, &agent_id, false).await?;
         let key = agent_settings_key(&owner, &agent_id);
-        let mut settings = get_value::<AgentSettings>(&kv, &key)
-            .await
+        let mut settings = load_agent_settings(&kv, &owner, &agent_id)
+            .await?
             .unwrap_or_default();
+        let followed = settings.template_auto_update;
         if let Some(allow_group) = allow_group {
             settings.allow_group = allow_group;
+        }
+        if let Some(group_chat) = group_chat {
+            settings.group_chat = group_chat;
         }
         if let Some(homestation) = homestation {
             settings.homestation = homestation;
@@ -3161,7 +3867,13 @@ impl ControlPanelServer {
         if let Some(auto_share_results) = auto_share_results {
             settings.auto_share_results = auto_share_results;
         }
-        crate::agent_runtimes::apply_update(&kv, &owner, &mut settings, runtimes, default_runtime_id).await?;
+        if let Some(template_auto_update) = template_auto_update {
+            settings.template_auto_update = template_auto_update;
+        }
+        if let Some(role_supplement) = role_supplement {
+            settings.role_supplement = role_supplement;
+        }
+        crate::agent_runtimes::apply_update(&kv, &owner, Some(&agent_id), &mut settings, runtimes, default_runtime_id).await?;
         // Without a container runtime the Agent Service has nowhere else to
         // run: the default stays on a node runtime.
         if settings.effective_default_runtime() == buckyos_api::CONTAINER_RUNTIME_ID
@@ -3172,16 +3884,66 @@ impl ControlPanelServer {
                 "no node of this zone runs containers: the Agent has to run on the host",
             ));
         }
-        kv.exec_tx(
-            HashMap::from([(key, KVAction::Update(to_json(&settings)?))]),
-            None,
-        )
-        .await?;
-        if runtimes.is_some() {
-            if let Err(error) = refresh_rbac_by_scheduler("agent runtime settings changed").await {
-                warn!("scheduler refresh after runtime change of {agent_id} failed: {error}");
+        let mut actions = HashMap::from([(key, KVAction::Update(to_json(&settings)?))]);
+        let mut main_key = None;
+        // The permission mode is part of the Agent's App: changing it rebuilds
+        // the App from the template, which must not move a pinned Agent to a
+        // newer template behind its owner's back.
+        let template_moved = current_template(&kv, &owner, &record.template_id)
+            .await
+            .filter(|(id, _)| *id != record.template_app_doc_object_id);
+        let mut rebuild = settings.template_auto_update && !followed && template_moved.is_some();
+        let mut mode_changed = false;
+        if let Some(mode) = permission_mode {
+            let spec_key = agent_spec_key(&owner, &agent_id);
+            let (mut spec, spec_version) = get_json::<AgentSpec>(&kv, &spec_key)
+                .await?
+                .ok_or_else(|| reason("agent_busy", "the Agent is still being created"))?;
+            if spec.permission_mode != mode {
+                require_writable_main(&kv, &owner, Some(&agent_id), mode).await?;
+                if record.state != AgentInstallState::Ready || record.runtime_task_id.is_some() {
+                    return Err(reason(
+                        "agent_busy",
+                        "the Agent is being created, updated or removed; try again once it is ready",
+                    ));
+                }
+                if let (false, Some((_, latest))) = (settings.template_auto_update, &template_moved) {
+                    return Err(reason(
+                        "template_update_required",
+                        format!(
+                            "changing the permission mode rebuilds the Agent from its template, which is at {latest} while the Agent is pinned to {}: update the template first",
+                            record.template_version
+                        ),
+                    ));
+                }
+                spec.permission_mode = mode;
+                actions.insert(spec_key.clone(), KVAction::Update(to_json(&spec)?));
+                main_key = Some((spec_key, spec_version));
+                mode_changed = true;
+                rebuild = true;
             }
         }
+        kv.exec_tx(actions, main_key).await.map_err(|error| {
+            if mode_changed {
+                reason("agent_busy", "the Agent changed concurrently; try again")
+            } else {
+                error
+            }
+        })?;
+        if runtimes.is_some() || mode_changed {
+            if let Err(error) = refresh_rbac_by_scheduler("agent settings changed").await {
+                warn!("scheduler refresh after the change of {agent_id} failed: {error}");
+            }
+        }
+        if rebuild {
+            if let Err(error) = self.start_agent_template_update(&kv, &owner, &agent_id).await {
+                warn!("rebuild of Agent {agent_id} after its update failed: {error}");
+            }
+        }
+        let record = load_record(&kv, &owner, &agent_id)
+            .await?
+            .map(|(record, _)| record)
+            .unwrap_or(record);
         Ok(RPCResponse::new(
             RPCResult::Success(self.agent_entry(&kv, &owner, &record).await?),
             req.seq,
@@ -3190,7 +3952,8 @@ impl ControlPanelServer {
 
     // ── agent.runtime_directory ──────────────────────────────────────────
 
-    /// The nodes the caller's Agents may run on, and one Agent's choice.
+    /// The runtimes the caller may assign (nodes and devices), and one
+    /// Agent's assignments.
     pub(crate) async fn handle_agent_runtime_directory(
         &self,
         req: RPCRequest,
@@ -3198,22 +3961,28 @@ impl ControlPanelServer {
     ) -> Result<RPCResponse, RPCErrors> {
         let principal = Self::require_rpc_principal(principal)?;
         let kv = ZoneKv::connect().await?;
-        let (owner, settings) = match req.params.get("agent_id").filter(|v| !v.is_null()) {
+        let (owner, agent, settings) = match req.params.get("agent_id").filter(|v| !v.is_null()) {
             Some(_) => {
                 let agent_id = Self::param_agent_id(&req)?;
                 let (owner, _, _) = Self::locate_agent(&kv, principal, &agent_id, false).await?;
-                let settings = get_value::<AgentSettings>(&kv, &agent_settings_key(&owner, &agent_id)).await;
-                (owner, settings)
+                let settings = load_agent_settings(&kv, &owner, &agent_id).await?;
+                (owner, Some(agent_id), settings)
             }
-            None => (principal.owner_user_id.clone(), None),
+            None => (principal.owner_user_id.clone(), None, None),
         };
         let offers = crate::agent_runtimes::runtime_directory(&kv, &owner).await?;
         let container_available = crate::agent_runtimes::container_available(&kv).await;
+        let others: Vec<_> = crate::agent_runtimes::assignments(&kv, &owner)
+            .await?
+            .into_iter()
+            .filter(|(other, _)| Some(other) != agent.as_ref())
+            .collect();
         Ok(RPCResponse::new(
             RPCResult::Success(crate::agent_runtimes::directory_view(
                 &offers,
                 settings.as_ref(),
                 container_available,
+                &others,
             )),
             req.seq,
         ))
@@ -3289,7 +4058,7 @@ impl ControlPanelServer {
         let agent_id = Self::param_agent_id(&req)?;
         let kv = ZoneKv::connect().await?;
         let (owner, _, _) = Self::locate_agent(&kv, principal, &agent_id, true).await?;
-        begin_agent_removal(&kv, &owner, &agent_id, buckyos_get_unix_timestamp()).await?;
+        delete_agent(&kv, &owner, &agent_id, buckyos_get_unix_timestamp()).await?;
         info!(
             "Agent {agent_id} removal requested by {}",
             principal.username
@@ -3319,17 +4088,18 @@ impl ControlPanelServer {
         let bot_token = optional_text(req.params.get("bot_token"))
             .ok_or_else(|| RPCErrors::ParseRequestError("Missing bot_token".to_string()))?;
         validate_bot_token(&bot_token)?;
+        require_own_agent_for_app(principal, &agent_id)?;
         let kv = ZoneKv::connect().await?;
         let (owner, _, _) = Self::locate_agent(&kv, principal, &agent_id, false).await?;
-        if !Self::owner_has_telegram(&kv, &owner).await {
+        if !Self::owner_has_telegram(&kv, &owner).await? {
             return Err(reason(
                 "owner_identity_missing",
                 "add your Telegram account to your profile before binding a Telegram bot",
             ));
         }
         let key = agent_settings_key(&owner, &agent_id);
-        let mut settings = get_value::<AgentSettings>(&kv, &key)
-            .await
+        let mut settings = load_agent_settings(&kv, &owner, &agent_id)
+            .await?
             .unwrap_or_default();
         let bot_account_id = match settings
             .msg_tunnels
@@ -3352,6 +4122,7 @@ impl ControlPanelServer {
             None,
         )
         .await?;
+        record_tunnel_state(&kv, &owner, &agent_id, true, buckyos_get_unix_timestamp()).await?;
         if let Err(error) = reload_msg_center().await {
             warn!("msg-center reload after binding {agent_id} tunnel failed: {error}");
         }
@@ -3374,11 +4145,12 @@ impl ControlPanelServer {
         let principal = Self::require_rpc_principal(principal)?;
         let agent_id = Self::param_agent_id(&req)?;
         let platform = Self::require_param_str(&req, "platform")?;
+        require_own_agent_for_app(principal, &agent_id)?;
         let kv = ZoneKv::connect().await?;
         let (owner, _, _) = Self::locate_agent(&kv, principal, &agent_id, false).await?;
         let key = agent_settings_key(&owner, &agent_id);
-        let mut settings = get_value::<AgentSettings>(&kv, &key)
-            .await
+        let mut settings = load_agent_settings(&kv, &owner, &agent_id)
+            .await?
             .unwrap_or_default();
         let before = settings.msg_tunnels.len();
         settings
@@ -3393,6 +4165,14 @@ impl ControlPanelServer {
         kv.exec_tx(
             HashMap::from([(key, KVAction::Update(to_json(&settings)?))]),
             None,
+        )
+        .await?;
+        record_tunnel_state(
+            &kv,
+            &owner,
+            &agent_id,
+            !settings.msg_tunnels.is_empty(),
+            buckyos_get_unix_timestamp(),
         )
         .await?;
         if let Err(error) = reload_msg_center().await {
@@ -3411,7 +4191,7 @@ impl ControlPanelServer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use buckyos_api::{
         AppAllocation, AppInstanceAllocation, DeploymentIdentity, ServiceEndpointConfig,
@@ -3426,7 +4206,7 @@ mod tests {
     const OWNER: &str = "devtest";
 
     #[derive(Default)]
-    struct MemoryKv {
+    pub(crate) struct MemoryKv {
         data: Mutex<HashMap<String, (String, u64)>>,
         revision: AtomicU64,
     }
@@ -3849,6 +4629,7 @@ mod tests {
             expected_instance_count: 1,
             state: ServiceState::Running,
             spec_config,
+            model: None,
         }
     }
 
@@ -3898,7 +4679,7 @@ mod tests {
             &json!({}),
         );
         kv.put(
-            &format!("{AGENT_NAME_PREFIX}/pending.test.buckyos.io"),
+            &format!("{AGENT_NAME_RESERVATIONS_KEY}/pending.test.buckyos.io"),
             &json!({"owner_user_id": "bob"}),
         );
         let notes = AppId::parse("notes.publisher.bns.did").unwrap();
@@ -3938,8 +4719,8 @@ mod tests {
         };
         kv.put(APP_REGISTRY_KEY, &registry);
         kv.put(
-            GATEWAY_SETTINGS_KEY,
-            &json!({"shortcuts": {"files": {"type": "app"}}}),
+            buckyos_api::ZONE_GATEWAY_SETTINGS_KEY,
+            &json!({"schema": buckyos_api::ZONE_GATEWAY_SETTINGS_SCHEMA, "shortcuts": {"files": {"type": "system", "service_id": "files"}}}),
         );
         let index = AgentNameIndex::load(&kv, &zone()).await.unwrap();
         let reason_of = |name: &str| index.check(name).err().map(|conflict| conflict.reason);
@@ -3964,6 +4745,15 @@ mod tests {
         assert_eq!(
             index.suggest("dev_test", "alice").as_deref(),
             Some("dev-test-alice")
+        );
+        kv.put(
+            buckyos_api::ZONE_GATEWAY_SETTINGS_KEY,
+            &json!({"shortcuts": {"files": {"type": "system", "service_id": "files"}}}),
+        );
+        assert!(AgentNameIndex::load(&kv, &zone()).await.is_err());
+        kv.put(
+            buckyos_api::ZONE_GATEWAY_SETTINGS_KEY,
+            &json!({"schema": buckyos_api::ZONE_GATEWAY_SETTINGS_SCHEMA, "shortcuts": {"files": {"type": "system", "service_id": "files"}}}),
         );
 
         kv.put(
@@ -4021,8 +4811,12 @@ mod tests {
         let mut missing = params;
         missing.as_object_mut().unwrap().remove("idempotency_key");
         assert!(AgentCreateRequest::parse(&missing).is_err());
-        assert_eq!(bare_telegram_account(" user:42 "), "42");
-        assert_eq!(bare_telegram_account("42"), "42");
+        assert_eq!(telegram_account(" 42 ").unwrap(), "42");
+        let error = telegram_account(" user:42 ").unwrap_err().to_string();
+        assert!(
+            error.contains(buckyos_api::completed_install::PRE_RELEASE_DATA_HINT),
+            "{error}"
+        );
     }
 
     #[test]
@@ -4070,6 +4864,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_new_agent_may_join_groups_unless_told_otherwise() {
+        let request = AgentCreateRequest::parse(&json!({
+            "idempotency_key": "groups",
+            "name": "xiaobai",
+            "template_id": "bundled:jarvis.buckyos.bns.did",
+        }))
+        .unwrap();
+        assert!(request.allow_group && request.settings().allow_group);
+    }
+
     #[tokio::test]
     async fn create_runtime_selection_respects_owner_and_node_policy() {
         use buckyos_api::{
@@ -4091,6 +4896,7 @@ mod tests {
             executor: Some(ExecutorSettings {
                 enabled: true,
                 owner_agents: Some(OwnerAgentsPolicy {
+                    baseline: None,
                     enabled: true,
                     workdir_roots: vec!["/home/devtest/workspace".into()],
                     env: BTreeMap::new(),
@@ -4123,7 +4929,6 @@ mod tests {
             .unwrap();
         assert!(settings.runtime_enabled("host"));
         assert_eq!(settings.effective_default_runtime(), "host");
-        assert_eq!(settings.runtimes["host"].computer, ComputerAccess::Observe);
         assert_eq!(
             settings.runtimes["host"].target,
             AgentRuntimeTarget::Node {
@@ -4166,28 +4971,24 @@ mod tests {
             .runtime_enabled("host"));
         kv.put("nodes/ood1/settings", &node);
 
-        params["runtimes"] = json!({"host": {"enabled": true, "computer": "none"}});
+        params["runtimes"] = json!({"host": {"enabled": true}});
         params["default_runtime_id"] = json!("host");
         let enabled = AgentCreateRequest::parse(&params).unwrap();
         assert_ne!(disabled.fingerprint(), enabled.fingerprint());
         let settings = enabled.settings_with_runtimes(&kv, OWNER).await.unwrap();
         assert!(settings.runtime_enabled("host"));
-        assert_eq!(settings.runtimes["host"].computer, ComputerAccess::None);
         assert!(enabled
             .settings_with_runtimes(&kv, "other-user")
             .await
             .is_err());
 
-        params["runtimes"]["host"]["computer"] = json!("control");
-        assert!(AgentCreateRequest::parse(&params)
-            .unwrap()
-            .settings_with_runtimes(&kv, OWNER)
-            .await
-            .is_err());
+        // What a runtime allows is the runtime's, never set per Agent.
         for invalid in [
             json!(false),
             json!({"enabled": "false"}),
-            json!({"computer": "invalid"}),
+            json!({"enabled": true, "computer": "observe"}),
+            json!({"enabled": true, "baseline": "extended"}),
+            json!({"enabled": true, "grant": {}}),
         ] {
             params["runtimes"]["host"] = invalid;
             assert!(AgentCreateRequest::parse(&params)
@@ -4227,6 +5028,80 @@ mod tests {
         assert!(enabled.settings_with_runtimes(&kv, OWNER).await.is_err());
     }
 
+    /// A device joined by daemon URL is in the directory of the user who
+    /// issued it (no zone owner needed), is assigned like a node, and is on
+    /// for one Agent at a time; revoking it takes it away from its Agents.
+    #[tokio::test]
+    async fn a_device_is_assigned_from_the_directory_and_used_by_one_agent_at_a_time() {
+        use buckyos_api::{AgentRuntimeTarget, ExecutorOp};
+        const DEVICE: &str = "5f0c2b9e-7a1d-4c53-9d0e-0b6a3c1f2e44";
+        let kv = MemoryKv::default();
+        let device = |enabled: bool, expires_at_ms: Option<u64>| {
+            json!({
+                "device": {
+                    "executor_id": DEVICE, "name": "friend-pc", "owner_user_id": "alice", "enabled": enabled,
+                    "expires_at_ms": expires_at_ms, "generation": 1, "created_at_ms": 1,
+                    "limits": buckyos_api::ExecutorLimits::default(),
+                    "profiles": {"main": {
+                        "workdir_roots": ["/home/friend"], "baseline": "extended",
+                        "ops": [ExecutorOp::OpenStream, ExecutorOp::Describe, ExecutorOp::Read, ExecutorOp::Stat, ExecutorOp::ComputerObserve],
+                    }},
+                },
+                "credential_sha256": "sha",
+            })
+        };
+        kv.put(&format!("services/control_panel/agent_executors/{DEVICE}"), &device(true, None));
+        let id = crate::agent_runtimes::device_runtime_id(DEVICE);
+        let offers = crate::agent_runtimes::runtime_directory(&kv, "alice").await.unwrap();
+        assert_eq!(offers.len(), 1, "a user who is not the zone owner has devices only");
+        let offer = &offers[0];
+        assert_eq!((offer.runtime_id.as_str(), offer.read_only, offer.closed), (id.as_str(), true, false));
+        assert_eq!(offer.computer, buckyos_api::ComputerAccess::Observe, "a device record of an earlier release, with its baseline, still reads");
+        assert!(crate::agent_runtimes::runtime_directory(&kv, "bob").await.unwrap().is_empty(), "another user's device");
+
+        let jarvis = AgentId::parse("jarvis.test.buckyos.io").unwrap();
+        let helper = AgentId::parse("helper.test.buckyos.io").unwrap();
+        let assign = |enabled: bool| json!({ id.clone(): { "enabled": enabled } });
+        let mut first = AgentSettings::default();
+        assert!(crate::agent_runtimes::apply_update(&kv, "alice", Some(&jarvis), &mut first, Some(&assign(true)), Some(&json!(id))).await.unwrap());
+        assert_eq!(first.runtimes[&id].target, AgentRuntimeTarget::Executor { executor_id: DEVICE.into(), profile_id: None });
+        kv.put(&agent_settings_key("alice", &jarvis), &first);
+
+        // The other Agent may be assigned the device, but not switch it on.
+        let mut second = AgentSettings::default();
+        let refused = crate::agent_runtimes::apply_update(&kv, "alice", Some(&helper), &mut second, Some(&assign(true)), None).await.unwrap_err();
+        assert!(refused.to_string().contains("runtime_in_use") && refused.to_string().contains("jarvis.test.buckyos.io"), "{refused}");
+        let mut second = AgentSettings::default();
+        assert!(crate::agent_runtimes::apply_update(&kv, "alice", Some(&helper), &mut second, Some(&assign(false)), None).await.unwrap());
+        kv.put(&agent_settings_key("alice", &helper), &second);
+        assert!(!crate::agent_runtimes::apply_update(&kv, "alice", Some(&jarvis), &mut first.clone(), Some(&assign(true)), None).await.unwrap(), "already on for itself");
+
+        // Switched off for the first, the default stays configured; then the second takes it.
+        assert!(crate::agent_runtimes::apply_update(&kv, "alice", Some(&jarvis), &mut first, Some(&assign(false)), None).await.unwrap());
+        assert_eq!((first.default_runtime_id.as_deref(), first.effective_default_runtime()), (Some(id.as_str()), "container"));
+        kv.put(&agent_settings_key("alice", &jarvis), &first);
+        assert!(crate::agent_runtimes::apply_update(&kv, "alice", Some(&helper), &mut second, Some(&assign(true)), None).await.unwrap());
+        kv.put(&agent_settings_key("alice", &helper), &second);
+        let catalog = crate::agent_runtimes::catalog_view(&offers, &crate::agent_runtimes::assignments(&kv, "alice").await.unwrap(), &|_| false, true);
+        assert_eq!(
+            catalog["runtimes"][0]["assigned_to"],
+            json!([
+                {"agent_id": "helper.test.buckyos.io", "runtime_id": id, "enabled": true, "default": false},
+                {"agent_id": "jarvis.test.buckyos.io", "runtime_id": id, "enabled": false, "default": true},
+            ])
+        );
+
+        // An expired device cannot be switched on; one taken back is taken away from its Agents.
+        kv.put(&format!("services/control_panel/agent_executors/{DEVICE}"), &device(true, Some(1)));
+        let mut third = first.clone();
+        let closed = crate::agent_runtimes::apply_update(&kv, "alice", Some(&jarvis), &mut third, Some(&assign(true)), None).await.unwrap_err();
+        assert!(closed.to_string().contains("runtime_not_offered"), "{closed}");
+        let unassigned = crate::agent_runtimes::unassign_device(&kv, "alice", DEVICE).await.unwrap();
+        assert_eq!(unassigned.len(), 2);
+        let after: AgentSettings = kv.read(&agent_settings_key("alice", &jarvis));
+        assert!(after.runtimes.is_empty() && after.default_runtime_id.is_none() && after.validate_runtimes().is_ok());
+    }
+
     /// On a Linux node the owner's new Agent stays in its container (its
     /// Agent Service would otherwise run as the node's service user); the
     /// owner may still choose the host explicitly. Without any container
@@ -4247,6 +5122,7 @@ mod tests {
             executor: Some(ExecutorSettings {
                 enabled: true,
                 owner_agents: Some(OwnerAgentsPolicy {
+                    baseline: None,
                     enabled: true,
                     workdir_roots: vec!["/opt/buckyos/data/home/devtest/host-runtime".into()],
                     env: BTreeMap::new(),
@@ -4263,17 +5139,19 @@ mod tests {
         assert_eq!(settings.effective_default_runtime(), "container");
         assert!(!settings.runtime_enabled("host"));
         let offers = crate::agent_runtimes::runtime_directory(&kv, OWNER).await.unwrap();
-        let view = crate::agent_runtimes::directory_view(&offers, Some(&settings), true);
+        let view = crate::agent_runtimes::directory_view(&offers, Some(&settings), true, &[]);
         assert_eq!((view["container_available"].as_bool(), view["host_by_default"].as_bool()), (Some(true), Some(false)));
         assert_eq!(view["runtimes"][0]["os"], "linux");
         assert_eq!(view["agent_service"]["mode"], "container");
 
         let mut explicit = params.clone();
-        explicit["runtimes"] = json!({"host": {"enabled": true, "computer": "none"}});
+        explicit["runtimes"] = json!({"host": {"enabled": true}});
         explicit["default_runtime_id"] = json!("host");
         let host = AgentCreateRequest::parse(&explicit).unwrap().settings_with_runtimes(&kv, OWNER).await.unwrap();
         assert_eq!(host.effective_default_runtime(), "host", "the owner may choose the host");
-        let view = crate::agent_runtimes::directory_view(&offers, Some(&host), true);
+        let view = crate::agent_runtimes::directory_view(&offers, Some(&host), true, &[]);
+        assert_eq!(view["agent_service"]["mode"], "container", "with containers the private runtime stays the container");
+        let view = crate::agent_runtimes::directory_view(&offers, Some(&host), false, &[]);
         assert_eq!(view["agent_service"], json!({"mode": "native", "node_id": "ood1"}));
 
         // No node runs containers: the host is the default, a container
@@ -4452,6 +5330,7 @@ mod tests {
                     &digest,
                     &obj_id,
                     1,
+                    None,
                 )
                 .await
                 .unwrap()
@@ -4502,6 +5381,96 @@ mod tests {
         .unwrap();
         assert_eq!(loaded.object_id(), &second.inspection().app_doc_object_id);
         assert!(loaded.summary()["is_default"] == json!(false));
+
+        // The packages an Agent is synced from, as node-daemon deploys them.
+        let unpacked = unpack_template(&second, &root.join("unpacked")).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(unpacked.agent.join("agent.toml")).unwrap(),
+            "role = \"jarvis 0.7.1\"\n"
+        );
+        assert!(unpacked.skills.is_none());
+        assert_eq!(
+            template_change_plan(&second, &root.join("no-such-agent")).await.unwrap(),
+            json!({ "available": false, "reason": "agent_root_elsewhere" })
+        );
+
+        // Listed with the Agents built from it; deleted only once none is.
+        kv.put(
+            INSTALL_SETTINGS_KEY,
+            &SystemInstallSettings { pre_install_apps: HashMap::new(), agent_templates: HashMap::new() },
+        );
+        let listed = list_agent_templates(&kv, &templates, &root, OWNER).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            (&listed[0]["version"], &listed[0]["deletable"], &listed[0]["used_by"]),
+            (&json!("0.7.1"), &json!(true), &json!([]))
+        );
+        let agent_id = AgentId::from_agent_did(&agent_did_for(&zone(), "xiaobai")).unwrap();
+        let (private_key, public_key) = generate_ed25519_key_pair();
+        let spec = new_agent_spec(
+            &agent_id,
+            OWNER,
+            DID::from_str("did:web:devtest.test.buckyos.io").unwrap(),
+            serde_json::from_value(public_key).unwrap(),
+            AgentPermissionMode::ReadWrite,
+        )
+        .unwrap();
+        let request = AgentCreateRequest::parse(&json!({
+            "idempotency_key": "key-xiaobai",
+            "name": "xiaobai",
+            "template_id": "installed:jarvis.buckyos.bns.did",
+            "template_auto_update": false,
+        }))
+        .unwrap();
+        let agent = initial_record(
+            spec,
+            &request,
+            &request.fingerprint(),
+            request.template_id.clone(),
+            AgentTemplateSource::Installed,
+            BuiltFromTemplate {
+                app_did: DID::from_str("did:bns:jarvis.buckyos").unwrap(),
+                app_doc_object_id: first.inspection().app_doc_object_id.clone(),
+                version: "0.7.0".to_string(),
+            },
+            1,
+        );
+        kv.exec_tx(
+            reservation_actions(OWNER, &agent, &private_key, &request.settings(), &request.profile).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let listed = list_agent_templates(&kv, &templates, &root, OWNER).await.unwrap();
+        assert_eq!(listed[0]["deletable"], json!(false));
+        assert_eq!(
+            listed[0]["used_by"],
+            json!([{
+                "agent_id": agent_id,
+                "display_name": "xiaobai",
+                "version": "0.7.0",
+                "follows_template": false,
+                "update_available": true,
+            }])
+        );
+        let template = load_agent_template(&kv, &templates, &root, OWNER, "installed:jarvis.buckyos.bns.did")
+            .await
+            .unwrap();
+        let digest = template_update_digest(&agent, &template);
+        let mut moved = agent.clone();
+        moved.template_app_doc_object_id = second.inspection().app_doc_object_id.clone();
+        assert_ne!(digest, template_update_digest(&moved, &template), "bound to the version the Agent is on");
+        let refused = delete_agent_template(&kv, &templates, OWNER, &app_id).await.unwrap_err().to_string();
+        assert!(refused.contains("template_in_use") && refused.contains(agent_id.as_str()), "{refused}");
+        begin_agent_removal(&kv, OWNER, &agent_id, 2).await.unwrap();
+        let record: AgentTemplateRecord = kv.read(&agent_template_record_key(OWNER, &app_id));
+        let deleted = delete_agent_template(&kv, &templates, OWNER, &app_id).await.unwrap();
+        assert_eq!(deleted.version, "0.7.1");
+        assert!(!kv.has(&agent_template_record_key(OWNER, &app_id)));
+        assert!(bucket.get(&record.bucket_key, None).await.unwrap().is_none());
+        assert!(list_agent_templates(&kv, &templates, &root, OWNER).await.unwrap().is_empty());
+        let missing = delete_agent_template(&kv, &templates, OWNER, &app_id).await.unwrap_err().to_string();
+        assert!(missing.contains("template_not_found"), "{missing}");
         drop(templates);
         drop(named);
         let _ = std::fs::remove_dir_all(root);
@@ -4611,6 +5580,60 @@ mod tests {
         ops.drive(&agent_id).await;
         assert_eq!(ops.record(&agent_id).state, AgentInstallState::Ready);
         assert_eq!(ops.calls(), vec!["refresh_rbac", "reload_msg_center"]);
+    }
+
+    #[tokio::test]
+    async fn start_timeout_carries_what_the_node_reported() {
+        let mut ops = FakeOps::new();
+        ops.start_timeout = 0;
+        let agent_id = reserve(&ops, "xiaobai", None).await;
+        ops.submits
+            .lock()
+            .unwrap()
+            .push_back(Ok(RuntimeSubmit::Satisfied(built("0.7.0"))));
+        install_runtime(&ops, &agent_id);
+        assert!(drive_agent_step(&ops, OWNER, &agent_id).await.unwrap());
+        assert!(drive_agent_step(&ops, OWNER, &agent_id).await.unwrap());
+        let record = ops.record(&agent_id);
+        assert_eq!(record.step, AgentCreateStep::Start);
+        let root = format!("services/{}/instances", record.target_app_instance_id);
+        let report = |node: &str, observed_at: u64, error: Option<&str>| {
+            ops.kv.put(
+                &format!("{root}/{node}"),
+                &ServiceInstanceReportInfo {
+                    node_id: node.to_string(),
+                    node_did: DID::from_str("did:web:test.buckyos.io").unwrap(),
+                    state: buckyos_api::ServiceInstanceState::Exited,
+                    service_ports: HashMap::new(),
+                    last_update_time: observed_at,
+                    start_time: 0,
+                    pid: 0,
+                    deployment: None,
+                    instance_epoch: String::new(),
+                    node_session_id: String::new(),
+                    observed_at,
+                    expires_at: observed_at + 90,
+                    health: buckyos_api::DeploymentHealth::Unhealthy,
+                    deployment_error: error.map(|message| DeploymentError {
+                        code: "start_failed".to_string(),
+                        message: message.to_string(),
+                        detail: None,
+                    }),
+                },
+            );
+        };
+        // An earlier attempt's failure, a node that is fine, and this one's.
+        report("ood0", record.updated_at - 1, Some("stale"));
+        report("ood1", record.updated_at + 2, None);
+        report("ood2", record.updated_at, Some("invalid volume specification"));
+
+        ops.drive(&agent_id).await;
+        let error = ops.record(&agent_id).last_error.unwrap();
+        assert_eq!((error.step, error.code.as_str()), (AgentCreateStep::Start, "start_timeout"));
+        assert!(error.message.starts_with("the Agent runtime did not report the Agent loaded"));
+        assert!(error
+            .message
+            .ends_with("; node ood2 reported start_failed: invalid volume specification"));
     }
 
     #[tokio::test]
@@ -4941,6 +5964,94 @@ mod tests {
                 "start_uninstall spec_present=false after=t-uninstall",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn the_main_agent_stays_read_write_and_is_not_deleted() {
+        use AgentPermissionMode::{ReadOnly, ReadWrite};
+        let ops = FakeOps::new();
+        let kv = &ops.kv;
+        let refused = require_writable_main(kv, OWNER, None, ReadOnly).await.unwrap_err().to_string();
+        assert!(refused.contains("main_agent_read_only:"), "{refused}");
+        require_writable_main(kv, OWNER, None, ReadWrite).await.unwrap();
+
+        let first = reserve(&ops, "xiaobai", None).await;
+        let second = reserve(&ops, "xiaohei", None).await;
+        require_writable_main(kv, OWNER, None, ReadOnly).await.unwrap();
+        let refused = require_writable_main(kv, OWNER, Some(&first), ReadOnly).await.unwrap_err().to_string();
+        assert!(refused.contains("main_agent_read_only:"), "{refused}");
+        require_writable_main(kv, OWNER, Some(&first), ReadWrite).await.unwrap();
+        require_writable_main(kv, OWNER, Some(&second), ReadOnly).await.unwrap();
+
+        let refused = delete_agent(kv, OWNER, &first, 2).await.unwrap_err().to_string();
+        assert!(refused.contains("main_agent_undeletable:"), "{refused}");
+        assert_eq!(ops.record(&first).state, AgentInstallState::Provisioning);
+        delete_agent(kv, OWNER, &second, 2).await.unwrap();
+        assert_eq!(ops.record(&second).state, AgentInstallState::Removed);
+
+        // Cancelling the creation of the first, main, Agent is not a deletion.
+        assert!(cancel_allowed(&ops.record(&first)));
+        begin_agent_removal(kv, OWNER, &first, 3).await.unwrap();
+        assert_eq!(ops.record(&first).state, AgentInstallState::Removed);
+        assert_eq!(crate::main_agent::main_agent_of(kv, OWNER).await.unwrap().agent_id, None);
+
+        // To replace the main Agent, another one is made main first.
+        let old = reserve(&ops, "xiaolan", None).await;
+        let new = reserve(&ops, "xiaolv", None).await;
+        crate::main_agent::set_main_agent(kv, OWNER, Some(&new)).await.unwrap();
+        delete_agent(kv, OWNER, &old, 4).await.unwrap();
+        assert!(delete_agent(kv, OWNER, &new, 4).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_changed_after_creation_shows_in_the_record() {
+        let ops = FakeOps::new();
+        let agent_id = reserve(&ops, "xiaobai", None).await;
+        record_tunnel_state(&ops.kv, OWNER, &agent_id, true, 2).await.unwrap();
+        assert_eq!(ops.record(&agent_id).tunnel_state, AgentTunnelState::None, "creation sets it");
+        ops.submits
+            .lock()
+            .unwrap()
+            .push_back(Ok(RuntimeSubmit::Satisfied(built("0.7.0"))));
+        install_runtime(&ops, &agent_id);
+        assert!(drive_agent_step(&ops, OWNER, &agent_id).await.unwrap());
+        assert!(drive_agent_step(&ops, OWNER, &agent_id).await.unwrap());
+        report_loaded(&ops, &agent_id);
+        ops.drive(&agent_id).await;
+        assert_eq!(ops.record(&agent_id).state, AgentInstallState::Ready);
+        record_tunnel_state(&ops.kv, OWNER, &agent_id, true, 3).await.unwrap();
+        assert_eq!(ops.record(&agent_id).tunnel_state, AgentTunnelState::Bound);
+        record_tunnel_state(&ops.kv, OWNER, &agent_id, false, 4).await.unwrap();
+        assert_eq!(ops.record(&agent_id).tunnel_state, AgentTunnelState::None);
+    }
+
+    #[test]
+    fn an_app_session_changes_only_its_own_agents_tunnels() {
+        let agent_id = AgentId::parse("xiaobai.test.buckyos.io").unwrap();
+        let caller = |kind: TokenPrincipalKind, app: &str| RpcAuthPrincipal {
+            username: OWNER.into(),
+            owner_user_id: OWNER.into(),
+            authenticated_app_id: app.into(),
+            user_type: UserType::Admin,
+            owner_did: String::new(),
+            is_user_session: kind == TokenPrincipalKind::User,
+            is_control_panel_session: false,
+            principal_kind: kind,
+            agent_permission_mode: Some(AgentPermissionMode::ReadWrite),
+            session: crate::PrincipalSession::default(),
+        };
+        let own = caller(TokenPrincipalKind::App, "app:xiaobai.test.buckyos.io@devtest");
+        assert!(require_own_agent_for_app(&own, &agent_id).is_ok());
+        for other in [
+            "app:xiaohei.test.buckyos.io@devtest",
+            "app:buckyos_filebrowser@devtest",
+            "system:control-panel",
+        ] {
+            let app = caller(TokenPrincipalKind::App, other);
+            assert!(require_own_agent_for_app(&app, &agent_id).is_err(), "{other}");
+        }
+        let user = caller(TokenPrincipalKind::User, "app:buckycli@devtest");
+        assert!(require_own_agent_for_app(&user, &agent_id).is_ok());
     }
 
     #[tokio::test]

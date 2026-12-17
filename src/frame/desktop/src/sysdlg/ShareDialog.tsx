@@ -3,8 +3,11 @@
  * file or folder — a link (holder or password, with an expiry), or a hand-off
  * to MessageHub / HomeStation. Opening and closing it has no side effects:
  * only `share.plan` and `share.capabilities` run until the user acts.
+ * Without the Desktop shell (`shell={false}`: the Preview embed page) only
+ * links are offered: hand-offs and My Content open Desktop windows.
  */
 
+import { invokeToJump, zoneUrlToInvoke } from 'buckyos/invoke'
 import { AlertTriangle, Check, Copy, ExternalLink, FileText, Folder, Globe, Home, Link2, Loader2, MessageSquare, Rocket } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useI18n } from '../i18n/provider'
@@ -32,6 +35,7 @@ import {
 } from './shareFormat'
 import { openShareTarget } from './shareTargets'
 import { desktopUIStore } from '../models/DesktopUIDataModel'
+import { useOpenPikgInstaller } from './app_installer/open'
 
 export const SHARE_DIALOG_PATH = 'sysdlg/share' as const
 
@@ -95,19 +99,27 @@ function Notice({ tone = 'info', children, testId }: { tone?: 'info' | 'warn' | 
 
 function CopyField({ url, testId }: { url: string; testId: string }) {
   const { t } = useI18n()
-  const [copied, setCopied] = useState(false)
+  const [copied, setCopied] = useState<'original' | 'jump'>()
+  let jump = ''
+  if (url.startsWith('https://share.')) {
+    try { jump = invokeToJump(zoneUrlToInvoke(url)) } catch { jump = '' }
+  }
   return (
-    <div className="flex items-center gap-2">
+    <div className="flex flex-wrap items-center gap-2">
       <input readOnly value={url} aria-label={t('share.dialog.copy')} data-testid={`${testId}-url`} onFocus={(e) => e.currentTarget.select()} className="min-w-0 flex-1 rounded-xl border border-[var(--cp-border)] bg-[var(--cp-surface-2)] px-3 py-2 font-mono text-xs" />
-      <Btn primary testId={testId} onClick={() => void copyToClipboard(url).then(() => setCopied(true))}>
-        {copied ? <Check size={16} aria-hidden /> : <Copy size={16} aria-hidden />}
-        {copied ? t('share.dialog.copied') : t('share.dialog.copy')}
+      <Btn primary testId={testId} onClick={() => void copyToClipboard(url).then(() => setCopied('original'))}>
+        {copied === 'original' ? <Check size={16} aria-hidden /> : <Copy size={16} aria-hidden />}
+        {copied === 'original' ? t('share.dialog.copied') : t('share.dialog.copy')}
       </Btn>
+      {jump && <button type="button" data-testid={`${testId}-jump`} className="w-full text-start text-xs text-[var(--cp-accent)]"
+        onClick={() => void copyToClipboard(jump).then(() => setCopied('jump'))}>
+        {t(copied === 'jump' ? 'share.dialog.copied' : 'invoke.copyShare')}
+      </button>}
     </div>
   )
 }
 
-export function ShareDialog({ params, onDone }: { params: ShareDialogParams; onDone: (result: ShareDialogResult) => void }) {
+export function ShareDialog({ params, onDone, shell = true }: { params: ShareDialogParams; onDone: (result: ShareDialogResult) => void; shell?: boolean }) {
   const { t, locale } = useI18n()
   const [service, setService] = useState<ShareService | null>(null)
   const [caps, setCaps] = useState<ShareCapabilities | null>(null)
@@ -122,6 +134,7 @@ export function ShareDialog({ params, onDone }: { params: ShareDialogParams; onD
   const [allowDownload, setAllowDownload] = useState(true)
   const [reload, setReload] = useState(0)
   const following = useRef<AbortController | null>(null)
+  const openPikgInstaller = useOpenPikgInstaller()
 
   useEffect(() => () => following.current?.abort(), [])
 
@@ -305,9 +318,11 @@ export function ShareDialog({ params, onDone }: { params: ShareDialogParams; onD
             </Notice>
           )}
           <div className="flex flex-wrap justify-between gap-2">
-            <Btn testId="share-dialog-manage" onClick={() => { openMyContent(step.op.share_id ?? undefined); onDone({ action: 'created', shareId: step.op.share_id ?? '', url }) }}>
-              <ExternalLink size={16} aria-hidden />{t('share.dialog.manage')}
-            </Btn>
+            {shell ? (
+              <Btn testId="share-dialog-manage" onClick={() => { openMyContent(step.op.share_id ?? undefined); onDone({ action: 'created', shareId: step.op.share_id ?? '', url }) }}>
+                <ExternalLink size={16} aria-hidden />{t('share.dialog.manage')}
+              </Btn>
+            ) : <span />}
             <Btn primary testId="share-dialog-done" onClick={() => onDone({ action: 'created', shareId: step.op.share_id ?? '', url })}>{t('share.dialog.done')}</Btn>
           </div>
         </section>
@@ -340,11 +355,15 @@ export function ShareDialog({ params, onDone }: { params: ShareDialogParams; onD
       return (
         <section className="space-y-3" data-testid={`share-dialog-${step.kind}`}>
           {step.kind === 'site' && <h3 className="text-sm font-semibold">{t('share.dialog.site.title')}</h3>}
-          <p className="text-sm">{step.kind === 'site' ? t('share.dialog.site.body') : t('share.dialog.pikg.body')}</p>
+          <p className="text-sm">{step.kind === 'site' ? t('share.dialog.site.body') : t('appInstaller.share.body', 'This is a package. Install it to run it on your BuckyOS; the installer shows what it is and what it may do first.')}</p>
           <div className="flex flex-wrap justify-end gap-2">
             <Btn onClick={() => setStep({ kind: 'home' })}>{t('share.dialog.target.back')}</Btn>
             {step.kind === 'pikg' && (
-              <Btn primary onClick={() => { desktopUIStore.openAppWindow('app-service'); onDone({ action: 'close' }) }}>{t('share.dialog.pikg.open')}</Btn>
+              <Btn primary testId="share-dialog-pikg-install" onClick={() => {
+                onDone({ action: 'close' })
+                if (shell) void openPikgInstaller({ zonePath: params.source, source: { kind: 'zone_file' } }).catch(() => desktopUIStore.openAppWindow('app-service'))
+                else desktopUIStore.openAppWindow('app-service')
+              }}>{t('appInstaller.share.install', 'Install this package')}</Btn>
             )}
           </div>
         </section>
@@ -432,7 +451,7 @@ export function ShareDialog({ params, onDone }: { params: ShareDialogParams; onD
             </div>
           )}
         </form>
-        <section className="space-y-2">
+        {shell && <section className="space-y-2">
           <h3 className="text-xs text-[var(--cp-muted)]">{t('share.dialog.withApp')}</h3>
           <div className="flex flex-wrap gap-2">
             <Btn disabled={!!appBlocked} testId="share-dialog-messagehub" onClick={() => void chooseTarget('messagehub')}><MessageSquare size={16} aria-hidden />{t('share.dialog.messagehub')}</Btn>
@@ -441,7 +460,7 @@ export function ShareDialog({ params, onDone }: { params: ShareDialogParams; onD
               <Btn testId="share-dialog-golive" onClick={() => setStep({ kind: isPikg ? 'pikg' : 'site' })}><Rocket size={16} aria-hidden />{t('share.dialog.goLive')}</Btn>
             )}
           </div>
-        </section>
+        </section>}
         {plan.existing.length > 0 && (
           <section className="space-y-2" data-testid="share-dialog-existing">
             <h3 className="text-xs text-[var(--cp-muted)]">{t('share.dialog.existing')}</h3>

@@ -1,6 +1,7 @@
 #!/usr/bin/env -S uv run
 
 import argparse
+import filecmp
 import json
 from contextlib import contextmanager
 import os
@@ -8,7 +9,10 @@ import shutil
 import subprocess
 import sys
 import platform
+import re
 import tempfile
+import time
+import tomllib
 from pathlib import Path
 
 
@@ -21,7 +25,9 @@ build_dir = os.path.dirname(os.path.abspath(__file__))
 # after run build.py ,use this script to restart the dev buckyos system
 # 1) killall process
 # 2) update files to /opt/buckyos (--all to update all files to /opt/buckyos)
-# 3) start the system (node_daemon; on macOS the BuckyOS Runtime LaunchAgent)
+# 3) convert the data that stayed to the formats of the installed build (migrate_data)
+# 4) start the system (node_daemon, as root on Linux; on macOS the BuckyOS Runtime LaunchAgent);
+#    an extension package seeded from an older bin/ext-tools seed is seeded again (drop_stale_ext_tools_seed)
 
 
 def _command_names(command: str) -> list[str]:
@@ -53,8 +59,12 @@ def _print_help() -> int:
                 "BuckyOS development startup helper",
                 "",
                 "Stops existing BuckyOS processes, updates installed files by default,",
+                "converts existing data to this build's formats (node_updater migrate),",
                 "and starts node_daemon from BUCKYOS_ROOT (on macOS in a GUI session:",
                 "binds the root to you and starts the BuckyOS Runtime LaunchAgent).",
+                "On Linux files are updated as you and node_daemon runs as root through sudo,",
+                "like the packaged system service. --all activates as you: Agents you enable",
+                "for the host run commands on this machine as your account.",
                 "",
                 "Usage:",
                 f"  uv run {script_path.relative_to(SCRIPT_DIR.parent)} [options]",
@@ -64,6 +74,8 @@ def _print_help() -> int:
                 "  --all                 Fresh dev install before startup; preserve etc/devenv.json.",
                 "  --reinstall [GROUP]   Fresh install before startup, optionally running make_config.ts GROUP.",
                 "  --skip-update         Skip file update and only restart BuckyOS.",
+                "  --skip-migrate        Start without converting existing data; services refuse data in an old format.",
+                f"                        What a conversion replaces is kept in BUCKYOS_ROOT/{MIGRATE_DIR}/<time>/.",
                 "  --wipe-data           With --all/--reinstall: also delete data/ and storage/ (user files,",
                 "                        service databases, named store) for an empty Zone; destroys Zone data.",
                 "  --edition full|lite   With --all/--reinstall GROUP: the product edition to install",
@@ -101,6 +113,60 @@ def _sdk_tool_distribution_ready() -> bool:
         "Generate it first from the local websdk source with `uv run buckyos-build.py`."
     )
     return False
+
+
+def _prepare_ext_tools() -> None:
+    subprocess.run([sys.executable, str(SCRIPT_DIR / "tools" / "prepare_ext_tools.py")])
+
+
+def _ext_tools_ready() -> None:
+    """Without the seed the system runs, only without the extension tools: say so and go on."""
+    if not (SCRIPT_DIR / "rootfs" / "bin" / "ext-tools" / "ext_tools.json").is_file():
+        print(
+            "No ext-core seed in rootfs/bin/ext-tools: extended runtimes will miss ffmpeg, pandoc and the rest.\n"
+            f"Get it with `{sys.executable} tools/prepare_ext_tools.py` "
+            "(or build one with publish/exttool/ext-core/build.sh and pass it with --local)."
+        )
+
+
+def drop_stale_ext_tools_seed(buckyos_root: Path) -> list[str]:
+    """node_daemon seeds a package from bin/ext-tools only into a tools root that has no record of it, so that a newer
+    installer never replaces a node's version. A dev tree gets newer seeds all the time: a package the seed put there
+    (origin `seed`) whose payload is not the deployed seed's loses its record, and node_daemon seeds it again when it
+    starts. A package the Zone asked for (origin `desired`) is the Zone's and stays. Returns the ids it dropped."""
+    pin_dir = buckyos_root / "bin" / "ext-tools"
+    try:
+        packages = json.loads((pin_dir / "ext_tools.json").read_text(encoding="utf-8"))["packages"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    if not isinstance(packages, dict):
+        return []
+    dropped = []
+    for package_id, package in packages.items():
+        record_path = buckyos_root / "tools" / "installs" / f"{package_id}.json"
+        try:
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict) or not isinstance(package, dict) or record.get("origin") != "seed":
+            continue
+        seed = (package.get("platforms") or {}).get(record.get("platform"))
+        if not isinstance(seed, dict) or not seed.get("file") or seed.get("sha256") == record.get("payload_digest"):
+            continue
+        # node_daemon seeds only from a tar that is there: without it the record is all the node has.
+        if not (pin_dir / str(seed["file"])).is_file():
+            continue
+        try:
+            record_path.unlink()
+        except OSError as error:
+            print(f"ext-tools: {package_id} stays at {record.get('version')}: cannot remove {record_path}: {error}")
+            continue
+        print(
+            f"ext-tools: {package_id} {record.get('version')} came from an older seed; "
+            f"node_daemon seeds {package.get('version')} when it starts"
+        )
+        dropped.append(package_id)
+    return dropped
 
 
 def _run_command(command: str, args: list[str]) -> int:
@@ -142,6 +208,44 @@ def _run_make_config(config_group_name: str, target_root: Path, edition: str | N
     ).returncode
     if result != 0:
         raise RuntimeError(f"make_config.ts failed with return code {result}")
+
+
+def _check_dev_boot_override(group: str | None) -> None:
+    if group not in ("dev", "devtest_ood1"):
+        return
+    path = Path.home() / ".buckycli" / "buckyos_boot.toml"
+    key = "services/aicc/settings"
+    schema = "buckyos.aicc.settings.v1"
+    try:
+        source = path.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        return
+    except (OSError, UnicodeDecodeError):
+        raise ValueError(f"Cannot read {path} to validate {key} (expected schema {schema})") from None
+
+    # Match the multiline entries that make_config.ts actually merges. The last
+    # override of a key wins. Let Scheduler check dynamic values after rendering.
+    entries = re.finditer(
+        r'^[^\S\n]*"([^"\n]+)"[^\S\n]*=[^\S\n]*"""\n[\s\S]*?\n"""[ \t]*\n?',
+        source,
+        re.MULTILINE,
+    )
+    block = None
+    for entry in entries:
+        if entry[1] == key:
+            block = entry[0]
+    if block is None or "{%" in block:
+        return
+    try:
+        value = json.loads(tomllib.loads(block)[key])
+    except (ValueError, RecursionError):
+        if "{{" in block:
+            return
+        value = None
+    marker = value.get("schema") if isinstance(value, dict) else None
+    if marker == schema or (isinstance(marker, str) and "{{" in marker):
+        return
+    raise ValueError(f'{path}: {key} must be a JSON object with "schema": "{schema}"')
 
 
 def _windows_subprocess_kwargs(detached: bool = False) -> dict[str, object]:
@@ -232,7 +336,7 @@ def kill_all_processes():
     try:
         import stop
         # Execute the main logic of killall.py
-        stop.kill_all()
+        stop.stop_all()
         print("All processes stopped")
     except ImportError as e:
         print(f"Failed to import killall module: {e}")
@@ -240,6 +344,30 @@ def kill_all_processes():
     except Exception as e:
         print(f"Warning: Some processes may not have been stopped: {e}")
         # Continue execution even if some processes fail to stop
+
+
+def _root_access_ready() -> bool:
+    import stop
+
+    if not stop.needs_root() or subprocess.run(["sudo", "true"]).returncode == 0:
+        return True
+    print("On Linux node_daemon runs as root, like the packaged system service: start.py needs sudo.")
+    return False
+
+
+def take_back_install_tree(buckyos_root: Path, install_all: bool) -> None:
+    import stop
+
+    if not stop.needs_root():
+        return
+    import pwd
+
+    names = (".",) if install_all else ("bin", "libexec", "etc", "data/cache")
+    paths = [str(buckyos_root / name) for name in names if (buckyos_root / name).exists()]
+    if paths:
+        user = pwd.getpwuid(os.getuid())
+        subprocess.run(["sudo", "chown", "-R", f"{user.pw_uid}:{user.pw_gid}", *paths], check=True)
+
 
 def wipe_zone_data(buckyos_root: Path) -> None:
     """`--wipe-data`: what a fresh install keeps on purpose (data/: user files, RDB
@@ -275,18 +403,41 @@ def update_files(install_all=False,config_group_name=None,edition=None):
 
     
 
-def _missing_paios_images(buckyos_root: Path) -> list[str]:
-    """paios images node_daemon needs but cannot find, in local image mode.
+TOOLS_VOLUME = "buckyos-tools"
+TOOLS_VOLUME_MARKER = ".buckyos-seeded"
+
+
+def _tools_volume_seeded(docker: str, buckyos_root: Path) -> bool:
+    """Whether node_daemon's tools volume already has its first content. The exttool image only seeds that volume when
+    node_daemon creates it, so from then on it is never used again (node_daemon paios_images::prepare_exttool).
+
+    On Linux the volume is a bind of $BUCKYOS_ROOT/tools (unless BUCKYOS_TOOLS_VOLUME=plain) and the marker is a file
+    here; elsewhere Docker runs in a VM and the volume existing is as close as we get without starting a container.
+    """
+    if platform.system() == "Linux" and os.environ.get("BUCKYOS_TOOLS_VOLUME") != "plain":
+        return (buckyos_root / "tools" / TOOLS_VOLUME_MARKER).is_file()
+    inspected = subprocess.run(
+        [docker, "volume", "inspect", TOOLS_VOLUME],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        **_windows_subprocess_kwargs(),
+    )
+    return inspected.returncode == 0
+
+
+def _missing_paios_images(buckyos_root: Path) -> dict[str, str]:
+    """paios images node_daemon would use but cannot find, in local image mode: kind ("aios", "exttool") -> reference.
 
     Release installs pin the images in bin/paios-images/ and load them from the
     bundled tarballs; dev installs use <repo>:latest-<arch> from the local store
     (repo overridable in etc/devenv.json). node_daemon never pulls either.
+    The exttool image is not looked for once the tools volume is seeded.
     """
     if (buckyos_root / "bin" / "paios-images" / "paios_images.json").is_file():
-        return []
+        return {}
     docker = _find_command("docker")
     if docker is None:
-        return []
+        return {}
     arch = "aarch64" if platform.machine().lower() in ("arm64", "aarch64") else "amd64"
     repos = {"aios": "paios/aios", "exttool": "paios/exttool"}
     try:
@@ -298,8 +449,10 @@ def _missing_paios_images(buckyos_root: Path) -> list[str]:
             value = overrides.get(name)
             if isinstance(value, str) and value.strip():
                 repos[name] = value.strip()
-    missing = []
-    for repo in repos.values():
+    missing = {}
+    for kind, repo in repos.items():
+        if kind == "exttool" and _tools_volume_seeded(docker, buckyos_root):
+            continue
         reference = f"{repo}:latest-{arch}"
         inspected = subprocess.run(
             [docker, "image", "inspect", reference],
@@ -308,23 +461,33 @@ def _missing_paios_images(buckyos_root: Path) -> list[str]:
             **_windows_subprocess_kwargs(),
         )
         if inspected.returncode != 0:
-            missing.append(reference)
+            missing[kind] = reference
     return missing
 
 
 def _warn_missing_paios_images(buckyos_root: Path) -> None:
     missing = _missing_paios_images(buckyos_root)
-    if not missing:
-        return
-    print("")
-    print("!" * 72)
-    print("WARNING: paios images missing; Agents and script apps will fail to deploy.")
-    print("node_daemon does not pull them. Get them with one of:")
-    for reference in missing:
-        print(f"  docker pull {reference}")
-    print("  uv run build.py            (from the repository root; pre-pulls them)")
-    print("  ./build_aios --local-test  (build the worker image from local source)")
-    print("!" * 72)
+    worker = missing.get("aios")
+    if worker is not None:
+        print("")
+        print("!" * 72)
+        print(f"WARNING: worker image {worker} missing; Agents and script apps will fail to deploy.")
+        print("node_daemon does not pull it. Get it with one of:")
+        if worker.startswith("paios/"):
+            print(f"  docker pull {worker}")
+            print("  uv run build.py            (from the repository root; pre-pulls it)")
+        print("  ./build_aios --local-test  (build the worker image from local source)")
+        print("!" * 72)
+    seed = missing.get("exttool")
+    if seed is not None:
+        print("")
+        print(f"Note: seed image {seed} missing. The {TOOLS_VOLUME} volume is new and starts")
+        print("without the pre-warmed uv/Deno caches; ext-core and the other extension packages")
+        print("still install from bin/ext-tools. node_daemon seeds the volume only when it creates")
+        print("it, so to have the caches get the image before that happens:")
+        if seed.startswith("paios/"):
+            print(f"  docker pull {seed}")
+        print("  ./build_exttool --image local/exttool-test --arch <arch>  (then set \"exttool\" in etc/devenv.json)")
 
 
 MACOS_RUNTIME_EXECUTABLE = Path("bin", "node-daemon", "BuckyOS Runtime.app", "Contents", "MacOS", "node_daemon")
@@ -365,8 +528,187 @@ def _start_macos_runtime(executable: Path, buckyos_root: Path) -> None:
     print(f"BuckyOS Runtime started as {user}'s LaunchAgent (com.buckyos.runtime)")
 
 
-def start_system():
+MIGRATE_DIR = "migrate-backups"
+# Databases of other programs (Agent browsers, tool caches), and the sled stores, which are no SQLite.
+MIGRATE_SKIPPED_DIRS = ("data/home", "data/cache", "local/system_config", "local/kmsg")
+
+
+def _migrate_stores(root: Path) -> list[Path]:
+    """What node_updater may convert, relative to the root: the system-config store (a directory) and the SQLite
+    databases of the services. A database configured outside the root is not in the list."""
+    stores = [Path("local/system_config")] if (root / "local" / "system_config").is_dir() else []
+    for top in ("data", "local", "var"):
+        for folder, names, files in os.walk(root / top):
+            rel = Path(folder).relative_to(root)
+            names[:] = [name for name in names if (rel / name).as_posix() not in MIGRATE_SKIPPED_DIRS]
+            stores += [rel / name for name in files if name.endswith((".db", ".sqlite"))]
+    found = [*root.glob("storage/*/named_store.db"), *root.glob("bin/pkgs/meta_index.db")]
+    return sorted(stores + [path.relative_to(root) for path in found])
+
+
+def _store_files(root: Path, store: Path) -> list[Path]:
+    if (root / store).is_dir():
+        return sorted(path.relative_to(root) for path in (root / store).rglob("*") if path.is_file())
+    files = [store.with_name(store.name + suffix) for suffix in ("", "-wal", "-journal")]
+    return [file for file in files if (root / file).is_file()]
+
+
+def _back_up_store(root: Path, backup: Path, store: Path) -> None:
+    (backup / store).parent.mkdir(parents=True, exist_ok=True)
+    if (root / store).is_dir():
+        shutil.copytree(root / store, backup / store)
+        return
+    for file in _store_files(root, store):
+        shutil.copy2(root / file, backup / file)
+
+
+def _keep_converted_stores(root: Path, backup: Path, stores: list[Path]) -> list[Path]:
+    """Reduce the backup to the stores that are no longer what it holds, and return them."""
+    converted = []
+    for store in stores:
+        files = _store_files(backup, store)
+        if files != _store_files(root, store) or not all(
+            filecmp.cmp(backup / file, root / file, shallow=False) for file in files
+        ):
+            converted.append(store)
+            continue
+        if (backup / store).is_dir():
+            shutil.rmtree(backup / store)
+        for file in files:
+            (backup / file).unlink(missing_ok=True)
+        for parent in list(store.parents)[:-1]:
+            if any((backup / parent).iterdir()):
+                break
+            (backup / parent).rmdir()
+    return converted
+
+
+def _run_migrate(updater: Path, root: Path, target_build: str) -> dict:
+    """`node_updater migrate`, which changes all of the data or none of it, and its report."""
+    try:
+        edition = json.loads((root / "etc" / "product.json").read_text(encoding="utf-8"))["edition"]
+    except (OSError, ValueError, KeyError):
+        edition = "full"
+    with tempfile.TemporaryDirectory(prefix="buckyos-migrate-") as temporary:
+        result = Path(temporary) / "result.json"
+        run = subprocess.run(
+            [
+                str(updater),
+                "migrate",
+                "--root",
+                str(root),
+                "--security-root",
+                os.environ.get("BUCKYOS_SECURITY_ROOT") or str(root / "security"),
+                "--target-build",
+                target_build,
+                "--mode",
+                "silent",
+                "--profile",
+                edition,
+                "--result",
+                str(result),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **_windows_subprocess_kwargs(),
+        )
+        try:
+            return json.loads(result.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            reason = run.stderr.strip() or f"node_updater exited with code {run.returncode}"
+            return {"status": "migration_failed", "recovery": "incomplete", "reason": reason}
+
+
+def migrate_data(buckyos_root: Path) -> None:
+    """Bring the data that stayed in the root to the formats of the installed build, like a release install does:
+    the services only read the current format. Ends the script when the data cannot be converted.
+
+    Skipped while node_updater's formats are the ones the data was last brought to. A conversion may drop data, so the
+    stores it replaced are kept in MIGRATE_DIR/<time>/.
+    """
+    root = buckyos_root.absolute()
+    updater = root / "bin" / "node-updater" / f"node_updater{'.exe' if platform.system() == 'Windows' else ''}"
+    if not updater.is_file():
+        print(f"Warning: {updater} is missing; existing data is not converted to this build's formats.")
+        return
+
+    backups = root / MIGRATE_DIR
+    done_path = backups / "formats.json"
+    backup = backups / time.strftime("%Y%m%d-%H%M%S")
+    try:
+        identity = json.loads(
+            subprocess.run(
+                [str(updater), "--identity"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=True,
+                **_windows_subprocess_kwargs(),
+            ).stdout
+        )
+        formats = identity["schemas"]
+        if done_path.is_file() and json.loads(done_path.read_text(encoding="utf-8")) == formats:
+            return
+
+        print("Bringing existing data to this build's formats...")
+        backups.mkdir(mode=0o700, exist_ok=True)  # system-config holds keys
+        backup.mkdir()
+        stores = _migrate_stores(root)
+        try:
+            for store in stores:
+                _back_up_store(root, backup, store)
+        except OSError:
+            shutil.rmtree(backup, ignore_errors=True)
+            raise
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+        print(f"Failed to prepare the data conversion, BuckyOS is not started: {error}")
+        print("The data was not changed. A file in use means that a BuckyOS process is still running.")
+        sys.exit(1)
+
+    report = _run_migrate(updater, root, identity["target_build"])
+    if report["status"] != "success":
+        print("Existing data cannot be brought to this build's formats, BuckyOS is not started:")
+        print(f"  {report.get('module', 'node-updater')} {report.get('area', '')}: {report['reason']}")
+        if report.get("advice") == "upgrade_buckyos":
+            print("It was written by a newer build than this one.")
+        if report["recovery"] in ("unchanged", "rolled_back"):
+            shutil.rmtree(backup)
+            print("The data is as it was. Choose one:")
+        else:
+            print(f"The conversion was interrupted; the next start undoes or completes it. The data before it: {backup}")
+            print("Choose one:")
+        print("  repair the data, then                    start.py --skip-update")
+        print("  start anyway, services may refuse it     start.py --skip-update --skip-migrate")
+        print("  delete the Zone's data for an empty one  start.py --all --wipe-data")
+        sys.exit(1)
+
+    converted = _keep_converted_stores(root, backup, stores) if report["changed_areas"] else []
+    if converted:
+        print("Converted to this build's formats:")
+        for store in converted:
+            print(f"  {store.as_posix()}")
+        print(f"What they were before is in {backup}")
+    else:
+        shutil.rmtree(backup)
+    done_path.write_text(json.dumps(formats, indent=2), encoding="utf-8")
+
+
+def start_system(migrate=True):
     """Start BuckyOS system"""
+    import stop
+
+    if stop.needs_root():
+        call = "start.start_system()" if migrate else "start.start_system(migrate=False)"
+        result = subprocess.run(
+            stop.as_root([sys.executable, "-B", "-c", f"import start; {call}"]),
+            cwd=SCRIPT_DIR,
+        )
+        if result.returncode != 0:
+            sys.exit(result.returncode)
+        return
+
     print("Starting BuckyOS system...")
     buckyos_root = resolve_buckyos_root()
     executable = node_daemon_path(buckyos_root)
@@ -375,6 +717,11 @@ def start_system():
         print(f"Error: Cannot find node_daemon executable: {executable}")
         print(f"Please check if the installation directory is correct: {buckyos_root}")
         sys.exit(1)
+
+    # Here, after the re-run as root on Linux: the data and tools/ belong to node_daemon's account.
+    if migrate:
+        migrate_data(buckyos_root)
+    drop_stale_ext_tools_seed(buckyos_root)
 
     try:
         if platform.system() == "Darwin" and _macos_gui_session():
@@ -409,6 +756,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--skip-update", action="store_true")
     parser.add_argument("--edition", choices=("full", "lite"))
     parser.add_argument("--wipe-data", action="store_true")
+    parser.add_argument("--skip-migrate", action="store_true")
     try:
         options = parser.parse_args(args)
     except SystemExit as error:
@@ -432,10 +780,23 @@ def main(argv: list[str] | None = None) -> int:
 
     if need_update and not _sdk_tool_distribution_ready():
         return 2
-    
+    try:
+        _check_dev_boot_override(config_group_name)
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 2
+    if not _root_access_ready():
+        return 2
+    if options.all:
+        _prepare_ext_tools()
+    if need_update:
+        _ext_tools_ready()
+
     with _preserve_devenv_config(options.all) as preserved_devenv:
         # Step 1: Kill all processes
         kill_all_processes()
+        if need_update:
+            take_back_install_tree(resolve_buckyos_root(), install_all)
         if options.wipe_data:
             wipe_zone_data(resolve_buckyos_root())
 
@@ -443,8 +804,11 @@ def main(argv: list[str] | None = None) -> int:
             # Step 2: Update files
             update_files(install_all,config_group_name,options.edition)
     
-    # Step 3: Start system
-    start_system()
+    # Step 3: Convert the data that stayed, start system
+    if options.skip_migrate:
+        start_system(migrate=False)
+    else:
+        start_system()
     
     print("=== BuckyOS Startup Complete ===")
     if preserved_devenv is not None:

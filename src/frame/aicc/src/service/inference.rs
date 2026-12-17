@@ -1,5 +1,16 @@
 use super::*;
+use crate::error::RoutingError;
 
+mod usecases;
+mod voice;
+pub(crate) use usecases::{apply_zone_usecase_set, UsecaseTarget};
+pub(crate) use voice::VOICE_REF_UNAVAILABLE_REASON;
+use crate::routing::usecase::{LayerId, UsecaseLayers};
+use crate::routing::SelectedRoute;
+use buckyos_api::{OnUnavailable, AICC_FALLBACK_LLM};
+use std::collections::BTreeSet;
+
+#[derive(Clone)]
 pub(crate) struct RuntimeInferencePort {
     runtime: Arc<RuntimeState>,
     codecs: Arc<CodecRegistry>,
@@ -10,7 +21,8 @@ pub(crate) struct RuntimeInferencePort {
     pub(super) url_fetcher: Arc<dyn UrlResourceFetcher>,
     artifact_url_reader: Arc<RuntimeProviderExecutionPort>,
     model_health: Arc<ModelHealthRegistry>,
-    governance: Arc<QuotaService>,
+    governance: Arc<PolicyService>,
+    events: Option<Arc<AiccEventLog>>,
 }
 
 fn named_object_url_provider(settings: &AiccSettings) -> Arc<dyn NamedObjectUrlProvider> {
@@ -96,7 +108,7 @@ impl RuntimeInferencePort {
         url_fetcher: Arc<dyn UrlResourceFetcher>,
         artifact_url_reader: Arc<RuntimeProviderExecutionPort>,
         model_health: Arc<ModelHealthRegistry>,
-        governance: Arc<QuotaService>,
+        governance: Arc<PolicyService>,
     ) -> Self {
         Self {
             runtime,
@@ -109,28 +121,91 @@ impl RuntimeInferencePort {
             artifact_url_reader,
             model_health,
             governance,
+            events: None,
         }
+    }
+
+    pub(crate) fn with_events(mut self, events: Arc<AiccEventLog>) -> Self {
+        self.events = Some(events);
+        self
     }
 
     async fn access(
         &self,
         caller: &AuthorizedCaller,
         snapshot: &crate::runtime::RuntimeSnapshot,
-    ) -> Result<crate::visibility::Access, RPCErrors> {
-        self.governance
-            .access(
-                caller,
-                &crate::visibility::Inventory::from_runtime(snapshot),
-            )
-            .await
+    ) -> Result<crate::policy::Access, RPCErrors> {
+        let inventory = crate::policy::Inventory::from_runtime(snapshot);
+        let access = self.governance.access(caller, &inventory).await?;
+        if !caller.is_external() {
+            return Ok(access);
+        }
+        // No chains: an external caller never reaches a model this AICC
+        // gets from another AICC (§4.9).
+        let chained = snapshot
+            .settings
+            .providers
+            .iter()
+            .filter(|provider| provider.provider_profile_id == super::ZONE_AICC_PROVIDER_PROFILE_ID)
+            .map(|provider| provider.provider_instance_name.clone())
+            .collect::<BTreeSet<_>>();
+        Ok(access.without_providers(&chained, &inventory))
+    }
+
+    /// The layers of the usecase table that apply to `caller`: the zone layer
+    /// from the settings, the assigned user group, the caller's own layer, the group bound to the
+    /// caller's App and the session group the request names (§12).
+    pub(super) async fn usecase_layers(
+        &self,
+        caller: &AuthorizedCaller,
+        snapshot: &crate::runtime::RuntimeSnapshot,
+        route_group: Option<&str>,
+    ) -> Result<UsecaseLayers, RPCErrors> {
+        let storage_error =
+            |error: crate::error::StorageError| inference_error(AiccErrorCode::InternalError, error.to_string());
+        let mut layers = UsecaseLayers::default();
+        if let Some(routing) = &snapshot.settings.routing {
+            layers.layers.push((LayerId::Zone, routing.usecases.clone()));
+        }
+        let subject = format!("user:{}", caller.user_id);
+        self.add_user_layers(&mut layers, &subject).await?;
+        if let Some(app_id) = caller.app_id.as_deref() {
+            if let Some(group_id) = self
+                .storage
+                .routing_binding(&subject, app_id)
+                .await
+                .map_err(storage_error)?
+            {
+                if let Some((_, group)) =
+                    self.storage.routing_group(&group_id).await.map_err(storage_error)?
+                {
+                    layers.app_group = Some(group_id.clone());
+                    layers.push_group(group);
+                }
+            }
+        }
+        if let Some(group_id) = route_group.filter(|group| !group.trim().is_empty()) {
+            match self.storage.routing_group(group_id).await.map_err(storage_error)? {
+                Some((owner, group)) if owner == subject => {
+                    layers.session_group = Some(group_id.to_owned());
+                    layers.push_group(group);
+                }
+                _ => layers.route_group_ignored = true,
+            }
+        }
+        Ok(layers)
     }
 
     async fn route(
         &self,
         caller: &AuthorizedCaller,
-        input: InferenceRouteInput,
+        mut input: InferenceRouteInput,
     ) -> Result<RoutedInference, RPCErrors> {
         let snapshot = self.runtime.capture().await;
+        // A personal voice decides the model before anything else does.
+        let voice = self
+            .pin_voice_route(caller, &mut input, snapshot.as_ref())
+            .await?;
         let caller_identity = CallerIdentity {
             tenant_id: caller.tenant_id.clone(),
             user_id: caller.user_id.clone(),
@@ -138,17 +213,17 @@ impl RuntimeInferencePort {
         };
         let trace_id = input.trace_id.unwrap_or_else(next_inference_id);
         let request_id = input.request_id.unwrap_or_else(next_inference_id);
-        let route_models = input
-            .session_overlay
-            .as_ref()
-            .map(|overlay| snapshot.models.with_session_overlay(overlay))
-            .transpose()
-            .map_err(|error| inference_error(AiccErrorCode::InvalidRequest, error.to_string()))?;
-        let models = route_models.as_ref().unwrap_or(snapshot.models.as_ref());
+        let models = snapshot.models.as_ref();
         let access = self.access(caller, snapshot.as_ref()).await?;
+        let layers = self
+            .usecase_layers(caller, snapshot.as_ref(), input.route_group.as_deref())
+            .await?;
         let provider_names = if input.model.contains('@') {
             if !access.allows_model(&input.model) {
                 return Err(not_permitted());
+            }
+            if access.is_unpriced(&input.model) {
+                return Err(unpriced(&input.model));
             }
             // A permitted exact model answers a video demand it cannot meet
             // with the field at fault, not an anonymous "no candidate".
@@ -176,14 +251,21 @@ impl RuntimeInferencePort {
                 .provider_instance_name()
                 .to_owned()]
         } else {
-            let reachable = models
-                .reachable_models(&input.model, input.api_type)
+            let reachable = usecase_reachable_models(models, &layers, &input.model, input.api_type)
                 .map_err(|error| {
                     inference_error(AiccErrorCode::NoCandidateModel, error.to_string())
                 })?;
+            if reachable.is_empty() {
+                let mut error = AiccError::new(
+                    AiccErrorCode::NoCandidateModel,
+                    format!("no connected model serves {}", input.model),
+                );
+                error.details = Some(json!({ "usecase": input.model }));
+                return Err(error.to_krpc_error());
+            }
             let permitted = reachable
                 .into_iter()
-                .filter(|model| access.allows_model(&model.exact_model.to_string()))
+                .filter(|model| access.usable_model(&model.exact_model.to_string()))
                 .map(|model| model.identity.provider_instance_name)
                 .collect::<Vec<_>>();
             if permitted.is_empty() {
@@ -211,19 +293,14 @@ impl RuntimeInferencePort {
             &access,
         )
         .await;
-        let session_overlay = input
-            .session_overlay
-            .as_ref()
-            .or(snapshot.settings.session_config.as_ref());
         let policy = policy_engine_for_route(
             models,
             &input.model,
-            session_overlay,
+            snapshot.settings.routing.as_ref(),
             input.policy.as_ref(),
             quota,
         )
         .map_err(|error| inference_error(AiccErrorCode::PolicyDenied, error.to_string()))?;
-        let runtime_failover = policy.policy().runtime_failover.value;
         let mut request = RoutingRequest::new(
             trace_id.clone(),
             request_id.clone(),
@@ -236,64 +313,64 @@ impl RuntimeInferencePort {
         request.estimated_input_tokens = input.estimated_input_tokens;
         request.estimated_output_tokens = input.estimated_output_tokens;
         request.video_clips = input.video_clips;
-        if let Some(session_id) = input.session_id.as_deref() {
-            if session_id.trim().is_empty() || session_id.len() > 512 {
-                return Err(inference_error(
-                    AiccErrorCode::InvalidRequest,
-                    "session_id must contain 1..512 bytes",
-                ));
-            }
-            request.previous_exact_model = self
-                .storage
-                .session_exact_model(
-                    &caller.tenant_id,
-                    &caller.user_id,
-                    caller.app_id.as_deref(),
-                    session_id,
+        let routed = crate::routing::usecase::resolve(
+            &Router::new(models, &policy, &runtime_states),
+            &layers,
+            &request,
+            true,
+        )
+        .map_err(|error| {
+            // Too large for every window that could take it: the caller
+            // shrinks the request instead of giving up on the route.
+            let (code, restricted_message) = if error.is_context_length_insufficient() {
+                (
+                    AiccErrorCode::ContextLengthExceeded,
+                    "the request does not fit the context window of any permitted model",
                 )
-                .await
-                .map_err(|error| {
-                    inference_error(AiccErrorCode::InternalError, error.to_string())
-                })?;
-        }
-        let mut decision = Router::new(models, &policy, &runtime_states)
-            .route(&request)
-            .map_err(|error| {
-                if access.is_restricted() {
-                    inference_error(
-                        AiccErrorCode::NoCandidateModel,
-                        "no permitted model is available for this request",
-                    )
-                } else {
-                    inference_error(AiccErrorCode::NoCandidateModel, error.to_string())
-                }
-            })?;
+            } else {
+                (
+                    AiccErrorCode::NoCandidateModel,
+                    "no permitted model is available for this request",
+                )
+            };
+            let mut error = if access.is_restricted() {
+                AiccError::new(code, restricted_message)
+            } else {
+                AiccError::new(code, error.to_string())
+            };
+            if models.is_usecase(&request.model) {
+                error.details = Some(json!({ "usecase": request.model }));
+            }
+            error.to_krpc_error()
+        })?;
+        let mut decision = routed.decision;
         if access.is_restricted() {
             decision
                 .trace
                 .retain_models(&|model| access.allows_model(model));
         }
-        if let Some(session_id) = input.session_id.as_deref() {
-            self.storage
-                .remember_session_exact_model(
-                    &caller.tenant_id,
-                    &caller.user_id,
-                    caller.app_id.as_deref(),
-                    session_id,
-                    &decision.selected.exact_model,
-                    now_ms() as i64,
-                )
-                .await
-                .map_err(|error| {
-                    inference_error(AiccErrorCode::InternalError, error.to_string())
-                })?;
-        }
+        let on_unavailable = if policy.policy().no_fallback {
+            OnUnavailable::None
+        } else {
+            routed.on_unavailable
+        };
+        let context = Arc::new(RouteContext {
+            snapshot: snapshot.clone(),
+            policy,
+            runtime_states,
+            layers,
+            request,
+            coverage: routed.coverage,
+            on_unavailable,
+            access,
+        });
         Ok(RoutedInference {
             snapshot,
             decision,
-            runtime_failover,
+            context,
             trace_id,
             request_id,
+            voice,
         })
     }
 
@@ -314,12 +391,23 @@ impl RuntimeInferencePort {
                     "selected Provider is unavailable",
                 )
             })?;
-        let credential = provider.resolve_credential().await.map_err(|error| {
-            inference_error(AiccErrorCode::NoProviderAvailable, error.to_string())
-        })?;
+        let credential = provider
+            .resolve_client_credential(&selected.protocol_adapter_id)
+            .await
+            .map_err(|error| {
+                inference_error(AiccErrorCode::NoProviderAvailable, error.to_string())
+            })?;
         let provider_rules_id = provider.config.provider_rules_id.clone();
+        // A protocol client sends up to what its operation declares; the
+        // transport's default is no ceiling of its own, so the inputs a model
+        // states it takes inline (`*.max_input_bytes`) fit in the request.
+        let max_request_bytes = call
+            .api_type()
+            .and_then(|api_type| self.protocol_max_request_bytes(selected, api_type))
+            .unwrap_or(HttpTransportConfig::default().max_request_bytes);
         let transport = HttpTransportConfig {
             request_timeout: provider.config.request_timeout,
+            max_request_bytes,
             ..HttpTransportConfig::default()
         };
         let inventory_model = provider.inventory.models.iter().find(|model| {
@@ -334,13 +422,14 @@ impl RuntimeInferencePort {
             .map(|pricing| ResolvedPricing {
                 source: match pricing.source {
                     crate::provider::PricingSource::Discovery => CallPricingSource::Discovery,
-                    crate::provider::PricingSource::ProviderRules => {
-                        CallPricingSource::ProviderRules
+                    crate::provider::PricingSource::ProviderBasis => {
+                        CallPricingSource::ProviderBasis
                     }
                 },
                 pricing: Some(pricing.value.clone()),
                 matched_amount: None,
                 estimated_cost: selected.estimated_cost.clone(),
+                basis: pricing.basis.clone(),
             });
         let mut match_dimensions = BTreeMap::new();
         for (name, value) in [
@@ -360,22 +449,40 @@ impl RuntimeInferencePort {
                 match_dimensions.insert(name.to_string(), Value::String(value.clone()));
             }
         }
-        CallResolver::new(snapshot.catalog.as_ref(), self.codecs.as_ref())
+        let mut resolved = CallResolver::new(snapshot.catalog.as_ref(), self.codecs.as_ref())
             .lower(
                 decision,
                 call,
                 ProviderCallTarget {
                     provider_rules_id,
+                    protocol_clients: provider.profile.protocol_clients(),
+                    state_namespace: provider.profile.state_namespace.clone(),
                     use_server_defaults: crate::model::ExactModelName::parse(
                         &decision.selected.exact_model,
                     )
                     .is_ok_and(|model| model.variant().is_none())
-                        && inventory_model.is_some_and(|model| !model.server_default_routes.is_empty()),
+                        && inventory_model.is_some_and(|model| {
+                            model.server_default_auto || !model.server_default_routes.is_empty()
+                        }),
                     base_url: provider.config.base_url.clone(),
+                    client_base_urls: provider
+                        .profile
+                        .client_base_urls(&provider.config.base_url)
+                        .map_err(|error| {
+                            inference_error(AiccErrorCode::ProviderError, error.to_string())
+                        })?,
                     operation_base_urls: provider.config.operation_base_urls.clone(),
                     credential,
                     credential_reference: provider.config.credential.reference.clone(),
-                    credential_header_name: provider.profile.credential.header_name.clone(),
+                    credential_header_name: provider
+                        .profile
+                        .credential_for_client(
+                            &selected.protocol_adapter_id,
+                            provider.config.credential_kind,
+                            self.codecs.as_ref(),
+                        )
+                        .ok()
+                        .and_then(|credential| credential.header_name),
                     limits: CodecLimits {
                         request_timeout: transport.request_timeout,
                         max_request_bytes: transport.max_request_bytes,
@@ -383,6 +490,8 @@ impl RuntimeInferencePort {
                     },
                     pricing,
                     match_dimensions,
+                    upstream_model_id: inventory_model
+                        .and_then(|model| model.upstream_model_id.clone()),
                     video_contract,
                     video_facts: video_facts.clone(),
                 },
@@ -390,7 +499,24 @@ impl RuntimeInferencePort {
             .map_err(|error| match error {
                 crate::error::CallLoweringError::Video(error) => error.to_krpc_error(),
                 error => inference_error(error.code(), error.to_string()),
-            })
+            })?;
+        if resolved.api_type == buckyos_api::ApiType::Llm {
+            clamp_inputs_to_request(&mut resolved.input_limits, max_request_bytes);
+        }
+        Ok(resolved)
+    }
+
+    /// The request body the selected protocol client sends at most: its
+    /// operation's `max_request_bytes`.
+    fn protocol_max_request_bytes(
+        &self,
+        selected: &SelectedRoute,
+        api_type: buckyos_api::ApiType,
+    ) -> Option<usize> {
+        self.codecs
+            .operation_descriptor(&selected.protocol_adapter_id, &selected.operation, api_type)
+            .ok()
+            .map(|descriptor| descriptor.max_request_bytes)
     }
 
     async fn materialize_resources(
@@ -411,7 +537,8 @@ impl RuntimeInferencePort {
             request_id.to_string(),
         )
         .map_err(resource_rpc_error)?
-        .with_app(caller.artifact_app());
+        .with_app(caller.artifact_app())
+        .with_bucket_owner(caller.bucket_owner());
         call.resource_access_context = Some(context.clone());
         if call.resource_requirements.is_empty() {
             return Ok(());
@@ -563,6 +690,10 @@ impl RuntimeInferencePort {
             storage: self.storage.clone(),
             token: Some(caller.token.clone()),
         });
+        let limits = call_resource_limits(
+            &call.input_limits,
+            call_resource_guard(settings, &runtime.catalog, &self.codecs),
+        );
         let mut materialized = Vec::new();
         if !ordinary_resources.is_empty() {
             let ordinary = match cached_materialization(cache, input_form, &ordinary_resources) {
@@ -572,7 +703,7 @@ impl RuntimeInferencePort {
                         authorizer.clone(),
                         self.resource_store.clone(),
                         self.url_fetcher.clone(),
-                        ResourceLimits::default(),
+                        limits.clone(),
                     )
                     .map_err(resource_rpc_error)?
                     .with_input_form(input_form)
@@ -605,7 +736,7 @@ impl RuntimeInferencePort {
                                 tenant_id: caller.tenant_id.clone(),
                                 user_id: caller.user_id.clone(),
                             }),
-                            ResourceLimits::default(),
+                            limits.clone(),
                         )
                         .map_err(resource_rpc_error)?
                         .with_input_form(protected_form);
@@ -632,7 +763,13 @@ impl RuntimeInferencePort {
             materialized.extend(protected);
         }
         for resource in materialized {
-            let parts = resource.into_codec_parts().map_err(resource_rpc_error)?;
+            let mut parts = resource.into_codec_parts().map_err(resource_rpc_error)?;
+            if matches!(
+                call.api_type,
+                buckyos_api::ApiType::AudioSpeechRecognition | buckyos_api::ApiType::AudioCaption
+            ) {
+                parts.mime = parts.mime.map(recording_mime);
+            }
             if let Some(url) = parts.url.clone() {
                 // The codec is handed this resource as a URL, so there are no
                 // bytes and therefore no content digest. An object-form input
@@ -692,7 +829,8 @@ impl RuntimeInferencePort {
                     .map_err(|error| {
                         inference_error(AiccErrorCode::ResourceInvalid, error.to_string())
                     })?
-                    .with_provider_artifact_id(provider_artifact_id),
+                    .with_provider_artifact_id(provider_artifact_id)
+                    .with_audio_format(parts.audio_sample_rate, parts.audio_channels),
                 );
                 continue;
             }
@@ -740,10 +878,26 @@ impl RuntimeInferencePort {
                     .map_err(|error| {
                         inference_error(AiccErrorCode::ResourceInvalid, error.to_string())
                     })?
-                    .with_provider_artifact_id(provider_artifact_id),
+                    .with_provider_artifact_id(provider_artifact_id)
+                    .with_audio_format(parts.audio_sample_rate, parts.audio_channels),
             );
         }
-        Ok(())
+        reject_media_the_model_cannot_take(call)?;
+        // `audio.caption` analyzes an explicit range of the source; checking
+        // it needs the audio's length, which is known only from here on.
+        crate::protocol::audio_caption::settle_time_range(&mut call.input, &call.context)
+            .map_err(|reason| inference_error(AiccErrorCode::InvalidRequest, reason))
+    }
+}
+
+/// What `audio.asr` and `audio.caption` read is a recording. One stored or
+/// sniffed under the video type of its container (WebM, MP4: the header does
+/// not say which tracks follow) goes to the Provider under the audio type.
+fn recording_mime(mime: String) -> String {
+    match mime.as_str() {
+        "video/webm" => "audio/webm".to_string(),
+        "video/mp4" => "audio/mp4".to_string(),
+        _ => mime,
     }
 }
 
@@ -882,15 +1036,22 @@ impl InferencePort for RuntimeInferencePort {
                     requirements: request.requirements,
                     disable: request.disable,
                     policy: request.policy,
-                    session_overlay: request.session_overlay,
-                    session_id: request.session_id,
+                    route_group: request.route_group,
                     estimated_input_tokens: request.estimated_input_tokens,
                     estimated_output_tokens: request.estimated_output_tokens,
                     video_clips: Default::default(),
                 },
             )
             .await?;
-        Ok(route_response(&routed.decision))
+        let mut response = route_response(&routed.decision);
+        if request.api_type == buckyos_api::ApiType::Llm {
+            llm_route_input_limits(
+                &mut response.input_limits,
+                self.protocol_max_request_bytes(&routed.decision.selected, request.api_type),
+                call_resource_guard(&routed.snapshot.settings, &routed.snapshot.catalog, &self.codecs),
+            );
+        }
+        Ok(response)
     }
 
     async fn preview_routes(
@@ -900,131 +1061,53 @@ impl InferencePort for RuntimeInferencePort {
     ) -> Result<RoutingPreviewResponse, RPCErrors> {
         let snapshot = self.runtime.capture().await;
         let models = snapshot.models.as_ref();
-        let caller_identity = CallerIdentity {
-            tenant_id: caller.tenant_id.clone(),
-            user_id: caller.user_id.clone(),
-            app_id: caller.app_id.clone(),
-        };
-        let views = models.logical_model_views();
-        let api_types = views
-            .iter()
-            .filter_map(|view| {
-                view.api_type
-                    .as_ref()
-                    .map(|api_type| (view.path.clone(), api_type.clone()))
-            })
-            .collect::<BTreeMap<_, _>>();
         let paths = if request.paths.is_empty() {
-            views
-                .iter()
-                .map(|view| (view.path.clone(), view.kind.clone()))
+            models
+                .logical_model_views()
+                .into_iter()
+                .map(|view| view.path)
                 .collect::<Vec<_>>()
         } else {
-            request
-                .paths
-                .iter()
-                .map(|path| {
-                    (
-                        path.clone(),
-                        models
-                            .logical_directory_kind(path)
-                            .unwrap_or(AiccLogicalDirectoryKind::Directory),
-                    )
-                })
-                .collect()
+            request.paths.clone()
+        };
+        let view = request.view.as_deref().unwrap_or("self");
+        let (layers, _, _) = self.usecase_view_layers(caller, &snapshot, view).await?;
+        let preview = Preview {
+            snapshot: snapshot.as_ref(),
+            models,
+            layers: &layers,
+            assume_ready: None,
+            excluded_providers: BTreeSet::new(),
+            requirements: request.requirements.clone().unwrap_or_default(),
+            with_backup: false,
         };
         let access = self.access(caller, snapshot.as_ref()).await?;
-        let runtime_states = candidate_runtime_states(
-            snapshot.as_ref(),
-            caller,
-            self.model_health.as_ref(),
-            None,
-            None,
-            None,
-            &access,
-        )
-        .await;
-        let provider_names = snapshot
-            .providers
-            .list()
-            .into_iter()
-            .map(|provider| provider.config.provider_instance_name.clone())
-            .collect::<Vec<_>>();
-        let mut quotas = std::collections::HashMap::new();
         let mut entries = Vec::with_capacity(paths.len());
-        for (path, kind) in paths {
-            let api_type_name = inherited_api_type(&api_types, &path);
+        for previewed in self.preview(caller, &preview, &paths).await? {
             let mut entry = RoutingPreviewEntry {
-                path: path.clone(),
-                api_type: api_type_name.clone().unwrap_or_default(),
-                kind,
+                kind: models
+                    .logical_directory_kind(&previewed.path)
+                    .unwrap_or(AiccLogicalDirectoryKind::Directory),
+                path: previewed.path,
+                api_type: previewed.api_type.unwrap_or_default(),
                 available: false,
                 selected_exact_model: None,
                 error: None,
                 trace: None,
             };
-            let Some(api_type) = api_type_name.and_then(|name| {
-                serde_json::from_value::<buckyos_api::ApiType>(Value::String(name)).ok()
-            }) else {
-                entry.error = Some("logical directory has no API type".to_string());
-                entries.push(entry);
-                continue;
-            };
-            if !quotas.contains_key(&api_type) {
-                let quota = self
-                    .quota
-                    .prepare_route(
-                        &caller_identity,
-                        api_type.capability(),
-                        api_type.typed_method(),
-                        provider_names.clone(),
-                    )
-                    .await
-                    .map_err(|_| {
-                        inference_error(AiccErrorCode::PolicyDenied, "quota scope is invalid")
-                    })?;
-                quotas.insert(api_type, quota);
-            }
-            let policy = match policy_engine_for_route(
-                models,
-                &path,
-                snapshot.settings.session_config.as_ref(),
-                None,
-                quotas[&api_type].clone(),
-            ) {
-                Ok(policy) => policy,
-                Err(error) => {
-                    entry.error = Some(error.to_string());
-                    entries.push(entry);
-                    continue;
-                }
-            };
-            let mut routing_request = RoutingRequest::new(
-                next_inference_id(),
-                next_inference_id(),
-                path.clone(),
-                api_type,
-                caller_identity.clone(),
-            );
-            routing_request.requirements = request.requirements.clone().unwrap_or_default();
-            match Router::new(models, &policy, &runtime_states).route(&routing_request) {
-                Ok(mut decision) => {
+            match previewed.route {
+                Ok(route) => {
                     entry.available = true;
-                    entry.selected_exact_model = Some(decision.selected.exact_model.clone());
+                    entry.selected_exact_model = Some(route.decision.selected.exact_model.clone());
                     if request.explain {
-                        if access.is_restricted() {
-                            decision
-                                .trace
-                                .retain_models(&|model| access.allows_model(model));
-                        }
-                        entry.trace = Some(public_route_trace_json(&decision)?);
+                        entry.trace = Some(public_route_trace_json(&route.decision)?);
                     }
                 }
                 Err(error) => {
                     entry.error = Some(if access.is_restricted() {
                         "no permitted model is available".to_string()
                     } else {
-                        error.to_string()
+                        error
                     })
                 }
             }
@@ -1036,7 +1119,94 @@ impl InferencePort for RuntimeInferencePort {
         })
     }
 
+    async fn usecase_rpc(
+        &self,
+        caller: &AuthorizedCaller,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RPCErrors> {
+        use buckyos_api::routing_methods as methods;
+        match method {
+            methods::ROUTING_USECASES => {
+                let request = serde_json::from_value(params).map_err(|error| {
+                    RPCErrors::ParseRequestError(format!("{method}: {error}"))
+                })?;
+                serde_json::to_value(self.usecase_table(caller, request).await?)
+                    .map_err(|error| RPCErrors::ReasonError(error.to_string()))
+            }
+            methods::ROUTING_USECASE_SET => {
+                let request: buckyos_api::RoutingUsecaseSetRequest =
+                    serde_json::from_value(params).map_err(|error| {
+                        RPCErrors::ParseRequestError(format!("{method}: {error}"))
+                    })?;
+                let target = UsecaseTarget::parse(&request.target)?;
+                serde_json::to_value(self.set_usecase(caller, &target, &request).await?)
+                    .map_err(|error| RPCErrors::ReasonError(error.to_string()))
+            }
+            _ => self.routing_store_rpc(caller, method, params).await,
+        }
+    }
+
+    async fn validate_usecase_route(
+        &self,
+        caller: &AuthorizedCaller,
+        zone: bool,
+        usecase: &str,
+        route: &buckyos_api::AiccUsecaseRoute,
+    ) -> Result<(), RPCErrors> {
+        RuntimeInferencePort::validate_usecase_route(self, caller, zone, usecase, route).await
+    }
+
+    async fn validate_usecase_profile(
+        &self,
+        request: &buckyos_api::RoutingUsecaseSetRequest,
+    ) -> Result<(), RPCErrors> {
+        RuntimeInferencePort::validate_usecase_profile(self, request).await
+    }
+
+    async fn coverage_preview(
+        &self,
+        caller: &AuthorizedCaller,
+        added: &crate::model::ProviderInventory,
+    ) -> Result<Vec<buckyos_api::UsecaseCoverageChange>, RPCErrors> {
+        RuntimeInferencePort::coverage_preview(self, caller, added).await
+    }
+
+    fn provider_changed(&self, provider_instance_name: &str) {
+        self.model_health.clear_provider(provider_instance_name);
+    }
+
+    async fn voice_create(
+        &self,
+        caller: &AuthorizedCaller,
+        request: buckyos_api::AudioVoiceCreateRequest,
+    ) -> Result<buckyos_api::AudioVoiceInfo, RPCErrors> {
+        self.create_voice(caller, request).await
+    }
+
+    async fn voice_list(
+        &self,
+        caller: &AuthorizedCaller,
+    ) -> Result<buckyos_api::AudioVoiceListResponse, RPCErrors> {
+        self.list_voices(caller).await
+    }
+
+    async fn voice_delete(
+        &self,
+        caller: &AuthorizedCaller,
+        voice_ref: &str,
+    ) -> Result<buckyos_api::AudioVoiceDeleteResponse, RPCErrors> {
+        self.delete_voice(caller, voice_ref).await
+    }
+
     async fn invoke(&self, caller: &AuthorizedCaller, call: AiccCall) -> Result<Value, RPCErrors> {
+        // Checked before an earlier result could be replayed: a deleted voice
+        // answers nothing, not even a request that once succeeded.
+        if let AiccCall::AudioTextToSpeech(request) = &call {
+            if let Some(voice_ref) = &request.voice.voice_ref {
+                self.caller_voice(caller, voice_ref).await?;
+            }
+        }
         let route_input = route_input_for_call(&call)?;
         let request_model = route_input.model.clone();
         let has_explicit_trace_id = call.trace_id().is_some();
@@ -1064,13 +1234,16 @@ impl InferencePort for RuntimeInferencePort {
                 .await
                 .map_err(|error| error.to_krpc_error())?
             {
-                return inference_response(
+                let task_id = receipt.task_id.clone();
+                let response = inference_response(
                     receipt,
                     RouteTrace {
                         attempts: Vec::new(),
                         final_model: exact_model,
+                        fallback: None,
                     },
-                );
+                )?;
+                return self.with_credit_cost(caller, &task_id, response).await;
             }
         }
         // The first route applies privacy, local-only and visibility policy
@@ -1126,85 +1299,99 @@ impl InferencePort for RuntimeInferencePort {
             .pointer("/task_options/parent_id")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let mut primary = self
-            .lower_call(
-                routed.snapshot.as_ref(),
-                &routed.decision,
-                &exact_call,
-                &video_facts,
-            )
-            .await?;
-        let mut resource_cache = Vec::new();
-        self.materialize_resources(
-            routed.snapshot.settings.as_ref(),
-            caller,
-            &routed.request_id,
-            &mut primary,
-            &mut resource_cache,
-        )
-        .await?;
-        let mut failover = Vec::new();
-        let mut primary_denial = None;
-        if let Err(error) = self.governance.precheck(caller, &primary).await {
-            if !routed.runtime_failover || routed.decision.fallback_candidates.is_empty() {
-                return Err(error.to_krpc_error());
-            }
-            primary_denial = Some(error);
-        }
-        for candidate in &routed.decision.fallback_candidates {
-            let mut fallback_decision = routed.decision.clone();
-            fallback_decision.selected = candidate.clone();
-            let fallback_call = call_with_exact_model(&exact_call, &candidate.exact_model)?;
-            if let Ok(mut call) = self
-                .lower_call(
-                    routed.snapshot.as_ref(),
-                    &fallback_decision,
-                    &fallback_call,
-                    &video_facts,
-                )
+        let fallback = Arc::new(InferenceFallback {
+            port: self.clone(),
+            caller: caller.clone(),
+            context: routed.context.clone(),
+            decision: routed.decision.clone(),
+            call: exact_call.clone(),
+            video_facts: video_facts.clone(),
+            request_id: routed.request_id.clone(),
+            used: Default::default(),
+        });
+        // A Provider an administrator marked faulty is never called: the
+        // usecase's policy takes over at once, or the request fails.
+        let selected_provider = routed.decision.selected.provider_instance_name.clone();
+        let marked_faulty = faulty_providers(routed.snapshot.as_ref()).contains(&selected_provider);
+        let mut primary = if marked_faulty {
+            match fallback
+                .prepare(&routed.decision.selected.exact_model, "marked_faulty")
                 .await
+                .map_err(|error| error.to_krpc_error())?
             {
-                match self
-                    .materialize_resources(
-                        routed.snapshot.settings.as_ref(),
-                        caller,
-                        &routed.request_id,
-                        &mut call,
-                        &mut resource_cache,
-                    )
-                    .await
-                {
-                    Ok(()) => {
-                        if primary_denial.is_some()
-                            && self.governance.precheck(caller, &call).await.is_err()
-                        {
-                            continue;
-                        }
-                        failover.push(call)
-                    }
-                    Err(error) => log::warn!(
-                        "fallback_resource_materialization_failed: exact_model={} error={}",
-                        candidate.exact_model,
-                        error
-                    ),
+                Some((_, call)) => call,
+                None => {
+                    let mut error = AiccError::new(
+                        AiccErrorCode::NoProviderAvailable,
+                        format!(
+                            "Provider {selected_provider} is marked faulty by an administrator"
+                        ),
+                    );
+                    error.details = Some(json!({
+                        "reason": "marked_faulty",
+                        "provider_instance_name": selected_provider,
+                        "exact_model": routed.decision.selected.exact_model,
+                    }));
+                    return Err(error.to_krpc_error());
                 }
             }
-        }
-        if let Some(denial) = primary_denial {
-            if failover.is_empty() {
+        } else {
+            let mut primary = self
+                .lower_call(
+                    routed.snapshot.as_ref(),
+                    &routed.decision,
+                    &exact_call,
+                    &video_facts,
+                )
+                .await?;
+            self.materialize_resources(
+                routed.snapshot.settings.as_ref(),
+                caller,
+                &routed.request_id,
+                &mut primary,
+                &mut Vec::new(),
+            )
+            .await?;
+            if let Some(voice) = &routed.voice {
+                // The device's name for the voice, or the recording AICC keeps;
+                // never the reference.
+                for (name, value) in self.voice_parameters(voice).await? {
+                    primary.input.resolved_parameters.insert(name, value);
+                }
+            }
+            primary
+        };
+        if let Err(denial) = self.governance.precheck(caller, &primary).await {
+            // A user policy that refuses the model lets the usecase's
+            // policy pick another one, once.
+            let backup = if marked_faulty {
+                None
+            } else {
+                fallback
+                    .prepare(&primary.exact_model, "quota_denied")
+                    .await
+                    .map_err(|error| error.to_krpc_error())?
+            };
+            let Some((_, backup)) = backup else {
                 return Err(denial.to_krpc_error());
+            };
+            if let Err(error) = self.governance.precheck(caller, &backup).await {
+                return Err(crate::execution::with_original_failure(
+                    Some((primary.exact_model.clone(), denial)),
+                    error,
+                    &backup.exact_model,
+                )
+                .to_krpc_error());
             }
-            primary = failover.remove(0);
-            if let Some(position) = routed
-                .decision
-                .fallback_candidates
-                .iter()
-                .position(|candidate| candidate.exact_model == primary.exact_model)
-            {
-                let promoted = routed.decision.fallback_candidates.remove(position);
-                routed.decision.selected = promoted;
-            }
+            primary = backup;
         }
+        if let Some(voice) = &routed.voice {
+            self.recheck_voice(caller, voice).await?;
+        }
+        let switched = fallback.used.lock().expect("fallback lock").is_some();
+        let engine_fallback: Option<Arc<dyn crate::execution::UnavailableFallback>> =
+            (!switched && routed.context.on_unavailable() != OnUnavailable::None)
+                .then(|| fallback.clone() as Arc<dyn crate::execution::UnavailableFallback>);
         let receipt = self
             .execution
             .execute(crate::execution::ExecutionRequest {
@@ -1212,6 +1399,7 @@ impl InferencePort for RuntimeInferencePort {
                 user_id: caller.user_id.clone(),
                 caller_app_id: caller.app_id.clone(),
                 attribution: Some(caller.attribution()),
+                principal: super::policy::principal_of(caller),
                 trace_id: Some(routed.trace_id.clone()),
                 request_model: request_model.clone(),
                 idempotency_key,
@@ -1219,19 +1407,38 @@ impl InferencePort for RuntimeInferencePort {
                 parent_task_id,
                 runtime_generation: routed.snapshot.generation,
                 primary,
-                failover,
-                runtime_failover: routed.runtime_failover,
+                fallback: engine_fallback,
                 now_ms: now_ms(),
                 idempotency_window_ms: None,
             })
             .await
             .map_err(|error| error.to_krpc_error())?;
+        if let Some(decision) = fallback.used.lock().expect("fallback lock").take() {
+            if let (Some(events), Some(switch)) = (&self.events, decision.trace.fallback.as_ref()) {
+                events.record(
+                    AiccEventLevel::Warning,
+                    super::events::EVENT_UNAVAILABLE_FALLBACK,
+                    format!("{} was unavailable; {} served the request", switch.from, switch.to),
+                    json!({
+                        "from": switch.from,
+                        "to": switch.to,
+                        "policy": switch.policy,
+                        "reason": switch.reason,
+                        "usecase": decision.trace.usecase.as_ref().map(|usecase| &usecase.usecase),
+                        "task_id": receipt.task_id,
+                    }),
+                );
+            }
+            routed.decision = decision;
+        }
         if receipt.provider_task_ref.is_some() && !receipt.state.is_terminal() {
             let execution = Arc::clone(&self.execution);
             let task_id = receipt.task_id.clone();
             let initial_poll_after = receipt.initial_poll_after;
             tokio::spawn(async move {
-                let _ = execution.drive_native_after(&task_id, initial_poll_after).await;
+                if let Err(error) = execution.drive_native_after(&task_id, initial_poll_after).await {
+                    log::error!("native task driver stopped: task_id={task_id} error={error}");
+                }
             });
         }
         self.storage
@@ -1258,7 +1465,44 @@ impl InferencePort for RuntimeInferencePort {
             })
             .await
             .map_err(|error| inference_error(AiccErrorCode::InternalError, error.to_string()))?;
-        inference_response(receipt, public_route_trace(&routed.decision))
+        let task_id = receipt.task_id.clone();
+        let response = inference_response(receipt, public_route_trace(&routed.decision))?;
+        self.with_credit_cost(caller, &task_id, response).await
+    }
+}
+
+impl RuntimeInferencePort {
+    /// An external caller is told what this call cost it: the Credit charged
+    /// to its account, in currency `CREDIT` (§4.11).
+    async fn with_credit_cost(
+        &self,
+        caller: &AuthorizedCaller,
+        task_id: &str,
+        mut response: Value,
+    ) -> Result<Value, RPCErrors> {
+        if !caller.is_external() {
+            return Ok(response);
+        }
+        let charged = self
+            .storage
+            .task_credit_charged(task_id)
+            .await
+            .map_err(|error| inference_error(AiccErrorCode::InternalError, error.to_string()))?
+            .unwrap_or(0);
+        if let Some(object) = response.as_object_mut() {
+            let amount = buckyos_api::format_credit_micro(charged)
+                .parse::<f64>()
+                .unwrap_or_default();
+            let cost = serde_json::to_value(buckyos_api::AiCost::new(amount, "CREDIT"))
+                .expect("AiCost serializes");
+            // The Provider's own cost is this Zone's business, not the caller's.
+            if let Some(usage) = object.get_mut("usage").and_then(Value::as_object_mut) {
+                usage.remove("reported_cost");
+                usage.insert("cost".into(), cost.clone());
+            }
+            object.insert("cost".into(), cost);
+        }
+        Ok(response)
     }
 }
 
@@ -1296,6 +1540,23 @@ pub(super) fn inference_error(code: AiccErrorCode, message: impl Into<String>) -
     AiccError::new(code, message).to_krpc_error()
 }
 
+fn unpriced(exact_model: &str) -> RPCErrors {
+    let mut error = AiccError::new(
+        AiccErrorCode::ResourceNotPermitted,
+        "the model has no price; ask an administrator to price it",
+    );
+    error.details = serde_json::to_value(buckyos_api::ResourceUnpricedDetails {
+        reason: "unpriced".to_string(),
+        provider_instance_name: exact_model
+            .rsplit_once('@')
+            .map(|(_, provider)| provider.to_string())
+            .unwrap_or_default(),
+        exact_model: exact_model.to_string(),
+    })
+    .ok();
+    error.to_krpc_error()
+}
+
 fn not_permitted() -> RPCErrors {
     inference_error(
         AiccErrorCode::ResourceNotPermitted,
@@ -1310,20 +1571,47 @@ async fn candidate_runtime_states(
     estimated_input_tokens: Option<u64>,
     estimated_output_tokens: Option<u64>,
     video: Option<&buckyos_api::VideoGenerationRequirement>,
-    access: &crate::visibility::Access,
+    access: &crate::policy::Access,
+) -> BTreeMap<String, CandidateRuntimeState> {
+    runtime_states_for(
+        snapshot,
+        snapshot.models.as_ref(),
+        None,
+        caller,
+        model_health,
+        estimated_input_tokens,
+        estimated_output_tokens,
+        video,
+        access,
+    )
+    .await
+}
+
+/// Static routing facts of every model in `models`. `assume_ready` names a
+/// Provider that is not running yet (one being added) and is treated as
+/// enabled, configured and visible.
+#[allow(clippy::too_many_arguments)]
+async fn runtime_states_for(
+    snapshot: &crate::runtime::RuntimeSnapshot,
+    models: &crate::model::ModelRegistry,
+    assume_ready: Option<&str>,
+    caller: &AuthorizedCaller,
+    model_health: &ModelHealthRegistry,
+    estimated_input_tokens: Option<u64>,
+    estimated_output_tokens: Option<u64>,
+    video: Option<&buckyos_api::VideoGenerationRequirement>,
+    access: &crate::policy::Access,
 ) -> BTreeMap<String, CandidateRuntimeState> {
     let mut credentials = BTreeMap::new();
-    let mut health_states = BTreeMap::new();
     for provider in snapshot.providers.list() {
         let name = provider.config.provider_instance_name.clone();
-        credentials.insert(name.clone(), provider.resolve_credential().await.is_ok());
-        health_states.insert(name, provider.health().await.state);
+        credentials.insert(name, provider.resolve_credential().await.is_ok());
     }
-    snapshot
-        .models
+    models
         .model_views()
         .into_iter()
         .map(|model| {
+            let ready = assume_ready == Some(model.provider_instance_name.as_str());
             let settings =
                 snapshot.settings.providers.iter().find(|provider| {
                     provider.provider_instance_name == model.provider_instance_name
@@ -1335,35 +1623,27 @@ async fn candidate_runtime_states(
                 Some(ProviderInstanceType::ProxyUnknown) | None => ProviderType::ProxyUnknown,
             };
             let local = provider_type == ProviderType::LocalInference;
-            let health = match health_states.get(&model.provider_instance_name) {
-                Some(ProviderHealthState::Healthy) => ProviderHealthStatus::Available,
-                Some(ProviderHealthState::Degraded) => ProviderHealthStatus::Degraded,
-                _ => ProviderHealthStatus::Unavailable,
-            };
             let metadata_routable = snapshot
                 .provider_metadata
                 .get(&model.provider_instance_name)
                 .is_none_or(|metadata| metadata.routable);
-            let enabled = settings.is_some_and(|provider| provider.enabled)
-                && metadata_routable
-                && access.allows_model(&model.exact_model);
+            // Only static facts: whether the Provider is configured, enabled
+            // and visible. Its observed health never changes the route.
+            let enabled = ready
+                || (settings.is_some_and(|provider| provider.enabled)
+                    && runtime.is_some()
+                    && metadata_routable
+                    && access.usable_model(&model.exact_model));
+            // Observed latency only gates a request that set `max_latency_ms`.
             let observed =
                 model_health.snapshot(&model.exact_model, &model.provider_instance_name, now_ms());
-            let health = if observed.circuit_open {
-                ProviderHealthStatus::CircuitOpen
-            } else if health == ProviderHealthStatus::Available && observed.degraded {
-                ProviderHealthStatus::Degraded
-            } else {
-                health
-            };
             let state = CandidateRuntimeState {
                 enabled,
-                credential_available: credentials
-                    .get(&model.provider_instance_name)
-                    .copied()
-                    .unwrap_or(false),
-                model_available: runtime.is_some() && observed.model_available,
-                health,
+                credential_available: ready
+                    || credentials
+                        .get(&model.provider_instance_name)
+                        .copied()
+                        .unwrap_or(false),
                 provider_privacy: if local {
                     ProviderPrivacy::Local
                 } else {
@@ -1371,7 +1651,6 @@ async fn candidate_runtime_states(
                 },
                 trust: Some(ProviderTrustView {
                     provider_type,
-                    provider_type_source: ProviderTypeSource::SystemConfig,
                     provider_type_revision: snapshot.settings_revision.to_string(),
                     asserted_at_ms: 0,
                     trust_level: if local {
@@ -1399,16 +1678,8 @@ async fn candidate_runtime_states(
                             estimated_output_tokens,
                             video.map(|video| video_usage_estimate(video, &model.capabilities)),
                         )
-                    })
-                    .and_then(|cost| {
-                        snapshot
-                            .catalog
-                            .cost_in_usd(cost, now_ms().min(i64::MAX as u64) as i64)
                     }),
-                p50_latency_ms: observed.p50_latency_ms,
                 p95_latency_ms: observed.p95_latency_ms,
-                error_rate_5m: observed.error_rate_5m,
-                recent_failures: observed.recent_failures,
                 cache_hit_probability: None,
             };
             (model.exact_model, state)
@@ -1473,8 +1744,7 @@ fn route_input_for_call(call: &AiccCall) -> Result<InferenceRouteInput, RPCError
             requirements: request.requirements.clone().into(),
             disable: request.disable.clone(),
             policy: request.policy.clone(),
-            session_overlay: request.session_overlay.clone(),
-            session_id: request.session_id.clone(),
+            route_group: request.route_group.clone(),
             estimated_input_tokens: None,
             estimated_output_tokens: request.max_output_tokens,
             video_clips: Default::default(),
@@ -1487,8 +1757,7 @@ fn route_input_for_call(call: &AiccCall) -> Result<InferenceRouteInput, RPCError
             requirements: request.requirements.clone().into(),
             disable: request.disable.clone(),
             policy: request.policy.clone(),
-            session_overlay: request.session_overlay.clone(),
-            session_id: request.session_id.clone(),
+            route_group: request.route_group.clone(),
             estimated_input_tokens: None,
             estimated_output_tokens: None,
             video_clips: Default::default(),
@@ -1505,8 +1774,7 @@ fn route_input_for_call(call: &AiccCall) -> Result<InferenceRouteInput, RPCError
                 requirements,
                 disable: request.disable.clone(),
                 policy: request.policy.clone(),
-                session_overlay: request.session_overlay.clone(),
-                session_id: request.session_id.clone(),
+                route_group: request.route_group.clone(),
                 estimated_input_tokens: None,
                 estimated_output_tokens: None,
                 video_clips: Default::default(),
@@ -1559,16 +1827,384 @@ fn route_input_for_call(call: &AiccCall) -> Result<InferenceRouteInput, RPCError
                 requirements,
                 disable: Default::default(),
                 policy: None,
-                session_overlay: None,
-                session_id: params
-                    .get("session_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                route_group: None,
                 estimated_input_tokens: None,
                 estimated_output_tokens: None,
                 video_clips: Default::default(),
             })
         }
+    }
+}
+
+/// Routing for one caller without a request: `routing.preview`, the usecase
+/// table and the coverage of a Provider being added.
+pub(super) struct Preview<'a> {
+    pub snapshot: &'a crate::runtime::RuntimeSnapshot,
+    pub models: &'a crate::model::ModelRegistry,
+    pub layers: &'a UsecaseLayers,
+    /// A Provider being added: treated as enabled and configured.
+    pub assume_ready: Option<&'a str>,
+    /// Providers treated as disabled (a deletion preview).
+    pub excluded_providers: BTreeSet<String>,
+    pub requirements: buckyos_api::ModelRequirement,
+    /// Also predict what the row's "when unavailable" policy would use.
+    pub with_backup: bool,
+}
+
+pub(super) struct PreviewedPath {
+    pub path: String,
+    pub api_type: Option<String>,
+    pub route: Result<crate::routing::usecase::UsecaseRoute, String>,
+    /// `NoCandidate` with nothing filtered: no model of the API type at all.
+    pub no_model: bool,
+    pub backup: Option<Result<Option<RouteDecision>, String>>,
+}
+
+impl RuntimeInferencePort {
+    pub(super) async fn preview(
+        &self,
+        caller: &AuthorizedCaller,
+        preview: &Preview<'_>,
+        paths: &[String],
+    ) -> Result<Vec<PreviewedPath>, RPCErrors> {
+        let caller_identity = CallerIdentity {
+            tenant_id: caller.tenant_id.clone(),
+            user_id: caller.user_id.clone(),
+            app_id: caller.app_id.clone(),
+        };
+        let access = self.access(caller, preview.snapshot).await?;
+        let runtime_states = runtime_states_for(
+            preview.snapshot,
+            preview.models,
+            preview.assume_ready,
+            caller,
+            self.model_health.as_ref(),
+            None,
+            None,
+            None,
+            &access,
+        )
+        .await;
+        let api_types = preview
+            .models
+            .logical_model_views()
+            .into_iter()
+            .filter_map(|view| view.api_type.map(|api_type| (view.path, api_type)))
+            .collect::<BTreeMap<_, _>>();
+        let mut provider_names = preview
+            .snapshot
+            .providers
+            .list()
+            .into_iter()
+            .map(|provider| provider.config.provider_instance_name.clone())
+            .collect::<Vec<_>>();
+        provider_names.extend(preview.assume_ready.map(str::to_owned));
+        let order = provider_order(preview.snapshot);
+        let faulty = faulty_providers(preview.snapshot);
+        let price_of = |exact: &str| model_pricing(preview.snapshot, exact);
+        let restrict = |decision: &mut RouteDecision| {
+            if access.is_restricted() {
+                decision.trace.retain_models(&|model| access.allows_model(model));
+            }
+        };
+        let mut quotas = std::collections::HashMap::new();
+        let mut previewed = Vec::with_capacity(paths.len());
+        for path in paths {
+            let api_type_name = inherited_api_type(&api_types, path);
+            let mut entry = PreviewedPath {
+                path: path.clone(),
+                api_type: api_type_name.clone(),
+                route: Err("logical directory has no API type".to_string()),
+                no_model: false,
+                backup: None,
+            };
+            let Some(api_type) = api_type_name.and_then(|name| {
+                serde_json::from_value::<buckyos_api::ApiType>(Value::String(name)).ok()
+            }) else {
+                previewed.push(entry);
+                continue;
+            };
+            if !quotas.contains_key(&api_type) {
+                let quota = self
+                    .quota
+                    .prepare_route(
+                        &caller_identity,
+                        api_type.capability(),
+                        api_type.typed_method(),
+                        provider_names.clone(),
+                    )
+                    .await
+                    .map_err(|_| {
+                        inference_error(AiccErrorCode::PolicyDenied, "quota scope is invalid")
+                    })?;
+                quotas.insert(api_type, quota);
+            }
+            let policy = match policy_engine_for_route(
+                preview.models,
+                path,
+                preview.snapshot.settings.routing.as_ref(),
+                None,
+                quotas[&api_type].clone(),
+            ) {
+                Ok(policy) => policy,
+                Err(error) => {
+                    entry.route = Err(error.to_string());
+                    previewed.push(entry);
+                    continue;
+                }
+            };
+            let mut request = RoutingRequest::new(
+                next_inference_id(),
+                next_inference_id(),
+                path.clone(),
+                api_type,
+                caller_identity.clone(),
+            );
+            request.requirements = preview.requirements.clone();
+            request.excluded_providers = preview.excluded_providers.clone();
+            let router = Router::new(preview.models, &policy, &runtime_states);
+            match crate::routing::usecase::resolve(&router, preview.layers, &request, true) {
+                Ok(mut route) => {
+                    restrict(&mut route.decision);
+                    if preview.with_backup && route.on_unavailable != OnUnavailable::None {
+                        entry.backup = Some(
+                            crate::routing::usecase::unavailable_fallback(
+                                &router,
+                                preview.layers,
+                                &request,
+                                route.coverage,
+                                &route.decision.selected,
+                                route.on_unavailable,
+                                &crate::routing::usecase::FallbackSearch {
+                                    price_of: &price_of,
+                                    provider_order: &order,
+                                    faulty: &faulty,
+                                },
+                            )
+                            .map(|backup| {
+                                backup.map(|mut decision| {
+                                    restrict(&mut decision);
+                                    decision
+                                })
+                            })
+                            .map_err(|error| error.to_string()),
+                        );
+                    }
+                    entry.route = Ok(route);
+                }
+                Err(error) => {
+                    entry.no_model = matches!(
+                        &error,
+                        RoutingError::NoCandidate { filtered, .. } if filtered.is_empty()
+                    );
+                    entry.route = Err(error.to_string());
+                }
+            }
+            previewed.push(entry);
+        }
+        Ok(previewed)
+    }
+}
+
+/// Every model a usecase may route to: its default expansion, the models
+/// its layers chose and, for an LLM usecase, the fallback LLM's.
+fn usecase_reachable_models(
+    models: &crate::model::ModelRegistry,
+    layers: &UsecaseLayers,
+    path: &str,
+    api_type: buckyos_api::ApiType,
+) -> Result<Vec<crate::model::RegisteredModel>, crate::error::ModelRegistryError> {
+    let mut reachable = models.reachable_models(path, api_type)?;
+    let mut rows = vec![path.to_owned()];
+    if models.fallback_llm_serves(path) && layers.fallback_llm_enabled() {
+        reachable.extend(models.reachable_models(AICC_FALLBACK_LLM, api_type)?);
+        rows.push(AICC_FALLBACK_LLM.to_owned());
+    }
+    for row in rows.iter().filter(|row| models.is_usecase(row)) {
+        for choice in layers.cells(row).models {
+            if let Some(model) = models.exact_model(&choice.model) {
+                reachable.push(model.clone());
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    reachable.retain(|model| seen.insert(model.exact_model.to_string()));
+    Ok(reachable)
+}
+
+/// What a routed request keeps for its "when unavailable" policy.
+pub(crate) struct RouteContext {
+    snapshot: Arc<crate::runtime::RuntimeSnapshot>,
+    policy: crate::routing::PolicyEngine<crate::routing::policy::PreparedQuotaSource>,
+    runtime_states: BTreeMap<String, CandidateRuntimeState>,
+    layers: UsecaseLayers,
+    request: RoutingRequest,
+    coverage: bool,
+    on_unavailable: OnUnavailable,
+    access: crate::policy::Access,
+}
+
+impl RouteContext {
+    pub(crate) fn on_unavailable(&self) -> OnUnavailable {
+        self.on_unavailable
+    }
+
+    /// The backup route for `failed` under the request's policy.
+    fn backup_route(&self, failed: &SelectedRoute) -> Result<Option<RouteDecision>, RoutingError> {
+        if self.on_unavailable == OnUnavailable::None {
+            return Ok(None);
+        }
+        let router = Router::new(self.snapshot.models.as_ref(), &self.policy, &self.runtime_states);
+        let snapshot = self.snapshot.as_ref();
+        let price_of = |exact: &str| model_pricing(snapshot, exact);
+        let order = provider_order(snapshot);
+        let faulty = faulty_providers(snapshot);
+        let mut decision = crate::routing::usecase::unavailable_fallback(
+            &router,
+            &self.layers,
+            &self.request,
+            self.coverage,
+            failed,
+            self.on_unavailable,
+            &crate::routing::usecase::FallbackSearch {
+                price_of: &price_of,
+                provider_order: &order,
+                faulty: &faulty,
+            },
+        )?;
+        if let Some(decision) = decision.as_mut() {
+            if self.access.is_restricted() {
+                let access = &self.access;
+                decision.trace.retain_models(&|model| access.allows_model(model));
+            }
+        }
+        Ok(decision)
+    }
+}
+
+/// The unit prices of an exact model from its Provider's inventory.
+pub(super) fn model_pricing(
+    snapshot: &crate::runtime::RuntimeSnapshot,
+    exact_model: &str,
+) -> Option<crate::catalog::Pricing> {
+    let model = snapshot.models.exact_model(exact_model)?;
+    snapshot
+        .providers
+        .get(&model.identity.provider_instance_name)?
+        .inventory
+        .models
+        .iter()
+        .find(|candidate| {
+            candidate.provider_model_id == model.identity.provider_model_id
+                && candidate.model_driver_id == model.identity.model_driver_id
+        })?
+        .pricing
+        .as_ref()
+        .map(|pricing| pricing.value.clone())
+}
+
+pub(super) fn provider_order(snapshot: &crate::runtime::RuntimeSnapshot) -> Vec<String> {
+    snapshot
+        .settings
+        .providers
+        .iter()
+        .map(|provider| provider.provider_instance_name.clone())
+        .collect()
+}
+
+pub(super) fn faulty_providers(snapshot: &crate::runtime::RuntimeSnapshot) -> BTreeSet<String> {
+    snapshot
+        .settings
+        .providers
+        .iter()
+        .filter(|provider| provider.marked_faulty)
+        .map(|provider| provider.provider_instance_name.clone())
+        .collect()
+}
+
+/// The usecase policy of one request, handed to the execution engine.
+struct InferenceFallback {
+    port: RuntimeInferencePort,
+    caller: AuthorizedCaller,
+    context: Arc<RouteContext>,
+    decision: RouteDecision,
+    call: AiccCall,
+    video_facts: crate::video::VideoMaterialFacts,
+    request_id: String,
+    /// The backup decision once one was made.
+    used: std::sync::Mutex<Option<RouteDecision>>,
+}
+
+impl InferenceFallback {
+    /// The backup decision and the call lowered for it, or `None`.
+    async fn prepare(
+        &self,
+        failed_model: &str,
+        reason: &str,
+    ) -> Result<Option<(RouteDecision, ResolvedProviderCall)>, AiccError> {
+        if self.used.lock().expect("fallback lock").is_some() {
+            return Ok(None);
+        }
+        let mut failed = self.decision.selected.clone();
+        if failed.exact_model != failed_model {
+            return Ok(None);
+        }
+        failed.exact_model = failed_model.to_owned();
+        let Some(mut decision) = self
+            .context
+            .backup_route(&failed)
+            .map_err(|error| AiccError::new(AiccErrorCode::NoCandidateModel, error.to_string()))?
+        else {
+            return Ok(None);
+        };
+        if let Some(fallback) = decision.trace.fallback.as_mut() {
+            fallback.reason = Some(reason.to_owned());
+        }
+        decision.trace.usecase = self.decision.trace.usecase.clone();
+        decision.trace.requested_model = self.decision.trace.requested_model.clone();
+        let rpc = |error: RPCErrors| {
+            AiccError::from_krpc_error(&error)
+                .unwrap_or_else(|| AiccError::new(AiccErrorCode::InternalError, error.to_string()))
+        };
+        let exact_call = call_with_exact_model(&self.call, &decision.selected.exact_model).map_err(rpc)?;
+        let mut lowered = self
+            .port
+            .lower_call(self.context.snapshot.as_ref(), &decision, &exact_call, &self.video_facts)
+            .await
+            .map_err(rpc)?;
+        self.port
+            .materialize_resources(
+                self.context.snapshot.settings.as_ref(),
+                &self.caller,
+                &self.request_id,
+                &mut lowered,
+                &mut Vec::new(),
+            )
+            .await
+            .map_err(rpc)?;
+        lowered.fallback_from = Some(failed_model.to_owned());
+        *self.used.lock().expect("fallback lock") = Some(decision.clone());
+        log::warn!(
+            "unavailable_fallback: from={} to={} policy={:?} reason={reason}",
+            failed_model,
+            decision.selected.exact_model,
+            self.context.on_unavailable()
+        );
+        Ok(Some((decision, lowered)))
+    }
+}
+
+#[async_trait]
+impl crate::execution::UnavailableFallback for InferenceFallback {
+    async fn backup(
+        &self,
+        failed: &ResolvedProviderCall,
+        reason: &str,
+    ) -> Result<Option<ResolvedProviderCall>, AiccError> {
+        Ok(self
+            .prepare(&failed.exact_model, reason)
+            .await?
+            .map(|(_, call)| call))
     }
 }
 
@@ -1664,7 +2300,7 @@ fn exact_call_for_route(call: AiccCall, exact_model: &str) -> Result<AiccCall, R
         "requirements",
         "disable",
         "policy",
-        "session_overlay",
+        "route_group",
     ] {
         object.remove(field);
     }
@@ -1705,6 +2341,181 @@ fn inherited_api_type(api_types: &BTreeMap<String, String>, path: &str) -> Optio
     None
 }
 
+/// An LLM request carries its inputs inline as base64 (4/3 of their size),
+/// in a body the protocol client caps at `max_request_bytes`; a tenth of it
+/// is left for the rest of the request. That bound becomes `request.max_input_bytes`, and
+/// no per-kind ceiling exceeds it.
+fn clamp_inputs_to_request(limits: &mut BTreeMap<String, u64>, max_request_bytes: usize) {
+    cap_inputs(limits, (max_request_bytes as u64).saturating_mul(27) / 40);
+}
+
+/// What `route.resolve` reports a model takes in one LLM request: what its
+/// metadata states under the protocol client's request size, and the whole
+/// request as AICC itself holds a call to it (`call_resource_limits`), so a
+/// kind the model states no limit for is judged against that (media_fit)
+/// instead of being refused.
+fn llm_route_input_limits(
+    limits: &mut BTreeMap<String, u64>,
+    max_request_bytes: Option<usize>,
+    guard: u64,
+) {
+    if let Some(max_request_bytes) = max_request_bytes {
+        clamp_inputs_to_request(limits, max_request_bytes);
+    }
+    let total = call_resource_limits(limits, guard).max_total_bytes;
+    cap_inputs(limits, total);
+}
+
+/// Puts `request.max_input_bytes`, and every kind's limit with it, at most
+/// `inputs`.
+fn cap_inputs(limits: &mut BTreeMap<String, u64>, inputs: u64) {
+    use buckyos_api::media_fit::limit_keys;
+    let request = limits
+        .entry(limit_keys::REQUEST_MAX_INPUT_BYTES.to_string())
+        .or_insert(inputs);
+    *request = (*request).min(inputs);
+    let request = *request;
+    for key in limit_keys::ALL {
+        if key.ends_with(".max_input_bytes") {
+            if let Some(limit) = limits.get_mut(*key) {
+                *limit = (*limit).min(request);
+            }
+        }
+    }
+}
+
+/// AICC's own ceiling on the resources of one call: settings
+/// `max_call_resource_bytes`, by default ten times the largest input any model
+/// states, so above every limit a model states.
+fn call_resource_guard(
+    settings: &AiccSettings,
+    catalog: &crate::catalog::CatalogSnapshot,
+    codecs: &CodecRegistry,
+) -> u64 {
+    settings
+        .max_call_resource_bytes
+        .unwrap_or_else(|| catalog.default_resource_guard_bytes(llm_inputs_sendable(codecs)))
+}
+
+/// The most input bytes any protocol client carries in one LLM request
+/// (`clamp_inputs_to_request`).
+fn llm_inputs_sendable(codecs: &CodecRegistry) -> u64 {
+    codecs
+        .adapters()
+        .flat_map(|adapter| adapter.operations.values())
+        .filter(|operation| {
+            operation
+                .bindings
+                .iter()
+                .any(|binding| binding.api_type == buckyos_api::ApiType::Llm)
+        })
+        .map(|operation| (operation.max_request_bytes as u64).saturating_mul(27) / 40)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The resource limits of one call (design/aicc/AICC.md, input ceilings):
+/// the selected model's `<kind>.max_input_bytes` per kind and
+/// `request.max_input_bytes` for the whole call, all under AICC's own guard
+/// (`max_call_resource_bytes`), which alone applies to what the model states
+/// no ceiling for.
+fn call_resource_limits(input_limits: &BTreeMap<String, u64>, guard: u64) -> ResourceLimits {
+    use buckyos_api::media_fit::{limit_keys, MIME_TYPE_KINDS};
+    let defaults = ResourceLimits::default();
+    let guard = guard.max(defaults.max_inline_bytes);
+    let total = input_limits
+        .get(limit_keys::REQUEST_MAX_INPUT_BYTES)
+        .map_or(guard, |limit| (*limit).min(guard));
+    ResourceLimits {
+        max_resources: input_limits
+            .get(limit_keys::MAX_IMAGES)
+            .map_or(defaults.max_resources, |images| {
+                defaults
+                    .max_resources
+                    .max(usize::try_from(*images).unwrap_or(usize::MAX))
+            }),
+        max_single_bytes: total,
+        max_total_bytes: total,
+        max_kind_bytes: MIME_TYPE_KINDS
+            .iter()
+            .filter_map(|kind| {
+                input_limits
+                    .get(&format!("{kind}.max_input_bytes"))
+                    .map(|limit| (kind.to_string(), (*limit).min(total)))
+            })
+            .collect(),
+        ..defaults
+    }
+}
+
+/// Audio and video travel as `Document`s whose MIME says which (AICC.md).
+/// A route without `audio_understand` / `video_understand` (its protocol
+/// client cannot encode that input, or its model does not claim it) fails
+/// here, before the Provider is called, instead of shipping the bytes as a
+/// generic document.
+fn reject_media_the_model_cannot_take(call: &ResolvedProviderCall) -> Result<(), RPCErrors> {
+    let mime_of = |source: &ResourceRef| match call.context.materialized_resource(source) {
+        Ok(resource) => Some(resource.mime.clone()),
+        Err(_) => match source {
+            ResourceRef::Base64 { mime, .. } => Some(mime.clone()),
+            ResourceRef::Url { mime_hint, .. } => mime_hint.clone(),
+            ResourceRef::NamedObject { .. } => None,
+        },
+    };
+    match media_the_model_cannot_take(
+        &call.input.canonical_request,
+        &call.enabled_capabilities,
+        mime_of,
+    ) {
+        Some((mime, feature)) => Err(inference_error(
+            AiccErrorCode::InvalidRequest,
+            format!(
+                "{} does not take a {mime} document: the route has no `{feature}`",
+                call.exact_model
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The first audio or video document of an LLM request whose capability
+/// (`audio_understand` / `video_understand`) is not among `capabilities`,
+/// with that capability.
+fn media_the_model_cannot_take(
+    request: &AiccCall,
+    capabilities: &[String],
+    mime_of: impl Fn(&ResourceRef) -> Option<String>,
+) -> Option<(String, &'static str)> {
+    let AiccCall::ChatCompletionsCreate(request) = request else {
+        return None;
+    };
+    request
+        .messages
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .flat_map(|content| match content {
+            buckyos_api::AiContent::Document { source, .. } => vec![source],
+            buckyos_api::AiContent::ToolResult { content, .. } => content
+                .iter()
+                .filter_map(|result| match result {
+                    buckyos_api::AiToolResultContent::Document { source, .. } => Some(source),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        })
+        .find_map(|source| {
+            let mime = mime_of(source)?;
+            let feature = match crate::resource::input_kind_of_mime(&mime) {
+                Some("audio") => buckyos_api::features::AUDIO_UNDERSTAND,
+                Some("video") => buckyos_api::features::VIDEO_UNDERSTAND,
+                _ => return None,
+            };
+            (!capabilities.iter().any(|capability| capability == feature))
+                .then_some((mime, feature))
+        })
+}
+
 fn route_response(decision: &RouteDecision) -> RouteResolveResponse {
     let selected = &decision.selected;
     RouteResolveResponse {
@@ -1720,15 +2531,8 @@ fn route_response(decision: &RouteDecision) -> RouteResolveResponse {
         operation: selected.operation.clone(),
         enabled_capabilities: selected.enabled_capabilities.clone(),
         disabled_capabilities: selected.disabled_capabilities.clone(),
-        fallback_attempts: decision
-            .fallback_candidates
-            .iter()
-            .map(|candidate| RouteFallbackAttempt {
-                exact_model: candidate.exact_model.clone(),
-                provider_instance_name: candidate.provider_instance_name.clone(),
-                provider_model_id: candidate.provider_model_id.clone(),
-            })
-            .collect(),
+        input_limits: selected.input_limits.clone(),
+        input_mime_types: selected.input_mime_types.clone(),
         route_trace: public_route_trace(decision),
         inventory_revision: selected.inventory_revision.clone(),
     }
@@ -1738,6 +2542,7 @@ fn public_route_trace(decision: &RouteDecision) -> RouteTrace {
     RouteTrace {
         attempts: Vec::new(),
         final_model: Some(decision.selected.exact_model.clone()),
+        fallback: decision.trace.fallback.clone(),
     }
 }
 
@@ -1810,6 +2615,21 @@ pub(crate) trait ProviderValidator: Send + Sync {
         &self,
         request: ProviderValidateRequest,
     ) -> Result<ProviderValidateResponse, RPCErrors>;
+
+    /// Also the inventory the Provider would add, for the usecase coverage.
+    async fn validate_with_inventory(
+        &self,
+        request: ProviderValidateRequest,
+    ) -> Result<(ProviderValidateResponse, Option<crate::model::ProviderInventory>), RPCErrors>
+    {
+        Ok((self.validate(request).await?, None))
+    }
+
+    async fn probe(&self, _request: ProviderProbeRequest) -> Result<ProviderProbeResponse, RPCErrors> {
+        Err(RPCErrors::UnknownMethod(
+            buckyos_api::ai_methods::PROVIDER_PROBE.to_string(),
+        ))
+    }
 }
 
 #[async_trait]
@@ -1827,70 +2647,11 @@ pub(crate) trait UsageQueryPort: Send + Sync {
 
 #[async_trait]
 pub(crate) trait DriverMetadataPort: Send + Sync {
-    async fn get(&self) -> Result<DriverMetadataUpdateView, RPCErrors>;
-    async fn set(
-        &self,
-        token: &str,
-        expected_settings_revision: u64,
-        request: DriverMetadataUpdateSetReq,
-    ) -> Result<DriverMetadataUpdateSetResponse, RPCErrors>;
+    async fn status(&self) -> Result<MetadataFeedStatus, RPCErrors>;
+    async fn check_now(&self) -> Result<MetadataFeedCheckNowResponse, RPCErrors>;
+    async fn items(&self) -> Result<MetadataItemsListResponse, RPCErrors>;
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn provider_url_input_policy_uses_instance_and_protocol_form() {
-        let base = Some("https://provider.example/v1");
-        for (url, source_base) in [
-            ("https://provider.example/result.png", base),
-            ("https://cdn.example/result.png?signature=x", base),
-            ("https://provider.example/result.png", None),
-        ] {
-            for target in ["source", "other"] {
-                assert!(provider_url_requires_bytes(
-                    ResourceInputForm::BytesOnly, url, "source", target, source_base
-                ));
-                assert!(!provider_url_requires_bytes(
-                    ResourceInputForm::UrlOnly, url, "source", target, source_base
-                ));
-            }
-            assert!(!provider_url_requires_bytes(
-                ResourceInputForm::UrlOrBytes, url, "source", "source", source_base
-            ));
-        }
-        assert!(provider_url_requires_bytes(
-            ResourceInputForm::UrlOrBytes,
-            "https://provider.example/result.png", "source", "other", base
-        ));
-        assert!(!provider_url_requires_bytes(
-            ResourceInputForm::UrlOrBytes,
-            "https://cdn.example/result.png?signature=x", "source", "other", base
-        ));
-        for missing_base in [None, Some("")] {
-            assert!(provider_url_requires_bytes(
-                ResourceInputForm::UrlOrBytes,
-                "https://provider.example/result.png", "source", "other", missing_base
-            ));
-        }
-    }
-
-    #[test]
-    fn resource_materialization_cache_is_scoped_by_codec_input_form() {
-        let resources = vec![ResourceRef::url(
-            "https://cdn.example.com/audio.mp3".to_owned(),
-            None,
-        )];
-        let cache: Vec<(
-            ResourceInputForm,
-            Vec<ResourceRef>,
-            Vec<RawMaterializedResource>,
-        )> = vec![(ResourceInputForm::UrlOrBytes, resources.clone(), Vec::new())];
-
-        assert!(
-            cached_materialization(&cache, ResourceInputForm::UrlOrBytes, &resources).is_some()
-        );
-        assert!(cached_materialization(&cache, ResourceInputForm::BytesOnly, &resources).is_none());
-    }
-}
+#[path = "inference_tests.rs"]
+mod tests;

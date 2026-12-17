@@ -1,4 +1,4 @@
-//! Application object buckets (doc/arch/应用对象桶 Bucket 设计.md). The lib
+//! Application object buckets (design/arch/应用对象桶 Bucket 设计.md). The lib
 //! (`bucket_store`, cyfs-ndn) owns the model; nfs-server hosts it: kRPC
 //! `bucket.*` at `/kapi/nfs-server`, the data plane at `/bucket/v1/...`.
 
@@ -180,6 +180,7 @@ impl BucketClient {
     ) -> Result<(ObjId, PutResult), RPCErrors> {
         let mut template = ndn_lib::FileObject::default();
         template.content_obj.name = key_file_name(key);
+        template.apply_media_meta(&ndn_lib::probe_local_file_media_meta(path, &template.content_obj.name, content_type.as_deref()).await);
         let (mut file, obj_id, _) = ndn_toolkit::cacl_file_object(
             Some(store),
             path,
@@ -276,6 +277,52 @@ impl BucketClient {
         self.call_as("bucket.create_access_token", params).await
     }
 
+    pub async fn list_access_tokens(&self, bucket_id: &BucketId) -> Result<Vec<AccessToken>, RPCErrors> {
+        let listed = self.call("bucket.list_access_tokens", json!({"bucket_id": bucket_id})).await?;
+        serde_json::from_value(listed).map_err(|e| RPCErrors::ReasonError(e.to_string()))
+    }
+
+    pub async fn revoke_access_token(&self, token_id: &str) -> Result<(), RPCErrors> {
+        self.call("bucket.revoke_access_token", json!({"token_id": token_id})).await?;
+        Ok(())
+    }
+
+    /// Publishes `root_obj_id` on `/ndn/` for `entry` (system services only); the
+    /// person named by `requested_by` must hold or be able to read the whole tree.
+    pub async fn provide_public(&self, entry: &str, root_obj_id: &str, requested_by: &str) -> Result<Value, RPCErrors> {
+        self.call("bucket.provide_public", json!({"entry": entry, "root_obj_id": root_obj_id, "requested_by": requested_by})).await
+    }
+
+    /// Withdraws `entry`'s objects, or only `root_obj_id` of them.
+    pub async fn withdraw_public(&self, entry: &str, root_obj_id: Option<&str>) -> Result<Value, RPCErrors> {
+        self.call("bucket.withdraw_public", json!({"entry": entry, "root_obj_id": root_obj_id})).await
+    }
+
+    /// `[(entry, root_obj_id)]` this service has provided.
+    pub async fn list_public(&self) -> Result<Vec<(String, String)>, RPCErrors> {
+        let listed = self.call("bucket.list_public", json!({})).await?;
+        Ok(listed["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|i| Some((i["entry"].as_str()?.to_string(), i["root_obj_id"].as_str()?.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Asks nfs-server to download `source` anonymously and re-serve it on `/ndn/`.
+    pub async fn cache_public(&self, root_obj_id: &str, source: &str) -> Result<Value, RPCErrors> {
+        self.call("bucket.cache_public", json!({"root_obj_id": root_obj_id, "source": source})).await
+    }
+
+    /// Makes exactly `obj_ids` readable to `user_id` through `app_id` (`obj://ndm/grant`).
+    pub async fn grant_holdings(&self, user_id: &str, app_id: &str, obj_ids: &[String]) -> Result<(), RPCErrors> {
+        self.call("bucket.grant_holdings", json!({"user_id": user_id, "app_id": app_id, "obj_ids": obj_ids})).await?;
+        Ok(())
+    }
+
     pub async fn check_access(&self, bucket_id: &BucketId, action: Action, key: Option<&str>, prefix: Option<&str>) -> Result<AccessCheck, RPCErrors> {
         self.call_as("bucket.check_access", json!({"bucket_id": bucket_id, "action": action, "key": key, "prefix": prefix})).await
     }
@@ -330,11 +377,19 @@ async fn store_reader<R: tokio::io::AsyncRead + Unpin + Send>(
     let chunk_size = ndn_lib::CHUNK_DEFAULT_SIZE as usize;
     let mut chunks = Vec::new();
     let mut total = 0u64;
+    let mut media_meta = ndn_lib::MediaMeta::default();
     loop {
         let mut buf = Vec::with_capacity(chunk_size.min(1 << 20));
         (&mut reader).take(chunk_size as u64).read_to_end(&mut buf).await?;
         if buf.is_empty() && !chunks.is_empty() {
             break;
+        }
+        if chunks.is_empty() {
+            media_meta = ndn_lib::probe_media_meta(&ndn_lib::MemoryByteSource::new(&buf), name, None).await;
+        } else if chunks.len() == 1 {
+            // More than the first chunk: its fields describe a truncated view,
+            // so only what the head alone decides can stay.
+            media_meta = ndn_lib::MediaMeta { mime: media_meta.mime.take(), ..Default::default() };
         }
         let hasher = ndn_lib::ChunkHasher::new(None)?;
         let method = hasher.hash_method;
@@ -350,6 +405,7 @@ async fn store_reader<R: tokio::io::AsyncRead + Unpin + Send>(
     let mut file = ndn_lib::FileObject::default();
     file.size = total;
     file.content_obj.name = name.to_string();
+    file.apply_media_meta(&media_meta);
     file.content = if chunks.len() == 1 {
         chunks[0].to_string()
     } else {

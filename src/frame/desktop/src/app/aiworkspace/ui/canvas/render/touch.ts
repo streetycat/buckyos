@@ -6,12 +6,13 @@
  *   tap             selects the Block under the finger, or clears the selection
  *   double tap      zooms to the Block (edit mode: edits it), or zooms in ×2 at a blank spot
  *   two-finger tap  zooms out ×2
- *   long press      the context menu of the Block or of the blank spot
+ *   long press      drag a movable note in phone view mode, otherwise open the context menu
  *
- * While a writing tool is on (手写笔 TODO D1) a finger never writes: one finger does nothing (no tap, drag, scroll or
- * menu), two pan and zoom unless touch is locked, and once one of them lifts the other is left alone until it lifts
- * too. A pen coming down stops everything and leaves every finger then on the glass alone until it lifts; so are
- * fingers that come down while it writes — also after the pen lifted.
+ * While a writing tool is on (手写笔 TODO D1) one finger does nothing here (no tap, drag, scroll or menu) — on a phone
+ * without a pen it writes, which the RenderHost does (UI 框架 PRD §6.3, Q17) —, two pan and zoom unless touch is locked,
+ * and once one of them lifts the other is left alone until it lifts too. A pen coming down stops everything and leaves
+ * every finger then on the glass alone until it lifts; so are fingers that come down while it writes — also after the
+ * pen lifted.
  *
  * The browser does none of this itself: the canvas and everything in it is `touch-action: none`. This
  * class only recognises gestures and moves the camera; what a tap or a press means is the RenderHost's.
@@ -21,8 +22,8 @@ import type { Camera } from './camera'
 
 export interface Point { x: number; y: number }
 
-/** What a one-finger drag does, decided when the finger comes down. */
-export type OneFingerDrag = { kind: 'pan' } | { kind: 'scroll'; element: HTMLElement } | { kind: 'delegate' } | { kind: 'none' }
+/** What a one-finger drag does, initially decided on contact. */
+export type OneFingerDrag = { kind: 'pan' } | { kind: 'scroll'; element: HTMLElement; nativeTap?: boolean; scale?: number } | { kind: 'delegate' } | { kind: 'none' }
 
 /** Writing: whether a writing tool is on, touch is locked, and a stroke is under way. */
 export interface TouchInk { on: boolean; locked: boolean; busy: () => boolean }
@@ -40,7 +41,7 @@ export interface TouchActions {
   tap: (p: Point, target: Element | null) => void
   doubleTap: (p: Point) => void
   twoFingerTap: (p: Point) => void
-  longPress: (p: Point) => void
+  longPress: (p: Point, event: PointerEvent) => boolean
 }
 
 /** How far a finger may move and still tap (px). */
@@ -116,8 +117,12 @@ export class TouchGestures {
   /** Is this touch being left alone? */
   isIgnored(pointerId: number): boolean { return this.ignored.has(pointerId) }
 
+  /** How many fingers the gesture follows now. */
+  fingers(): number { return this.points.size }
+
   /** Forget every touch (the page was hidden: lifts may never arrive). */
   forget() {
+    if (this.gesture?.kind === 'one' && this.gesture.drag.kind === 'delegate') this.actions?.delegateEnd(true)
     this.ignored.clear()
     this.lastTap = null
     this.reset()
@@ -143,7 +148,7 @@ export class TouchGestures {
       this.points.set(event.pointerId, client)
       const target = event.target instanceof Element ? event.target : null
       this.gesture = { kind: 'one', id: event.pointerId, drag, start: p, last: p, at: performance.now(), moved: false, pressed: false, target, samples: [{ ...p, t: performance.now() }], twoTap: null }
-      if (drag.kind !== 'delegate') this.pressTimer = window.setTimeout(() => this.press(), LONG_PRESS_MS)
+      if (drag.kind !== 'delegate' && !(drag.kind === 'scroll' && drag.nativeTap)) this.pressTimer = window.setTimeout(() => this.press(event), LONG_PRESS_MS)
       return
     }
     // a third finger is ignored; a second one turns any one-finger gesture into a pinch
@@ -202,7 +207,7 @@ export class TouchGestures {
     this.clearPress()
     if (g.drag.kind === 'none') { this.end(); return }
     if (g.drag.kind === 'delegate') { this.gesture = null; this.points.clear(); actions.delegateEnd(cancel); return }
-    if (cancel || g.pressed) { this.end(); return }
+    if (cancel || g.pressed || (g.drag.kind === 'scroll' && g.drag.nativeTap)) { this.end(); return }
     if (g.moved) {
       if (g.drag.kind === 'pan') this.flick(g.samples)
       this.end()
@@ -252,12 +257,14 @@ export class TouchGestures {
     this.pressTimer = 0
   }
 
-  private press() {
+  private press(event: PointerEvent) {
     this.pressTimer = 0
+    if (this.frame) { cancelAnimationFrame(this.frame); this.flush() }
     const g = this.gesture
     if (!g || g.kind !== 'one' || g.moved || g.drag.kind === 'delegate' || this.points.size !== 1) return
     g.pressed = true
-    this.actions?.longPress(g.start)
+    this.lastTap = null
+    if (this.actions?.longPress(g.start, event)) g.drag = { kind: 'delegate' }
   }
 
   private localOf(id: number): Point | null {
@@ -285,7 +292,7 @@ export class TouchGestures {
       const now = performance.now()
       g.samples.push({ ...p, t: now })
       while (g.samples.length > 2 && now - g.samples[0].t > VELOCITY_WINDOW_MS) g.samples.shift()
-      if (g.drag.kind === 'scroll') { g.drag.element.scrollLeft -= dx; g.drag.element.scrollTop -= dy } else this.camera.panBy(dx, dy)
+      if (g.drag.kind === 'scroll') { g.drag.element.scrollLeft -= dx / (g.drag.scale ?? 1); g.drag.element.scrollTop -= dy / (g.drag.scale ?? 1) } else this.camera.panBy(dx, dy)
       return
     }
     const a = this.localOf(g.ids[0])

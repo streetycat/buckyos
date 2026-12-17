@@ -1,4 +1,4 @@
-//! Private operation ledger (doc/arch/node_exector.md §11).
+//! Private operation ledger (design/arch/node_exector.md §11).
 //!
 //! ```text
 //! <root>/meta.json                 {schema_version, node_did, store_id}
@@ -271,10 +271,13 @@ impl Store {
             }
             Some(meta) => {
                 if meta.schema_version != STORE_SCHEMA_VERSION {
-                    return Err(StoreOpenError::Degraded(format!(
-                        "unknown ledger schema {}",
-                        meta.schema_version
-                    )));
+                    return Err(StoreOpenError::Degraded(
+                        buckyos_api::completed_install::pre_release_data(
+                            meta_path.display(),
+                            format!("ledger schema {}", meta.schema_version),
+                            STORE_SCHEMA_VERSION,
+                        ),
+                    ));
                 }
                 if meta.node_did != node_did {
                     return Err(StoreOpenError::Degraded(format!(
@@ -478,7 +481,7 @@ impl Store {
 
     pub fn reservation_for(spec: &ExecutorOpSpec, budget: &OpBudget) -> u64 {
         let body = match spec {
-            ExecutorOpSpec::Computer { request } => budget.max_file_bytes.min(buckyos_api::COMPUTER_MAX_IMAGE_BYTES as u64) + serde_json::to_vec(request).map_or(0, |v| v.len() as u64),
+            ExecutorOpSpec::Computer { request } => budget.max_file_bytes + serde_json::to_vec(request).map_or(0, |v| v.len() as u64),
             ExecutorOpSpec::Exec { cmd, .. } => cmd.len() as u64 + 2 * budget.max_output_bytes,
             ExecutorOpSpec::Read { .. } => budget.max_file_bytes,
             ExecutorOpSpec::Write { content_length, .. } => *content_length,
@@ -932,7 +935,7 @@ mod tests {
         let store = Store::open(&dir.path().join("ledger"), "did:dev:a").unwrap();
         let mut rec = record(&store, "observe", "observe", "unused");
         rec.spec = ExecutorOpSpec::Computer { request: buckyos_api::ComputerRequest::Observe {
-            binding_id: "dev:display:1".into(), mode: buckyos_api::ComputerObservationMode::Visual,
+            binding_id: "dev:display:1".into(), mode: buckyos_api::ComputerObservationMode::Visual, scope: None,
         }};
         rec.digest = buckyos_api::executor_request_digest("node-dev", "run1", "observe", "observe", &rec.spec);
         store.admit(&rec, &ExecutorLimits::default(), None).unwrap();
@@ -990,4 +993,30 @@ mod tests {
         let err = store.admit(&second, &limits, None).err().unwrap();
         assert_eq!(err.code, ExecutorErrorCode::CapacityExceeded);
     }
+}
+
+/// Decode with the same types as ledger recovery, without acquiring ownership,
+/// refreshing a state record, or reaping operations.
+pub fn validate_offline_record(name: &str, bytes: &[u8]) -> Result<(), String> {
+    macro_rules! read {
+        ($ty:ty) => {
+            serde_json::from_slice::<$ty>(bytes)
+                .map_err(|e| e.to_string())?
+                .schema_version
+        };
+    }
+    let version = match name {
+        "meta" => read!(StoreMeta),
+        "request" => read!(OpRequestRecord),
+        "state" => read!(OpStateRecord),
+        "result" => read!(OpResultRecord),
+        "tombstone" => read!(TombstoneRecord),
+        _ => return Err(format!("unknown record kind {name}")),
+    };
+    if version != STORE_SCHEMA_VERSION {
+        return Err(format!(
+            "actual schema {version}, target {STORE_SCHEMA_VERSION}"
+        ));
+    }
+    Ok(())
 }

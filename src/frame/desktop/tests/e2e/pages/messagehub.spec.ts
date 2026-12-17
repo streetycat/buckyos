@@ -1,4 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
+import { truncate, writeFile } from 'node:fs/promises'
+import { attachLocalFiles, closeSessionList, createNamedSession, newSessionButton, openNewSession, openSessionDetails } from '../fixtures/messagehub'
 
 async function getComposerMetrics(page: Page) {
   return page.evaluate(() => {
@@ -41,9 +43,7 @@ test('messagehub composer auto-resizes for multiline text and attachments', asyn
   const multiline = await getComposerMetrics(page)
   expect(multiline?.textareaHeight).toBeGreaterThan(initial?.textareaHeight ?? 0)
 
-  await page.locator('input[type="file"]').nth(0).setInputFiles([
-    'package.json',
-  ])
+  await attachLocalFiles(page, 'package.json')
 
   await expect.poll(async () => (await getComposerMetrics(page))?.composerHeight ?? 0)
     .toBeGreaterThan(multiline?.composerHeight ?? 0)
@@ -142,36 +142,45 @@ const CODER = 'did:buckyos:agent:codeassistant'
 const ALICE = 'did:buckyos:person:alice'
 const OWN = { viewerDid: SELF, ownerDid: SELF, mode: 'self' as const }
 
+/** The session list button: the conversation header's, or the phone's title row's. */
+const sessionsToggle = (page: Page) => page.getByRole('button', { name: 'Sessions', exact: true }).or(page.getByTestId('mobile-header-list'))
+const isPhone = async (page: Page) => await page.getByTestId('mobile-app-header').count() > 0
+/** A phone's session list opens from the title row: open it first, and the shared helpers find it open. */
+async function prepareSessions(page: Page) {
+  if (!await isPhone(page) || await page.getByTestId('session-sidebar').isVisible()) return
+  await page.getByTestId('mobile-header-list').click()
+  await expect(page.getByTestId('session-sidebar')).toBeVisible()
+}
+
 async function openHub(page: import('@playwright/test').Page, entityId = CODER) {
   await page.route('https://upload.wikimedia.org/**', route => route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600"/>' }))
   await page.goto(`/messagehub?entityId=${encodeURIComponent(entityId)}`)
-  await expect(page.getByRole('button', { name: 'Sessions', exact: true })).toBeVisible()
+  await expect(sessionsToggle(page)).toBeVisible()
 }
-async function createSession(page: import('@playwright/test').Page, title: string) {
-  await page.getByRole('button', { name: 'New Session', exact: true }).last().click()
-  const dialog = page.getByRole('dialog')
-  await dialog.getByLabel('Title (optional)', { exact: true }).fill(title)
-  await dialog.getByRole('combobox', { name: 'Connection', exact: true }).selectOption('native')
-  await dialog.getByRole('button', { name: 'Create', exact: true }).click()
-  await expect(dialog).toHaveCount(0)
+async function createSession(page: import('@playwright/test').Page, title: string, options?: { setDefault?: boolean }) {
+  await prepareSessions(page)
+  await createNamedSession(page, title, options)
   await expect(page.getByTestId('conversation-history')).toHaveAttribute('data-raw-count', '0')
   return page.evaluate(({ context, entity }) => window.__messageHubMock.sessions(context, entity)[0].id, { context: OWN, entity: CODER })
 }
+/** Session details: "Edit info" in the conversation's ⋮ menu, or in the title row's menu on a phone. */
 async function details(page: import('@playwright/test').Page) {
-  await page.getByRole('button', { name: 'Session details', exact: true }).last().click()
-  await expect(page.getByTestId('session-details')).toBeVisible()
-  return page.getByTestId('session-details')
+  if (!await isPhone(page)) return openSessionDetails(page)
+  await page.getByTestId('mobile-header-more').click()
+  await page.getByRole('menuitem', { name: 'Edit info', exact: true }).click()
+  const panel = page.getByTestId('session-details')
+  await expect(panel).toBeVisible()
+  return panel
 }
 
-test('New Session includes native users and selecting an empty user creates one reusable default', async ({ page }) => {
+test('New chat lists native users and selecting an empty user creates one reusable default', async ({ page }) => {
   await openHub(page)
   await page.getByTestId('hub-create-menu').click()
-  await page.getByRole('menuitem', { name: 'New Session', exact: true }).click()
-  const dialog = page.getByRole('dialog')
-  const target = dialog.getByRole('combobox').first()
-  await expect(target.locator('option', { hasText: 'Bob Zhang' })).toHaveCount(1)
-  await target.selectOption('did:buckyos:person:bob')
-  await expect(dialog.getByRole('button', { name: 'Create', exact: true })).toBeEnabled()
+  await page.getByRole('menuitem', { name: 'New chat', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'New chat' })
+  await dialog.getByTestId('new-chat-search').fill('bob')
+  await expect(dialog.getByRole('option', { selected: true })).toContainText('Bob Zhang')
+  await expect(dialog.getByRole('button', { name: 'Open', exact: true })).toBeEnabled()
   await dialog.getByRole('button', { name: 'Cancel' }).click()
   await page.evaluate(async context => {
     const store = window.__messageHubMock
@@ -186,19 +195,19 @@ test('New Session includes native users and selecting an empty user creates one 
   expect(await page.evaluate(context => window.__messageHubMock.sessions(context, 'did:buckyos:person:bob').length, OWN)).toBe(1)
 })
 
-test('New Session finds someone new by DID and starts a conversation with them', async ({ page }) => {
+test('New chat finds someone new by DID and starts a conversation with them', async ({ page }) => {
   await openHub(page)
   await page.getByTestId('hub-create-menu').click()
-  await page.getByRole('menuitem', { name: 'New Session', exact: true }).click()
-  const dialog = page.getByRole('dialog')
-  await dialog.getByTestId('new-session-find').locator('summary').click()
-  await dialog.getByLabel('Find people').fill('did:bns:nora')
-  await dialog.getByTestId('find-people-result').filter({ hasText: 'Nora' }).getByRole('button', { name: 'Choose' }).click()
-  await expect(dialog.getByRole('combobox').first()).toHaveValue('did:bns:nora')
-  await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+  await page.getByRole('menuitem', { name: 'New chat', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'New chat' })
+  await dialog.getByTestId('new-chat-search').fill('did:bns:nora')
+  const found = dialog.getByRole('option', { selected: true })
+  await expect(found).toContainText('Nora')
+  await expect(found).toHaveAttribute('data-listed', 'false')
+  await dialog.getByRole('button', { name: 'Open', exact: true }).click()
   await expect(dialog).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Entity details: Nora' }).last()).toBeVisible()
-  expect(await page.evaluate(context => window.__messageHubMock.sessions(context, 'did:bns:nora').length, OWN)).toBe(1)
+  await expect.poll(() => page.evaluate(context => window.__messageHubMock.sessions(context, 'did:bns:nora').length, OWN)).toBe(1)
 })
 
 test('agent entity entry creates a missing default and skips pinned or tunnel sessions', async ({ page }) => {
@@ -268,10 +277,12 @@ for (const width of [1440, 375]) {
     page.on('pageerror', error => errors.push(error.message))
     await page.setViewportSize({ width, height: 900 })
     await openHub(page)
-    await page.getByRole('button', { name: 'New Session', exact: true }).last().click()
+    await prepareSessions(page)
+    const restoreList = await openNewSession(page)
     await page.screenshot({ path: `test-results/messagehub-create-${width}.png` })
     await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click()
-    const first = await createSession(page, 'Release review')
+    await restoreList()
+    const first = await createSession(page, 'Release review', { setDefault: true })
     await expect(page.getByText('Start a conversation', { exact: true })).toBeVisible()
     await page.locator('textarea').fill('First message in its own session')
     await page.locator('textarea').press('Enter')
@@ -283,7 +294,7 @@ for (const width of [1440, 375]) {
     const second = await createSession(page, 'Release review')
     expect(second).not.toBe(first)
     await page.locator('textarea').fill('Keep this draft')
-    await page.locator('input[type="file"]').first().setInputFiles('package.json')
+    await attachLocalFiles(page, 'package.json')
     await expect.poll(() => page.evaluate(({ context, id }) => window.__messageHubMock.attachments(context, id).length, { context: OWN, id: second })).toBe(1)
     const panel = await details(page)
     await panel.getByLabel('Shared title', { exact: true }).fill('Shared release')
@@ -307,7 +318,7 @@ for (const width of [1440, 375]) {
     await filterPanel.getByLabel('Show Action Messages').check()
     await filterPanel.getByRole('button', { name: 'Close', exact: true }).click()
     await expect(page.getByTestId('action-message')).toHaveCount(2)
-    await page.getByRole('button', { name: 'Sessions', exact: true }).click()
+    await sessionsToggle(page).click()
     const row = page.locator(`[data-session-id="${second}"]`)
     await row.hover()
     await page.screenshot({ path: `test-results/messagehub-sessions-${width}.png` })
@@ -325,7 +336,7 @@ for (const width of [1440, 375]) {
     await expect(archivedPanel.getByText('Archived', { exact: true })).toBeVisible()
     await archivedPanel.getByRole('button', { name: 'Manage session', exact: true }).click()
     await page.getByRole('dialog').getByRole('button', { name: 'Restore', exact: true }).click()
-    if (width === 375) await page.getByRole('button', { name: 'Sessions', exact: true }).click()
+    if (width === 375) await sessionsToggle(page).click()
     await row.getByRole('button').first().click()
     await expect(page.locator('textarea')).toHaveValue('Keep this draft')
     const deletePanel = await details(page)
@@ -333,7 +344,7 @@ for (const width of [1440, 375]) {
     await page.getByRole('dialog').getByRole('button', { name: 'Delete permanently', exact: true }).click()
     await expect(page.getByRole('dialog')).toHaveCount(0)
     await page.reload()
-    await expect(page.getByRole('button', { name: 'Sessions', exact: true })).toBeVisible()
+    await expect(sessionsToggle(page)).toBeVisible()
     expect(await page.evaluate(({ context, id }) => window.__messageHubMock.sessions(context).some(session => session.id === id), { context: OWN, id: second })).toBe(false)
     expect(await page.evaluate(({ context, id }) => window.__messageHubMock.draft(context, id), { context: OWN, id: second })).toBe('')
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
@@ -379,16 +390,17 @@ test('status, Action logs, clock ticks and delivery changes do not reorder sessi
 
 test('failed creation and deletion retain input, selection and data, and block duplicate submits', async ({ page }) => {
   await openHub(page)
-  await page.getByRole('button', { name: 'New Session', exact: true }).last().click()
+  const restoreList = await openNewSession(page)
   const dialog = page.getByRole('dialog')
-  await dialog.getByLabel('Title (optional)').fill('Retryable')
-  await dialog.getByRole('combobox', { name: 'Connection', exact: true }).selectOption('native')
+  await dialog.getByLabel('Session name').fill('Retryable')
+  await expect(dialog.getByRole('combobox', { name: 'Connection', exact: true })).toHaveValue('native')
   await page.evaluate(() => window.__messageHubMock.configure({ failNext: 'mock_failure', delayMs: 100 }))
   await dialog.getByRole('button', { name: 'Create', exact: true }).click()
   await expect(dialog.getByRole('alert')).toBeVisible()
-  await expect(dialog.getByLabel('Title (optional)')).toHaveValue('Retryable')
+  await expect(dialog.getByLabel('Session name')).toHaveValue('Retryable')
   await dialog.getByRole('button', { name: 'Create', exact: true }).dblclick()
   await expect(dialog).toHaveCount(0)
+  await restoreList()
   expect(await page.evaluate(context => window.__messageHubMock.sessions(context).filter(session => session.shared.title === 'Retryable').length, OWN)).toBe(1)
   const panel = await details(page)
   await panel.getByRole('button', { name: 'Manage session', exact: true }).click()
@@ -400,24 +412,27 @@ test('failed creation and deletion retain input, selection and data, and block d
   await expect(dialog).toHaveCount(0)
 })
 
-test('tunnel writing, explicit creation policy, connection limits and binding isolation', async ({ page }) => {
+test('tunnel writing, creation by the tunnel\'s own capability, connection limits and binding isolation', async ({ page }) => {
   await openHub(page, ALICE)
-  await page.getByRole('button', { name: 'New Session', exact: true }).last().click()
-  await page.getByRole('dialog').getByRole('combobox', { name: 'Connection', exact: true }).selectOption('telegram-work')
-  await expect(page.getByRole('dialog').getByRole('button', { name: 'Create', exact: true })).toBeDisabled()
-  await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click()
+  // Whether a tunnel takes manual sessions is its capability, shown read-only (messagehub-ux-todo §5).
   await page.getByRole('button', { name: 'Entity details: Alice Chen' }).click()
-  await page.getByLabel('Allow manual sessions with this entity').selectOption('allow')
-  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  const tunnels = page.getByTestId('entity-tunnels')
+  await expect(tunnels.locator('[data-tunnel="telegram-work"]')).toHaveAttribute('data-manual-sessions', 'yes')
+  await expect(tunnels.locator('[data-tunnel="telegram-personal"]')).toHaveAttribute('data-manual-sessions', 'no')
+  await expect(page.getByLabel('Allow manual sessions with this entity')).toHaveCount(0)
   await page.getByRole('button', { name: 'Close', exact: true }).last().click()
-  await page.getByRole('button', { name: 'New Session', exact: true }).last().click()
+  const restoreAgain = await openNewSession(page)
   const dialog = page.getByRole('dialog')
-  await expect(dialog.getByRole('button', { name: 'Create', exact: true })).toBeDisabled()
+  // The native connection is the default.
+  await expect(dialog.getByRole('combobox', { name: 'Connection', exact: true })).toHaveValue('native')
+  await expect(dialog.getByRole('combobox', { name: 'Connection', exact: true }).locator('option:checked')).toHaveText('Named Message Protocol')
   await dialog.getByRole('combobox', { name: 'Connection', exact: true }).selectOption('telegram-personal')
   await expect(dialog.getByRole('button', { name: 'Create', exact: true })).toBeDisabled()
   await dialog.getByRole('combobox', { name: 'Connection', exact: true }).selectOption('telegram-work')
-  await dialog.getByLabel('Title (optional)').fill('External review')
+  await dialog.getByLabel('Session name').fill('External review')
   await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+  await expect(dialog).toHaveCount(0)
+  await restoreAgain()
   await expect(page.locator('textarea')).toHaveCount(0)
   const panel = await details(page)
   await expect(panel.getByLabel('Shared title', { exact: true })).toBeDisabled()
@@ -476,7 +491,9 @@ for (const width of [1440, 375]) {
     await page.goto(`/messagehub?entityId=${encodeURIComponent(ALICE)}&ownerDid=${encodeURIComponent(CODER)}&mode=observe`)
     await expect(page.getByTestId('owner-banner')).toContainText('Read only')
     await expect(page.locator('textarea')).toHaveCount(0)
-    await expect(page.getByRole('button', { name: 'New Session', exact: true }).last()).toBeDisabled()
+    await prepareSessions(page)
+    await expect(await newSessionButton(page)).toBeDisabled()
+    await closeSessionList(page)
     const panel = await details(page)
     await expect(panel.getByLabel('Shared title', { exact: true })).toBeDisabled()
     await expect(panel.getByRole('button', { name: 'Manage session', exact: true })).toBeDisabled()
@@ -526,10 +543,9 @@ test('last session deletion leaves entity intact; non-selected management preser
 
 test('cancelled delayed creation does not change a newer selection and refresh retains registered session', async ({ page }) => {
   await openHub(page)
-  await page.getByRole('button', { name: 'New Session', exact: true }).last().click()
+  await openNewSession(page)
   const dialog = page.getByRole('dialog')
-  await dialog.getByLabel('Title (optional)').fill('Delayed session')
-  await dialog.getByRole('combobox', { name: 'Connection', exact: true }).selectOption('native')
+  await dialog.getByLabel('Session name').fill('Delayed session')
   await page.evaluate(() => window.__messageHubMock.configure({ delayMs: 1200 }))
   await dialog.getByRole('button', { name: 'Create', exact: true }).click()
   await dialog.getByRole('button', { name: 'Cancel' }).click()
@@ -543,9 +559,9 @@ test('cancelled delayed creation does not change a newer selection and refresh r
 
 test('draft attachments survive refresh and failed send retries once in the same session', async ({ page }) => {
   await openHub(page)
-  const id = await createSession(page, 'Persistent draft')
+  const id = await createSession(page, 'Persistent draft', { setDefault: true })
   await page.locator('textarea').fill('Message with attachment')
-  await page.locator('input[type="file"]').first().setInputFiles('package.json')
+  await attachLocalFiles(page, 'package.json')
   await expect.poll(() => page.evaluate(({ context, id }) => window.__messageHubMock.attachments(context, id).length, { context: OWN, id })).toBe(1)
   await page.reload()
   await expect(page.locator('textarea')).toHaveValue('Message with attachment')
@@ -575,10 +591,10 @@ for (const source of ['object', 'http'] as const) {
       body: '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="60"><rect width="80" height="60" fill="lightblue"/></svg>',
     }))
     await openHub(page)
-    const id = await createSession(page, 'Photo without caption')
+    const id = await createSession(page, 'Photo without caption', { setDefault: true })
     if (source === 'object') {
       await page.evaluate(async () => {
-        const modulePath = '/src/app/messagehub/conversation/history/objectAccess.ts'
+        const modulePath = '/src/components/conversation/history/objectAccess.ts'
         const { registerObjectAccess } = await import(modulePath)
         registerObjectAccess({
           describe: async (objId: string) => ({ objId, name: 'photo.png', mimeType: 'image/png', size: 100, isFile: true }),
@@ -647,20 +663,22 @@ for (const width of [1440, 375]) {
     await history.hover()
     await page.mouse.wheel(0, -1200)
     await expect(page.getByRole('button', { name: 'Scroll to bottom' })).toBeVisible()
+    // Rows are kept in place from where the history shows: on a phone it runs under the title row, and what floats at
+    // its top (the row's height) covers its first rows.
     const anchor = await history.evaluate(container => {
-      const top = container.getBoundingClientRect().top
+      const top = Math.max(container.getBoundingClientRect().top, document.querySelector('[data-testid="floating-top"]')?.getBoundingClientRect().bottom ?? 0)
       const row = [...container.querySelectorAll<HTMLElement>('[data-message-index]')].find(row => Number(row.dataset.messageIndex) % 2 === 0 && row.getBoundingClientRect().bottom > top)!
       return { index: row.dataset.messageIndex!, top: row.getBoundingClientRect().top - top }
     })
     const panel = await details(page)
     await panel.getByRole('button', { name: 'Close', exact: true }).click()
-    await expect.poll(() => history.locator(`[data-message-index="${anchor.index}"]`).evaluate((row, top) => Math.abs(row.getBoundingClientRect().top - row.closest('.shell-scrollbar')!.getBoundingClientRect().top - top), anchor.top)).toBeLessThan(2)
+    await expect.poll(() => history.locator(`[data-message-index="${anchor.index}"]`).evaluate((row, top) => Math.abs(row.getBoundingClientRect().top - Math.max(row.closest('.shell-scrollbar')!.getBoundingClientRect().top, document.querySelector('[data-testid="floating-top"]')?.getBoundingClientRect().bottom ?? 0) - top), anchor.top)).toBeLessThan(2)
     const filterPanel = await details(page)
     await filterPanel.getByLabel('Show Action Messages').uncheck()
     await expect(page.getByTestId('conversation-history')).toHaveAttribute('data-visible-count', '51')
     await filterPanel.getByRole('button', { name: 'Close', exact: true }).click()
     await expect(history.locator(`[data-message-index="${anchor.index}"]`)).toBeVisible()
-    await expect.poll(() => history.locator(`[data-message-index="${anchor.index}"]`).evaluate((row, top) => Math.abs(row.getBoundingClientRect().top - row.closest('.shell-scrollbar')!.getBoundingClientRect().top - top), anchor.top)).toBeLessThan(2)
+    await expect.poll(() => history.locator(`[data-message-index="${anchor.index}"]`).evaluate((row, top) => Math.abs(row.getBoundingClientRect().top - Math.max(row.closest('.shell-scrollbar')!.getBoundingClientRect().top, document.querySelector('[data-testid="floating-top"]')?.getBoundingClientRect().bottom ?? 0) - top), anchor.top)).toBeLessThan(2)
     await (await details(page)).getByLabel('Show Action Messages').check()
     await expect(page.getByTestId('conversation-history')).toHaveAttribute('data-visible-count', '101')
   })
@@ -734,11 +752,13 @@ test('touch controls have names and 44px targets; message status is readable tex
   await openHub(page)
   await createSession(page, 'Accessible controls')
   const composer = page.getByTestId('message-composer')
+  // The title row's controls are the host's (TODO.md §3.1: 42px buttons in 40px capsules); they have names.
+  for (const [testId, name] of [['mobile-header-back', 'Back'], ['mobile-header-list', 'List'], ['mobile-header-search-button', 'Search in this session'], ['mobile-header-more', 'App menu'], ['mobile-header-minimize', 'Minimize']]) {
+    await expect(page.getByTestId(testId)).toHaveAccessibleName(name)
+    const box = (await page.getByTestId(testId).boundingBox())!
+    expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(36)
+  }
   const targets = [
-    page.getByRole('button', { name: 'Back to conversation list', exact: true }),
-    page.getByRole('button', { name: 'Sessions', exact: true }),
-    page.getByRole('button', { name: /^Entity details:/ }),
-    page.getByRole('button', { name: 'Session details', exact: true }),
     composer.getByRole('button', { name: 'Add attachment', exact: true }),
     composer.getByRole('button', { name: 'Emoji', exact: true }),
     // An empty input offers a voice message in place of Send.
@@ -749,7 +769,7 @@ test('touch controls have names and 44px targets; message status is readable tex
     expect(box?.width ?? 0).toBeGreaterThanOrEqual(44)
     expect(box?.height ?? 0).toBeGreaterThanOrEqual(44)
   }
-  await page.locator('input[type="file"]').first().setInputFiles('package.json')
+  await attachLocalFiles(page, 'package.json')
   await expect(composer.getByRole('button', { name: 'Remove package.json', exact: true })).toBeVisible()
   await page.locator('textarea').fill('Status check')
   const send = await composer.getByRole('button', { name: 'Send', exact: true }).boundingBox()
@@ -759,15 +779,15 @@ test('touch controls have names and 44px targets; message status is readable tex
   await expect(page.getByTestId('conversation-history').getByRole('img', { name: 'Sent', exact: true })).toBeVisible()
 })
 
-test('attachments over the sendable size are refused before upload', async ({ page }) => {
+test('attachments over 64 MiB join the draft', async ({ page }, testInfo) => {
   await openHub(page)
   await createSession(page, 'Large attachment')
-  await page.locator('input[type="file"]').first().setInputFiles({ name: 'big.bin', mimeType: 'application/octet-stream', buffer: Buffer.alloc(64 * 1024 * 1024 + 1) })
-  await expect(page.getByTestId('attachment-too-large')).toContainText('big.bin')
-  await expect(page.getByTestId('message-composer').getByRole('button', { name: 'Remove big.bin', exact: true })).toHaveCount(0)
-  await page.locator('input[type="file"]').first().setInputFiles('package.json')
-  await expect(page.getByTestId('attachment-too-large')).toHaveCount(0)
-  await expect(page.getByTestId('message-composer').getByRole('button', { name: 'Remove package.json', exact: true })).toBeVisible()
+  // Playwright accepts files above 50 MiB by path.
+  const large = testInfo.outputPath('big.bin')
+  await writeFile(large, '')
+  await truncate(large, 64 * 1024 * 1024 + 1)
+  await attachLocalFiles(page, large)
+  await expect(page.getByTestId('message-composer').getByRole('button', { name: 'Remove big.bin', exact: true })).toBeVisible()
 })
 
 test('media that loads late pushes later bubbles down instead of covering them', async ({ page }) => {

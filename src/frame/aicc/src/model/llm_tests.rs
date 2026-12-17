@@ -9,6 +9,16 @@ pub(crate) fn openai_document() -> Value {
     .unwrap()
 }
 
+/// The OpenAI document without its relative prices, for tests that rewrite
+/// its model list (a relative price must name a model of the document).
+pub(crate) fn openai_document_without_prices() -> Value {
+    let mut value = openai_document();
+    let object = value.as_object_mut().unwrap();
+    object.remove("price_groups");
+    object.remove("relative_pricing");
+    value
+}
+
 pub(crate) fn documents() -> Vec<ModelDriverCatalog> {
     std::fs::read_dir(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -28,13 +38,33 @@ pub(crate) fn compile(
             model_drivers: documents,
             provider_rules: vec![],
             known_providers: vec![],
+            ..Default::default()
         },
         &CatalogBuildOptions::default(),
     )
 }
 
+/// The default logical tree as preinstalled.
+pub(crate) fn builtin_logical_tree() -> crate::catalog::LogicalTreeCatalog {
+    serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/driver_metadata/logical-tree/default.logical-tree.json"
+    )))
+    .unwrap()
+}
+
+/// The built-in Model Drivers and the default logical tree.
 pub(crate) fn builtin_catalog() -> CatalogSnapshot {
-    compile(documents()).unwrap()
+    CatalogSnapshot::build(
+        100,
+        CatalogDocuments {
+            model_drivers: documents(),
+            logical_trees: vec![builtin_logical_tree()],
+            ..Default::default()
+        },
+        &CatalogBuildOptions::default(),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -87,6 +117,9 @@ fn builtin_llm_token_limits_are_positive_and_missing_limits_are_documented() {
         ("kimi", "kimi-k2.7-code-highspeed", "max_output_tokens"),
         ("kimi", "kimi-k2.8-preview", "max_output_tokens"),
         ("mistral", "voxtral-small-24b-2507", "max_output_tokens"),
+        ("openai", "gpt-6.3-astra-healthcare", "max_context_tokens"),
+        ("openai", "gpt-6.3-astra-healthcare", "max_output_tokens"),
+        ("xai", "grok-4.7", "max_output_tokens"),
         ("qwen", "qwen2-5-72b-20240919", "max_context_tokens"),
         ("qwen", "qwen2-5-72b-20240919", "max_output_tokens"),
         ("qwen", "qwen3-0-6b-20250429", "max_context_tokens"),
@@ -103,7 +136,7 @@ fn builtin_llm_token_limits_are_positive_and_missing_limits_are_documented() {
     .collect();
     assert_eq!(
         missing, documented,
-        "Check official model limits and doc/aicc/driver_metadata_review_20260926.md"
+        "Check official model limits and the driver_metadata_review records in design/aicc"
     );
 }
 
@@ -115,6 +148,9 @@ fn reviewed_vendor_token_limits_match_official_hard_limits() {
         ("gemini", "gemma-4-31b-it", 262_144, 32_768),
         ("qwen", "qwen3.8-27b", 1_000_000, 131_072),
         ("qwen", "qwen3.6-35b-a3b", 262_144, 65_536),
+        ("qwen", "qwen4-max", 1_000_000, 262_144),
+        ("kimi", "kimi-k3.1-pro-highspeed", 1_048_576, 1_048_576),
+        ("minimax", "MiniMax-M3.1-Flash", 1_000_000, 524_288),
         ("kimi", "kimi-k3", 1_048_576, 1_048_576),
         ("minimax", "MiniMax-M3", 1_000_000, 524_288),
         ("doubao", "doubao-seed-2.1-lite", 1_048_576, 262_144),
@@ -153,9 +189,11 @@ pub(crate) fn definition(path: &str) -> LogicalModelDefinition {
         default_options: BTreeMap::new(),
         mount_mode: MountMode::Manual,
         scheduler_profile: AiccSchedulerProfile::Balanced,
-        fallback: None,
         route_policy: AiccPolicyConfig::default(),
         user_visible_tier: None,
+        usecase: false,
+        fallback_llm: false,
+        essential: false,
     }
 }
 
@@ -210,6 +248,7 @@ pub(crate) fn inventory(
         protocol_adapter_id: "synthetic".into(),
         inventory_revision: "1".into(),
         models: vec![InventoryModel {
+            protocol_adapter_id: "synthetic".into(),
             provider_model_id: channel.into(),
             model_driver_id: driver.into(),
             origin_model_id: origin.into(),
@@ -235,7 +274,11 @@ fn z01_z02_real_openai_catalog_and_empty_specifications_need_no_provider() {
     let catalog = compile(vec![serde_json::from_value(openai_document()).unwrap()]).unwrap();
     assert!(catalog.provider_rules("openai").is_none());
     assert!(catalog.known_provider("openai").is_none());
-    assert_eq!(catalog.model_driver("openai").unwrap().specs.len(), 6);
+    let specs = &catalog.model_driver("openai").unwrap().specs;
+    assert_eq!(specs.len(), 7);
+    assert!(specs
+        .iter()
+        .any(|spec| spec.id == "gpt-healthcare" && spec.direct_only));
     let model = catalog.llm_model("openai", "gpt-5.6-sol").unwrap();
     assert_eq!(model.family, "llm.gpt-5-6-sol");
     assert_eq!(model.semantics.weight, 56.0);
@@ -267,7 +310,6 @@ fn z01_z02_real_openai_catalog_and_empty_specifications_need_no_provider() {
     for path in ["llm", "llm.plan", "llm.chat", "llm.missing"] {
         let result = registry.resolve_candidates(path, ApiType::Llm).unwrap();
         assert!(result.candidates.is_empty());
-        assert!(result.fallback_chain.is_empty());
     }
 }
 
@@ -477,59 +519,6 @@ fn additional_spec_binding_weights_are_independent() {
 }
 
 #[test]
-fn additional_direct_only_spec_cannot_be_bypassed_by_fallback() {
-    let mut value = openai_document();
-    value["specs"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|spec| spec["id"] == "gpt-mini")
-        .unwrap()["direct_only"] = json!(true);
-    let catalog = compile(vec![serde_json::from_value(value).unwrap()]).unwrap();
-    let stock = inventory("openai", "gpt-6-luna", "luna", "a", &["none", "low"]);
-    let mut overlay = gpt_overlay();
-    overlay
-        .logical_tree
-        .get_mut("llm.chat")
-        .unwrap()
-        .items
-        .as_mut()
-        .unwrap()
-        .retain(|item| item.target != "llm.gpt-mini");
-    ModelRegistry::build(
-        &catalog,
-        std::slice::from_ref(&stock),
-        vec![definition("llm.chat")],
-        RegistryLayers {
-            factory: Some(&overlay),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    for (mode, target) in [
-        (AiccFallbackMode::TargetLogical, "llm.gpt-6-luna:low"),
-        (AiccFallbackMode::TargetExact, "luna:reasoning-low@a"),
-    ] {
-        let mut task = definition("llm.plan");
-        task.fallback = Some(AiccFallbackRule {
-            mode,
-            target: Some(target.into()),
-        });
-        let error = ModelRegistry::build(
-            &catalog,
-            std::slice::from_ref(&stock),
-            vec![definition("llm.chat"), task],
-            RegistryLayers {
-                factory: Some(&overlay),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("fallback bypasses direct_only"));
-    }
-}
-
-#[test]
 fn z07_specs_require_explicit_admission_and_direct_only_cannot_be_bypassed() {
     let mut value = openai_document();
     let document = serde_json::from_value(value.clone()).unwrap();
@@ -550,12 +539,6 @@ fn z07_specs_require_explicit_admission_and_direct_only_cannot_be_bypassed() {
         }
     )
     .is_err());
-    let mut task = definition("llm.plan");
-    task.fallback = Some(AiccFallbackRule {
-        mode: AiccFallbackMode::TargetLogical,
-        target: Some("llm.gpt-pro".into()),
-    });
-    assert!(ModelRegistry::build(&catalog, &[], vec![task], RegistryLayers::default()).is_err());
     let mut value = openai_document();
     value["models"][0]["llm"]["family_id"] = json!("plan");
     let catalog = compile(vec![serde_json::from_value(value).unwrap()]).unwrap();
@@ -569,9 +552,6 @@ fn z07_specs_require_explicit_admission_and_direct_only_cannot_be_bypassed() {
         }
     )
     .is_err());
-    let registry = gpt_registry(&[]);
-    let cycle: AiccRouteOverlay = serde_json::from_value(json!({"logical_tree": {"llm.plan":{"fallback":{"mode":"target_logical","target":"llm.chat"}},"llm.chat":{"fallback":{"mode":"target_logical","target":"llm.plan"}}}})).unwrap();
-    assert!(registry.with_session_overlay(&cycle).is_err());
 }
 
 #[test]
@@ -649,22 +629,20 @@ fn d07_d08_efforts_never_fabricate_channel_support_or_bypass_task_membership() {
         .candidates
         .is_empty());
     let bypass: AiccRouteOverlay = serde_json::from_value(json!({"logical_tree":{"llm.plan":{"items":[{"name":"bypass","target":"sol:reasoning-low@a","weight":100}]}}})).unwrap();
-    assert!(registry.with_session_overlay(&bypass).is_err());
-    for mode in [MountMode::Auto, MountMode::Hybrid] {
-        let mut task = definition("llm.chat");
-        task.mount_mode = mode;
-        let catalog = compile(vec![serde_json::from_value(openai_document()).unwrap()]).unwrap();
-        assert!(ModelRegistry::build(
-            &catalog,
-            &[model.clone()],
-            vec![task],
-            RegistryLayers {
-                factory: Some(&gpt_overlay()),
-                ..Default::default()
-            }
-        )
-        .is_err());
-    }
+    assert!(registry.with_overlay(&bypass).is_err());
+    let mut task = definition("llm.chat");
+    task.mount_mode = MountMode::Hybrid;
+    let catalog = compile(vec![serde_json::from_value(openai_document()).unwrap()]).unwrap();
+    assert!(ModelRegistry::build(
+        &catalog,
+        &[model.clone()],
+        vec![task],
+        RegistryLayers {
+            factory: Some(&gpt_overlay()),
+            ..Default::default()
+        }
+    )
+    .is_err());
     let mut value = openai_document();
     value["models"]
         .as_array_mut()
@@ -713,7 +691,7 @@ fn d07_d08_efforts_never_fabricate_channel_support_or_bypass_task_membership() {
 
 #[test]
 fn d04_metadata_weights_select_families_without_parsing_model_names() {
-    let mut value = openai_document();
+    let mut value = openai_document_without_prices();
     let template = value["models"]
         .as_array()
         .unwrap()
@@ -788,7 +766,7 @@ fn d04_metadata_weights_select_families_without_parsing_model_names() {
     assert_eq!(first.logical_model_views(), second.logical_model_views());
 
     let overlay: AiccRouteOverlay = serde_json::from_value(json!({"logical_tree":{"llm.gpt-pro":{"item_overrides":{"llm.gpt-5-5":{"weight":60},"llm.gpt-6":{"weight":0}}}}})).unwrap();
-    let overridden = first.with_session_overlay(&overlay).unwrap();
+    let overridden = first.with_overlay(&overlay).unwrap();
     assert_eq!(origins(&overridden), ["gpt-5.5"]);
     let item = overridden
         .logical_model_views()
@@ -801,14 +779,14 @@ fn d04_metadata_weights_select_families_without_parsing_model_names() {
         .unwrap();
     assert_eq!(
         (item.weight, item.default_weight, item.weight_source),
-        (60.0, 55.0, LogicalItemSource::SessionOverlay)
+        (60.0, 55.0, LogicalItemSource::ManualOverride)
     );
     let overlay: AiccRouteOverlay = serde_json::from_value(
         json!({"logical_tree":{"llm.gpt-pro":{"item_overrides":{"llm.gpt-5-5":{"weight":56}}}}}),
     )
     .unwrap();
     assert_eq!(
-        origins(&first.with_session_overlay(&overlay).unwrap()),
+        origins(&first.with_overlay(&overlay).unwrap()),
         ["gpt-5.5", "gpt-5.6", "gpt-unknown"]
     );
 }
@@ -820,7 +798,7 @@ fn family_instance_weights_accept_overrides_but_not_new_members() {
     let registry = gpt_registry(&[a, b]);
     let overlay: AiccRouteOverlay = serde_json::from_value(json!({"logical_tree":{"llm.gpt-5-6-sol":{"item_overrides":{"sol:reasoning-high@b":{"weight":2}}}}})).unwrap();
     let candidates = registry
-        .with_session_overlay(&overlay)
+        .with_overlay(&overlay)
         .unwrap()
         .resolve_candidates("llm.gpt-pro", ApiType::Llm)
         .unwrap()
@@ -831,7 +809,7 @@ fn family_instance_weights_accept_overrides_but_not_new_members() {
         "sol:reasoning-high@b"
     );
     let retarget: AiccRouteOverlay = serde_json::from_value(json!({"logical_tree":{"llm.gpt-5-6-sol":{"item_overrides":{"sol:reasoning-high@b":{"target":"sol:reasoning-high@a"}}}}})).unwrap();
-    assert!(registry.with_session_overlay(&retarget).is_err());
+    assert!(registry.with_overlay(&retarget).is_err());
 
     let persisted: AiccRouteOverlay = serde_json::from_value(json!({"logical_tree":{
         "llm.gpt-5-6-sol":{"item_overrides":{"sol:reasoning-high@b":{"weight":2}}},
@@ -844,8 +822,7 @@ fn family_instance_weights_accept_overrides_but_not_new_members() {
         vec![definition("llm.chat")],
         RegistryLayers {
             factory: Some(&gpt_overlay()),
-            user: Some(&persisted),
-            ..Default::default()
+            system: Some(&persisted),
         },
     )
     .unwrap();
@@ -857,7 +834,7 @@ fn family_instance_weights_accept_overrides_but_not_new_members() {
 
 #[test]
 fn finite_llm_patterns_preserve_exact_and_first_match_precedence() {
-    let mut value = openai_document();
+    let mut value = openai_document_without_prices();
     let exact = value["models"]
         .as_array()
         .unwrap()
@@ -961,57 +938,6 @@ fn d08_native_uses_base_and_thinking_is_not_medium() {
 }
 
 #[test]
-fn direct_only_exact_fallback_cannot_bypass_a_missing_effort() {
-    let mut value = openai_document();
-    for spec in value["specs"].as_array_mut().unwrap() {
-        spec["direct_only"] = json!(true);
-    }
-    let catalog = compile(vec![serde_json::from_value(value).unwrap()]).unwrap();
-    let stock = inventory("openai", "gpt-5.6-sol", "base", "a", &[]);
-    let mut task = definition("llm.plan");
-    task.fallback = Some(AiccFallbackRule {
-        mode: AiccFallbackMode::TargetExact,
-        target: Some("base@a".into()),
-    });
-    assert!(
-        ModelRegistry::build(&catalog, &[stock], vec![task], RegistryLayers::default()).is_err()
-    );
-}
-
-#[test]
-fn d09_explicit_fallback_chain_retains_each_task_requirement() {
-    let catalog = compile(vec![serde_json::from_value(openai_document()).unwrap()]).unwrap();
-    let mut stock = inventory("openai", "gpt-5.6-sol", "weak", "a", &["high"]);
-    stock.models[0].capabilities.remove("tool_call");
-    let mut plan = definition("llm.plan");
-    plan.fallback = Some(AiccFallbackRule {
-        mode: AiccFallbackMode::TargetLogical,
-        target: Some("llm.guard".into()),
-    });
-    let mut guard = definition("llm.guard");
-    guard.min_line.tool_call = true;
-    guard.fallback = Some(AiccFallbackRule {
-        mode: AiccFallbackMode::TargetExact,
-        target: Some("weak:reasoning-high@a".into()),
-    });
-    let registry = ModelRegistry::build(
-        &catalog,
-        &[stock],
-        vec![definition("llm.chat"), plan, guard],
-        RegistryLayers {
-            factory: Some(&gpt_overlay()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let result = registry
-        .resolve_candidates("llm.plan", ApiType::Llm)
-        .unwrap();
-    assert_eq!(result.fallback_chain.len(), 2);
-    assert!(result.candidates.is_empty());
-}
-
-#[test]
 fn routing_commands_scale_and_pin_item_weights_after_every_rebuild() {
     let anthropic: ModelDriverCatalog = serde_json::from_slice(include_bytes!(
         "../../driver_metadata/models/anthropic.model.json"
@@ -1053,8 +979,7 @@ fn routing_commands_scale_and_pin_item_weights_after_every_rebuild() {
             vec![definition("llm"), definition("llm.chat")],
             RegistryLayers {
                 factory: Some(&tree),
-                user: Some(&user),
-                ..Default::default()
+                system: Some(&user),
             },
         )
         .unwrap()

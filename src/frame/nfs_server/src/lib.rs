@@ -12,7 +12,9 @@
 
 pub mod access;
 pub mod acl;
+pub mod archive;
 pub mod auth;
+pub mod backup_checklist;
 pub mod bucket;
 pub mod config;
 pub mod copy;
@@ -21,12 +23,16 @@ pub mod error;
 pub mod filedb;
 pub mod fsutil;
 pub mod handle;
+pub mod mount;
 pub mod mutate;
 pub mod namespace;
 pub mod obj_provider;
 pub mod ndm;
+pub mod ndn;
 pub mod preview;
+pub mod rating;
 pub mod reconciler;
+pub mod recent;
 pub mod search;
 pub mod server;
 pub mod session;

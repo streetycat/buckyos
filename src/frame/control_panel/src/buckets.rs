@@ -1,4 +1,4 @@
-//! The buckets control-panel declares (doc/control_panel/Control Panel Durable Data Schema.md):
+//! The buckets control-panel declares (design/control_panel/Control Panel Durable Data Schema.md):
 //! installed app packages, Agent templates and PIKG staging live in zone buckets of the
 //! service; an uninstalled app instance's own buckets are released through nfs-server.
 
@@ -212,7 +212,8 @@ impl PackageBuckets {
             let content_id = ObjId::new(&content.content_id).map_err(|error| {
                 RPCErrors::ReasonError(format!("payload id `{}`: {error}", content.content_id))
             })?;
-            let file = if content_id.is_file_object() {
+            // a `dir` payload (model weights) is bound as its cydir: the bucket pins the closure recursively
+            let file = if content_id.is_file_object() || content_id.is_dir_object() {
                 store
                     .is_object_stored(&content_id, None)
                     .await
@@ -251,25 +252,61 @@ impl PackageBuckets {
     }
 
     /// Unbinds the packages of one app instance, all versions but `keep_version`
-    /// (`None`: all of them, the app is uninstalled).
+    /// (`None`: all of them and the PIKGs it was installed from, the app is uninstalled).
     pub(crate) async fn release(
         &self,
         owner: &str,
         app_id: &str,
         keep_version: Option<&str>,
     ) -> Result<(), RPCErrors> {
+        match keep_version {
+            Some(version) => self.release_except(owner, app_id, &[version], None).await,
+            None => self.release_except(owner, app_id, &[], Some(&[])).await,
+        }
+    }
+
+    /// Unbinds the packages of every version of one app instance but `keep_versions` (I9: the
+    /// installed one and the one the last upgrade replaced) and, when `keep_pikg_digests` is
+    /// given, the PIKGs those versions were installed from (`installed_pikg/<owner>/<app_id>/`).
+    pub(crate) async fn release_except(
+        &self,
+        owner: &str,
+        app_id: &str,
+        keep_versions: &[&str],
+        keep_pikg_digests: Option<&[&str]>,
+    ) -> Result<(), RPCErrors> {
         let prefix = package_prefix(owner, app_id);
         for bucket in [&self.packages, &self.objects] {
             for binding in bucket.list(&prefix).await? {
-                let version = binding.key[prefix.len()..].split('/').next();
-                if keep_version.is_some() && version == keep_version {
+                let version = binding.key[prefix.len()..].split('/').next().unwrap_or_default();
+                if keep_versions.contains(&version) {
                     continue;
                 }
                 bucket.delete(&binding.key).await?;
             }
         }
+        if let Some(keep) = keep_pikg_digests {
+            let pikg_prefix = installed_pikg_prefix(owner, app_id);
+            let kept: Vec<String> = match buckyos_api::AppId::parse(app_id) {
+                Ok(app_id) => keep
+                    .iter()
+                    .map(|digest| buckyos_api::installed_pikg_bucket_key(owner, &app_id, digest))
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+            for binding in self.packages.list(&pikg_prefix).await? {
+                if !kept.contains(&binding.key) {
+                    self.packages.delete(&binding.key).await?;
+                }
+            }
+        }
         Ok(())
     }
+}
+
+/// `installed_pikg/<owner>/<app_id>/`: the PIKGs the current and previous version came from.
+pub(crate) fn installed_pikg_prefix(owner: &str, app_id: &str) -> String {
+    format!("installed_pikg/{owner}/{app_id}/")
 }
 
 /// The app instance is gone: its own buckets are disposed of by data policy.
@@ -519,5 +556,105 @@ pub(crate) mod tests {
         assert!(buckets.objects.list("").await.unwrap().is_empty());
         drop(store);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Model weights (a `dir` payload) are bound as their `cydir`, once its whole closure is stored.
+    #[tokio::test]
+    async fn a_dir_payload_is_bound_as_its_cydir() {
+        use buckyos_api::PlannedContent;
+        let root = std::env::temp_dir().join(format!("cp-packages-dir-{}", uuid::Uuid::new_v4().simple()));
+        let store = crate::app_staging::tests::test_named_store(&root.join("store")).await;
+        let buckets = PackageBuckets {
+            objects: Box::new(MemoryBucket::new(CONTROL_PANEL_PACKAGE_OBJECTS_BUCKET)),
+            packages: Box::new(MemoryBucket::new(CONTROL_PANEL_PACKAGES_BUCKET)),
+        };
+        let tree = root.join("weights");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("tiny.gguf"), b"GGUF tiny weights".repeat(32)).unwrap();
+        let content = buckyos_api::pikg::PikgDirContent::from_local_dir(&tree, "model").unwrap();
+        let mut plan = fixture::plan();
+        plan.required_contents = vec![PlannedContent {
+            content_id: content.root.to_string(),
+            sub_pkg_name: Some("model".into()),
+            package_meta_id: None,
+            expected_docker_image_digest: None,
+            format: Some("dir".into()),
+            size: Some(content.total_size),
+        }];
+        for (id, text) in &content.objects {
+            store.put_object(&ObjId::new(id).unwrap(), text).await.unwrap();
+        }
+        assert!(buckets.retain_plan(&store, &plan, true).await.is_err(), "the chunks are not there yet");
+
+        for (id, (path, offset, length)) in &content.chunks {
+            let bytes = std::fs::read(path).unwrap();
+            let chunk = ChunkId::new(id).unwrap();
+            store
+                .put_chunk(&chunk, &bytes[*offset as usize..(*offset + *length) as usize])
+                .await
+                .unwrap();
+        }
+        buckets.retain_plan(&store, &plan, true).await.unwrap();
+        let key = format!("alice/{}/0.1.2/{}", plan.app_instance_id.app_id(), content.root.to_string());
+        let binding = buckets.packages.get(&key, None).await.unwrap().unwrap();
+        assert_eq!(binding.obj_id.as_deref(), Some(content.root.to_string().as_str()));
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_keeps_the_previous_version_and_its_pikg() {
+        let buckets = PackageBuckets {
+            objects: Box::new(MemoryBucket::new(CONTROL_PANEL_PACKAGE_OBJECTS_BUCKET)),
+            packages: Box::new(MemoryBucket::new(CONTROL_PANEL_PACKAGES_BUCKET)),
+        };
+        let app = buckyos_api::AppId::parse("notes.alice.bns.did").unwrap();
+        let bind = |key: String| PutRequest {
+            key,
+            obj_id: "file:1".to_string(),
+            ..Default::default()
+        };
+        for version in ["0.1.0", "0.2.0", "0.3.0"] {
+            buckets
+                .packages
+                .put(bind(format!("alice/{app}/{version}/chunk")))
+                .await
+                .unwrap();
+            buckets
+                .objects
+                .put(bind(format!("alice/{app}/{version}/appdoc")))
+                .await
+                .unwrap();
+        }
+        for digest in ["sha256:aa", "sha256:bb", "sha256:cc"] {
+            buckets
+                .packages
+                .put(bind(buckyos_api::installed_pikg_bucket_key("alice", &app, digest)))
+                .await
+                .unwrap();
+        }
+        buckets
+            .release_except(
+                "alice",
+                app.as_str(),
+                &["0.3.0", "0.2.0"],
+                Some(&["sha256:cc", "sha256:bb"]),
+            )
+            .await
+            .unwrap();
+        let keys = |list: Vec<Binding>| list.into_iter().map(|b| b.key).collect::<Vec<_>>();
+        assert_eq!(
+            keys(buckets.objects.list("").await.unwrap()),
+            vec![
+                format!("alice/{app}/0.2.0/appdoc"),
+                format!("alice/{app}/0.3.0/appdoc")
+            ]
+        );
+        let packages = keys(buckets.packages.list("").await.unwrap());
+        assert_eq!(packages.len(), 4);
+        assert!(!packages.iter().any(|key| key.contains("0.1.0") || key.ends_with("aa.pikg")));
+
+        buckets.release("alice", app.as_str(), None).await.unwrap();
+        assert!(buckets.packages.list("").await.unwrap().is_empty());
     }
 }

@@ -15,6 +15,12 @@ pub const VERIFY_HUB_UNIQUE_ID: &str = "verify-hub";
 pub const VERIFY_HUB_SERVICE_NAME: &str = "verify-hub";
 pub const VERIFY_HUB_TOKEN_EXPIRE_TIME: u64 = 60 * 10; //10 minutes
 pub const VERIFY_HUB_SERVICE_PORT: u16 = 3210;
+/// Session token of a pair; runtimes plan their renewal by it.
+pub const SESSION_TOKEN_EXPIRE_SECONDS: u64 = 15 * 60;
+/// Refresh token: long-lived, used to obtain new token pairs.
+pub const REFRESH_TOKEN_EXPIRE_SECONDS: u64 = 7 * 24 * 3600;
+/// How long a runtime asks again for the answer to a refresh it lost; Verify Hub keeps answering longer.
+pub const REFRESH_RECOVERY_SECONDS: u64 = 30;
 
 pub fn generate_service_login_assertion(
     subject_id: &str,
@@ -52,6 +58,24 @@ pub fn generate_service_login_assertion(
     Ok((jwt, login_token))
 }
 
+pub fn generate_node_daemon_login_token(
+    device_doc: &name_lib::DeviceDocument,
+    device_private_key: &EncodingKey,
+) -> std::result::Result<String, String> {
+    let (_, mut assertion) = generate_service_login_assertion(
+        device_doc.name.as_str(),
+        "node-daemon",
+        device_doc.name.as_str(),
+        device_private_key,
+    )
+    .map_err(|err| err.to_string())?;
+    assertion.aud = Some(crate::SYSTEM_CONFIG_BOOTSTRAP_AUDIENCE.to_string());
+    assertion.token = None;
+    assertion
+        .generate_jwt(Some(device_doc.name.clone()), device_private_key)
+        .map_err(|err| err.to_string())
+}
+
 pub fn generate_user_login_assertion(
     user_id: &str,
     target_appid: &str,
@@ -85,16 +109,19 @@ pub fn generate_user_login_assertion(
     Ok((jwt, assertion))
 }
 
-#[allow(dead_code)]
-#[derive(Serialize, Deserialize)]
-struct VerifyHubSettings {
-    trust_keys: Vec<String>,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TokenPair {
     pub session_token: String,
     pub refresh_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OAuthAccountLogin {
+    pub source_id: String,
+    pub issuer: String,
+    pub sub: String,
+    pub user_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,6 +237,8 @@ pub struct SudoByPasswordRequest {
     pub aud: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login_nonce: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_secs: Option<u64>,
 }
 
 impl SudoByPasswordRequest {
@@ -219,6 +248,7 @@ impl SudoByPasswordRequest {
         target: AuthTarget,
         aud: Option<String>,
         login_nonce: Option<u64>,
+        expires_in_secs: Option<u64>,
     ) -> Self {
         Self {
             username,
@@ -226,6 +256,7 @@ impl SudoByPasswordRequest {
             target,
             aud,
             login_nonce,
+            expires_in_secs,
         }
     }
 
@@ -247,6 +278,47 @@ impl SudoByPasswordRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SudoByPasswordResponse {
     pub session_token: String,
+}
+
+/// Sudo from a short-lived, one-shot owner-key statement (`iss = "root"`,
+/// `purpose = "sudo"`); see verify-hub `handle_sudo_by_jwt` for the claims.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SudoByJwtRequest {
+    pub jwt: String,
+    pub target: AuthTarget,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aud: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_secs: Option<u64>,
+}
+
+impl SudoByJwtRequest {
+    pub fn new(
+        jwt: String,
+        target: AuthTarget,
+        aud: Option<String>,
+        expires_in_secs: Option<u64>,
+    ) -> Self {
+        Self {
+            jwt,
+            target,
+            aud,
+            expires_in_secs,
+        }
+    }
+
+    pub fn to_json(&self) -> Result<Value> {
+        serde_json::to_value(self).map_err(|error| {
+            RPCErrors::ReasonError(format!("Failed to serialize SudoByJwtRequest: {error}"))
+        })
+    }
+
+    pub fn from_json(value: Value) -> Result<Self> {
+        serde_json::from_value(value).map_err(|error| {
+            RPCErrors::ParseRequestError(format!("Failed to parse SudoByJwtRequest: {error}"))
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,7 +415,7 @@ pub enum DelegateUserSessionResult {
     AccessDenied,
 }
 
-// ─── hybrid SSO (doc/arch/verify-hub/混合SSO技术契约.md §5, §9) ─────────────
+// ─── hybrid SSO (design/arch/verify-hub/混合SSO技术契约.md §5, §9) ─────────────
 
 /// `login_by_exclusive_invite`: Control Panel only; the browser never calls it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -468,12 +540,20 @@ pub struct LoginByRemoteVerifyHubRequest {
     pub code_verifier: String,
     pub nonce: String,
     pub redirect_uri: String,
+    /// Verify the assertion without creating any session family.
+    #[serde(default)]
+    pub proof_only: bool,
+    /// A DID with an account of this Zone is logged in as usual; one without is only proven
+    /// (`Verified`) instead of refused, for a resource the caller grants itself.
+    #[serde(default)]
+    pub proof_if_unknown: bool,
     pub target: AuthTarget,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum LoginByRemoteVerifyHubResult {
+    Verified { did: String, user_id: Option<String>, profile: FederationProfile },
     Issued {
         /// The local account the DID maps to; `None` for an External session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -486,6 +566,30 @@ pub enum LoginByRemoteVerifyHubResult {
     },
     /// Resolution of the canonical zone or the exchange call failed; retryable.
     CanonicalUnavailable,
+}
+
+/// Control Panel has verified the visitor and completed a resource acceptance.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceSessionRequest {
+    pub invite_id: String,
+    pub did: String,
+    pub target: AuthTarget,
+    pub auth_method: AuthMethod,
+    pub oauth_source_id: Option<String>,
+    pub parent_session: Option<String>,
+}
+
+/// `login_by_cross_zone_assertion` (design/arch/verify-hub/跨Zone登录断言契约.md §4): public;
+/// a device of another Zone presents a signed assertion for its user or Agent. Empty
+/// `scopes` asks for every scope the assertion's target allows. Answers a `TokenPair`;
+/// refusals are `CrossZoneLoginError` codes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CrossZoneLoginRequest {
+    pub assertion: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<crate::SessionScope>,
 }
 
 pub enum VerifyHubClient {
@@ -587,25 +691,65 @@ impl VerifyHubClient {
         target: AuthTarget,
         aud: Option<String>,
         login_nonce: Option<u64>,
+        expires_in_secs: Option<u64>,
     ) -> Result<SudoByPasswordResponse> {
         match self {
             Self::InProcess(handler) => {
                 let login_nonce = login_nonce.unwrap_or_else(current_login_nonce_millis);
                 handler
-                    .handle_sudo_by_password(&username, &password, &target, aud, login_nonce)
+                    .handle_sudo_by_password(
+                        &username,
+                        &password,
+                        &target,
+                        aud,
+                        login_nonce,
+                        expires_in_secs,
+                    )
                     .await
             }
             Self::KRPC(client) => {
                 client.reset_session_token().await;
                 let login_nonce = login_nonce.or_else(|| Some(current_login_nonce_millis()));
                 let params =
-                    SudoByPasswordRequest::new(username, password, target, aud, login_nonce)
-                        .to_json()?;
+                    SudoByPasswordRequest::new(
+                        username,
+                        password,
+                        target,
+                        aud,
+                        login_nonce,
+                        expires_in_secs,
+                    )
+                    .to_json()?;
                 let result = client.call("sudo_by_password", params).await?;
                 let sudo_by_password_response: SudoByPasswordResponse =
                     serde_json::from_value(result)
                         .map_err(|e| RPCErrors::ParserResponseError(e.to_string()))?;
                 Ok(sudo_by_password_response)
+            }
+        }
+    }
+
+    pub async fn sudo_by_jwt(
+        &self,
+        jwt: &str,
+        target: AuthTarget,
+        aud: Option<String>,
+        expires_in_secs: Option<u64>,
+    ) -> Result<SudoByPasswordResponse> {
+        match self {
+            Self::InProcess(handler) => {
+                handler
+                    .handle_sudo_by_jwt(jwt, &target, aud, expires_in_secs)
+                    .await
+            }
+            Self::KRPC(client) => {
+                client.reset_session_token().await;
+                let params =
+                    SudoByJwtRequest::new(jwt.to_string(), target, aud, expires_in_secs)
+                        .to_json()?;
+                let result = client.call("sudo_by_jwt", params).await?;
+                serde_json::from_value(result)
+                    .map_err(|e| RPCErrors::ParserResponseError(e.to_string()))
             }
         }
     }
@@ -656,6 +800,13 @@ impl VerifyHubClient {
             Self::KRPC(client) => {
                 Self::call_typed(client, "login_by_exclusive_invite", request).await
             }
+        }
+    }
+
+    pub async fn login_by_oauth_account(&self, request: OAuthAccountLogin) -> Result<TokenPair> {
+        match self {
+            Self::InProcess(handler) => handler.handle_login_by_oauth_account(None, request).await,
+            Self::KRPC(client) => Self::call_typed(client, "login_by_oauth_account", request).await,
         }
     }
 
@@ -724,6 +875,26 @@ impl VerifyHubClient {
         }
     }
 
+    pub async fn issue_resource_share_session(&self, request: ResourceSessionRequest) -> Result<TokenPair> {
+        match self {
+            Self::InProcess(handler) => handler.handle_issue_resource_share_session(None, request).await,
+            Self::KRPC(client) => Self::call_typed(client, "issue_resource_share_session", request).await,
+        }
+    }
+
+    pub async fn login_by_cross_zone_assertion(
+        &self,
+        request: CrossZoneLoginRequest,
+    ) -> Result<TokenPair> {
+        match self {
+            Self::InProcess(handler) => handler.handle_login_by_cross_zone_assertion(request).await,
+            Self::KRPC(client) => {
+                client.reset_session_token().await;
+                Self::call_typed(client, crate::CROSS_ZONE_LOGIN_METHOD, request).await
+            }
+        }
+    }
+
     pub async fn verify_token(
         &self,
         session_token: &str,
@@ -776,7 +947,18 @@ pub trait VerifyHubApiHandler: Send + Sync {
         target: &AuthTarget,
         aud: Option<String>,
         login_nonce: u64,
+        expires_in_secs: Option<u64>,
     ) -> Result<SudoByPasswordResponse>;
+
+    async fn handle_sudo_by_jwt(
+        &self,
+        _jwt: &str,
+        _target: &AuthTarget,
+        _aud: Option<String>,
+        _expires_in_secs: Option<u64>,
+    ) -> Result<SudoByPasswordResponse> {
+        Err(RPCErrors::UnknownMethod("sudo_by_jwt".to_string()))
+    }
 
     async fn handle_delegate_user_session(
         &self,
@@ -793,6 +975,14 @@ pub trait VerifyHubApiHandler: Send + Sync {
         Err(RPCErrors::UnknownMethod(
             "login_by_exclusive_invite".to_string(),
         ))
+    }
+
+    async fn handle_login_by_oauth_account(
+        &self,
+        _: Option<&str>,
+        _: OAuthAccountLogin,
+    ) -> Result<TokenPair> {
+        Err(RPCErrors::UnknownMethod("login_by_oauth_account".into()))
     }
 
     async fn handle_login_by_app_access_token(
@@ -839,6 +1029,19 @@ pub trait VerifyHubApiHandler: Send + Sync {
     ) -> Result<LoginByRemoteVerifyHubResult> {
         Err(RPCErrors::UnknownMethod(
             "login_by_remote_verify_hub".to_string(),
+        ))
+    }
+
+    async fn handle_issue_resource_share_session(&self, _caller: Option<&str>, _request: ResourceSessionRequest) -> Result<TokenPair> {
+        Err(RPCErrors::UnknownMethod("issue_resource_share_session".into()))
+    }
+
+    async fn handle_login_by_cross_zone_assertion(
+        &self,
+        _request: CrossZoneLoginRequest,
+    ) -> Result<TokenPair> {
+        Err(RPCErrors::UnknownMethod(
+            crate::CROSS_ZONE_LOGIN_METHOD.to_string(),
         ))
     }
 }
@@ -919,6 +1122,23 @@ impl<T: VerifyHubApiHandler> RPCHandler for VerifyHubRpcHandler<T> {
                         &request.target,
                         request.aud,
                         login_nonce,
+                        request.expires_in_secs,
+                    )
+                    .await?;
+                RPCResult::Success(
+                    serde_json::to_value(result)
+                        .map_err(|e| RPCErrors::ParserResponseError(e.to_string()))?,
+                )
+            }
+            "sudo_by_jwt" => {
+                let request = SudoByJwtRequest::from_json(req.params)?;
+                let result = self
+                    .0
+                    .handle_sudo_by_jwt(
+                        &request.jwt,
+                        &request.target,
+                        request.aud,
+                        request.expires_in_secs,
                     )
                     .await?;
                 RPCResult::Success(
@@ -968,6 +1188,7 @@ impl<T: VerifyHubApiHandler> RPCHandler for VerifyHubRpcHandler<T> {
                     )
                     .await?,
             )?,
+            "login_by_oauth_account" => success_value(self.0.handle_login_by_oauth_account(req.token.as_deref(),parse_request("login_by_oauth_account",req.params)?).await?)?,
             "login_by_app_access_token" => success_value(
                 self.0
                     .handle_login_by_app_access_token(
@@ -1006,6 +1227,17 @@ impl<T: VerifyHubApiHandler> RPCHandler for VerifyHubRpcHandler<T> {
                         req.token.as_deref(),
                         parse_request("login_by_remote_verify_hub", req.params)?,
                     )
+                    .await?,
+            )?,
+            "issue_resource_share_session" => success_value(self.0.handle_issue_resource_share_session(
+                req.token.as_deref(), parse_request("issue_resource_share_session", req.params)?
+            ).await?)?,
+            crate::CROSS_ZONE_LOGIN_METHOD => success_value(
+                self.0
+                    .handle_login_by_cross_zone_assertion(parse_request(
+                        crate::CROSS_ZONE_LOGIN_METHOD,
+                        req.params,
+                    )?)
                     .await?,
             )?,
             "verify_token" => {
@@ -1194,7 +1426,8 @@ mod tests {
     struct MockCalls {
         login_jwt: Option<(String, AuthTarget)>,
         login_password: Option<(String, String, AuthTarget, u64)>,
-        sudo_password: Option<(String, String, AuthTarget, Option<String>, u64)>,
+        sudo_password: Option<(String, String, AuthTarget, Option<String>, u64, Option<u64>)>,
+        sudo_jwt: Option<(String, AuthTarget, Option<String>, Option<u64>)>,
         verify_token: Option<(String, Option<AuthTarget>)>,
         refresh_token: Option<String>,
         logout: Option<String>,
@@ -1251,6 +1484,7 @@ mod tests {
             target: &AuthTarget,
             aud: Option<String>,
             login_nonce: u64,
+            expires_in_secs: Option<u64>,
         ) -> Result<SudoByPasswordResponse> {
             let mut calls = self.calls.lock().unwrap();
             calls.sudo_password = Some((
@@ -1259,9 +1493,24 @@ mod tests {
                 target.clone(),
                 aud,
                 login_nonce,
+                expires_in_secs,
             ));
             Ok(SudoByPasswordResponse {
                 session_token: "sudo-session-1".to_string(),
+            })
+        }
+
+        async fn handle_sudo_by_jwt(
+            &self,
+            jwt: &str,
+            target: &AuthTarget,
+            aud: Option<String>,
+            expires_in_secs: Option<u64>,
+        ) -> Result<SudoByPasswordResponse> {
+            self.calls.lock().unwrap().sudo_jwt =
+                Some((jwt.to_string(), target.clone(), aud, expires_in_secs));
+            Ok(SudoByPasswordResponse {
+                session_token: "sudo-jwt-session-1".to_string(),
             })
         }
 
@@ -1349,6 +1598,7 @@ mod tests {
                 control_panel_target.clone(),
                 Some("system-config".to_string()),
                 Some(123),
+                Some(1800),
             )
             .await
             .unwrap();
@@ -1367,12 +1617,14 @@ mod tests {
             expected_target,
             Some(AuthTarget::system("kernel".parse().unwrap()))
         );
-        let (username, password, target, aud, login_nonce) = calls.sudo_password.clone().unwrap();
+        let (username, password, target, aud, login_nonce, expires_in_secs) =
+            calls.sudo_password.clone().unwrap();
         assert_eq!(username, "alice");
         assert_eq!(password, "password-hash");
         assert_eq!(target, control_panel_target);
         assert_eq!(aud, Some("system-config".to_string()));
         assert_eq!(login_nonce, 123);
+        assert_eq!(expires_in_secs, Some(1800));
         assert_eq!(calls.logout.as_deref(), Some("refresh-1"));
     }
 
@@ -1432,7 +1684,8 @@ mod tests {
                 "password": "password-hash",
                 "target": {"kind": "system", "service_id": "control-panel"},
                 "aud": "system-config",
-                "login_nonce": 123
+                "login_nonce": 123,
+                "expires_in_secs": 1800
             }),
             seq: 10,
             token: None,
@@ -1446,6 +1699,37 @@ mod tests {
             }
             _ => panic!("Expected success response"),
         }
+
+        let sudo_jwt_req = RPCRequest {
+            method: "sudo_by_jwt".to_string(),
+            params: json!({
+                "jwt": "owner-statement",
+                "target": {"kind": "system", "service_id": "control-panel"},
+                "expires_in_secs": 120
+            }),
+            seq: 11,
+            token: None,
+            trace_id: None,
+        };
+        let sudo_jwt_resp = rpc_handler.handle_rpc_call(sudo_jwt_req, ip).await.unwrap();
+        match sudo_jwt_resp.result {
+            RPCResult::Success(value) => {
+                let value: SudoByPasswordResponse = serde_json::from_value(value).unwrap();
+                assert_eq!(value.session_token, "sudo-jwt-session-1");
+            }
+            _ => panic!("Expected success response"),
+        }
+        let (jwt, target, aud, expires_in_secs) = calls.lock().unwrap().sudo_jwt.clone().unwrap();
+        assert_eq!(jwt, "owner-statement");
+        assert_eq!(target, AuthTarget::system("control-panel".parse().unwrap()));
+        assert_eq!(aud, None);
+        assert_eq!(expires_in_secs, Some(120));
+        assert!(SudoByJwtRequest::from_json(json!({
+            "jwt": "owner-statement",
+            "target": {"kind": "system", "service_id": "control-panel"},
+            "password": "smuggled"
+        }))
+        .is_err());
 
         let logout_req = RPCRequest {
             method: "logout".to_string(),
@@ -1521,12 +1805,14 @@ mod tests {
             expected_target,
             Some(AuthTarget::system("kernel".parse().unwrap()))
         );
-        let (username, password, target, aud, login_nonce) = calls.sudo_password.clone().unwrap();
+        let (username, password, target, aud, login_nonce, expires_in_secs) =
+            calls.sudo_password.clone().unwrap();
         assert_eq!(username, "alice");
         assert_eq!(password, "password-hash");
         assert_eq!(target, AuthTarget::system("control-panel".parse().unwrap()));
         assert_eq!(aud, Some("system-config".to_string()));
         assert_eq!(login_nonce, 123);
+        assert_eq!(expires_in_secs, Some(1800));
         assert_eq!(calls.logout.as_deref(), Some("refresh-2"));
     }
 }

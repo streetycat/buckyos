@@ -20,7 +20,7 @@ import {
 } from "./gateway.ts";
 import { buildExactRequest, assertResponseShape } from "./payloads.ts";
 import { runPreflight } from "./preflight.ts";
-import { withMockSettings } from "./settings_transaction.ts";
+import { withAiccSettingsOverride, withMockSettings } from "./settings_transaction.ts";
 import { configValue } from "./mock_settings.ts";
 import { ProviderScheduler } from "./scheduler.ts";
 import { buildFinancialReport } from "./finance.ts";
@@ -47,21 +47,50 @@ import {
 import { queryRouteTraces, queryUsageEvents } from "./usage_audit.ts";
 import { inventoriesFromModelsList } from "./inventory.ts";
 import { withMockQuotaTruth } from "./quota_transaction.ts";
-import { CloudUpdateFixtureService } from "./cloud_update_fixture_service.ts";
 import {
-  buildCloudUpdateFiles,
-  cloudUpdateTombstones,
-  CLOUD_TEST_MOUNT_V1,
-  CLOUD_TEST_MOUNT_V2,
-  CLOUD_TEST_PROFILE_ID,
-  CLOUD_TEST_RULES_ID,
-} from "./cloud_update_cases.ts";
+  ConfigFeedCli,
+  createFeedWorkRoot,
+  FeedPublisher,
+  type FeedSourceFile,
+  type PublishedSnapshot,
+  type PublisherEntry,
+  PRIMARY_TEST_TRUST,
+  SECONDARY_TEST_TRUST,
+  StaticFeedServer,
+  tamperPublishedItem,
+  testPublisherDid,
+} from "./config_feed_fixture_service.ts";
 import {
-  backupCloudUpdateConfig,
-  disableCloudUpdate,
-  setCloudUpdateSource,
-  waitCloudUpdateConverged,
-} from "./cloud_update_transaction.ts";
+  buildDynamicCatalogItems,
+  type FeedPhase,
+  feedTestDisplayName,
+  FEED_TEST_MOUNT_V1,
+  FEED_TEST_MOUNT_V2,
+  FEED_TEST_PROFILE_ID,
+  FEED_TEST_RULES_ID,
+  preinstalledOpenAiModelDriver,
+} from "./config_feed_cases.ts";
+import {
+  checkNowUnchanged,
+  controlPanelClient,
+  ControlPanelFeedSettings,
+  expectOutcome,
+  expectSnapshotTaken,
+  type FeedSettingsWriter,
+  type FeedSourceSetting,
+  isFromPublisher,
+  isolateMetadataOverrides,
+  LOCAL_METADATA_RELATIVE_DIR,
+  LocalTestFileSettings,
+  metadataFeedCheckNow,
+  metadataFeedStatus,
+  type MetadataItem,
+  metadataItems,
+  overrideSystemConfigMetadata,
+  publisherStatus,
+  requireItem,
+  waitMetadataConverged,
+} from "./config_feed_transaction.ts";
 
 type Options = {
   configPath: string;
@@ -85,11 +114,15 @@ type Options = {
   caseIds: string[];
   allowAiccRestart: boolean;
   restartViaDocker: boolean;
-  ndnGatewayBinary: string;
-  ndnNamedStoreConfigPath: string;
-  ndnGatewayControlUrl: string;
-  ndnSystemRoot: string;
-  cloudCacheRoot: string;
+  /** `$BUCKYOS_ROOT` of the AICC node: local metadata overrides and `etc/config_feed/local.json`. */
+  systemRoot: string;
+  /** Where the test publisher and sources are registered. */
+  configFeedSettings: "local_test" | "control_panel";
+  configFeedBindHost: string;
+  /** The host AICC uses to reach the static feed server. */
+  configFeedPublicHost: string;
+  /** A built `config-feed` binary; empty runs it with `cargo run` in `src/`. */
+  configFeedBinary: string;
 };
 
 class SkipCase extends Error {
@@ -139,6 +172,12 @@ function env(name: string): string | undefined {
   return value || undefined;
 }
 
+function configFeedSettingsMode(value: string | undefined): Options["configFeedSettings"] {
+  if (value === undefined || value === "local_test") return "local_test";
+  if (value === "control_panel") return "control_panel";
+  throw new Error(`fixtures.config_feed_settings must be local_test or control_panel, got ${value}`);
+}
+
 function requiredArg(args: string[], index: number, name: string): string {
   const value = args[index + 1]?.trim();
   if (!value || value.startsWith("--")) throw new Error(`${name} requires a value`);
@@ -179,17 +218,17 @@ async function options(args: string[]): Promise<Options> {
     caseIds: [],
     allowAiccRestart: tomlBoolean(config, "runner.allow_aicc_restart") ?? false,
     restartViaDocker: tomlBoolean(config, "runner.restart_via_docker") ?? false,
-    ndnGatewayBinary: tomlString(config, "fixtures.ndn_gateway_binary") ??
-      env("AICC_NDN_GATEWAY_BINARY") ?? "/opt/buckyos/bin/cyfs-gateway/cyfs_gateway",
-    ndnNamedStoreConfigPath: tomlString(config, "fixtures.ndn_named_store_config") ??
-      env("AICC_NDN_NAMED_STORE_CONFIG") ?? "/opt/buckyos/storage/named_store.json",
-    ndnGatewayControlUrl: tomlString(config, "fixtures.ndn_gateway_control_url") ??
-      env("AICC_NDN_GATEWAY_CONTROL_URL") ?? "http://127.0.0.1:13451",
-    ndnSystemRoot: tomlString(config, "fixtures.ndn_system_root") ??
-      env("AICC_NDN_SYSTEM_ROOT") ?? "/opt/buckyos",
-    cloudCacheRoot: tomlString(config, "fixtures.aicc_cloud_cache_root") ??
-      env("AICC_CLOUD_CACHE_ROOT") ?? "/opt/buckyos/data/aicc/driver_metadata/cloud",
+    systemRoot: tomlString(config, "fixtures.system_root") ?? env("AICC_SYSTEM_ROOT") ?? "/opt/buckyos",
+    configFeedSettings: configFeedSettingsMode(
+      tomlString(config, "fixtures.config_feed_settings") ?? env("AICC_CONFIG_FEED_SETTINGS"),
+    ),
+    configFeedBindHost: tomlString(config, "fixtures.config_feed_bind_host") ??
+      env("AICC_CONFIG_FEED_BIND_HOST") ?? "127.0.0.1",
+    configFeedPublicHost: tomlString(config, "fixtures.config_feed_public_host") ??
+      env("AICC_CONFIG_FEED_PUBLIC_HOST") ?? "",
+    configFeedBinary: tomlString(config, "fixtures.config_feed_bin") ?? env("AICC_CONFIG_FEED_BIN") ?? "",
   };
+  if (!parsed.configFeedPublicHost) parsed.configFeedPublicHost = parsed.configFeedBindHost;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     if (arg === "--") continue;
@@ -244,23 +283,6 @@ async function waitHealth(baseUrl: string, timeoutMs = 15_000): Promise<void> {
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 200));
   }
   throw new Error(`mock provider is unreachable at ${baseUrl}: ${last}`);
-}
-
-async function waitForRouteMatch(
-  expectation: string,
-  timeoutMs: number,
-  matches: (route: Record<string, unknown>) => boolean,
-  resolveRoute: (attempt: number) => Promise<Record<string, unknown>>,
-): Promise<Record<string, unknown>> {
-  const deadline = Date.now() + Math.min(timeoutMs, 10_000);
-  let attempt = 0;
-  let last: Record<string, unknown> | undefined;
-  while (Date.now() < deadline) {
-    last = await resolveRoute(attempt++);
-    if (matches(last)) return last;
-    await new Promise((resolvePromise) => setTimeout(resolvePromise, 200));
-  }
-  throw new Error(`route did not converge to ${expectation}: ${JSON.stringify(last)}`);
 }
 
 async function recordExactProviderFailures(input: {
@@ -412,18 +434,41 @@ export async function withExhaustedProviderQuota<T>(session: Pick<GatewaySession
   finally { await session.aicc.call("quota.rule.delete", { rule_id: created.rule.rule_id, expected_version: created.rule.version }); }
 }
 
-async function assertQuotaCallUsesBackup(session: GatewaySession, input: Options, logicalModel: string, primary: string, backup: string, id: string, sessionId?: string): Promise<void> {
-  const before = (await mockRequests(input.mockControlUrl)).length;
-  const initial = await session.aicc.call("helper.llm_chat", {
-    logical_model: logicalModel, session_id: sessionId,
-    session_overlay: { provider_weights: { [primary]: 2, [backup]: 1 } },
-    policy: { allowed_provider_instances: [primary, backup], runtime_failover: true },
-    messages: [{ role: "user", content: [{ type: "text", text: "Return BUCKYOS-AICC-4827" }] }],
-    disable: { web_search: true }, max_output_tokens: 32, idempotency_key: id,
-  }) as AiMethodResponse;
-  await terminal(session, initial, input.timeoutMs);
-  const calls = (await mockRequests(input.mockControlUrl)).slice(before).filter((request) => request.method === "POST" && String(request.path).endsWith("/responses"));
-  if (calls.length !== 1 || !String(calls[0].path).startsWith("/instance-b/")) throw new Error(`exhausted primary reached Provider or backup was not called: ${JSON.stringify(calls.map((call) => call.path))}`);
+// The caller's own usecase layer (design/aicc/aicc_router.md §11-§12): set the
+// model and/or "when unavailable" policy of one usecase while `execute` runs,
+// then clear both cells.
+export async function withUsecaseRoute<T>(
+  session: Pick<GatewaySession, "aicc">,
+  usecase: string,
+  cells: { model?: string; on_unavailable?: "none" | "same_model" | "not_pricier" | "next_model" },
+  execute: () => Promise<T>,
+): Promise<T> {
+  const revision = async () =>
+    (await session.aicc.call("routing.usecases", { view: "self" }) as { revision: number }).revision;
+  await session.aicc.call("routing.usecase.set", { target: "user", usecase, ...cells, revision: await revision() });
+  try { return await execute(); }
+  finally {
+    await session.aicc.call("routing.usecase.set", {
+      target: "user", usecase, clear: ["model", "on_unavailable"], revision: await revision(),
+    });
+  }
+}
+
+// A user quota rule that refuses the primary lets the usecase's `same_model`
+// policy move the call to the same model on the other Provider, once.
+async function assertQuotaCallUsesBackup(session: GatewaySession, input: Options, primaryModel: string, primary: string, backup: string, id: string, sessionId?: string): Promise<void> {
+  await withUsecaseRoute(session, "llm.chat", { model: primaryModel, on_unavailable: "same_model" }, async () => {
+    const before = (await mockRequests(input.mockControlUrl)).length;
+    const initial = await session.aicc.call("helper.llm_chat", {
+      logical_model: "llm.chat", session_id: sessionId,
+      policy: { allowed_provider_instances: [primary, backup] },
+      messages: [{ role: "user", content: [{ type: "text", text: "Return BUCKYOS-AICC-4827" }] }],
+      disable: { web_search: true }, max_output_tokens: 32, idempotency_key: id,
+    }) as AiMethodResponse;
+    await terminal(session, initial, input.timeoutMs);
+    const calls = (await mockRequests(input.mockControlUrl)).slice(before).filter((request) => request.method === "POST" && String(request.path).endsWith("/responses"));
+    if (calls.length !== 1 || !String(calls[0].path).startsWith("/instance-b/")) throw new Error(`exhausted primary reached Provider or backup was not called: ${JSON.stringify(calls.map((call) => call.path))}`);
+  });
 }
 
 async function setScenario(baseUrl: string, scenario: string, pathPrefix?: string): Promise<void> {
@@ -860,28 +905,30 @@ async function runRouteExposureContractCases(args: {
             cell.api_type,
             args.logicalDefinitions,
           );
-          const inventory = args.inventories.find((item) =>
-            item.provider_instance_name === cell.provider_instance
-          )!;
-          const exactModelWeights = Object.fromEntries(inventory.models
-            .filter((model) => model.api_types.includes(cell.api_type))
-            .map((model) => [model.exact_model, model.exact_model === cell.exact_model ? 1_000 : 0]));
-          const response = await args.session.aicc.call("route.resolve", {
+          // A usecase entrypoint is pinned to the representative through the
+          // caller's own layer; a request can no longer pin a model. A spec
+          // entrypoint has no layers, so it only has to stay on the instance.
+          const entrypoint = cell.exposure.logical_entrypoint!;
+          const isUsecase = logicalEntrypoints.entrypoints
+            .some((item) => item.path === entrypoint && item.kind === "public_function");
+          const resolve = async () => await args.session.aicc.call("route.resolve", {
             request_id: `${args.runId}:${caseId}`,
             api_type: cell.api_type,
-            logical_model: cell.exposure.logical_entrypoint,
+            logical_model: entrypoint,
             requirements: {},
             disable: {},
             policy: { allowed_provider_instances: [cell.provider_instance] },
-            session_overlay: { global_exact_model_weights: exactModelWeights },
           }) as Record<string, unknown>;
+          const response = isUsecase
+            ? await withUsecaseRoute(args.session, entrypoint, { model: cell.exact_model }, resolve)
+            : await resolve();
           if (response.provider_instance_name !== cell.provider_instance) {
             throw new Error(`logical entrypoint selected ${String(response.provider_instance_name)}, expected ${cell.provider_instance}`);
           }
           if (typeof response.selected_exact_model !== "string") {
             throw new Error("logical entrypoint returned no exact model");
           }
-          if (response.selected_exact_model !== cell.exact_model) {
+          if (isUsecase && response.selected_exact_model !== cell.exact_model) {
             throw new Error(`logical entrypoint did not expose representative ${cell.exact_model}; selected ${response.selected_exact_model}`);
           }
           if (response.provider_profile_id !== cell.provider_profile_id) {
@@ -1214,9 +1261,36 @@ async function runRouteCases(
     }
     throw new Error("route unexpectedly resolved");
   };
-  const replacingOverlay = (path: string, leaf: Record<string, unknown>): Record<string, unknown> => ({
-    logical_profile: { overlays: [{ path, merge_mode: "replace", ...leaf }] },
-  });
+  // Routing weights are administrator settings now (`routing` in the AICC
+  // settings); a request can no longer carry them.
+  const withRoutingSettings = async <T>(
+    description: string,
+    patch: (routing: Record<string, unknown>) => void,
+    execute: () => Promise<T>,
+  ): Promise<T> => (await withAiccSettingsOverride({
+    systemConfig: session.systemConfig,
+    aicc: session.aicc,
+    description,
+    patch: (settings) => {
+      const patched = structuredClone(settings);
+      const routing = (patched.routing ?? {}) as Record<string, unknown>;
+      patch(routing);
+      patched.routing = routing;
+      return patched;
+    },
+    execute,
+  })).result;
+  const expectUsecaseSetRejected = async (usecase: string, model: string): Promise<string> => {
+    const { revision } = await session.aicc.call("routing.usecases", { view: "self" }) as { revision: number };
+    try {
+      await session.aicc.call("routing.usecase.set", { target: "user", usecase, model, revision });
+    } catch (error) {
+      return `usecase layer write rejected: ${String(error).slice(0, 300)}`;
+    }
+    const { revision: next } = await session.aicc.call("routing.usecases", { view: "self" }) as { revision: number };
+    await session.aicc.call("routing.usecase.set", { target: "user", usecase, clear: ["model"], revision: next });
+    throw new Error(`routing.usecase.set accepted ${model} for ${usecase}`);
+  };
   const pushRouteProbe = async (
     caseId: string,
     execute: () => Promise<string | undefined>,
@@ -1276,13 +1350,9 @@ async function runRouteCases(
     disable: { web_search: true },
   })));
   await pushRouteProbe("t1.route.unmounted_model", () => expectRouteRejected(routeRequest("t1.route.unmounted_model", {
-    session_overlay: replacingOverlay(logicalModel, { items: [] }),
+    logical_model: "llm.dv_acceptance.unmounted",
   })));
-  await pushRouteProbe("t1.route.corrupt_metadata", () => expectRouteRejected(routeRequest("t1.route.corrupt_metadata", {
-    session_overlay: replacingOverlay(logicalModel, {
-        items: [{ name: "corrupt", target: "not-an-exact-or-logical-model", weight: -1 }],
-      }),
-  })));
+  await pushRouteProbe("t1.route.corrupt_metadata", () => expectUsecaseSetRejected("llm.chat", "not-an-exact-or-logical-model"));
   await pushRouteProbe("t1.route.privacy_boundary", () => expectRouteRejected(routeRequest("t1.route.privacy_boundary", {
     policy: { local_only: true },
   })));
@@ -1295,13 +1365,11 @@ async function runRouteCases(
   await pushRouteProbe("t1.route.output_limit_filter", () => expectRouteRejected(routeRequest("t1.route.output_limit_filter", {
     estimated_output_tokens: 1_000_000_000,
   })));
+  // The fixture node locks its allow list to instance A; a request may only
+  // narrow it, so asking for B leaves no candidate.
   await pushRouteProbe("t1.route.locked_policy_cannot_override", () => expectRouteRejected(routeRequest("t1.route.locked_policy_cannot_override", {
+    logical_model: "llm.dv_acceptance.locked",
     policy: { allowed_provider_instances: [openaiB.provider_instance_name] },
-    session_overlay: {
-      policy: {
-        allowed_provider_instances: { value: [openaiA.provider_instance_name], locked: true },
-      },
-    },
   })));
   await pushRouteProbe("t1.route.missing_metadata_is_conservative", async () => {
     const unclassified = openaiA.models.find((model) =>
@@ -1327,13 +1395,7 @@ async function runRouteCases(
   })));
   await pushRouteProbe("t1.route.min_line_admission", () => {
     if (!basicModel) throw new Error("min-line test model is missing from OpenAI mock inventory");
-    return expectRouteRejected(routeRequest("t1.route.min_line_admission", {
-      logical_model: "llm.plan",
-      session_overlay: replacingOverlay("llm.plan", {
-        items: [{ name: "basic", target: basicModel.exact_model, weight: 1 }],
-      }),
-      policy: { allowed_provider_instances: [openaiA.provider_instance_name] },
-    }));
+    return expectUsecaseSetRejected("llm.plan", basicModel.exact_model);
   });
   await pushRouteProbe("t1.route.disable_line_applied", async () => {
     const response = await session.aicc.call("route.resolve", routeRequest("t1.route.disable_line_applied", {
@@ -1351,24 +1413,24 @@ async function runRouteCases(
     [modelA.exact_model]: 0,
     [modelB.exact_model]: 1,
   };
-  for (const [caseId, sessionOverlay] of [
-    ["t1.route.global_exact_model_weight", {
-      global_exact_model_weights: exactWeights,
+  for (const [caseId, routingPatch] of [
+    ["t1.route.global_exact_model_weight", (routing: Record<string, unknown>) => {
+      routing.global_exact_model_weights = exactWeights;
     }],
-    ["t1.route.logical_exact_model_weight", {
-      logical_tree: overlayTree(logicalModel, {
+    ["t1.route.logical_exact_model_weight", (routing: Record<string, unknown>) => {
+      routing.logical_tree = overlayTree(logicalModel, {
         exact_model_weights: exactWeights,
-      }),
+      });
     }],
-    ["t1.route.provider_instance_weight", {
-      provider_weights: { [openaiA.provider_instance_name]: 0, [openaiB.provider_instance_name]: 1 },
+    ["t1.route.provider_instance_weight", (routing: Record<string, unknown>) => {
+      routing.provider_weights = { [openaiA.provider_instance_name]: 0, [openaiB.provider_instance_name]: 1 };
     }],
   ] as const) {
     await pushRouteProbe(caseId, async () => {
-      const response = await session.aicc.call("route.resolve", routeRequest(caseId, {
-        session_overlay: sessionOverlay,
-        policy: { allowed_provider_instances: [openaiA.provider_instance_name, openaiB.provider_instance_name] },
-      })) as Record<string, unknown>;
+      const response = await withRoutingSettings(`T1 ${caseId}`, routingPatch, async () =>
+        await session.aicc.call("route.resolve", routeRequest(caseId, {
+          policy: { allowed_provider_instances: [openaiA.provider_instance_name, openaiB.provider_instance_name] },
+        })) as Record<string, unknown>);
       if (response.provider_instance_name !== openaiB.provider_instance_name) {
         throw new Error(`zero-weight candidate was selected: ${JSON.stringify(response)}`);
       }
@@ -1376,13 +1438,13 @@ async function runRouteCases(
     });
   }
 
-  await pushRouteProbe("t1.route.system_config_then_request_overlay", async () => {
+  await pushRouteProbe("t1.route.system_config_then_user_layer", async () => {
     const systemModel = openaiA.models.find((model) => model.provider_model_id === "gpt-5.6");
     const requestModel = openaiB.models.find((model) => model.provider_model_id === "gpt-5.3-codex:reasoning-high");
     if (!systemModel || !requestModel) {
-      throw new Error("system/request overlay test models are missing from OpenAI mock inventory");
+      throw new Error("system/user layer test models are missing from OpenAI mock inventory");
     }
-    const systemResponse = await session.aicc.call("route.resolve", routeRequest("t1.route.system_config_then_request_overlay.system", {
+    const systemResponse = await session.aicc.call("route.resolve", routeRequest("t1.route.system_config_then_user_layer.system", {
       logical_model: "llm.dv_acceptance.system_overlay",
       policy: { allowed_provider_instances: [openaiA.provider_instance_name] },
     })) as Record<string, unknown>;
@@ -1392,20 +1454,18 @@ async function runRouteCases(
     ) {
       throw new Error(`system routing fixture selected an unexpected target: ${JSON.stringify(systemResponse)}`);
     }
-    const requestResponse = await session.aicc.call("route.resolve", routeRequest("t1.route.system_config_then_request_overlay.request", {
-      logical_model: "llm.dv_acceptance.system_overlay",
-      session_overlay: replacingOverlay("llm.dv_acceptance.system_overlay", {
-        items: [{ name: "request", target: "llm.gpt-codex", weight: 1 }],
-      }),
-      policy: { allowed_provider_instances: [openaiB.provider_instance_name] },
-    })) as Record<string, unknown>;
+    const requestResponse = await withUsecaseRoute(session, "llm.chat", { model: requestModel.exact_model }, async () =>
+      await session.aicc.call("route.resolve", routeRequest("t1.route.system_config_then_user_layer.user", {
+        logical_model: "llm.chat",
+        policy: { allowed_provider_instances: [openaiB.provider_instance_name] },
+      })) as Record<string, unknown>);
     if (
       requestResponse.provider_instance_name !== openaiB.provider_instance_name ||
       requestResponse.selected_exact_model !== requestModel.exact_model
     ) {
-      throw new Error(`request overlay did not replace system route: ${JSON.stringify(requestResponse)}`);
+      throw new Error(`user layer did not choose the usecase model: ${JSON.stringify(requestResponse)}`);
     }
-    return "request session_overlay took precedence over system routing config";
+    return "system routing config served its node and the user layer chose llm.chat's model";
   });
 
   for (const [caseId, state] of [
@@ -1416,69 +1476,97 @@ async function runRouteCases(
     await pushRouteProbe(caseId, async () => {
       if (state.health === "unavailable") {
         try {
+          // Observed failures never change the route (aicc_router.md §11.5):
+          // a 404 or repeated connection failures leave the same model selected.
           const offlineModel = caseId === "t1.route.offline_model";
+          const routeOnce = async (suffix: string) => await session.aicc.call("route.resolve", routeRequest(`${caseId}.${suffix}`, {
+            policy: { allowed_provider_instances: [openaiA.provider_instance_name, openaiB.provider_instance_name] },
+          })) as Record<string, unknown>;
+          const before = await routeOnce("before");
+          const failing = [openaiA, openaiB].flatMap((inventory) =>
+            inventory.models.filter((model) => model.exact_model === before.selected_exact_model)
+              .map((model) => ({ inventory, model }))
+          )[0];
+          if (!failing) throw new Error(`baseline route left both mock instances: ${JSON.stringify(before)}`);
           await recordExactProviderFailures({
             session,
             mockControlUrl: input.mockControlUrl,
-            pathPrefix: "/instance-a/",
+            pathPrefix: failing.inventory === openaiA ? "/instance-a/" : "/instance-b/",
             scenario: offlineModel ? "not_found" : "connection_failed",
-            cell: cellFor(openaiA, modelA, "llm", "chat.completions.create"),
+            cell: cellFor(failing.inventory, failing.model, "llm", "chat.completions.create"),
             runId,
             caseId,
             attempts: offlineModel ? 1 : 3,
             timeoutMs: input.timeoutMs,
           });
-          const response = await waitForRouteMatch(
-            offlineModel ? `a model other than ${modelA.exact_model}` : openaiB.provider_instance_name,
-            input.timeoutMs,
-            (route) => offlineModel
-              ? route.selected_exact_model !== modelA.exact_model
-              : route.provider_instance_name === openaiB.provider_instance_name,
-            (attempt) => session.aicc.call("route.resolve", routeRequest(`${caseId}.${attempt}`, {
-              policy: { allowed_provider_instances: [openaiA.provider_instance_name, openaiB.provider_instance_name] },
-            })) as Promise<Record<string, unknown>>,
-          );
+          const after = await routeOnce("after");
+          if (after.selected_exact_model !== before.selected_exact_model) {
+            throw new Error(`observed failures moved the route from ${String(before.selected_exact_model)} to ${String(after.selected_exact_model)}`);
+          }
           return offlineModel
-            ? `unavailable exact model yielded to ${String(response.selected_exact_model)}`
-            : `open circuit excluded ${openaiA.provider_instance_name}`;
+            ? `a 404 on ${failing.model.exact_model} left the route on it`
+            : `repeated failures on ${failing.inventory.provider_instance_name} left the route on ${failing.model.exact_model}`;
         } finally {
+          await setScenario(input.mockControlUrl, "success", "/instance-b/");
           await setScenario(input.mockControlUrl, "success", "/instance-a/");
           await restartAicc(session, input);
         }
       }
       return await withExhaustedProviderQuota(session, openaiA.provider_instance_name, async () => {
-        await assertQuotaCallUsesBackup(session, input, logicalModel!, openaiA.provider_instance_name, openaiB.provider_instance_name, `${runId}:${caseId}`);
+        await assertQuotaCallUsesBackup(session, input, modelA.exact_model, openaiA.provider_instance_name, openaiB.provider_instance_name, `${runId}:${caseId}`);
         return `token quota blocked primary before inference and selected ${openaiB.provider_instance_name}`;
       });
     });
   }
 
-  const fallbackPath = "llm.plan";
-  const fallbackLeaf = (fallback: Record<string, unknown>): Record<string, unknown> => ({
-    items: [{ name: "disabled-primary", target: logicalModel, weight: 0 }],
-    fallback,
+  // Only a usecase's "when unavailable" policy switches models, once
+  // (aicc_router.md §9). llm.chat is pinned to A's model in the caller's own
+  // layer and A answers 5xx.
+  const instanceCalls = async (before: number, prefix: string): Promise<number> =>
+    (await mockRequests(input.mockControlUrl)).slice(before)
+      .filter((request) => request.method === "POST" && String(request.path).startsWith(prefix)).length;
+  const probeUnavailable = async (
+    caseId: string,
+    onUnavailable: "none" | "same_model" | "next_model",
+    requestPolicy: Record<string, unknown>,
+    expectBackup: boolean,
+  ): Promise<string> => await withUsecaseRoute(session, "llm.chat", { model: modelA.exact_model, on_unavailable: onUnavailable }, async () => {
+    await setScenario(input.mockControlUrl, "provider_5xx", "/instance-a/");
+    try {
+      const before = (await mockRequests(input.mockControlUrl)).length;
+      let failure: unknown;
+      try {
+        const initial = await session.aicc.call("helper.llm_chat", {
+          logical_model: "llm.chat",
+          policy: { allowed_provider_instances: [openaiA.provider_instance_name, openaiB.provider_instance_name], ...requestPolicy },
+          messages: [{ role: "user", content: [{ type: "text", text: "Return BUCKYOS-AICC-4827" }] }],
+          disable: { web_search: true }, max_output_tokens: 32, idempotency_key: `${runId}:${caseId}`,
+        }) as AiMethodResponse;
+        await terminal(session, initial, input.timeoutMs);
+      } catch (error) {
+        failure = error;
+      }
+      const backupCalls = await instanceCalls(before, "/instance-b/");
+      if (expectBackup) {
+        if (failure !== undefined || backupCalls !== 1) {
+          throw new Error(`${onUnavailable} did not move ${modelA.exact_model} to ${openaiB.provider_instance_name} once: backup_calls=${backupCalls} error=${String(failure)}`);
+        }
+        return `${onUnavailable} switched once to ${openaiB.provider_instance_name}`;
+      }
+      if (failure === undefined || backupCalls !== 0) {
+        throw new Error(`${caseId} switched models: backup_calls=${backupCalls} error=${String(failure)}`);
+      }
+      return `${modelA.exact_model} returned its real error and ${openaiB.provider_instance_name} got no request`;
+    } finally {
+      await setScenario(input.mockControlUrl, "success", "/instance-a/");
+    }
   });
-  await pushRouteProbe("t1.route.strict_no_fallback", () => expectRouteRejected(routeRequest("t1.route.strict_no_fallback", {
-    logical_model: fallbackPath,
-    session_overlay: replacingOverlay(fallbackPath, fallbackLeaf({ mode: "strict" })),
-  })));
-  await pushRouteProbe("t1.route.parent_fallback", () => expectRouteRejected(routeRequest("t1.route.parent_fallback", {
-    logical_model: fallbackPath,
-    session_overlay: replacingOverlay(fallbackPath, fallbackLeaf({ mode: "parent" })),
-  })));
-  for (const [caseId, fallback] of [
-    ["t1.route.target_logical_fallback", { mode: "target_logical", target: logicalModel }],
-    ["t1.route.target_exact_fallback", { mode: "target_exact", target: modelB.exact_model }],
-  ] as const) {
-    await pushRouteProbe(caseId, async () => {
-      const response = await session.aicc.call("route.resolve", routeRequest(caseId, {
-        logical_model: fallbackPath,
-        session_overlay: replacingOverlay(fallbackPath, fallbackLeaf(fallback)),
-      })) as Record<string, unknown>;
-      if (typeof response.selected_exact_model !== "string") throw new Error("fallback route returned no exact model");
-      return `fallback selected ${response.selected_exact_model}`;
-    });
-  }
+  await pushRouteProbe("t1.route.no_policy_no_switch", () =>
+    probeUnavailable("t1.route.no_policy_no_switch", "none", {}, false));
+  await pushRouteProbe("t1.route.next_model_switch", () =>
+    probeUnavailable("t1.route.next_model_switch", "next_model", {}, true));
+  await pushRouteProbe("t1.route.request_no_fallback", () =>
+    probeUnavailable("t1.route.request_no_fallback", "same_model", { no_fallback: true }, false));
   await pushRouteProbe("t1.route.exact_default_no_fallback", async () => {
     const before = await mockRequestCount(input.mockControlUrl);
     const request = buildExactRequest({ cell: { ...cellFor(openaiA, modelA, "llm", "chat.completions.create"), case_id: "t1.route.exact_default_no_fallback" }, runId, fixtures: {} });
@@ -1492,24 +1580,9 @@ async function runRouteCases(
     if (await mockRequestCount(input.mockControlUrl) !== before) throw new Error("exact model fallback reached another Provider");
     return "exact typed request did not fallback";
   });
-  await pushRouteProbe("t1.route.fallback_loop", () => expectRouteRejected(routeRequest("t1.route.fallback_loop", {
-    logical_model: fallbackPath,
-    session_overlay: replacingOverlay(fallbackPath, fallbackLeaf({ mode: "target_logical", target: fallbackPath })),
-  })));
-  await pushRouteProbe("t1.route.fallback_max_depth", () => expectRouteRejected(routeRequest("t1.route.fallback_max_depth", {
-    logical_model: `${fallbackPath}.depth0`,
-    session_overlay: {
-      logical_profile: {
-        overlays: Array.from({ length: 6 }, (_, index) => ({
-          path: `${fallbackPath}.depth${index}`,
-          merge_mode: "replace",
-          ...fallbackLeaf({ mode: "target_logical", target: `${fallbackPath}.depth${index + 1}` }),
-        })),
-      },
-    },
-  })));
-
-  const schedulerProfiles = ["cost_first", "latency_first", "quality_first", "balanced", "local_first", "strict_local"];
+  // Scheduler profiles are administrator policy (settings `routing.policy`);
+  // `cost_first` was removed and `balanced` is the default.
+  const schedulerProfiles = ["latency_first", "quality_first", "balanced", "local_first", "strict_local"];
   for (const profile of schedulerProfiles) {
     const caseId = `t1.scheduler.profile.${profile}`;
     if (!wants(input, caseId)) continue;
@@ -1520,9 +1593,12 @@ async function runRouteCases(
       apiType: "llm",
       failureClass: "routing_failed",
       execute: async () => {
-        const response = await session.aicc.call("route.resolve", routeRequest(caseId, {
-          session_overlay: { policy: { profile: { value: profile, locked: false } } },
-        })) as Record<string, unknown>;
+        const response = await withRoutingSettings(`T1 ${caseId}`, (routing) => {
+          routing.policy = {
+            ...(routing.policy as Record<string, unknown> | undefined),
+            profile: { value: profile, locked: false },
+          };
+        }, async () => await session.aicc.call("route.resolve", routeRequest(caseId)) as Record<string, unknown>);
         if (typeof response.selected_exact_model !== "string") throw new Error(`${profile} returned no selected exact model`);
         return `${profile} selected ${String(response.selected_exact_model)}`;
       },
@@ -1968,27 +2044,12 @@ async function runCases(
     sessionId: string,
     caseId: string,
     overrides: Record<string, unknown> = {},
-  ): Promise<Record<string, unknown>> => {
-    const requestedOverlay = overrides.session_overlay && typeof overrides.session_overlay === "object"
-      ? overrides.session_overlay as Record<string, unknown>
-      : {};
-    return await session.aicc.call("route.resolve", historyRouteRequest(caseId, {
-      ...overrides,
-      session_id: sessionId,
-      session_overlay: {
-        provider_weights: {
-          [openaiA.provider_instance_name]: 1,
-          [openaiB.provider_instance_name]: 1,
-        },
-        ...requestedOverlay,
-      },
-    })) as Record<string, unknown>;
-  };
+  ): Promise<Record<string, unknown>> => await session.aicc.call("route.resolve", historyRouteRequest(caseId, {
+    ...overrides,
+    session_id: sessionId,
+  })) as Record<string, unknown>;
   const seedSession = async (sessionId: string, caseId: string): Promise<void> => {
     const seeded = await sessionRoute(sessionId, `${caseId}.seed`, {
-      session_overlay: {
-        provider_weights: { [openaiA.provider_instance_name]: 1, [openaiB.provider_instance_name]: 0 },
-      },
       policy: { allowed_provider_instances: [openaiA.provider_instance_name] },
     });
     if (seeded.selected_exact_model !== modelA.exact_model) {
@@ -2037,11 +2098,37 @@ async function runCases(
     return `provider deny overrode history and selected ${modelB.exact_model}`;
   });
 
+  // Health is not a hard constraint: observed failures never move a session
+  // off its previous exact model (aicc_router.md §11.5).
+  await pushHistory("t1.history.health_keeps_exact_model", async (sessionId) => {
+    const caseId = "t1.history.health_keeps_exact_model";
+    try {
+      await recordExactProviderFailures({
+        session,
+        mockControlUrl: input.mockControlUrl,
+        pathPrefix: "/instance-a/",
+        scenario: "connection_failed",
+        cell: cellFor(openaiA, modelA, "llm", "chat.completions.create"),
+        runId,
+        caseId,
+        attempts: 3,
+        timeoutMs: input.timeoutMs,
+      });
+      const routed = await sessionRoute(sessionId, `${caseId}.after`, {
+        policy: { allowed_provider_instances: [openaiA.provider_instance_name, openaiB.provider_instance_name] },
+      });
+      if (routed.selected_exact_model !== modelA.exact_model) throw new Error(`observed failures moved the session to ${String(routed.selected_exact_model)}`);
+      return `repeated failures left the session on ${modelA.exact_model}`;
+    } finally {
+      await setScenario(input.mockControlUrl, "success", "/instance-a/");
+      await restartAicc(session, input);
+    }
+  });
+
   const remainingHistoryReasons = [
     "api_type_changed",
     "required_capability_changed",
     "disabled_capability_changed",
-    "instance_unhealthy",
     "quota_exhausted",
     "budget_exhausted",
     "local_only_changed",
@@ -2066,37 +2153,9 @@ async function runCases(
         if (routed.selected_exact_model === modelA.exact_model) throw new Error("LLM history crossed API type");
         return `API type change selected ${String(routed.selected_exact_model)}`;
       }
-      if (reason === "instance_unhealthy") {
-        try {
-          await recordExactProviderFailures({
-            session,
-            mockControlUrl: input.mockControlUrl,
-            pathPrefix: "/instance-a/",
-            scenario: "connection_failed",
-            cell: cellFor(openaiA, modelA, "llm", "chat.completions.create"),
-            runId,
-            caseId,
-            attempts: 3,
-            timeoutMs: input.timeoutMs,
-          });
-          const routed = await waitForRouteMatch(
-            openaiB.provider_instance_name,
-            input.timeoutMs,
-            (route) => route.provider_instance_name === openaiB.provider_instance_name,
-            (attempt) => sessionRoute(sessionId, `${caseId}.${attempt}`, {
-              policy: { allowed_provider_instances: [openaiA.provider_instance_name, openaiB.provider_instance_name] },
-            }),
-          );
-          if (routed.selected_exact_model !== modelB.exact_model) throw new Error(`unhealthy history selected ${String(routed.selected_exact_model)}`);
-          return `unhealthy prior instance yielded to ${modelB.exact_model}`;
-        } finally {
-          await setScenario(input.mockControlUrl, "success", "/instance-a/");
-          await restartAicc(session, input);
-        }
-      }
       if (reason === "quota_exhausted") {
         return await withExhaustedProviderQuota(session, openaiA.provider_instance_name, async () => {
-          await assertQuotaCallUsesBackup(session, input, logicalModel!, openaiA.provider_instance_name, openaiB.provider_instance_name, `${runId}:${caseId}`, sessionId);
+          await assertQuotaCallUsesBackup(session, input, modelA.exact_model, openaiA.provider_instance_name, openaiB.provider_instance_name, `${runId}:${caseId}`, sessionId);
           return `token quota overrode session history before inference and selected ${modelB.exact_model}`;
         });
       }
@@ -2118,12 +2177,28 @@ async function runCases(
       if (reason === "output_limit_exceeded") overrides.estimated_output_tokens = 1_000_000_000;
       if (reason === "locked_policy_changed") {
         overrides.policy = { allowed_provider_instances: [openaiA.provider_instance_name] };
-        overrides.session_overlay = {
-          policy: { allowed_provider_instances: { value: [openaiB.provider_instance_name], locked: true } },
-        };
       }
+      // The administrator locks the allow list to B after the history was
+      // recorded; the request's [A] can only narrow it, so nothing is left.
+      const routeWithPolicy = () => sessionRoute(sessionId, caseId, overrides);
+      const lockToB = async <T>(execute: () => Promise<T>): Promise<T> => (await withAiccSettingsOverride({
+        systemConfig: session.systemConfig,
+        aicc: session.aicc,
+        description: `T1 ${caseId}`,
+        patch: (settings) => {
+          const patched = structuredClone(settings);
+          const routing = (patched.routing ?? {}) as Record<string, unknown>;
+          routing.policy = {
+            ...(routing.policy as Record<string, unknown> | undefined),
+            allowed_provider_instances: { value: [openaiB.provider_instance_name], locked: true },
+          };
+          patched.routing = routing;
+          return patched;
+        },
+        execute,
+      })).result;
       try {
-        const routed = await sessionRoute(sessionId, caseId, overrides);
+        const routed = reason === "locked_policy_changed" ? await lockToB(routeWithPolicy) : await routeWithPolicy();
         if (mustReject) throw new Error(`${reason} unexpectedly selected ${String(routed.selected_exact_model)}`);
         if (routed.selected_exact_model !== modelB.exact_model) throw new Error(`${reason} selected ${String(routed.selected_exact_model)}`);
         return `${reason} overrode history and selected ${modelB.exact_model}`;
@@ -2587,73 +2662,71 @@ async function runCases(
     );
     const logical = modelA && modelB ? "llm.gpt-pro" : undefined;
     if (!openaiA || !openaiB || !modelA || !modelB || !logical) throw new Error("fallback attribution needs the same base model and logical mount on two instances");
-    const before = await mockRequestCount(input.mockControlUrl);
-    try {
-      await setScenario(input.mockControlUrl, "rate_limit", "/instance-a/");
-      const request = buildExactRequest({ cell: { ...probeCell, case_id: "t1.usage.fallback_attempts_attributed" }, runId, fixtures: {} });
-      request.model = { alias: logical };
-      const sessionOverlay = {
-        provider_weights: {
-          [openaiA.provider_instance_name]: 2,
-          [openaiB.provider_instance_name]: 1,
-        },
-      };
-      request.session_overlay = sessionOverlay;
-      request.policy = {
-        allowed_provider_instances: [openaiA.provider_instance_name, openaiB.provider_instance_name],
-        runtime_failover: true,
-      };
-      const payload = request.payload as Record<string, unknown>;
-      const requestInput = payload.input_json as Record<string, unknown>;
-      const requestOptions = payload.options as Record<string, unknown>;
-      const route = await session.aicc.call("route.resolve", {
-        request_id: `${runId}:t1.usage.fallback_attempts_attributed.route`,
-        api_type: "llm",
-        logical_model: logical,
-        requirements: {},
-        disable: {},
-        policy: { ...request.policy as Record<string, unknown>, explain: true },
-        session_overlay: sessionOverlay,
-        session_id: requestOptions.session_id,
-        estimated_output_tokens: requestInput.max_output_tokens,
-      }) as Record<string, unknown>;
-      const fallbacks = Array.isArray(route.fallback_attempts) ? route.fallback_attempts : [];
-      if (route.provider_instance_name !== openaiA.provider_instance_name || fallbacks.length < 1) {
-        throw new Error(`failover route did not produce primary A plus backup: ${JSON.stringify(route)}`);
-      }
-      let initial: AiMethodResponse;
+    // llm.chat is pinned to A's model with `same_model`: A's 429 survives one
+    // same-model retry, the policy moves the call to B once, and trace and
+    // usage name both (aicc_router.md §9.3).
+    return await withUsecaseRoute(session, "llm.chat", { model: modelA.exact_model, on_unavailable: "same_model" }, async () => {
+      const before = await mockRequestCount(input.mockControlUrl);
       try {
-        initial = await callLlmChatHelper(session.aicc, request) as AiMethodResponse;
-      } catch (error) {
-        throw new Error(`helper route diverged from route.resolve ${JSON.stringify(route)}: ${String(error)}`);
+        await setScenario(input.mockControlUrl, "rate_limit", "/instance-a/");
+        const request = buildExactRequest({ cell: { ...probeCell, case_id: "t1.usage.fallback_attempts_attributed" }, runId, fixtures: {} });
+        request.model = { alias: "llm.chat" };
+        request.policy = {
+          allowed_provider_instances: [openaiA.provider_instance_name, openaiB.provider_instance_name],
+        };
+        const payload = request.payload as Record<string, unknown>;
+        const requestInput = payload.input_json as Record<string, unknown>;
+        const requestOptions = payload.options as Record<string, unknown>;
+        const route = await session.aicc.call("route.resolve", {
+          request_id: `${runId}:t1.usage.fallback_attempts_attributed.route`,
+          api_type: "llm",
+          logical_model: "llm.chat",
+          requirements: {},
+          disable: {},
+          policy: { ...request.policy as Record<string, unknown>, explain: true },
+          session_id: requestOptions.session_id,
+          estimated_output_tokens: requestInput.max_output_tokens,
+        }) as Record<string, unknown>;
+        if (route.selected_exact_model !== modelA.exact_model) {
+          throw new Error(`usecase layer did not route llm.chat to ${modelA.exact_model}: ${JSON.stringify(route)}`);
+        }
+        let initial: AiMethodResponse;
+        try {
+          initial = await callLlmChatHelper(session.aicc, request) as AiMethodResponse;
+        } catch (error) {
+          throw new Error(`helper did not switch after ${JSON.stringify(route)}: ${String(error)}`);
+        }
+        await terminal(session, initial, input.timeoutMs);
+        const providerCalls = await mockRequestCount(input.mockControlUrl) - before;
+        if (providerCalls !== 3) {
+          throw new Error(`same_model switch caused ${providerCalls} Provider calls; expected primary, one same-model retry, and backup`);
+        }
+        const traces = await queryRouteTraces({ aicc: session.aicc, startTimeMs: Date.now() - input.timeoutMs - 2_000, endTimeMs: Date.now() + 1_000, taskIds: [initial.task_id] });
+        const traceText = JSON.stringify(traces);
+        if (
+          traces.length !== 1 || !traceText.includes('"kind":"unavailable"') ||
+          !traceText.includes(modelA.exact_model) || !traceText.includes(modelB.exact_model)
+        ) {
+          throw new Error(`route trace did not record the same_model switch from A to B: ${traceText}`);
+        }
+        const events = await queryUsageEvents({
+          aicc: session.aicc,
+          startTimeMs: Date.now() - input.timeoutMs - 2_000,
+          endTimeMs: Date.now() + 1_000,
+          taskIds: [initial.task_id],
+        });
+        const usageText = JSON.stringify(events);
+        if (
+          events.length !== 1 || !usageText.includes(openaiB.provider_instance_name) ||
+          (events[0] as { fallback_from?: unknown }).fallback_from !== modelA.exact_model
+        ) {
+          throw new Error(`usage was not attributed to the backup with fallback_from: ${usageText}`);
+        }
+        return `primary failure, same-model retry, and the same_model backup were attributed for task ${initial.task_id}`;
+      } finally {
+        await setScenario(input.mockControlUrl, "success", "/instance-a/");
       }
-      await terminal(session, initial, input.timeoutMs);
-      const providerCalls = await mockRequestCount(input.mockControlUrl) - before;
-      if (providerCalls !== 3) {
-        throw new Error(`runtime failover caused ${providerCalls} Provider calls; expected primary, one same-model retry, and backup`);
-      }
-      const traces = await queryRouteTraces({ aicc: session.aicc, startTimeMs: Date.now() - input.timeoutMs - 2_000, endTimeMs: Date.now() + 1_000, taskIds: [initial.task_id] });
-      const traceText = JSON.stringify(traces);
-      if (
-        traces.length !== 1 || !/runtime_failover/i.test(traceText) ||
-        !traceText.includes(openaiA.provider_instance_name) || !traceText.includes(openaiB.provider_instance_name)
-      ) {
-        throw new Error(`runtime failover trace did not attribute both Provider attempts: ${traceText}`);
-      }
-      const events = await queryUsageEvents({
-        aicc: session.aicc,
-        startTimeMs: Date.now() - input.timeoutMs - 2_000,
-        endTimeMs: Date.now() + 1_000,
-        taskIds: [initial.task_id],
-      });
-      const usageText = JSON.stringify(events);
-      if (events.length !== 1 || !usageText.includes(openaiB.provider_instance_name)) {
-        throw new Error(`runtime failover usage was not attributed to the successful Provider: ${usageText}`);
-      }
-      return `primary failure, same-model retry, and successful backup were attributed for task ${initial.task_id}`;
-    } finally {
-      await setScenario(input.mockControlUrl, "success", "/instance-a/");
-    }
+    });
   });
 
   const expectAuthRejected = async (token: string | null, label: string): Promise<string> => {
@@ -3007,100 +3080,158 @@ async function runCases(
     return `${rejected ? "invalid update rejected" : "invalid update restored"}; original Provider remained callable after rollback`;
   });
 
-  await pushProbe("t1.config.cloud_update_dynamic_catalog", "driver_metadata_update.set", "assertion_failed", async () => {
-    const cloudAdmin = session.aicc;
-    const restoreCloudConfig = await backupCloudUpdateConfig(adminSystemConfig);
-    const cloudView = await cloudAdmin.call("driver_metadata_update.get", {}) as Record<string, unknown>;
-    const currentSeq = typeof cloudView.metadata_target_seq === "number" ? cloudView.metadata_target_seq : 1;
-    const revisionV1 = Math.max(Date.now(), currentSeq + 10);
-    const revisionV2 = revisionV1 + 1;
-    const cleanupRevision = revisionV2 + 1;
-    const cloudProviderName = `dv-cloud-openai-${runId.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
-    let fixture: CloudUpdateFixtureService | undefined;
-    let providerAdded = false;
-    let cloudCatalogActive = false;
-    let cloudStage = "start_fixture";
-    let executionError: unknown;
-    const cleanupErrors: unknown[] = [];
-    try {
-      fixture = await CloudUpdateFixtureService.start({
-        gatewayUrl: input.gatewayUrl,
-        sessionToken: session.sessionToken,
-        runId,
-        gatewayBinary: input.ndnGatewayBinary,
-        namedStoreConfigPath: input.ndnNamedStoreConfigPath,
-        gatewayControlUrl: input.ndnGatewayControlUrl,
-        systemRoot: input.ndnSystemRoot,
-      });
-      cloudStage = "publish_v1";
-      const releaseV1 = await fixture.publish({
-        revisionSeq: revisionV1,
-        files: await buildCloudUpdateFiles(revisionV1, "v1"),
-      });
-      cloudStage = "converge_v1";
-      await setCloudUpdateSource(cloudAdmin, releaseV1.sourceUrl);
-      await waitCloudUpdateConverged(cloudAdmin, revisionV1, input.timeoutMs);
-      cloudCatalogActive = true;
-      const cachedV1 = JSON.parse(await Deno.readTextFile(
-        join(input.cloudCacheRoot, "revisions", String(revisionV1), "state.json"),
-      )) as { target_seq?: unknown; files?: unknown[] };
-      if (cachedV1.target_seq !== revisionV1 || cachedV1.files?.length !== 4) {
-        throw new Error(`cloud revision ${revisionV1} was not fully committed to cache`);
+  // ── Configuration subscription (design/arch/config_feed.md): a test publisher signs
+  // a publish folder with `config-feed`, a static server serves it, the publisher
+  // key and source go into the node-local test file (or system-config through
+  // Control Panel), and every step goes through `metadata_feed.check_now`. ──
+  const feedCaseIds = [
+    "t1.config.config_feed.accept_and_route",
+    "t1.config.config_feed.mirror_unchanged",
+    "t1.config.config_feed.reject_tampered_and_replayed",
+    "t1.config.config_feed.reject_untrusted_publisher",
+    "t1.config.config_feed.trust_order",
+    "t1.config.config_feed.republish_rollback",
+    "t1.config.config_feed.local_override_shadows",
+  ];
+  if (feedCaseIds.some((caseId) => wants(input, caseId))) {
+    const feedAdmin = session.aicc;
+    const feedProviderName = `dv-feed-openai-${runId.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+    const feedTimeout = input.timeoutMs;
+    const cli = new ConfigFeedCli({ binary: input.configFeedBinary || undefined });
+    let feedWork: string | undefined;
+    let feedServer: StaticFeedServer | undefined;
+    let feedSettings: FeedSettingsWriter | undefined;
+    let restoreFeedOverrides: ((refreshed?: RpcClient) => Promise<void>) | undefined;
+    let primary: FeedPublisher | undefined;
+    let stranger: FeedPublisher | undefined;
+    let primaryUrl = "";
+    let replayRoot = "";
+    let replayIat = 0;
+    let accepted: PublishedSnapshot | undefined;
+    let acceptedPhase: FeedPhase = "v1";
+    let setupError: unknown;
+    let feedProviderAdded = false;
+    const otherPhase = (phase: FeedPhase): FeedPhase => phase === "v1" ? "v2" : "v1";
+    const sourceOf = (url: string): FeedSourceSetting => ({ url, interval_secs: 3600 });
+    const register = async (publishers: PublisherEntry[], urls: string[]) => {
+      await feedSettings!.apply({ publishers, sources: urls.map(sourceOf) });
+    };
+    const itemIat = (snapshot: PublishedSnapshot, kind: string, id: string) => {
+      const entry = snapshot.items.find((item) => item.kind === kind && item.id === id);
+      if (!entry) throw new Error(`snapshot ${snapshot.iat} has no ${kind}/${id}`);
+      return entry;
+    };
+    /** Publishes `phase` from the primary publisher and takes it through `check_now`. */
+    const acceptPrimary = async (phase: FeedPhase): Promise<PublishedSnapshot> => {
+      const files: FeedSourceFile[] = await buildDynamicCatalogItems(phase);
+      const snapshot = await primary!.publish(files);
+      await register([primary!.entry], [primaryUrl]);
+      const result = await metadataFeedCheckNow(feedAdmin);
+      expectSnapshotTaken(result, primaryUrl, primary!.did, snapshot.iat);
+      await waitMetadataConverged(feedAdmin, result.report.generation, feedTimeout);
+      const items = await metadataItems(feedAdmin);
+      for (const file of files) {
+        const item = requireItem(items, file.kind, file.id);
+        const published = itemIat(snapshot, file.kind, file.id);
+        if (!isFromPublisher(item, primary!.did) || item.obj_id !== published.obj_id || item.iat !== published.iat) {
+          throw new Error(`${file.kind}/${file.id} is not the published item: ${JSON.stringify(item)}`);
+        }
       }
-      const catalogV1 = await session.aicc.call("provider.catalog", {}) as {
-        catalog_revision?: unknown;
+      accepted = snapshot;
+      acceptedPhase = phase;
+      return snapshot;
+    };
+    /** Setup and the first accepted snapshot (v1); every config_feed case starts here. */
+    const ensureFeed = async (): Promise<void> => {
+      if (setupError) throw new SkipCase(`config feed setup failed earlier: ${String(setupError)}`);
+      if (accepted) return;
+      try {
+        const items = await buildDynamicCatalogItems("v1");
+        feedWork = await createFeedWorkRoot(runId);
+        primary = await FeedPublisher.create({
+          cli,
+          workRoot: feedWork,
+          name: "primary",
+          did: testPublisherDid(runId, "primary"),
+          trust: PRIMARY_TEST_TRUST,
+        });
+        feedServer = await StaticFeedServer.start({
+          bindHost: input.configFeedBindHost,
+          publicHost: input.configFeedPublicHost,
+        });
+        primaryUrl = feedServer.mount("primary", primary.feedRoot);
+        restoreFeedOverrides = await isolateMetadataOverrides({
+          systemConfig: adminSystemConfig,
+          localRoot: join(input.systemRoot, LOCAL_METADATA_RELATIVE_DIR),
+          items,
+        });
+        await feedAdmin.call("service.reload_settings", {});
+        feedSettings = input.configFeedSettings === "control_panel"
+          ? await ControlPanelFeedSettings.open(await controlPanelClient(input.gatewayUrl, session.sessionToken))
+          : await LocalTestFileSettings.open(input.systemRoot);
+        const v1 = await acceptPrimary("v1");
+        replayRoot = await primary.copyFolder("replay-v1");
+        replayIat = v1.iat;
+        const status = await metadataFeedStatus(feedAdmin);
+        const publisher = publisherStatus(status, primary.did);
+        if (publisher?.origin !== feedSettings.origin || publisher.trust !== PRIMARY_TEST_TRUST || publisher.trust_in_effect !== PRIMARY_TEST_TRUST) {
+          throw new Error(`publisher status does not show the registered entry: ${JSON.stringify(publisher)}`);
+        }
+        const source = status.feed.sources.find((item) => item.url === primaryUrl);
+        if (source?.origin !== feedSettings.origin || source.last_success_at === null) {
+          throw new Error(`source status does not show the registered address: ${JSON.stringify(source)}`);
+        }
+        const credentialed = feedServer.credentialedRequests();
+        if (credentialed.length > 0) {
+          throw new Error(`feed requests carried credentials: ${JSON.stringify(credentialed.map((r) => r.path))}`);
+        }
+        if (!feedServer.requests.some((request) => request.path === "/primary/aicc/stable/snapshot.jwt")) {
+          throw new Error("AICC never fetched the snapshot from the test source");
+        }
+      } catch (error) {
+        setupError = error;
+        throw error;
+      }
+    };
+    /** The inventory and catalog show `phase`; with a Provider on the feed-only profile, route and call it. */
+    const assertPhase = async (phase: FeedPhase, providerName?: string) => {
+      const mount = phase === "v1" ? FEED_TEST_MOUNT_V1 : FEED_TEST_MOUNT_V2;
+      const stale = phase === "v1" ? FEED_TEST_MOUNT_V2 : FEED_TEST_MOUNT_V1;
+      const status = await waitMetadataConverged(feedAdmin, 0, feedTimeout);
+      const catalog = await session.aicc.call("provider.catalog", {}) as {
+        generation?: unknown;
         providers?: Array<Record<string, unknown>>;
       };
-      const dynamicV1 = catalogV1.providers?.find((provider) =>
-        provider.provider_profile_id === CLOUD_TEST_PROFILE_ID
+      if (catalog.generation !== status.generation) {
+        throw new Error(`provider.catalog generation ${String(catalog.generation)} != metadata generation ${status.generation}`);
+      }
+      const known = catalog.providers?.find((provider) => provider.provider_profile_id === FEED_TEST_PROFILE_ID);
+      if (known?.display_name !== feedTestDisplayName(phase)) {
+        throw new Error(`the feed-only Known Provider is not ${phase}: ${JSON.stringify(known)}`);
+      }
+      const openAi = inventories(await session.aicc.call("models.list", {})).find((inventory) =>
+        inventory.provider_instance_name === mockInventories.find((item) => item.provider_driver === "openai")
+          ?.provider_instance_name
       );
-      if (catalogV1.catalog_revision !== revisionV1 || dynamicV1?.display_name !== "AICC Cloud Update V1") {
-        throw new Error("dynamically added Known Provider file did not enter the runtime catalog");
+      const large = openAi?.models.find((model) => model.provider_model_id === "text-embedding-3-large");
+      if (!large?.logical_mounts.includes(mount) || large.logical_mounts.includes(stale)) {
+        throw new Error(`the published Model Driver mount ${mount} is not in the OpenAI inventory: ${JSON.stringify(large)}`);
       }
-      const openAiV1 = inventories(await session.aicc.call("models.list", {}))
-        .find((inventory) => inventory.provider_instance_name === mockInventories.find((item) =>
-          item.provider_driver === "openai"
-        )?.provider_instance_name);
-      if (!openAiV1?.models.some((model) => model.logical_mounts.includes(CLOUD_TEST_MOUNT_V1))) {
-        throw new Error("cloud model-driver modification did not add the V1 logical mount");
-      }
-      if (openAiV1.models.some((model) =>
+      const small = openAi?.models.some((model) =>
         model.provider_model_id === "text-embedding-3-small" && model.api_types.includes("embedding.text")
-      )) {
-        throw new Error("cloud model-driver deletion left text-embedding-3-small routable");
+      );
+      if (small !== (phase === "v2")) {
+        throw new Error(`text-embedding-3-small should ${phase === "v2" ? "" : "not "}be routable in ${phase}`);
       }
-
-      cloudStage = "add_dynamic_provider";
-      const dynamicProvider = {
-        provider_instance_name: cloudProviderName,
-        provider_type: "cloud_api",
-        provider_profile_id: CLOUD_TEST_PROFILE_ID,
-        protocol_adapter_id: "openai-responses",
-        provider_rules_id: CLOUD_TEST_RULES_ID,
-        base_url: `${mockBaseUrl}/instance-a/v1`,
-        credentials: { api_token: { inline_secret: `cloud-mock-${runId}` } },
-        auto_sync_models: true,
-      };
-      const validation = await session.aicc.call("provider.validate", dynamicProvider) as Record<string, unknown>;
-      if (
-        validation.base_url_reachable !== true || validation.auth_valid !== true ||
-        (Array.isArray(validation.errors) && validation.errors.length > 0) ||
-        (Array.isArray(validation.error_details) && validation.error_details.length > 0)
-      ) {
-        throw new Error(`dynamic Provider validation failed: ${JSON.stringify(validation)}`);
-      }
-      await session.aicc.call("provider.add", dynamicProvider);
-      cloudStage = "wait_dynamic_provider";
-      providerAdded = true;
-      await waitForProvider(cloudProviderName, true);
-      const cloudInventoryV1 = inventories(await session.aicc.call("models.list", {}))
-        .find((inventory) => inventory.provider_instance_name === cloudProviderName);
-      if (!cloudInventoryV1?.models.some((model) => model.logical_mounts.includes(CLOUD_TEST_MOUNT_V1))) {
-        throw new Error("catalog-only Provider did not inherit the dynamically added model-driver mount");
+      if (!providerName) return;
+      await waitForProvider(providerName, true);
+      const inventory = inventories(await session.aicc.call("models.list", {}))
+        .find((item) => item.provider_instance_name === providerName);
+      if (!inventory?.models.some((model) => model.logical_mounts.includes(mount))) {
+        throw new Error(`the Provider on the feed-only profile did not inherit ${mount}`);
       }
       await setScenario(input.mockControlUrl, "success");
-      const requestsBeforeV1 = await mockRequestCount(input.mockControlUrl);
-      cloudStage = "call_v1";
+      const before = await mockRequestCount(input.mockControlUrl);
       await withMockQuotaTruth({
         systemConfig: adminSystemConfig,
         refreshSystemConfig: () => loginRefreshingSudoSystemConfig({
@@ -3111,25 +3242,25 @@ async function runCases(
         }),
         userId: session.userId,
         appId: "system:control-panel",
-        inventories: [cloudInventoryV1],
+        inventories: [inventory],
         execute: async () => {
-          const routedV1 = await session.aicc.call("route.resolve", {
-            request_id: `${runId}:cloud-update-v1-route`,
+          const routed = await session.aicc.call("route.resolve", {
+            request_id: `${runId}:config-feed-${phase}-route`,
             api_type: "embedding.text",
-            logical_model: CLOUD_TEST_MOUNT_V1,
+            logical_model: mount,
             requirements: {},
             disable: {},
-            policy: { allowed_provider_instances: [cloudProviderName] },
+            policy: { allowed_provider_instances: [providerName] },
           }) as Record<string, unknown>;
-          if (routedV1.provider_instance_name !== cloudProviderName || typeof routedV1.selected_exact_model !== "string") {
-            throw new Error(`V1 cloud mount did not route to the dynamic Provider: ${JSON.stringify(routedV1)}`);
+          if (routed.provider_instance_name !== providerName || typeof routed.selected_exact_model !== "string") {
+            throw new Error(`${mount} did not route to ${providerName}: ${JSON.stringify(routed)}`);
           }
-          const initialV1 = await callInference(session.aicc, "embedding.text", buildExactRequest({
+          const initial = await callInference(session.aicc, "embedding.text", buildExactRequest({
             cell: {
-              case_id: "t1.config.cloud_update_dynamic_catalog.v1",
-              provider_driver: cloudInventoryV1.provider_driver,
-              provider_instance: cloudProviderName,
-              exact_model: String(routedV1.selected_exact_model),
+              case_id: `t1.config.config_feed.accept_and_route.${phase}`,
+              provider_driver: inventory.provider_driver,
+              provider_instance: providerName,
+              exact_model: String(routed.selected_exact_model),
               provider_model_id: "text-embedding-3-large",
               api_type: "embedding.text",
               method: "embedding.text",
@@ -3141,144 +3272,311 @@ async function runCases(
             runId,
             fixtures: {},
           })) as AiMethodResponse;
-          await terminal(session, initialV1, input.timeoutMs);
+          await terminal(session, initial, feedTimeout);
         },
       });
-      if (await mockRequestCount(input.mockControlUrl) <= requestsBeforeV1) {
-        throw new Error("V1 cloud-routed inference did not reach the Provider Mock");
+      if (await mockRequestCount(input.mockControlUrl) <= before) {
+        throw new Error(`${phase} feed-routed inference did not reach the Provider Mock`);
       }
+    };
+    /** Polls `metadata_items.list` until `(kind, id)` satisfies `accept` (local layers reload asynchronously). */
+    const waitItem = async (kind: string, id: string, accept: (item: MetadataItem) => boolean) => {
+      const deadline = Date.now() + feedTimeout;
+      let last: MetadataItem | undefined;
+      while (Date.now() < deadline) {
+        last = requireItem(await metadataItems(feedAdmin), kind, id);
+        if (accept(last)) return last;
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, 250));
+      }
+      throw new Error(`${kind}/${id} did not reach the expected origin: ${JSON.stringify(last)}`);
+    };
+    const deleteFeedProvider = async () => {
+      if (!feedProviderAdded) return;
+      await session.aicc.call("provider.delete", { provider_instance_name: feedProviderName });
+      await waitForProvider(feedProviderName, false);
+      feedProviderAdded = false;
+    };
 
-      const releaseV2 = await fixture.publish({
-        revisionSeq: revisionV2,
-        files: await buildCloudUpdateFiles(revisionV2, "v2"),
-      });
-      cloudStage = "converge_v2";
-      await setCloudUpdateSource(cloudAdmin, releaseV2.sourceUrl);
-      await waitCloudUpdateConverged(cloudAdmin, revisionV2, input.timeoutMs);
-      const cloudInventoryV2 = inventories(await session.aicc.call("models.list", {}))
-        .find((inventory) => inventory.provider_instance_name === cloudProviderName);
-      const embeddingV2 = cloudInventoryV2?.models.find((model) =>
-        model.provider_model_id === "text-embedding-3-large"
-      );
-      if (!embeddingV2?.logical_mounts.includes(CLOUD_TEST_MOUNT_V2) || embeddingV2.logical_mounts.includes(CLOUD_TEST_MOUNT_V1)) {
-        throw new Error("V2 cloud modification did not replace the V1 logical mount");
-      }
-      if (!cloudInventoryV2?.models.some((model) =>
-        model.provider_model_id === "text-embedding-3-small" && model.api_types.includes("embedding.text")
-      )) {
-        throw new Error(
-          `V2 cloud addition did not restore text-embedding-3-small: ${JSON.stringify(cloudInventoryV2)}`,
-        );
-      }
-      const catalogV2 = await session.aicc.call("provider.catalog", {}) as {
-        providers?: Array<Record<string, unknown>>;
-      };
-      if (catalogV2.providers?.find((provider) =>
-        provider.provider_profile_id === CLOUD_TEST_PROFILE_ID
-      )?.display_name !== "AICC Cloud Update V2") {
-        throw new Error("V2 Known Provider modification did not become visible");
-      }
-      const requestsBeforeV2 = await mockRequestCount(input.mockControlUrl);
-      cloudStage = "call_v2";
-      await withMockQuotaTruth({
-        systemConfig: adminSystemConfig,
-        refreshSystemConfig: () => loginRefreshingSudoSystemConfig({
-          gatewayUrl: input.gatewayUrl,
-          username: input.username,
-          password: input.password,
-          appId: input.appId,
-        }),
-        userId: session.userId,
-        appId: "system:control-panel",
-        inventories: [cloudInventoryV2],
-        execute: async () => {
-          const routedV2 = await session.aicc.call("route.resolve", {
-            request_id: `${runId}:cloud-update-v2-route`,
-            api_type: "embedding.text",
-            logical_model: CLOUD_TEST_MOUNT_V2,
-            requirements: {},
-            disable: {},
-            policy: { allowed_provider_instances: [cloudProviderName] },
-          }) as Record<string, unknown>;
-          if (routedV2.provider_instance_name !== cloudProviderName || typeof routedV2.selected_exact_model !== "string") {
-            throw new Error(`V2 cloud mount did not route to the dynamic Provider: ${JSON.stringify(routedV2)}`);
-          }
-          const initialV2 = await callInference(session.aicc, "embedding.text", buildExactRequest({
-            cell: {
-              case_id: "t1.config.cloud_update_dynamic_catalog.v2",
-              provider_driver: cloudInventoryV2.provider_driver,
-              provider_instance: cloudProviderName,
-              exact_model: String(routedV2.selected_exact_model),
-              provider_model_id: "text-embedding-3-large",
-              api_type: "embedding.text",
-              method: "embedding.text",
-              baseline_status: "active",
-              input_kinds: ["text"],
-              output_kinds: ["embedding"],
-              source_urls: [],
-            },
-            runId,
-            fixtures: {},
-          })) as AiMethodResponse;
-          await terminal(session, initialV2, input.timeoutMs);
-        },
-      });
-      if (await mockRequestCount(input.mockControlUrl) <= requestsBeforeV2) {
-        throw new Error("V2 cloud-routed inference did not reach the Provider Mock");
-      }
-      return `NDN revisions ${revisionV1}/${revisionV2} cached; existing entries added/deleted/modified; dynamic files routed and reached ${cloudProviderName}`;
-    } catch (error) {
-      executionError = new Error(`cloud stage ${cloudStage}: ${String(error)}`);
-      throw executionError;
-    } finally {
-      if (providerAdded) {
+    try {
+      await pushProbe("t1.config.config_feed.accept_and_route", "metadata_feed.check_now", "assertion_failed", async () => {
+        await ensureFeed();
+        if (acceptedPhase !== "v1") await acceptPrimary("v1");
+        const dynamicProvider = {
+          provider_instance_name: feedProviderName,
+          provider_type: "cloud_api",
+          provider_profile_id: FEED_TEST_PROFILE_ID,
+          protocol_adapter_id: "openai-responses",
+          provider_rules_id: FEED_TEST_RULES_ID,
+          base_url: `${mockBaseUrl}/instance-a/v1`,
+          credentials: { api_token: { inline_secret: `feed-mock-${runId}` } },
+          auto_sync_models: true,
+        };
         try {
-          await session.aicc.call("provider.delete", { provider_instance_name: cloudProviderName });
-          await waitForProvider(cloudProviderName, false);
-        } catch (error) {
-          cleanupErrors.push(error);
+          await assertPhase("v1");
+          const validation = await session.aicc.call("provider.validate", dynamicProvider) as Record<string, unknown>;
+          if (
+            validation.base_url_reachable !== true || validation.auth_valid !== true ||
+            (Array.isArray(validation.errors) && validation.errors.length > 0) ||
+            (Array.isArray(validation.error_details) && validation.error_details.length > 0)
+          ) {
+            throw new Error(`Provider on the feed-only profile failed validation: ${JSON.stringify(validation)}`);
+          }
+          await session.aicc.call("provider.add", dynamicProvider);
+          feedProviderAdded = true;
+          await assertPhase("v1", feedProviderName);
+          const v2 = await acceptPrimary("v2");
+          await assertPhase("v2", feedProviderName);
+          return `snapshots ${replayIat}/${v2.iat} from ${primary!.did} accepted from ${primaryUrl}; existing items modified, a model removed and restored, feed-only Provider Rules and Known Provider routed to ${feedProviderName} and reached the Mock`;
+        } finally {
+          await deleteFeedProvider();
         }
-      }
-      if (fixture) {
+      });
+
+      await pushProbe("t1.config.config_feed.mirror_unchanged", "metadata_feed.check_now", "assertion_failed", async () => {
+        await ensureFeed();
+        const mirrorUrl = feedServer!.mount("mirror", primary!.feedRoot);
         try {
-          if (!cloudCatalogActive) {
-            const view = await cloudAdmin.call("driver_metadata_update.get", {}) as {
-              active_revision?: unknown;
-            };
-            cloudCatalogActive = view.active_revision === revisionV1 || view.active_revision === revisionV2;
-          }
-          if (cloudCatalogActive) {
-            const cleanupRelease = await fixture.publish({
-              revisionSeq: cleanupRevision,
-              files: [],
-              tombstones: cloudUpdateTombstones(cleanupRevision),
-            });
-            await setCloudUpdateSource(cloudAdmin, cleanupRelease.sourceUrl);
-            await waitCloudUpdateConverged(cloudAdmin, cleanupRevision, input.timeoutMs);
-            const restoredCatalog = await session.aicc.call("provider.catalog", {}) as {
-              providers?: Array<Record<string, unknown>>;
-            };
-            if (restoredCatalog.providers?.some((provider) =>
-              provider.provider_profile_id === CLOUD_TEST_PROFILE_ID
-            )) {
-              throw new Error("cloud tombstones did not remove the dynamic Provider catalog");
+          await register([primary!.entry], [primaryUrl, mirrorUrl]);
+          const { report } = await checkNowUnchanged(feedAdmin);
+          for (const url of [primaryUrl, mirrorUrl]) {
+            const outcome = expectOutcome(report, url, "unchanged");
+            if (outcome.publisher !== primary!.did || outcome.snapshot_iat !== accepted!.iat) {
+              throw new Error(`${url} did not report the accepted snapshot: ${JSON.stringify(outcome)}`);
             }
           }
+          if (!feedServer!.requests.some((request) => request.path === "/mirror/aicc/stable/snapshot.jwt")) {
+            throw new Error("AICC never fetched the mirror");
+          }
+          return `the same signed folder from ${mirrorUrl} was taken once (unchanged, snapshot ${accepted!.iat})`;
+        } finally {
+          feedServer!.unmount("mirror");
+          await register([primary!.entry], [primaryUrl]);
+        }
+      });
+
+      await pushProbe("t1.config.config_feed.reject_tampered_and_replayed", "metadata_feed.check_now", "assertion_failed", async () => {
+        await ensureFeed();
+        if (accepted!.iat === replayIat) await acceptPrimary(otherPhase(acceptedPhase));
+        const tamperedRoot = await primary!.copyFolder("tampered");
+        const next = await primary!.publish(await buildDynamicCatalogItems(otherPhase(acceptedPhase)), tamperedRoot);
+        const tamperedId = await tamperPublishedItem(tamperedRoot, "known_provider", FEED_TEST_PROFILE_ID);
+        const tamperedUrl = feedServer!.mount("tampered", tamperedRoot);
+        const replayUrl = feedServer!.mount("replay", replayRoot);
+        try {
+          await register([primary!.entry], [tamperedUrl]);
+          const tampered = expectOutcome((await checkNowUnchanged(feedAdmin)).report, tamperedUrl, "rejected");
+          if (!/ObjId mismatch/.test(tampered.reason) || !tampered.reason.includes(`known_provider/${FEED_TEST_PROFILE_ID}`)) {
+            throw new Error(`tampered item was not rejected for its ObjId: ${JSON.stringify(tampered)}`);
+          }
+          await register([primary!.entry], [replayUrl]);
+          const replayCheck = await checkNowUnchanged(feedAdmin);
+          const replayed = expectOutcome(replayCheck.report, replayUrl, "rejected");
+          if (!/^rollback/.test(replayed.reason) || replayed.snapshot_iat !== replayIat) {
+            throw new Error(`replayed older snapshot was not rejected as a rollback: ${JSON.stringify(replayed)}`);
+          }
+          const publisher = publisherStatus(replayCheck.status, primary!.did);
+          if (publisher?.snapshot?.iat !== accepted!.iat || !publisher.last_rejection) {
+            throw new Error(`publisher high-water mark moved: ${JSON.stringify(publisher)}`);
+          }
+          return `snapshot ${next.iat} with a tampered item rejected (${tamperedId}, snapshot ObjId); replay of ${replayIat} rejected as rollback; effective set unchanged at ${accepted!.iat}`;
+        } finally {
+          feedServer!.unmount("tampered");
+          feedServer!.unmount("replay");
+          await register([primary!.entry], [primaryUrl]);
+        }
+      });
+
+      await pushProbe("t1.config.config_feed.reject_untrusted_publisher", "metadata_feed.check_now", "assertion_failed", async () => {
+        await ensureFeed();
+        stranger ??= await FeedPublisher.create({
+          cli,
+          workRoot: feedWork!,
+          name: "stranger",
+          did: testPublisherDid(runId, "stranger"),
+          trust: SECONDARY_TEST_TRUST,
+        });
+        await stranger.publish(await buildDynamicCatalogItems(otherPhase(acceptedPhase)));
+        const strangerUrl = feedServer!.mount("stranger", stranger.feedRoot);
+        try {
+          await register([primary!.entry], [strangerUrl]);
+          const unknown = expectOutcome((await checkNowUnchanged(feedAdmin)).report, strangerUrl, "rejected");
+          if (unknown.publisher !== null || !/not in the trust table/.test(unknown.reason)) {
+            throw new Error(`unknown publisher was not rejected by its kid: ${JSON.stringify(unknown)}`);
+          }
+          await register([primary!.entry, stranger.withTrust({ "*": -1 })], [strangerUrl]);
+          const negative = await checkNowUnchanged(feedAdmin);
+          const refused = expectOutcome(negative.report, strangerUrl, "rejected");
+          if (refused.publisher !== stranger.did || !/not allowed/.test(refused.reason)) {
+            throw new Error(`negative-trust publisher was not refused: ${JSON.stringify(refused)}`);
+          }
+          const status = publisherStatus(negative.status, stranger.did);
+          if (status?.trust !== -1 || status.snapshot !== null) {
+            throw new Error(`negative-trust publisher status is wrong: ${JSON.stringify(status)}`);
+          }
+          return `unknown kid and trust -1 snapshots from ${stranger.did} rejected; effective set unchanged`;
+        } finally {
+          feedServer!.unmount("stranger");
+          await register([primary!.entry], [primaryUrl]);
+        }
+      });
+
+      await pushProbe("t1.config.config_feed.trust_order", "metadata_feed.check_now", "assertion_failed", async () => {
+        await ensureFeed();
+        stranger ??= await FeedPublisher.create({
+          cli,
+          workRoot: feedWork!,
+          name: "stranger",
+          did: testPublisherDid(runId, "stranger"),
+          trust: SECONDARY_TEST_TRUST,
+        });
+        const strangerPhase = otherPhase(acceptedPhase);
+        const strangerSnapshot = await stranger.publish(await buildDynamicCatalogItems(strangerPhase));
+        const strangerUrl = feedServer!.mount("stranger", stranger.feedRoot);
+        const strangerEntry = stranger.withTrust({ aicc: SECONDARY_TEST_TRUST });
+        try {
+          // Lower trust: its newer items stay shadowed by the primary publisher.
+          await register([primary!.entry, strangerEntry], [primaryUrl, strangerUrl]);
+          const lower = await metadataFeedCheckNow(feedAdmin);
+          expectSnapshotTaken(lower, strangerUrl, stranger.did, strangerSnapshot.iat);
+          let items = await metadataItems(feedAdmin);
+          const shadowedBy = requireItem(items, "model_driver", "openai");
+          if (
+            !isFromPublisher(shadowedBy, primary!.did) ||
+            !shadowedBy.shadowed.some((candidate) =>
+              candidate.origin.type === "publisher" && candidate.origin.did === stranger!.did &&
+              candidate.reason === "lower_trust"
+            )
+          ) {
+            throw new Error(`lower-trust publisher was not shadowed: ${JSON.stringify(shadowedBy)}`);
+          }
+          // The primary publisher stops being trusted: the stranger's items take effect at this pull.
+          await register([primary!.withTrust({ "*": -1 }), strangerEntry], [primaryUrl, strangerUrl]);
+          const flipped = await metadataFeedCheckNow(feedAdmin);
+          if (!flipped.report.digest_changed || flipped.report.compose_error) {
+            throw new Error(`distrusting the primary publisher did not recompose: ${JSON.stringify(flipped.report)}`);
+          }
+          await waitMetadataConverged(feedAdmin, flipped.report.generation, feedTimeout);
+          items = await metadataItems(feedAdmin);
+          const taken = requireItem(items, "model_driver", "openai");
+          if (
+            !isFromPublisher(taken, stranger.did) ||
+            !taken.shadowed.some((candidate) =>
+              candidate.origin.type === "publisher" && candidate.origin.did === primary!.did &&
+              candidate.reason === "not_trusted"
+            )
+          ) {
+            throw new Error(`the remaining publisher did not take over: ${JSON.stringify(taken)}`);
+          }
+          await assertPhase(strangerPhase);
+          return `trust ${SECONDARY_TEST_TRUST} < ${PRIMARY_TEST_TRUST} kept ${stranger.did} shadowed; with ${primary!.did} at -1 its ${strangerPhase} items took effect`;
+        } finally {
+          feedServer!.unmount("stranger");
+          await register([primary!.entry], [primaryUrl]);
+          const back = await metadataFeedCheckNow(feedAdmin);
+          await waitMetadataConverged(feedAdmin, back.report.generation, feedTimeout);
+          const openAi = requireItem(await metadataItems(feedAdmin), "model_driver", "openai");
+          if (!isFromPublisher(openAi, primary!.did)) {
+            throw new Error(`restoring the primary trust did not bring its items back: ${JSON.stringify(openAi)}`);
+          }
+        }
+      });
+
+      await pushProbe("t1.config.config_feed.republish_rollback", "metadata_feed.check_now", "assertion_failed", async () => {
+        await ensureFeed();
+        const oldPhase = acceptedPhase;
+        const oldItem = itemIat(accepted!, "model_driver", "openai");
+        await acceptPrimary(otherPhase(oldPhase));
+        const rolledBack = await acceptPrimary(oldPhase);
+        const newItem = itemIat(rolledBack, "model_driver", "openai");
+        if (newItem.iat <= oldItem.iat || newItem.obj_id === oldItem.obj_id) {
+          throw new Error(`republished content did not get a new iat: ${JSON.stringify({ oldItem, newItem })}`);
+        }
+        await assertPhase(oldPhase);
+        return `${oldPhase} content republished with iat ${newItem.iat} (was ${oldItem.iat}) and took effect again`;
+      });
+
+      await pushProbe("t1.config.config_feed.local_override_shadows", "service.reload_settings", "assertion_failed", async () => {
+        await ensureFeed();
+        const restore = await overrideSystemConfigMetadata({
+          systemConfig: adminSystemConfig,
+          items: [{ kind: "model_driver", contents: await preinstalledOpenAiModelDriver() }],
+        });
+        let restored = false;
+        try {
+          await feedAdmin.call("service.reload_settings", {});
+          await waitItem("model_driver", "openai", (item) =>
+            item.origin.type === "local" && item.origin.layer_id === "system_config" &&
+            item.shadowed.some((candidate) =>
+              candidate.origin.type === "publisher" && candidate.origin.did === primary!.did &&
+              candidate.reason === "local_override"
+            )
+          );
+          const overridden = await waitMetadataConverged(feedAdmin, 0, feedTimeout);
+          await restore();
+          restored = true;
+          await feedAdmin.call("service.reload_settings", {});
+          await waitItem("model_driver", "openai", (item) => isFromPublisher(item, primary!.did));
+          await waitMetadataConverged(feedAdmin, overridden.generation + 1, feedTimeout);
+          return `system_config override of model_driver/openai shadowed ${primary!.did} (local_override) and the published item came back after removal`;
+        } finally {
+          if (!restored) {
+            await restore().catch(() => undefined);
+            await feedAdmin.call("service.reload_settings", {}).catch(() => undefined);
+          }
+        }
+      });
+    } finally {
+      // Restore the Zone's trust settings and pull once to remove the test publishers' items.
+      const cleanupErrors: unknown[] = [];
+      await deleteFeedProvider().catch((error) => cleanupErrors.push(error));
+      if (feedSettings) {
+        try {
+          await feedSettings.restore();
+          const result = await metadataFeedCheckNow(feedAdmin);
+          if (result.report.compose_error) throw new Error(`closing compose failed: ${result.report.compose_error}`);
+          await waitMetadataConverged(feedAdmin, result.report.generation, feedTimeout);
+          const left = (await metadataItems(feedAdmin)).items.filter((item) =>
+            item.origin.type === "publisher" &&
+            [primary?.did, stranger?.did].includes(item.origin.did)
+          );
+          if (left.length > 0) {
+            throw new Error(`test publishers still provide ${left.map((item) => `${item.kind}/${item.id}`).join(", ")}`);
+          }
         } catch (error) {
           cleanupErrors.push(error);
         }
       }
-      await disableCloudUpdate(cloudAdmin).catch((error) => cleanupErrors.push(error));
-      await restoreCloudConfig().catch((error) => cleanupErrors.push(error));
-      await fixture?.stop().catch((error) => cleanupErrors.push(error));
+      if (restoreFeedOverrides) {
+        await restoreFeedOverrides().catch((error) => cleanupErrors.push(error));
+        await feedAdmin.call("service.reload_settings", {}).catch((error) => cleanupErrors.push(error));
+      }
+      await feedServer?.stop().catch((error) => cleanupErrors.push(error));
+      if (feedWork) await Deno.remove(feedWork, { recursive: true }).catch((error) => cleanupErrors.push(error));
       if (cleanupErrors.length > 0) {
-        throw new AggregateError(
-          executionError ? [executionError, ...cleanupErrors] : cleanupErrors,
-          `cloud update acceptance cleanup failed: ${[executionError, ...cleanupErrors].filter(Boolean).map(String).join("; ")}`,
-        );
+        results.push({
+          run_id: runId,
+          case_id: "t1.cleanup.config_feed",
+          layer: "T1",
+          status: "failed",
+          method: "metadata_feed.check_now",
+          outbound_message_ids: [],
+          artifact_ids: [],
+          attempts: [{
+            attempt: 1,
+            started_at: new Date().toISOString(),
+            elapsed_ms: 0,
+            status: "failed",
+            failure_class: "cleanup_failed",
+            diagnostic: `config feed cleanup failed (${feedSettings?.description ?? "settings not opened"}): ${
+              cleanupErrors.map(String).join("; ")
+            }`,
+            estimated_cost_usd: 0,
+            cost_status: "not_called",
+          }],
+        });
       }
     }
-  });
+  }
 
   await pushProbe("t1.config.restart_consistency", "node-daemon.restart", "assertion_failed", async () => {
     const before = await session.aicc.call("routing.get", {}) as Record<string, unknown>;
@@ -3558,8 +3856,9 @@ async function main(): Promise<void> {
       "t1.route.offline_model",
       "t1.route.health_filter",
       "t1.route.quota_filter",
-      "t1.route.parent_fallback",
-      "t1.route.target_logical_fallback",
+      "t1.route.no_policy_no_switch",
+      "t1.route.next_model_switch",
+      "t1.route.request_no_fallback",
       "t1.task.running_succeeded",
       "t1.task.cancelled",
       "t1.task.idempotency_conflict_different_body",

@@ -1,16 +1,22 @@
 import contextlib
 import importlib.util
 import io
+import json
+import os
 from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 
 SCRIPT_PATH = Path(__file__).parents[2] / "start.py"
+sys.path.insert(0, str(SCRIPT_PATH.parent))
+
+import stop
 
 
 def _load_start_script():
@@ -22,7 +28,148 @@ def _load_start_script():
     return module
 
 
+class BuckyosStartInstallTreeTests(unittest.TestCase):
+    def test_non_linux_start_does_not_import_pwd(self) -> None:
+        module = _load_start_script()
+        with (
+            patch.object(stop, "needs_root", return_value=False),
+            patch.dict(sys.modules, {"pwd": None}),
+            patch.object(subprocess, "run") as run,
+        ):
+            module.take_back_install_tree(Path("."), install_all=True)
+        run.assert_not_called()
+
+
+@unittest.skipIf(os.name == "nt", "Linux node_daemon identity")
+class BuckyosStartLinuxRootTests(unittest.TestCase):
+    def _run_as_linux_developer(self, args, root, sudo_returncode=0):
+        module = _load_start_script()
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append(command)
+            return subprocess.CompletedProcess(command, sudo_returncode)
+
+        def run_update(command, update_args):
+            calls.append([command, *update_args])
+            return 0
+
+        def run_make_config(group, target, edition):
+            calls.append(["make_config", group])
+
+        with (
+            patch.object(stop, "system", "Linux"),
+            patch.object(stop, "_buckyos_root", return_value=root),
+            patch.object(Path, "home", return_value=root),
+            patch.object(os, "geteuid", return_value=1000),
+            patch.object(module, "resolve_buckyos_root", return_value=root),
+            patch.object(module, "_prepare_ext_tools"),
+            patch.object(module, "_sdk_tool_distribution_ready", return_value=True),
+            patch.object(module, "_run_command", side_effect=run_update),
+            patch.object(module, "_run_make_config", side_effect=run_make_config),
+            patch.object(subprocess, "run", side_effect=run),
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+        ):
+            result = module.main(args)
+        return result, calls, stdout.getvalue()
+
+    def test_update_runs_as_the_developer_between_root_stop_and_root_start(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ("bin", "libexec", "etc", "data/cache", "local"):
+                (root / name).mkdir(parents=True)
+            result, calls, _ = self._run_as_linux_developer([], root)
+
+            self.assertEqual(result, 0)
+            self.assertEqual(calls[0], ["sudo", "true"])
+            self.assertEqual(calls[1][:2], ["sudo", "env"])
+            self.assertEqual(calls[1][-1], str(Path(stop.__file__).resolve()))
+            self.assertEqual(calls[2][:3], ["sudo", "chown", "-R"])
+            self.assertEqual(calls[2][4:], [str(root / name) for name in ("bin", "libexec", "etc", "data/cache")])
+            self.assertEqual(calls[3], ["buckyos-update", "--app=buckyos"])
+            self.assertEqual(calls[4][:2], ["sudo", "env"])
+            self.assertEqual(calls[4][-1], "import start; start.start_system()")
+            self.assertEqual(len(calls), 5)
+
+    def test_fresh_install_takes_back_the_whole_tree_and_generates_config_as_the_developer(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            result, calls, _ = self._run_as_linux_developer(["--all"], root)
+
+            self.assertEqual(result, 0)
+            self.assertEqual(calls[2][:3], ["sudo", "chown", "-R"])
+            self.assertEqual(calls[2][4:], [str(root / ".")])
+            self.assertEqual(calls[3], ["buckyos-update", "--app=buckyos", "--all"])
+            self.assertEqual(calls[4], ["make_config", "dev"])
+            self.assertEqual(calls[5][-1], "import start; start.start_system()")
+
+    def test_skip_update_only_restarts_as_root(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            result, calls, _ = self._run_as_linux_developer(["--skip-update"], Path(temporary))
+
+            self.assertEqual(result, 0)
+            self.assertEqual([call[1] for call in calls], ["true", "env", "env"])
+
+    def test_refused_sudo_stops_before_any_side_effects(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            result, calls, stdout = self._run_as_linux_developer(["--all"], Path(temporary), sudo_returncode=1)
+
+            self.assertEqual(result, 2)
+            self.assertEqual(calls, [["sudo", "true"]])
+            self.assertIn("needs sudo", stdout)
+
+
 class BuckyosStartEntrypointTests(unittest.TestCase):
+    def setUp(self) -> None:
+        euid = patch.object(os, "geteuid", return_value=0, create=True)
+        euid.start()
+        self.addCleanup(euid.stop)
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(Path, "home", return_value=self.home))
+        # A test that gets as far as start_system must not find this machine's BuckyOS.
+        self.enterContext(patch.dict(os.environ, {"BUCKYOS_ROOT": str(self.home / "buckyos")}))
+
+    def test_invalid_dev_override_stops_before_stopping_existing_services(self) -> None:
+        module = _load_start_script()
+        path = self.home / ".buckycli" / "buckyos_boot.toml"
+        path.parent.mkdir()
+        key = "services/aicc/settings"
+        for args in (["--all"], ["--reinstall", "devtest_ood1"]):
+            for marker in (None, "buckyos.aicc.settings.v0", 1):
+                with self.subTest(args=args, marker=marker):
+                    settings = {"providers": [], "test_secret": "secret-never-log"}
+                    if marker is not None:
+                        settings["schema"] = marker
+                    path.write_text(f'"{key}" = """\n{json.dumps(settings)}\n"""\n', encoding="utf-8", newline="\n")
+                    with (
+                        patch.object(module, "_sdk_tool_distribution_ready", return_value=True),
+                        patch.object(module, "kill_all_processes") as stop_services,
+                        patch.object(module, "update_files") as update_files,
+                        contextlib.redirect_stderr(io.StringIO()) as errors,
+                    ):
+                        self.assertEqual(module.main(args), 2)
+                    stop_services.assert_not_called()
+                    update_files.assert_not_called()
+                    message = errors.getvalue()
+                    for detail in (str(path), key, "buckyos.aicc.settings.v1"):
+                        self.assertIn(detail, message)
+                    self.assertNotIn("secret-never-log", message)
+
+    def test_dev_override_checks_the_effective_static_value(self) -> None:
+        module = _load_start_script()
+        path = self.home / ".buckycli" / "buckyos_boot.toml"
+        path.parent.mkdir()
+        key = "services/aicc/settings"
+        module._check_dev_boot_override("dev")
+        path.write_text(f'"{key}" = """\n{{}}\n"""\n', encoding="utf-8")
+        for group in ("release", None):
+            module._check_dev_boot_override(group)
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(f'"{key}" = """\n{{"schema":"buckyos.aicc.settings.v1","providers":[]}}\n"""\n')
+        module._check_dev_boot_override("dev")
+        path.write_text(f'"{key}" = """\n{{{{ generated_settings }}}}\n"""\n', encoding="utf-8")
+        module._check_dev_boot_override("dev")
+
     def test_invalid_arguments_stop_before_any_side_effects(self) -> None:
         for args in (
             ["--release"],
@@ -63,6 +210,7 @@ class BuckyosStartEntrypointTests(unittest.TestCase):
                 with (
                     tempfile.TemporaryDirectory() as temporary,
                     patch.object(module, "resolve_buckyos_root", return_value=Path(temporary)),
+                    patch.object(module, "_prepare_ext_tools"),
                     patch.object(module, "_sdk_tool_distribution_ready", return_value=True),
                     patch.object(module, "kill_all_processes") as kill_all,
                     patch.object(module, "update_files") as update_files,
@@ -110,6 +258,7 @@ class BuckyosStartEntrypointTests(unittest.TestCase):
 
             with (
                 patch.object(module, "resolve_buckyos_root", return_value=root),
+                patch.object(module, "_prepare_ext_tools"),
                 patch.object(module, "_sdk_tool_distribution_ready", return_value=True),
                 patch.object(module, "kill_all_processes"),
                 patch.object(module, "update_files", side_effect=update) as update_files,
@@ -153,6 +302,7 @@ class BuckyosStartEntrypointTests(unittest.TestCase):
 
             with (
                 patch.object(module, "resolve_buckyos_root", return_value=root),
+                patch.object(module, "_prepare_ext_tools"),
                 patch.object(module, "_sdk_tool_distribution_ready", return_value=True),
                 patch.object(module, "kill_all_processes"),
                 patch.object(module, "_run_command", side_effect=install) as run_command,
@@ -197,6 +347,7 @@ class BuckyosStartEntrypointTests(unittest.TestCase):
 
                 with (
                     patch.object(module, "resolve_buckyos_root", return_value=root),
+                    patch.object(module, "_prepare_ext_tools"),
                     patch.object(module, "_sdk_tool_distribution_ready", return_value=True),
                     patch.object(module, "kill_all_processes"),
                     patch.object(module, "_run_command", side_effect=install),
@@ -220,6 +371,7 @@ class BuckyosStartEntrypointTests(unittest.TestCase):
 
             with (
                 patch.object(module, "resolve_buckyos_root", return_value=root),
+                patch.object(module, "_prepare_ext_tools"),
                 patch.object(module, "_sdk_tool_distribution_ready", return_value=True),
                 patch.object(module, "kill_all_processes"),
                 patch.object(module, "_run_command", return_value=0),
@@ -254,6 +406,7 @@ class BuckyosStartEntrypointTests(unittest.TestCase):
 
             with (
                 patch.object(module, "resolve_buckyos_root", return_value=root),
+                patch.object(module, "_prepare_ext_tools"),
                 patch.object(module, "_sdk_tool_distribution_ready", return_value=True),
                 patch.object(module, "kill_all_processes"),
                 patch.object(module, "_run_command", side_effect=install),
@@ -315,19 +468,300 @@ class BuckyosStartEntrypointTests(unittest.TestCase):
             with (
                 patch.object(module, "_find_command", return_value="docker"),
                 patch.object(module.platform, "machine", return_value="x86_64"),
+                patch.object(module.platform, "system", return_value="Linux"),
+                patch.dict(module.os.environ, {}, clear=False),
                 patch.object(module.subprocess, "run", side_effect=fake_run),
             ):
-                self.assertEqual(module._missing_paios_images(root), ["paios/exttool:latest-amd64"])
+                module.os.environ.pop("BUCKYOS_TOOLS_VOLUME", None)
+                self.assertEqual(module._missing_paios_images(root), {"exttool": "paios/exttool:latest-amd64"})
                 self.assertEqual(inspected, ["local/aios-test:latest-amd64", "paios/exttool:latest-amd64"])
+
+                # The seed image only matters while the tools volume is new.
+                (root / "tools").mkdir()
+                (root / "tools" / ".buckyos-seeded").touch()
+                inspected.clear()
+                self.assertEqual(module._missing_paios_images(root), {})
+                self.assertEqual(inspected, ["local/aios-test:latest-amd64"])
 
                 (root / "bin" / "paios-images").mkdir(parents=True)
                 (root / "bin" / "paios-images" / "paios_images.json").write_text("{}", encoding="utf-8")
                 inspected.clear()
-                self.assertEqual(module._missing_paios_images(root), [])
+                self.assertEqual(module._missing_paios_images(root), {})
                 self.assertEqual(inspected, [])
 
             with patch.object(module, "_find_command", return_value=None):
-                self.assertEqual(module._missing_paios_images(Path(temporary) / "missing"), [])
+                self.assertEqual(module._missing_paios_images(Path(temporary) / "missing"), {})
+
+    def test_tools_volume_seeded_asks_docker_where_the_volume_is_not_this_root(self) -> None:
+        module = _load_start_script()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "tools").mkdir()
+            (root / "tools" / ".buckyos-seeded").touch()
+            calls = []
+
+            def fake_run(args, **kwargs):
+                calls.append(args)
+                return subprocess.CompletedProcess(args, 1)
+
+            with patch.object(module.subprocess, "run", side_effect=fake_run):
+                with patch.object(module.platform, "system", return_value="Darwin"):
+                    self.assertFalse(module._tools_volume_seeded("docker", root))
+                with (
+                    patch.object(module.platform, "system", return_value="Linux"),
+                    patch.dict(module.os.environ, {"BUCKYOS_TOOLS_VOLUME": "plain"}),
+                ):
+                    self.assertFalse(module._tools_volume_seeded("docker", root))
+            self.assertEqual(calls, [["docker", "volume", "inspect", "buckyos-tools"]] * 2)
+
+    def test_missing_seed_image_is_a_note_not_a_deploy_warning(self) -> None:
+        module = _load_start_script()
+        cases = {
+            "seed only": {"exttool": "paios/exttool:latest-amd64"},
+            "worker": {"aios": "local/aios-test:latest-amd64"},
+        }
+        for name, missing in cases.items():
+            with self.subTest(name), patch.object(module, "_missing_paios_images", return_value=missing):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    module._warn_missing_paios_images(Path("/nonexistent"))
+                text = output.getvalue()
+                if "aios" in missing:
+                    self.assertIn("fail to deploy", text)
+                    # A local override is built, not pulled.
+                    self.assertNotIn("docker pull", text)
+                    self.assertIn("./build_aios --local-test", text)
+                else:
+                    self.assertNotIn("fail to deploy", text)
+                    self.assertIn("Note: seed image paios/exttool:latest-amd64 missing", text)
+                    self.assertIn("docker pull paios/exttool:latest-amd64", text)
+
+
+class BuckyosStartMigrateTests(unittest.TestCase):
+    """migrate_data around a node_updater that is replaced by `convert`."""
+
+    def setUp(self) -> None:
+        self.module = _load_start_script()
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.formats = {"aiworkspace": "format 1.4 (from 1.2)"}
+        self.migrations = 0
+        self.updater = self.root / "bin" / "node-updater" / f"node_updater{'.exe' if os.name == 'nt' else ''}"
+        for name, content in {
+            self.updater.relative_to(self.root): "",
+            "local/system_config/db": "config",
+            "local/system_config/blobs/1": "blob",
+            "data/aicc/aicc-usage-log.db": "usage 11",
+            "data/aicc/aicc-usage-log.db-wal": "usage wal",
+            "data/aiworkspace/workspaces/ws_1/doc.sqlite": "doc 1.2",
+            "data/aiworkspace/workspaces/ws_1/local.sqlite": "local",
+            "data/home/alice/agents/jarvis/.cache/browser.db": "not a service's",
+            "storage/named_store1/named_store.db": "objects",
+        }.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+
+    def _migrate(self, convert=lambda root: None, **report):
+        report = {"status": "success", "recovery": "committed", "changed_areas": 1, "reason": "", **report}
+
+        def run_migrate(updater, root, target_build):
+            self.assertEqual((updater, root, target_build), (self.updater, self.root, "0.7.0+build1"))
+            self.migrations += 1
+            convert(root)
+            return report
+
+        def run(command, **_kwargs):
+            self.assertEqual(command, [str(self.updater), "--identity"])
+            identity = {"target_build": "0.7.0+build1", "schemas": self.formats}
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(identity).encode())
+
+        with (
+            patch.object(subprocess, "run", side_effect=run),
+            patch.object(self.module, "_run_migrate", side_effect=run_migrate),
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+        ):
+            self.module.migrate_data(self.root)
+        return stdout.getvalue()
+
+    def _kept(self):
+        """The kept backups: time -> {file: content}."""
+        backups = self.root / self.module.MIGRATE_DIR
+        return [
+            {
+                path.relative_to(folder).as_posix(): path.read_text(encoding="utf-8")
+                for path in folder.rglob("*")
+                if path.is_file()
+            }
+            for folder in sorted(backups.glob("*/"))
+            if folder.is_dir()
+        ]
+
+    def test_only_what_was_converted_is_kept(self) -> None:
+        def convert(root):
+            (root / "data/aiworkspace/workspaces/ws_1/doc.sqlite").write_text("doc 1.4", encoding="utf-8")
+            (root / "data/aicc/aicc-usage-log.db").write_text("usage 12", encoding="utf-8")
+            (root / "data/aicc/aicc-usage-log.db-wal").unlink()
+            (root / "local/system_config/db").write_text("settings 2", encoding="utf-8")
+
+        stdout = self._migrate(convert)
+        self.assertEqual(
+            self._kept(),
+            [
+                {
+                    "data/aiworkspace/workspaces/ws_1/doc.sqlite": "doc 1.2",
+                    "data/aicc/aicc-usage-log.db": "usage 11",
+                    "data/aicc/aicc-usage-log.db-wal": "usage wal",
+                    "local/system_config/db": "config",
+                    "local/system_config/blobs/1": "blob",
+                }
+            ],
+        )
+        self.assertIn("data/aiworkspace/workspaces/ws_1/doc.sqlite", stdout)
+        self.assertNotIn("local.sqlite", stdout)
+
+    def test_runs_once_for_the_same_formats(self) -> None:
+        self._migrate(changed_areas=0)
+        self.assertEqual(self._kept(), [])
+        self.assertEqual(self._migrate(), "")
+        self.assertEqual(self.migrations, 1)
+        self.formats = {"aiworkspace": "format 1.5 (from 1.2, 1.4)"}
+        self._migrate(changed_areas=0)
+        self.assertEqual(self.migrations, 2)
+
+    def test_refused_data_stops_the_start_and_is_tried_again(self) -> None:
+        refused = {
+            "status": "unsupported_schema",
+            "recovery": "unchanged",
+            "changed_areas": 0,
+            "module": "named-store",
+            "area": "named_store.db",
+            "reason": "unrecognized layout",
+        }
+        for _ in range(2):
+            with self.assertRaises(SystemExit) as stopped:
+                self._migrate(**refused)
+            self.assertEqual(stopped.exception.code, 1)
+            self.assertEqual(self._kept(), [])
+        self.assertEqual(self.migrations, 2)
+
+    def test_an_interrupted_conversion_keeps_the_whole_backup(self) -> None:
+        def convert(root):
+            (root / "data/aiworkspace/workspaces/ws_1/doc.sqlite").write_text("half", encoding="utf-8")
+
+        with self.assertRaises(SystemExit):
+            self._migrate(convert, status="migration_failed", recovery="incomplete", reason="disk full")
+        (kept,) = self._kept()
+        self.assertEqual(kept["data/aiworkspace/workspaces/ws_1/doc.sqlite"], "doc 1.2")
+        self.assertIn("storage/named_store1/named_store.db", kept)
+        self.assertNotIn("data/home/alice/agents/jarvis/.cache/browser.db", kept)
+
+    def test_a_store_in_use_stops_before_the_conversion(self) -> None:
+        with patch.object(shutil, "copy2", side_effect=PermissionError("in use")), self.assertRaises(SystemExit):
+            self._migrate()
+        self.assertEqual((self.migrations, self._kept()), (0, []))
+
+    def test_a_root_without_node_updater_only_warns(self) -> None:
+        self.updater.unlink()
+        self.assertIn("is missing", self._migrate())
+        self.assertEqual(self.migrations, 0)
+
+    def test_skip_migrate_starts_without_it(self) -> None:
+        for args, expected in ((["--skip-update"], {}), (["--skip-update", "--skip-migrate"], {"migrate": False})):
+            with (
+                self.subTest(args=args),
+                patch.object(self.module, "kill_all_processes"),
+                patch.object(self.module, "_check_dev_boot_override"),
+                patch.object(self.module, "_root_access_ready", return_value=True),
+                patch.object(self.module, "resolve_buckyos_root", return_value=self.root),
+                patch.object(self.module, "start_system") as start_system,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(self.module.main(args), 0)
+            start_system.assert_called_once_with(**expected)
+
+
+class BuckyosStartExtToolsSeedTests(unittest.TestCase):
+    """A dev root keeps tools/ across start.py runs; node_daemon seeds only a package it has no record of."""
+
+    def _root(self, temporary, *, record=None, seed_digest="sha256:new", with_tar=True) -> Path:
+        root = Path(temporary)
+        pin_dir = root / "bin" / "ext-tools"
+        pin_dir.mkdir(parents=True)
+        tar = "ext-core-1.3.1-darwin-arm64.tar.gz"
+        if with_tar:
+            (pin_dir / tar).write_bytes(b"payload")
+        pin = {"schema": "buckyos.ext-tools/v1", "packages": {"ext-core": {
+            "version": "1.3.1", "platforms": {"darwin-arm64": {"file": tar, "sha256": seed_digest, "size": 7}},
+        }}}
+        (pin_dir / "ext_tools.json").write_text(json.dumps(pin), encoding="utf-8")
+        if record is not None:
+            (root / "tools" / "installs").mkdir(parents=True)
+            base = {"id": "ext-core", "version": "1.1.0", "payload_digest": "sha256:old", "platform": "darwin-arm64", "origin": "seed"}
+            (root / "tools" / "installs" / "ext-core.json").write_text(json.dumps({**base, **record}), encoding="utf-8")
+        return root
+
+    def _drop(self, root: Path) -> list[str]:
+        with contextlib.redirect_stdout(io.StringIO()):
+            return _load_start_script().drop_stale_ext_tools_seed(root)
+
+    def test_an_older_seed_loses_its_record(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = self._root(temporary, record={})
+            self.assertEqual(self._drop(root), ["ext-core"])
+            self.assertFalse((root / "tools" / "installs" / "ext-core.json").exists())
+
+    def test_the_same_seed_rebuilt_under_its_version_loses_its_record(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = self._root(temporary, record={"version": "1.3.1"})
+            self.assertEqual(self._drop(root), ["ext-core"])
+
+    def test_what_stays(self) -> None:
+        cases = {
+            "the deployed seed is installed": ({"payload_digest": "sha256:new"}, {}),
+            "the Zone asked for it": ({"origin": "desired"}, {}),
+            "the seed has no tar": ({}, {"with_tar": False}),
+            "the seed is of another platform": ({"platform": "linux-x86_64"}, {}),
+        }
+        for name, (record, root_args) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as temporary:
+                root = self._root(temporary, record=record, **root_args)
+                self.assertEqual(self._drop(root), [])
+                self.assertTrue((root / "tools" / "installs" / "ext-core.json").is_file())
+
+    def test_nothing_to_compare(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            self.assertEqual(self._drop(Path(temporary)), [], "no seed deployed")
+            root = self._root(Path(temporary) / "fresh", record=None)
+            self.assertEqual(self._drop(root), [], "never installed: node_daemon seeds it anyway")
+            (root / "bin" / "ext-tools" / "ext_tools.json").write_text("{not json", encoding="utf-8")
+            self.assertEqual(self._drop(root), [])
+
+    @unittest.skipIf(os.name == "nt", "start_win.py starts Windows")
+    def test_start_system_drops_it_before_node_daemon_starts(self) -> None:
+        module = _load_start_script()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = self._root(temporary, record={})
+            executable = module.node_daemon_path(root)
+            executable.parent.mkdir(parents=True)
+            executable.write_text("", encoding="utf-8")
+            record = root / "tools" / "installs" / "ext-core.json"
+            seen = []
+
+            def spawn(args, env):
+                seen.append(record.exists())
+                return 1
+
+            with (
+                patch.object(stop, "needs_root", return_value=False),
+                patch.object(module, "resolve_buckyos_root", return_value=root),
+                patch.object(module, "_macos_gui_session", return_value=False),
+                patch.object(module, "_spawn_background", side_effect=spawn),
+                patch.object(module, "_warn_missing_paios_images"),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                module.start_system()
+            self.assertEqual(seen, [False])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,5 @@
 //! Inspect Stage：从已解析 App Document + 目标 Node + 安装参数生成
-//! `InstallPlan`（doc/App 安装协议.md §3.2、§4.5、§11.4）。
+//! `InstallPlan`（design/App 安装协议.md §3.2、§4.5、§11.4）。
 //!
 //! 硬规则：
 //! - target os/arch 来自用户选中的目标 Node 信息，禁止用 Control Panel
@@ -18,7 +18,7 @@ use buckyos_api::{
     AppDoc, AppDocumentRef, AppInstanceId, ContentLocation, DidResolutionSnapshot,
     InspectedContent, InstallError, InstallErrorCode, InstallInspection, InstallParams,
     InstallPlan, InstallPlanStatus, InstallPlanUse, InstallPolicy, InstallSourceIdentity,
-    InstallStage, InstallTarget, PackageSelector, PlanReadiness, PlannedContent, ReadinessState,
+    InstallStage, InstallTarget, PackageSelector, PermissionItem, PlanReadiness, PlannedContent, ReadinessState,
     SelectedPackage, SubPkgDesc, SubPkgList, APP_INSTALL_SCHEMA_VERSION,
 };
 use buckyos_kit::buckyos_get_unix_timestamp;
@@ -62,17 +62,41 @@ pub struct PlannerInput<'a> {
     pub pikg: Option<&'a PikgInspection>,
 }
 
-/// AppDoc 未被调用方参数覆盖时的建议安装参数。普通安装只预选必需权限；
-/// SYSTEM_INTERNAL 延续自动确认语义，预选 AppDoc 声明的全部权限。
+/// AppDoc 未被调用方参数覆盖时的建议安装参数。普通安装只预选必需权限和通知权限
+/// （声明了就默认开，用户随时可以按应用关）；SYSTEM_INTERNAL 延续自动确认语义，
+/// 预选 AppDoc 声明的全部权限。
 pub fn default_install_params(app_doc: &AppDoc, policy: InstallPolicy) -> InstallParams {
     let mut params = InstallParams::default();
     params.permissions = app_doc
         .permissions
         .iter()
-        .filter(|permission| permission.required || policy.allow_auto_confirm())
+        .filter(|permission| {
+            permission.required
+                || permission.scope_path == buckyos_api::APP_PERMISSION_NOTIFY
+                || policy.allow_auto_confirm()
+        })
         .cloned()
         .collect();
     params
+}
+
+/// 升级时沿用已批准的权限；已安装版本还没有声明通知而新版本声明了，和新装一样默认开。
+pub fn inherited_permissions(
+    approved: &[PermissionItem],
+    installed: &AppDoc,
+    app_doc: &AppDoc,
+) -> Vec<PermissionItem> {
+    let declared = |doc: &AppDoc| {
+        doc.permissions
+            .iter()
+            .find(|item| item.scope_path == buckyos_api::APP_PERMISSION_NOTIFY)
+            .cloned()
+    };
+    let mut permissions = approved.to_vec();
+    if let (None, Some(item)) = (declared(installed), declared(app_doc)) {
+        permissions.push(item);
+    }
+    permissions
 }
 
 fn validate_permission_selection(app_doc: &AppDoc, install_params: &InstallParams) -> Vec<String> {
@@ -121,6 +145,16 @@ fn validate_permission_selection(app_doc: &AppDoc, install_params: &InstallParam
         }
     }
 
+    let has_share = |items: &[buckyos_api::PermissionItem], name: &str| items.iter().any(|p| p.scope_path == name);
+    for items in [&app_doc.permissions, &install_params.permissions] {
+        if has_share(items, buckyos_api::SHARE_OPEN_PERMISSION) && !has_share(items, buckyos_api::SHARE_DIRECTED_PERMISSION) {
+            issues.push("Open invitations require directed invitations".to_string());
+        }
+        if items.iter().any(|p| p.required && matches!(p.scope_path.as_str(), buckyos_api::SHARE_DIRECTED_PERMISSION | buckyos_api::SHARE_OPEN_PERMISSION)) {
+            issues.push("Resource invitation permissions must be optional".to_string());
+        }
+    }
+
     for required in app_doc.permissions.iter().filter(|item| item.required) {
         if !install_params
             .permissions
@@ -142,10 +176,14 @@ fn validate_permission_selection(app_doc: &AppDoc, install_params: &InstallParam
 // ---------------------------------------------------------------------------
 
 pub async fn build_install_plan(
-    input: PlannerInput<'_>,
+    mut input: PlannerInput<'_>,
     locator: &dyn ContentLocator,
 ) -> Result<InstallInspection, InstallError> {
     let app_doc = input.app_doc;
+    // A model App is started on demand by local-models, never at install (local-model-runtime-todo §4.6).
+    if app_doc.get_app_type() == buckyos_api::AppType::Model {
+        input.install_params.auto_start = false;
+    }
     let snapshot = input.snapshot;
     let app_instance_id = AppInstanceId::from_app_did(&snapshot.app_did, &input.owner_user_id)
         .map_err(|error| {
@@ -456,12 +494,17 @@ pub async fn build_install_plan(
                     estimated_download_bytes =
                         estimated_download_bytes.saturating_add(size.unwrap_or(0));
                 }
+                let format = if ObjId::new(&content_id).is_ok_and(|id| id.is_dir_object()) {
+                    "dir"
+                } else {
+                    "archive"
+                };
                 required_contents.push(PlannedContent {
                     content_id: content_id.clone(),
                     sub_pkg_name: Some(package.sub_pkg_name.clone()),
                     package_meta_id: Some(meta_id.clone()),
                     expected_docker_image_digest: None,
-                    format: Some("archive".to_string()),
+                    format: Some(format.to_string()),
                     size,
                 });
                 inspected_contents.push(InspectedContent {
@@ -567,6 +610,10 @@ pub async fn build_install_plan(
             estimated_download_bytes,
             warnings,
             inspected_at: now,
+            upgrade_from: None,
+            new_permissions: Vec::new(),
+            interrupts_service: false,
+            model: None,
         },
     })
 }
@@ -678,6 +725,119 @@ mod tests {
     }
 
     #[test]
+    fn notifications_are_approved_unless_the_installer_takes_them_out() {
+        let item = |scope: &str, required: bool| buckyos_api::PermissionItem {
+            scope_path: scope.to_string(),
+            required,
+            actions: vec![],
+            exp: None,
+        };
+        let owner = name_lib::DID::new("bns", "tester");
+        let mut doc = AppDoc::builder(buckyos_api::AppType::Web, "demo", "0.1.0", "tester", &owner)
+            .web_pkg(
+                SubPkgDesc::new("all.web.demo.tester.bns.did#0.1.0").package_meta_object_id(
+                    ObjId::new_by_raw("pkg".to_string(), vec![1; 32]),
+                ),
+            )
+            .build()
+            .unwrap();
+        let before = doc.clone();
+        doc.permissions = vec![
+            item("user/home", true),
+            item("zone/library", false),
+            item(buckyos_api::APP_PERMISSION_NOTIFY, false),
+        ];
+        let scopes = |params: &InstallParams| {
+            params
+                .permissions
+                .iter()
+                .map(|p| p.scope_path.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut params = default_install_params(&doc, InstallPolicy::Normal);
+        assert_eq!(scopes(&params), ["user/home", buckyos_api::APP_PERMISSION_NOTIFY]);
+        assert!(validate_permission_selection(&doc, &params).is_empty());
+        params.permissions.pop();
+        assert!(validate_permission_selection(&doc, &params).is_empty());
+
+        // an upgrade keeps what was approved; a version that starts to declare it is like a new install
+        let home = doc.permissions[0].clone();
+        let notify = doc.permissions[2].clone();
+        assert_eq!(
+            inherited_permissions(&[home.clone()], &before, &doc),
+            [home.clone(), notify]
+        );
+        assert_eq!(inherited_permissions(&[home.clone()], &doc, &doc), [home]);
+    }
+
+    /// A model App: the weights are a `dir` payload of the PackageMeta the feed brought, and the App is never
+    /// started by its installation, whatever the caller asked.
+    #[tokio::test]
+    async fn a_model_app_plans_its_weights_as_a_dir_and_does_not_start() {
+        struct Known(std::collections::BTreeMap<String, Value>);
+        #[async_trait]
+        impl ContentLocator for Known {
+            async fn locate(&self, content_id: &str) -> ContentLocation {
+                if self.0.contains_key(content_id) {
+                    ContentLocation::NamedStore
+                } else {
+                    ContentLocation::Missing
+                }
+            }
+            async fn load_json(&self, content_id: &str) -> Option<Value> {
+                self.0.get(content_id).cloned()
+            }
+        }
+        let owner = name_lib::DID::new("bns", "buckyos");
+        let weights = "cydir:5a4d8c3a6b7f0e1d2c3b4a5968778695a4b3c2d1e0f9e8d7c6b5a49382716051";
+        let mut meta = PackageMeta::new("all.model.tiny-q8-0.buckyos.bns.did", "1.0.0", "buckyos", &owner, None);
+        meta.size = 6144;
+        meta.content = weights.to_string();
+        let (meta_id, _) = meta.gen_obj_id();
+        let app_doc = AppDoc::builder(buckyos_api::AppType::Model, "tiny-q8-0", "1.0.0", "buckyos", &owner)
+            .other_pkg(
+                buckyos_api::MODEL_SUB_PKG_KEY,
+                SubPkgDesc::new("all.model.tiny-q8-0.buckyos.bns.did#1.0.0").package_meta_object_id(meta_id.clone()),
+            )
+            .build()
+            .unwrap();
+        let app_doc_object_id = app_doc.gen_obj_id().0;
+        let snapshot: DidResolutionSnapshot = serde_json::from_value(serde_json::json!({
+            "app_did": app_doc.app_did(), "doc_type": "app", "app_doc_object_id": app_doc_object_id,
+            "document_status": "Active",
+        }))
+        .unwrap();
+        let mut install_params = default_install_params(&app_doc, InstallPolicy::Normal);
+        install_params.auto_start = true;
+        let known = Known([(meta_id.to_string(), serde_json::to_value(&meta).unwrap())].into_iter().collect());
+        let inspection = build_install_plan(
+            PlannerInput {
+                app_doc: &app_doc,
+                app_doc_object_id,
+                snapshot: &snapshot,
+                policy: InstallPolicy::Normal,
+                plan_use: InstallPlanUse::FreshInstall,
+                task_id: "install-1".to_string(),
+                owner_user_id: "alice".to_string(),
+                target: macos_target("aarch64"),
+                install_params,
+                pikg: None,
+            },
+            &known,
+        )
+        .await
+        .unwrap();
+        assert!(!inspection.plan.install_params.auto_start);
+        let planned = inspection.plan.required_contents.iter().find(|content| content.content_id == weights).unwrap();
+        assert_eq!((planned.format.as_deref(), planned.size), (Some("dir"), Some(6144)));
+        assert_eq!(planned.package_meta_id.as_ref(), Some(&meta_id));
+        let located = inspection.status.contents.iter().find(|content| content.content_id == weights).unwrap();
+        assert_eq!(located.location, ContentLocation::Missing);
+        assert_eq!(inspection.status.estimated_download_bytes, 6144);
+        assert!(inspection.status.target_issues.is_empty(), "{:?}", inspection.status.target_issues);
+    }
+
+    #[test]
     fn docker_package_uses_linux_os_and_target_arch() {
         let selector = PackageSelector::for_platform("linux", "aarch64");
         let docker = package(Some("example/test:latest"));
@@ -692,6 +852,21 @@ mod tests {
             &docker,
             &macos_target("x86_64")
         ));
+    }
+
+    #[test]
+    fn an_aiws_bundle_matches_every_target() {
+        // AI Workspace controls carry no platform: their sub-package is selected wherever the package is inspected
+        let selector = SubPkgList::effective_selector(buckyos_api::AIWS_SUB_PKG, &package(None)).expect("aiws has a derived selector");
+        assert!(package_matches_target(&selector, &package(None), &macos_target("aarch64")));
+        assert!(package_matches_target(&selector, &package(None), &macos_target("x86_64")));
+    }
+
+    #[test]
+    fn an_ext_tools_payload_matches_its_own_platform() {
+        let selector = SubPkgList::effective_selector("ext_tools_darwin_arm64", &package(None)).expect("a platform key derives its selector");
+        assert!(package_matches_target(&selector, &package(None), &macos_target("aarch64")));
+        assert!(!package_matches_target(&selector, &package(None), &macos_target("x86_64")));
     }
 
     #[test]

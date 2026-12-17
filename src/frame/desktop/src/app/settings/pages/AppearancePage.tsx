@@ -1,13 +1,18 @@
-import { FormControlLabel, Switch, Slider, TextField } from '@mui/material'
+import { Button, Dialog, DialogActions, DialogContent, DialogTitle, Slider, TextField } from '@mui/material'
 import { useState } from 'react'
 import { useI18n } from '../../../i18n/provider'
 import { useSettingsSnapshot, useSettingsStore } from '../hooks/use-settings-store'
 import { Section } from '../components/shared/Section'
 import { WallpaperSection } from '../components/WallpaperSection'
+import { ZoneColorSection } from '../components/ZoneColorSection'
+import { mobileFeeds, type MobileFeed } from '../../../shared/appearance/model.ts'
 import { localeLabels } from '../../../mock/data'
 import type { AppContentLoaderProps } from '../../types'
 import type { GridDensity } from '../../../models/layout'
 import type { SupportedLocale, SystemPreferencesInput, ThemeMode } from '../../../models/ui'
+import { useDesktopUIStore, useDesktopUISnapshot } from '../../../models/DesktopUIDataModel'
+
+const mobileFeedLabels: Record<MobileFeed, string> = { homestation: 'HomeStation', activity: 'All activity' }
 
 const iconSizeOptions: { value: GridDensity; label: string }[] = [
   { value: 'small', label: 'Small' },
@@ -20,11 +25,10 @@ interface AppearancePageProps {
 }
 
 /** The desktop's current preferences, so one changed field is saved with all the others intact. */
-function currentPreferences(appProps: AppContentLoaderProps): SystemPreferencesInput {
+function currentPreferences(appProps: AppContentLoaderProps, locale: SupportedLocale): SystemPreferencesInput {
   return {
-    locale: appProps.locale as SupportedLocale,
+    locale,
     theme: appProps.themeMode === 'dark' ? 'dark' : 'light',
-    runtimeContainer: appProps.runtimeContainer as SystemPreferencesInput['runtimeContainer'],
     deadZoneTop: appProps.layoutState.deadZone.top,
     deadZoneBottom: appProps.layoutState.deadZone.bottom,
     deadZoneLeft: appProps.layoutState.deadZone.left,
@@ -69,11 +73,56 @@ function OpacitySlider({
   )
 }
 
-export function AppearancePage({ appProps }: AppearancePageProps) {
+/** Puts this device's desktop items back in the default arrangement, after a confirmation (it replaces the arrangement). */
+function RestoreDesktop() {
   const { t } = useI18n()
-  const { desktopIconSize, messagePreview } = useSettingsSnapshot()
+  const desktop = useDesktopUIStore()
+  const [confirming, setConfirming] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [restored, setRestored] = useState(false)
+  const restore = async () => {
+    setBusy(true)
+    await desktop.restoreDefaults()
+    setBusy(false)
+    setConfirming(false)
+    setRestored(true)
+  }
+  return (
+    <div className="mt-4 space-y-2">
+      <Button size="small" variant="outlined" disabled={busy} onClick={() => setConfirming(true)} data-testid="settings-restore-desktop">
+        {t('settings.appearance.restoreDesktop', 'Restore default desktop')}
+      </Button>
+      <p className="text-xs leading-5" style={{ color: 'var(--cp-muted)' }} role={restored ? 'status' : undefined} data-testid="settings-restore-desktop-note">
+        {restored
+          ? t('settings.appearance.restoreDesktopDone', 'The desktop is back in the default arrangement.')
+          : t('settings.appearance.restoreDesktopHint', 'Puts the icons and widgets on this device back in the default arrangement and adds back the default ones you removed. Nothing you added is removed.')}
+      </p>
+      <Dialog open={confirming} onClose={busy ? undefined : () => setConfirming(false)} fullWidth maxWidth="xs" data-testid="settings-restore-desktop-dialog">
+        <DialogTitle>{t('settings.appearance.restoreDesktopConfirm', 'Restore the default desktop?')}</DialogTitle>
+        <DialogContent>
+          <p className="text-sm leading-6" style={{ color: 'var(--cp-muted)' }}>
+            {t('settings.appearance.restoreDesktopDetail', 'The way you arranged the desktop on this device will be replaced. Other devices keep their arrangement.')}
+          </p>
+        </DialogContent>
+        <DialogActions>
+          <Button variant="text" disabled={busy} onClick={() => setConfirming(false)}>{t('common.cancel', 'Cancel')}</Button>
+          <Button variant="contained" disabled={busy} onClick={() => void restore()} data-testid="settings-restore-desktop-confirm">
+            {t('settings.appearance.restoreDesktopAction', 'Restore')}
+          </Button>
+        </DialogActions>
+      </Dialog>
+    </div>
+  )
+}
+
+export function AppearancePage({ appProps }: AppearancePageProps) {
+  const { t, preferredLocale } = useI18n()
+  const { desktopIconSize, mobileFeed } = useSettingsSnapshot()
   const store = useSettingsStore()
-  const save = (patch: Partial<SystemPreferencesInput>) => appProps.onSaveSettings({ ...currentPreferences(appProps), ...patch })
+  const desktop = useDesktopUIStore()
+  const { layoutState } = useDesktopUISnapshot()
+  const hasSystemInfo = layoutState?.pages.some((page) => page.items.some((item) => item.type === 'widget' && item.widgetType === 'system-info'))
+  const save = (patch: Partial<SystemPreferencesInput>) => appProps.onSaveSettings({ ...currentPreferences(appProps, preferredLocale), ...patch })
 
   return (
     <div className="space-y-4" data-testid="settings-appearance-page">
@@ -96,7 +145,7 @@ export function AppearancePage({ appProps }: AppearancePageProps) {
             select
             size="small"
             label={t('common.language', 'Language')}
-            value={appProps.locale}
+            value={preferredLocale}
             onChange={(event) => save({ locale: event.target.value as SupportedLocale })}
             SelectProps={{ native: true }}
             inputProps={{ 'data-testid': 'settings-language' }}
@@ -110,9 +159,25 @@ export function AppearancePage({ appProps }: AppearancePageProps) {
         </div>
       </Section>
 
+      <ZoneColorSection />
+
       <WallpaperSection pageCount={appProps.layoutState.pages.length} />
 
       <Section title={t('settings.appearance.desktop', 'Desktop')}>
+        <div className="mb-4 space-y-2">
+          <Button
+            size="small"
+            variant="outlined"
+            disabled={!desktop.canEditDesktop() || hasSystemInfo}
+            onClick={() => void desktop.addWidgetToDesktop('system-info')}
+            data-testid="settings-add-system-info"
+          >
+            {hasSystemInfo ? t('systemInfo.added', 'System info is on your desktop') : t('systemInfo.add', 'Add system info to desktop')}
+          </Button>
+          <p className="text-xs leading-5" style={{ color: 'var(--cp-muted)' }}>
+            {t('systemInfo.addHint', 'Shows the system version, signed-in account and Zone. Drag to move; use its context menu to remove.')}
+          </p>
+        </div>
         <TextField
           select
           size="small"
@@ -129,23 +194,7 @@ export function AppearancePage({ appProps }: AppearancePageProps) {
             </option>
           ))}
         </TextField>
-      </Section>
-
-      <Section title={t('settings.appearance.notifications', 'Notifications')}>
-        <FormControlLabel
-          control={
-            <Switch
-              checked={messagePreview}
-              onChange={(event) => store.setMessagePreview(event.target.checked)}
-              inputProps={{ 'aria-label': t('settings.appearance.messagePreview', 'Show message content in the status bar') }}
-              data-testid="settings-message-preview"
-            />
-          }
-          label={t('settings.appearance.messagePreview', 'Show message content in the status bar')}
-        />
-        <p className="mt-1 text-xs leading-5" style={{ color: 'var(--cp-muted)' }}>
-          {t('settings.appearance.messagePreviewHint', 'When off, the message list only says who wrote and how many messages are new. Applies to this device.')}
-        </p>
+        <RestoreDesktop />
       </Section>
 
       <Section title={t('settings.appearance.windows', 'Windows')}>
@@ -163,6 +212,26 @@ export function AppearancePage({ appProps }: AppearancePageProps) {
             testId="settings-background-opacity"
           />
         </div>
+      </Section>
+
+      <Section title={t('settings.mobileFeed.title', 'BuckyOS APP on your phone')}>
+        <TextField
+          select
+          size="small"
+          className="w-full sm:w-1/2"
+          label={t('settings.mobileFeed.label', 'Feed tab opens on')}
+          helperText={t('settings.mobileFeed.hint', 'What the feed tab shows first; you can switch between the two there.')}
+          value={mobileFeed}
+          onChange={(event) => store.setMobileFeed(event.target.value as MobileFeed)}
+          SelectProps={{ native: true }}
+          inputProps={{ 'data-testid': 'settings-mobile-feed' }}
+        >
+          {mobileFeeds.map((feed) => (
+            <option key={feed} value={feed}>
+              {t(`settings.mobileFeed.${feed}`, mobileFeedLabels[feed])}
+            </option>
+          ))}
+        </TextField>
       </Section>
     </div>
   )

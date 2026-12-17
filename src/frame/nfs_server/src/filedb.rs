@@ -131,164 +131,29 @@ pub struct GrantRow {
     pub revoked: bool,
 }
 
-const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS kv(
-  k TEXT PRIMARY KEY, v TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS entities(
-  node_id INTEGER PRIMARY KEY AUTOINCREMENT,
-  gen INTEGER NOT NULL DEFAULT 1,
-  kind TEXT NOT NULL,
-  owner TEXT,
-  created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS anchors(
-  node_id INTEGER PRIMARY KEY REFERENCES entities(node_id),
-  root_id TEXT NOT NULL,
-  ino INTEGER NOT NULL,
-  dev INTEGER NOT NULL DEFAULT 0,
-  path TEXT NOT NULL,
-  size INTEGER,
-  mtime INTEGER,
-  qcid TEXT,
-  full_hash TEXT,
-  state TEXT NOT NULL DEFAULT 'ok'
-);
-CREATE INDEX IF NOT EXISTS idx_anchors_path ON anchors(root_id, path);
-CREATE INDEX IF NOT EXISTS idx_anchors_ino ON anchors(root_id, ino);
-CREATE TABLE IF NOT EXISTS namespace_bindings(
-  entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
-  parent_node_id INTEGER NOT NULL REFERENCES entities(node_id),
-  name TEXT NOT NULL,
-  target_type TEXT NOT NULL,
-  target_node_id INTEGER,
-  target_obj_id TEXT,
-  binding_type TEXT NOT NULL DEFAULT 'reference',
-  state TEXT NOT NULL DEFAULT 'ok',
-  created_at INTEGER NOT NULL,
-  UNIQUE(parent_node_id, name)
-);
-CREATE TABLE IF NOT EXISTS views(
-  node_id INTEGER PRIMARY KEY REFERENCES entities(node_id),
-  view_id TEXT UNIQUE NOT NULL,
-  origin TEXT NOT NULL DEFAULT 'auto',
-  title TEXT NOT NULL,
-  generation INTEGER NOT NULL DEFAULT 1,
-  stale INTEGER NOT NULL DEFAULT 0,
-  query_json TEXT
-);
-CREATE TABLE IF NOT EXISTS view_groups(
-  node_id INTEGER PRIMARY KEY REFERENCES entities(node_id),
-  view_node_id INTEGER NOT NULL REFERENCES views(node_id),
-  label TEXT NOT NULL,
-  by_dim TEXT,
-  ord INTEGER NOT NULL DEFAULT 0,
-  UNIQUE(view_node_id, label)
-);
-CREATE TABLE IF NOT EXISTS view_base(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  view_node_id INTEGER NOT NULL,
-  group_node_id INTEGER,
-  target_type TEXT NOT NULL,
-  target_node_id INTEGER,
-  target_obj_id TEXT,
-  provenance_json TEXT,
-  ord INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_view_base ON view_base(view_node_id);
-CREATE TABLE IF NOT EXISTS view_patch(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  view_node_id INTEGER NOT NULL,
-  op TEXT NOT NULL,
-  target_type TEXT,
-  target_node_id INTEGER,
-  target_obj_id TEXT,
-  base_id INTEGER,
-  ord INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS collections(
-  node_id INTEGER PRIMARY KEY REFERENCES entities(node_id),
-  collection_id TEXT UNIQUE NOT NULL,
-  title TEXT NOT NULL,
-  description TEXT,
-  generation INTEGER NOT NULL DEFAULT 1,
-  owner TEXT
-);
-CREATE TABLE IF NOT EXISTS collection_nodes(
-  entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
-  collection_node_id INTEGER NOT NULL REFERENCES collections(node_id),
-  parent_group_node_id INTEGER,
-  node_type TEXT NOT NULL,
-  target_type TEXT,
-  target_node_id INTEGER,
-  target_obj_id TEXT,
-  name TEXT,
-  manual_order INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_coll_nodes ON collection_nodes(collection_node_id, parent_group_node_id);
-CREATE TABLE IF NOT EXISTS meta_records(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  anchor TEXT NOT NULL,
-  ns TEXT NOT NULL,
-  key TEXT NOT NULL,
-  value_json TEXT NOT NULL,
-  source_json TEXT NOT NULL,
-  confidence REAL,
-  visibility TEXT NOT NULL DEFAULT 'private',
-  updated_at INTEGER NOT NULL,
-  UNIQUE(anchor, ns, key)
-);
-CREATE INDEX IF NOT EXISTS idx_meta_anchor ON meta_records(anchor);
-CREATE TABLE IF NOT EXISTS grants(
-  cap_id TEXT PRIMARY KEY,
-  token_hash TEXT NOT NULL,
-  subtree TEXT NOT NULL,
-  ops_json TEXT NOT NULL,
-  audience TEXT,
-  expires_at INTEGER,
-  max_uses INTEGER,
-  revoked INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS acls(
-  root_id TEXT NOT NULL,
-  path TEXT NOT NULL,
-  inherit INTEGER NOT NULL DEFAULT 1,
-  entries_json TEXT NOT NULL,
-  updated_by TEXT NOT NULL,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY(root_id, path)
-);
-CREATE TABLE IF NOT EXISTS content_index(
-  hash TEXT PRIMARY KEY,
-  root_id TEXT NOT NULL,
-  path TEXT NOT NULL,
-  size INTEGER NOT NULL,
-  mtime INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-"#;
+const SCHEMA: &str = include_str!("filedb.sql");
 
 impl FileDb {
     pub fn open(path: &Path) -> NfsResult<FileDb> {
         let conn = Connection::open(path)?;
+        Self::initialize(&conn)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.execute_batch(SCHEMA)?;
-        conn.execute_batch(crate::share::db::SCHEMA)?;
-        conn.execute_batch(crate::ndm::SCHEMA)?;
-        conn.execute_batch(crate::preview::SCHEMA)?;
         Ok(FileDb { conn: Mutex::new(conn) })
     }
 
     pub fn open_memory() -> NfsResult<FileDb> {
         let conn = Connection::open_in_memory()?;
-        conn.execute_batch(SCHEMA)?;
-        conn.execute_batch(crate::share::db::SCHEMA)?;
-        conn.execute_batch(crate::ndm::SCHEMA)?;
-        conn.execute_batch(crate::preview::SCHEMA)?;
+        Self::initialize(&conn)?;
         Ok(FileDb { conn: Mutex::new(conn) })
+    }
+
+    fn initialize(conn: &Connection) -> rusqlite::Result<()> {
+        buckyos_sqlite_schema::initialize(conn, 1, &[
+            SCHEMA, crate::share::db::SCHEMA, crate::ndm::SCHEMA,
+            crate::preview::SCHEMA, crate::archive::password::SCHEMA,
+        ])
     }
 
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -315,11 +180,12 @@ impl FileDb {
 
     /// Returns the persistent handle-signing key, creating it on first use.
     pub fn handle_key(&self) -> NfsResult<Vec<u8>> {
-        if let Some(hexkey) = self.kv_get("handle_key")? {
-            return hex::decode(&hexkey).map_err(|e| internal(format!("bad handle_key: {}", e)));
+        use buckyos_api::nfs_filedb::{parse_nfs_kv_key, NFS_KV_HANDLE_KEY};
+        if let Some(hexkey) = self.kv_get(NFS_KV_HANDLE_KEY)? {
+            return parse_nfs_kv_key(NFS_KV_HANDLE_KEY, &hexkey).map(|key| key.to_vec()).map_err(internal);
         }
         let key: [u8; 32] = rand::random();
-        self.kv_set("handle_key", &hex::encode(key))?;
+        self.kv_set(NFS_KV_HANDLE_KEY, &hex::encode(key))?;
         Ok(key.to_vec())
     }
 
@@ -1265,6 +1131,12 @@ impl FileDb {
         Ok(())
     }
 
+    pub fn meta_delete(&self, anchor: &str, ns: &str, key: &str) -> NfsResult<()> {
+        let conn = self.lock();
+        conn.execute("DELETE FROM meta_records WHERE anchor=?1 AND ns=?2 AND key=?3", params![anchor, ns, key])?;
+        Ok(())
+    }
+
     /// ns filter supports exact names and trailing-wildcard patterns like "ai.*".
     pub fn meta_get(&self, anchors: &[String], ns_filter: &[String]) -> NfsResult<Vec<MetaRow>> {
         if anchors.is_empty() {
@@ -1550,6 +1422,34 @@ pub enum CollectionPatchOp {
 mod tests {
     use super::*;
 
+    #[test]
+    fn owner_schema_requires_versioned_metadata_and_copy_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let filedb = dir.path().join("filedb.sqlite");
+        let copy = dir.path().join("copy.sqlite");
+        drop(FileDb::open(&filedb).unwrap());
+        drop(crate::copy::CopyJournal::open(dir.path()).unwrap());
+        for path in [&filedb, &copy] {
+            let conn = Connection::open(path).unwrap();
+            assert_eq!(
+                conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            conn.pragma_update(None, "user_version", 0).unwrap();
+        }
+        assert!(FileDb::open(&filedb).is_err());
+        assert!(crate::copy::CopyJournal::open(dir.path()).is_err());
+        for path in [&filedb, &copy] {
+            let conn = Connection::open(path).unwrap();
+            assert_eq!(
+                conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+    }
+
     fn db() -> FileDb {
         FileDb::open_memory().unwrap()
     }
@@ -1561,6 +1461,16 @@ mod tests {
         let k2 = d.handle_key().unwrap();
         assert_eq!(k1, k2);
         assert_eq!(k1.len(), 32);
+    }
+
+    #[test]
+    fn an_unreadable_handle_key_is_refused_not_replaced() {
+        let d = db();
+        let short = "ab".repeat(16);
+        d.kv_set("handle_key", &short).unwrap();
+        let err = d.handle_key().unwrap_err();
+        assert!(err.message.contains(buckyos_api::completed_install::PRE_RELEASE_DATA_HINT), "{}", err.message);
+        assert_eq!(d.kv_get("handle_key").unwrap(), Some(short));
     }
 
     #[test]

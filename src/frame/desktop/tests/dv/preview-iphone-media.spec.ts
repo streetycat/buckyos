@@ -29,7 +29,7 @@ async function loginThroughUi(page: Page, user = adminUser, password = adminPass
   await page.getByLabel('Username').fill(user)
   await page.getByLabel('Password').fill(password)
   await page.getByRole('button', { name: 'Sign In', exact: true }).click()
-  await expect(page.getByRole('button', { name: 'BuckyOS' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'BuckyOS', exact: true })).toBeVisible()
 }
 
 /** Chromium leaves `File.type` empty for HEIC: the upload must decide by the bytes. */
@@ -75,16 +75,18 @@ async function playsConverted(preview: Locator, portrait: boolean) {
 test.describe('iPhone media through HomeStation and the Preview Pipeline (real zone)', () => {
   test.use({ viewport: { width: 1440, height: 900 } })
 
-  test('without ffmpeg on the node: no repr, and HEIC reads as a format this browser lacks, not as damage', async ({ page }) => {
+  test('without ffmpeg on the node: no image profile, and HEIC reads as a format this browser lacks, not as damage', async ({ page }) => {
     test.skip(process.env.PREVIEW_DV_NO_FFMPEG !== '1', 'hide ffmpeg on the node first (e.g. mv /usr/bin/ffmpeg /usr/bin/ffmpeg.off), then set PREVIEW_DV_NO_FFMPEG=1')
     await loginThroughUi(page)
     await page.goto('/homestation')
     await expect(page.getByTestId('homestation')).toBeVisible({ timeout: 30_000 })
+    await page.getByTestId('hs-info-open').click()
     const photos = `HEIC without converter ${Date.now().toString(36)}`
     await publish(page, photos, [{ name: 'IMG_0101.HEIC', file: 'portrait_grid.heic', mimeType: '' }])
     const hello = (await (await page.request.post('/nfs/v1/hello', { data: { args: {} } })).json()).result
-    expect(hello.features).not.toContain('repr')
-    expect(hello.repr).toMatchObject({ available: false })
+    // Each converter is optional: LibreOffice alone still advertises `repr`, with `preview-document` only.
+    expect(hello.repr.profiles ?? []).not.toContain('preview-image')
+    expect(hello.repr.missing).toContain('ffmpeg')
     expect(hello.repr.detail).toContain('ffmpeg')
     await page.getByTestId('hs-nav-published').click()
     const card = page.getByTestId('hs-card').filter({ hasText: photos })
@@ -110,6 +112,7 @@ test.describe('iPhone media through HomeStation and the Preview Pipeline (real z
 
     await page.goto('/homestation')
     await expect(page.getByTestId('homestation')).toBeVisible({ timeout: 30_000 })
+    await page.getByTestId('hs-info-open').click()
     const run = Date.now().toString(36)
     const photos = `iPhone HEIC DV ${run}`
     await publish(page, photos, [

@@ -8,14 +8,19 @@
  *
  * `detectRuntimeProfile()` answers "can this Runtime directly consume X?" —
  * the answer feeds both the Direct decision and the Pipeline Target Profile.
+ *
+ * Pipeline documents are never Direct: the renderer shows what a Pipeline
+ * converts them to — a PDF (`preview-document`), an xlsx workbook
+ * (`preview-sheet`) or a self-contained HTML page (`preview-html`). xlsx /
+ * xlsm / csv / tsv are read by the sheet renderer itself.
  */
 
 import type { PreviewRendererType, PreviewRuntimeProfile } from './types'
 
 // ─── Extension → media type hints ───
 
-import { extensionOf, mediaTypeFromExtension } from 'buckyos/content'
-export { extensionOf, mediaTypeFromExtension } from 'buckyos/content'
+import { extensionOf, mediaTypeFromExtension, sniffMagic, stripMediaTypeParams } from 'buckyos/content'
+export { extensionOf, heifImageSize, mediaTypeFromExtension, sniffMagic, stripMediaTypeParams } from 'buckyos/content'
 
 const TEXT_APPLICATION_TYPES = new Set([
   'application/json',
@@ -44,96 +49,102 @@ const BASELINE_IMAGE_TYPES = [
 
 const GENERIC_CONTENT_TYPES = new Set(['', 'application/octet-stream', 'binary/octet-stream'])
 
+const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 
+/** Spreadsheets the sheet renderer reads itself. */
+const SHEET_TYPES: Record<string, string> = {
+  xlsx: XLSX_TYPE,
+  xlsm: 'application/vnd.ms-excel.sheet.macroenabled.12',
+  csv: 'text/csv',
+  tsv: 'text/tab-separated-values',
+}
+const SHEET_MEDIA_TYPES = new Set(Object.values(SHEET_TYPES))
 
-export function stripMediaTypeParams(value: string | undefined | null): string {
-  return (value ?? '').split(';')[0].trim().toLowerCase()
+export const DIAGRAM_MEDIA_TYPE = 'application/vnd.jgraph.mxfile'
+const DIAGRAM_EXTENSIONS = new Set(['drawio', 'dio'])
+
+export function looksLikeDiagram(bytes: Uint8Array | null | undefined): boolean {
+  if (!bytes || bytes.length === 0) return false
+  const head = new TextDecoder('utf-8').decode(bytes.subarray(0, Math.min(bytes.length, 512)))
+  return /^\uFEFF?\s*(?:<\?xml[^>]*\?>\s*)?(?:<!--[\s\S]*?-->\s*)*<(?:mxfile|mxGraphModel)[\s/>]/.test(head)
 }
 
-// ─── Bounded magic-byte probe ───
+export type PipelineDocumentProfile = 'preview-document' | 'preview-sheet' | 'preview-html'
 
-function ascii(bytes: Uint8Array, start: number, length: number): string {
-  let out = ''
-  for (let i = start; i < Math.min(bytes.length, start + length); i += 1) {
-    out += String.fromCharCode(bytes[i])
-  }
-  return out
+const OOXML = 'application/vnd.openxmlformats-officedocument'
+const ODF = 'application/vnd.oasis.opendocument'
+
+/** Documents shown as a Pipeline result, by extension: media type and the nfs_server profile that converts them. */
+const PIPELINE_DOCUMENTS: Record<string, [string, PipelineDocumentProfile]> = {
+  docx: [`${OOXML}.wordprocessingml.document`, 'preview-document'],
+  docm: ['application/vnd.ms-word.document.macroenabled.12', 'preview-document'],
+  dotx: [`${OOXML}.wordprocessingml.template`, 'preview-document'],
+  dotm: ['application/vnd.ms-word.template.macroenabled.12', 'preview-document'],
+  doc: ['application/msword', 'preview-document'],
+  wps: ['application/kswps', 'preview-document'],
+  wpt: ['application/kswpt', 'preview-document'],
+  odt: [`${ODF}.text`, 'preview-document'],
+  rtf: ['application/rtf', 'preview-document'],
+  pptx: [`${OOXML}.presentationml.presentation`, 'preview-document'],
+  pptm: ['application/vnd.ms-powerpoint.presentation.macroenabled.12', 'preview-document'],
+  ppsx: [`${OOXML}.presentationml.slideshow`, 'preview-document'],
+  potx: [`${OOXML}.presentationml.template`, 'preview-document'],
+  ppt: ['application/vnd.ms-powerpoint', 'preview-document'],
+  dps: ['application/ksdps', 'preview-document'],
+  dpt: ['application/ksdpt', 'preview-document'],
+  odp: [`${ODF}.presentation`, 'preview-document'],
+  odg: [`${ODF}.graphics`, 'preview-document'],
+  vsd: ['application/vnd.visio', 'preview-document'],
+  vsdx: ['application/vnd.ms-visio.drawing', 'preview-document'],
+  pub: ['application/vnd.ms-publisher', 'preview-document'],
+  hwp: ['application/x-hwp', 'preview-document'],
+  wpd: ['application/vnd.wordperfect', 'preview-document'],
+  pages: ['application/vnd.apple.pages', 'preview-document'],
+  key: ['application/vnd.apple.keynote', 'preview-document'],
+  xltx: [`${OOXML}.spreadsheetml.template`, 'preview-document'],
+  xls: ['application/vnd.ms-excel', 'preview-sheet'],
+  et: ['application/kset', 'preview-sheet'],
+  ett: ['application/ksett', 'preview-sheet'],
+  ods: [`${ODF}.spreadsheet`, 'preview-sheet'],
+  numbers: ['application/vnd.apple.numbers', 'preview-sheet'],
+  epub: ['application/epub+zip', 'preview-html'],
+  ipynb: ['application/x-ipynb+json', 'preview-html'],
+  md: ['text/markdown', 'preview-html'],
+  markdown: ['text/markdown', 'preview-html'],
 }
 
-function textHead(bytes: Uint8Array, length = 512): string {
-  // Skip a UTF-8 BOM and leading whitespace before looking at markup.
-  let start = 0
-  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) start = 3
-  return ascii(bytes, start, length).replace(/^\s+/, '')
+/** Other names the same documents arrive under (a server's or an OS's Content-Type). */
+const PIPELINE_ALIASES: [string, PipelineDocumentProfile][] = [
+  ['text/rtf', 'preview-document'],
+  ['application/x-visio', 'preview-document'],
+  ['application/visio', 'preview-document'],
+  ['application/vnd.ms-visio.viewer', 'preview-document'],
+  ['application/vnd.ms-visio.drawing.main+xml', 'preview-document'],
+]
+
+const PIPELINE_PROFILES = new Map<string, PipelineDocumentProfile>([...Object.values(PIPELINE_DOCUMENTS), ...PIPELINE_ALIASES])
+
+/** Text markup a Pipeline turns into a page; shown as plain text where no Pipeline does. */
+const TEXT_FALLBACK_TYPES = new Set(['ipynb', 'md'].map((ext) => PIPELINE_DOCUMENTS[ext][0]))
+
+/** The nfs_server profile that converts a Pipeline document; null for everything else. */
+export function pipelineDocumentProfile(mediaType: string | undefined | null): PipelineDocumentProfile | null {
+  return PIPELINE_PROFILES.get(stripMediaTypeParams(mediaType)) ?? null
 }
 
-/** HEVC-coded HEIF brands (image and sequence); `mif1`/`msf1` alone is generic HEIF. */
-const HEIC_BRANDS = new Set(['heic', 'heix', 'heim', 'heis', 'hevc', 'hevx', 'hevm', 'hevs'])
-
-function compatibleBrands(b: Uint8Array): string[] {
-  const size = (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]
-  const end = Math.min(b.length, size > 16 ? size : 16)
-  const brands: string[] = []
-  for (let at = 16; at + 4 <= end; at += 4) brands.push(ascii(b, at, 4))
-  return brands
+/** A document rendered only as what a Pipeline converts it to. */
+export function isPipelineDocument(mediaType: string | undefined | null): boolean {
+  return pipelineDocumentProfile(mediaType) !== null
 }
 
-/** Returns the confirmed media type of a byte prefix, or null when unknown. */
-export function sniffMagic(bytes: Uint8Array | null | undefined): string | null {
-  if (!bytes || bytes.length < 4) return null
-  const b = bytes
-  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png'
-  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg'
-  if (ascii(b, 0, 4) === 'GIF8') return 'image/gif'
-  if (ascii(b, 0, 4) === 'RIFF' && b.length >= 12) {
-    const form = ascii(b, 8, 4)
-    if (form === 'WEBP') return 'image/webp'
-    if (form === 'WAVE') return 'audio/wav'
-    if (form === 'AVI ') return 'video/x-msvideo'
-  }
-  if (b[0] === 0x42 && b[1] === 0x4d) return 'image/bmp'
-  if (b[0] === 0x00 && b[1] === 0x00 && b[2] === 0x01 && b[3] === 0x00) return 'image/x-icon'
-  if (ascii(b, 0, 4) === 'II*\0' || ascii(b, 0, 4) === 'MM\0*') return 'image/tiff'
-  if (ascii(b, 0, 4) === '8BPS') return 'image/vnd.adobe.photoshop'
-  if (ascii(b, 0, 5) === '%PDF-') return 'application/pdf'
-  if (b.length >= 12 && ascii(b, 4, 4) === 'ftyp') {
-    const brand = ascii(b, 8, 4)
-    if (brand === 'avif' || brand === 'avis') return 'image/avif'
-    if (HEIC_BRANDS.has(brand)) return 'image/heic'
-    if (brand === 'mif1' || brand === 'msf1') {
-      const compatible = compatibleBrands(b)
-      if (compatible.some((c) => c === 'avif' || c === 'avis')) return 'image/avif'
-      return compatible.some((c) => HEIC_BRANDS.has(c)) ? 'image/heic' : 'image/heif'
-    }
-    if (brand === 'qt  ') return 'video/quicktime'
-    if (brand === 'M4A ') return 'audio/mp4'
-    return 'video/mp4'
-  }
-  if (b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) {
-    return ascii(b, 0, 64).includes('webm') ? 'video/webm' : 'video/x-matroska'
-  }
-  if (ascii(b, 0, 4) === 'OggS') {
-    const head = ascii(b, 0, 96)
-    return head.includes('theora') ? 'video/ogg' : 'audio/ogg'
-  }
-  if (ascii(b, 0, 3) === 'ID3') return 'audio/mpeg'
-  if (b[0] === 0xff && (b[1] & 0xe6) === 0xe2 && (b[1] & 0x18) !== 0x08) return 'audio/mpeg'
-  if (ascii(b, 0, 4) === 'fLaC') return 'audio/flac'
-  if (b[0] === 0x50 && b[1] === 0x4b && (b[2] === 0x03 || b[2] === 0x05 || b[2] === 0x07)) {
-    return 'application/zip'
-  }
-  if (b[0] === 0x1f && b[1] === 0x8b) return 'application/gzip'
-  if (ascii(b, 0, 6) === '7z\xbc\xaf\x27\x1c') return 'application/x-7z-compressed'
-  if (ascii(b, 0, 4) === 'Rar!') return 'application/vnd.rar'
-  const head = textHead(b).toLowerCase()
-  if (head.startsWith('<?xml') || head.startsWith('<svg') || head.startsWith('<!doctype svg')) {
-    if (head.includes('<svg')) return 'image/svg+xml'
-    if (head.startsWith('<?xml')) return 'application/xml'
-  }
-  if (head.startsWith('<!doctype html') || head.startsWith('<html') || head.startsWith('<head') || head.startsWith('<body')) {
-    return 'text/html'
-  }
-  return null
+/** Extensions that also name plain-text files (a PEM `.key`, an SSH `.pub`): a document only when the bytes are not text. */
+const BINARY_ONLY_DOCUMENTS = new Set(['key', 'pub', 'pages', 'numbers'])
+
+function typeFromExtension(extension: string, textLike: boolean): string | undefined {
+  if (!extension) return undefined
+  if (textLike && BINARY_ONLY_DOCUMENTS.has(extension)) return mediaTypeFromExtension(extension)
+  if (DIAGRAM_EXTENSIONS.has(extension)) return DIAGRAM_MEDIA_TYPE
+  return SHEET_TYPES[extension] ?? PIPELINE_DOCUMENTS[extension]?.[0] ?? mediaTypeFromExtension(extension)
 }
 
 /** Conservative text heuristic over a bounded sample (no NULs, valid UTF-8, few control chars). */
@@ -164,6 +175,10 @@ export type MediaBasis = 'magic' | 'content-type' | 'extension' | 'text-heuristi
 export interface MediaClassification {
   mediaType: string
   rendererType: PreviewRendererType | null
+  /** The renderer takes the original bytes; false = only a Pipeline result (an Office document's PDF). */
+  direct: boolean
+  /** A Pipeline document that is text: shown by the text renderer where no Pipeline converts it. */
+  textFallback: boolean
   basis: MediaBasis
   extension: string
   /** True when bytes or a trusted header confirmed the type (not extension only). */
@@ -176,8 +191,12 @@ export function rendererForMediaType(mediaType: string): PreviewRendererType | n
   if (type === 'image/svg+xml') return 'svg'
   if (type.startsWith('image/')) return 'image'
   if (type === 'text/html' || type === 'application/xhtml+xml') return 'html'
-  if (type.startsWith('text/') || TEXT_APPLICATION_TYPES.has(type)) return 'text'
+  if (type === DIAGRAM_MEDIA_TYPE) return 'diagram'
+  if (SHEET_MEDIA_TYPES.has(type)) return 'sheet'
+  const profile = pipelineDocumentProfile(type)
+  if (profile) return profile === 'preview-sheet' ? 'sheet' : profile === 'preview-html' ? 'html' : 'pdf'
   if (type === 'application/pdf') return 'pdf'
+  if (type.startsWith('text/') || TEXT_APPLICATION_TYPES.has(type)) return 'text'
   if (type.startsWith('audio/') || type === 'application/ogg') return 'audio'
   if (type.startsWith('video/')) return 'video'
   return null
@@ -195,19 +214,23 @@ export function classifyMedia(input: {
   const extension = extensionOf(input.name)
   const magicType = sniffMagic(input.magic)
   const headerType = stripMediaTypeParams(input.contentType)
-  const extType = extension ? mediaTypeFromExtension(extension) : undefined
-  const hintType = input.hints?.map(stripMediaTypeParams).find((h) => h && !GENERIC_CONTENT_TYPES.has(h))
   const textLike = looksLikeText(input.magic)
+  const extType = typeFromExtension(extension, textLike)
+  const hintType = input.hints?.map(stripMediaTypeParams).find((h) => h && !GENERIC_CONTENT_TYPES.has(h))
 
   const finish = (mediaType: string, basis: MediaBasis, confirmed: boolean): MediaClassification => {
     let renderer = rendererForMediaType(mediaType)
+    const pipelineOnly = isPipelineDocument(mediaType)
     // HTML / SVG must at least be text — an extension alone never decides (§23.3 rule 5).
-    if (renderer && SENSITIVE_TEXT_RENDERERS.has(renderer) && input.magic && !textLike) {
+    if (renderer && !pipelineOnly && SENSITIVE_TEXT_RENDERERS.has(renderer) && input.magic && !textLike) {
       renderer = null
     }
-    return { mediaType, rendererType: renderer, basis, extension, confirmed }
+    return { mediaType, rendererType: renderer, direct: renderer !== null && !pipelineOnly, textFallback: textLike && TEXT_FALLBACK_TYPES.has(mediaType), basis, extension, confirmed }
   }
 
+  if (textLike && looksLikeDiagram(input.magic)) {
+    return finish(DIAGRAM_MEDIA_TYPE, 'magic', true)
+  }
   if (magicType) {
     // ZIP containers are frequently office documents: keep the richer hint.
     if (magicType === 'application/zip' && extType && extType !== 'application/zip') {
@@ -216,11 +239,16 @@ export function classifyMedia(input: {
     return finish(magicType, 'magic', true)
   }
   if (headerType && !GENERIC_CONTENT_TYPES.has(headerType)) {
-    // A generic text/plain header loses to a more specific extension hint.
-    if (headerType === 'text/plain' && extType && rendererForMediaType(extType) === 'text') {
-      return finish(extType, 'extension', true)
+    // A generic text header loses to a more specific extension hint.
+    const extRenderer = extType ? rendererForMediaType(extType) : null
+    if (extType && headerType !== extType && rendererForMediaType(headerType) === 'text' && (extRenderer === 'text' || extRenderer === 'sheet' || extRenderer === 'diagram' || isPipelineDocument(extType))) {
+      return finish(extType, 'extension', !isPipelineDocument(extType))
     }
     return finish(headerType, 'content-type', true)
+  }
+  // A sheet or Pipeline document named by its extension: the resolver's hint table does not know them all.
+  if (extType && (SHEET_MEDIA_TYPES.has(extType) || extType === DIAGRAM_MEDIA_TYPE || isPipelineDocument(extType))) {
+    return finish(extType, 'extension', false)
   }
   if (hintType) {
     return finish(hintType, 'extension', false)
@@ -231,7 +259,7 @@ export function classifyMedia(input: {
   if (textLike) {
     return finish('text/plain', 'text-heuristic', true)
   }
-  return { mediaType: 'application/octet-stream', rendererType: null, basis: 'unknown', extension, confirmed: false }
+  return { mediaType: 'application/octet-stream', rendererType: null, direct: false, textFallback: false, basis: 'unknown', extension, confirmed: false }
 }
 
 /** "PNG · image/png" style label for the Unsupported / Info states. */
@@ -284,6 +312,12 @@ function canPlay(element: HTMLMediaElement | null, type: string): boolean {
   }
 }
 
+/** PDFs are drawn by pdf.js where the Runtime has no built-in viewer and on touch devices; else by the viewer in an iframe. */
+export function pdfUsesPdfjs(runtime: PreviewRuntimeProfile = detectRuntimeProfile()): boolean {
+  if (!runtime.pdfInline) return true
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches
+}
+
 function pdfInlineSupported(): boolean {
   if (typeof navigator === 'undefined') return false
   const nav = navigator as Navigator & { pdfViewerEnabled?: boolean }
@@ -303,7 +337,7 @@ export function detectRuntimeProfile(): PreviewRuntimeProfile {
   const videoCandidates = ['video/mp4', 'video/webm', 'video/ogg', 'video/quicktime', 'video/x-matroska']
   const audioCandidates = ['audio/mpeg', 'audio/mp4', 'audio/aac', 'audio/wav', 'audio/ogg', 'audio/flac', 'audio/webm']
   runtimeProfile = {
-    acceptTypes: ['image', 'svg', 'text', 'html', 'audio', 'video', 'pdf'],
+    acceptTypes: ['image', 'svg', 'text', 'html', 'audio', 'video', 'pdf', 'sheet', 'diagram'],
     imageMediaTypes: [...BASELINE_IMAGE_TYPES, 'image/svg+xml'],
     videoMediaTypes: videoCandidates.filter((t) => canPlay(video, t)),
     audioMediaTypes: audioCandidates.filter((t) => canPlay(audio, t)),
@@ -354,7 +388,25 @@ export const DIRECT_SIZE_BUDGET: Record<PreviewRendererType, number> = {
   audio: Number.POSITIVE_INFINITY,
   video: Number.POSITIVE_INFINITY,
   pdf: Number.POSITIVE_INFINITY,
+  sheet: 30 * 1024 * 1024,
+  diagram: 32 * 1024 * 1024,
 }
+
+/** The long edges `thumbnail` comes in (nfs_server's ladder, `hello.repr.thumbnail_edges`). */
+export const THUMBNAIL_EDGES = [320, 640, 1280, 2048]
+
+/**
+ * The ladder edge for a picture shown in `viewport` (CSS px × `dpr`): the smallest one at least 80% of it (at most
+ * 1.25× upscaling), the largest when none is.
+ */
+export function thumbnailEdge(viewport: { width: number; height: number; dpr: number }, edges: readonly number[] = THUMBNAIL_EDGES): number {
+  const ladder = [...edges].sort((a, b) => a - b)
+  const wanted = Math.max(viewport.width, viewport.height) * viewport.dpr * 0.8
+  return ladder.find((edge) => edge >= wanted) ?? ladder[ladder.length - 1] ?? THUMBNAIL_EDGES[THUMBNAIL_EDGES.length - 1]
+}
+
+/** Rows of one sheet the sheet renderer shows before a truncation notice. */
+export const SHEET_ROW_LIMIT = 5000
 
 /** How much of a text file the text renderer reads before showing a truncation notice. */
 export const TEXT_READ_BUDGET = 2 * 1024 * 1024
@@ -365,7 +417,7 @@ export function decideDirect(
   runtime: PreviewRuntimeProfile,
 ): DirectDecision {
   const renderer = classification.rendererType
-  if (!renderer) return { ok: false, reason: 'no-renderer' }
+  if (!renderer || !classification.direct) return { ok: false, reason: 'no-renderer' }
   const type = classification.mediaType
   if (renderer === 'image' && !runtime.imageMediaTypes.includes(type)) {
     return { ok: false, reason: 'runtime-unsupported' }
@@ -377,94 +429,8 @@ export function decideDirect(
     const normalized = type === 'application/ogg' ? 'audio/ogg' : type
     if (!runtime.audioMediaTypes.includes(normalized)) return { ok: false, reason: 'runtime-unsupported' }
   }
-  if (renderer === 'pdf' && !runtime.pdfInline) {
-    return { ok: false, reason: 'runtime-unsupported' }
-  }
   if (typeof size === 'number' && size > DIRECT_SIZE_BUDGET[renderer]) {
     return { ok: false, reason: 'too-large' }
   }
   return { ok: true }
-}
-
-// ─── HEIF primary image size (`ispe` + `irot`, no decoding) ───
-
-interface IsoBox {
-  type: string
-  start: number
-  end: number
-}
-
-function isoBoxes(view: DataView, start: number, end: number): IsoBox[] {
-  const boxes: IsoBox[] = []
-  let at = start
-  while (at + 8 <= end) {
-    let size = view.getUint32(at)
-    const type = String.fromCharCode(view.getUint8(at + 4), view.getUint8(at + 5), view.getUint8(at + 6), view.getUint8(at + 7))
-    let header = 8
-    if (size === 1) {
-      if (at + 16 > end) break
-      size = Number(view.getBigUint64(at + 8))
-      header = 16
-    } else if (size === 0) {
-      size = end - at
-    }
-    if (size < header) break
-    boxes.push({ type, start: at + header, end: Math.min(end, at + size) })
-    at += size
-  }
-  return boxes
-}
-
-/**
- * Displayed size of a HEIF / HEIC primary image from the `meta` box of a
- * bounded prefix: the primary item's `ispe`, swapped for a 90°/270° `irot`.
- * Null when the prefix does not hold the box (or the file is no HEIF).
- */
-export function heifImageSize(bytes: Uint8Array): { width: number; height: number } | null {
-  try {
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-    const meta = isoBoxes(view, 0, bytes.length).find((b) => b.type === 'meta')
-    if (!meta) return null
-    const children = isoBoxes(view, meta.start + 4, meta.end)
-    const pitm = children.find((b) => b.type === 'pitm')
-    const iprp = children.find((b) => b.type === 'iprp')
-    if (!pitm || !iprp) return null
-    const primary = view.getUint8(pitm.start) === 0 ? view.getUint16(pitm.start + 4) : view.getUint32(pitm.start + 4)
-    const props = isoBoxes(view, iprp.start, iprp.end)
-    const ipco = props.find((b) => b.type === 'ipco')
-    if (!ipco) return null
-    const properties = isoBoxes(view, ipco.start, ipco.end)
-    let width = 0
-    let height = 0
-    let quarterTurns = 0
-    for (const ipma of props.filter((b) => b.type === 'ipma')) {
-      const version = view.getUint8(ipma.start)
-      const wideIndex = (view.getUint8(ipma.start + 3) & 1) === 1
-      let at = ipma.start + 4
-      const count = view.getUint32(at)
-      at += 4
-      for (let i = 0; i < count && at < ipma.end; i += 1) {
-        const item = version < 1 ? view.getUint16(at) : view.getUint32(at)
-        at += version < 1 ? 2 : 4
-        const associations = view.getUint8(at)
-        at += 1
-        for (let j = 0; j < associations; j += 1) {
-          const index = wideIndex ? view.getUint16(at) & 0x7fff : view.getUint8(at) & 0x7f
-          at += wideIndex ? 2 : 1
-          if (item !== primary || index === 0) continue
-          const property = properties[index - 1]
-          if (property?.type === 'ispe') {
-            width = view.getUint32(property.start + 4)
-            height = view.getUint32(property.start + 8)
-          } else if (property?.type === 'irot') {
-            quarterTurns = view.getUint8(property.start) & 3
-          }
-        }
-      }
-    }
-    if (!width || !height) return null
-    return quarterTurns % 2 === 1 ? { width: height, height: width } : { width, height }
-  } catch {
-    return null
-  }
 }

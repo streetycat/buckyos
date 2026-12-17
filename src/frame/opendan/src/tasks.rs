@@ -12,13 +12,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use buckyos_api::{
-    AckControlReq, CreateTaskExecutor, CreateTaskReq, GrantTaskAccessReq, RequestControlReq,
-    RunnerWriteEnvelope, Task, TaskAclGrantSpec, TaskAction, TaskControlAction, TaskDataScope,
+    AckControlReq, ControlAvailability, CreateTaskExecutor, CreateTaskReq, GrantTaskAccessReq,
+    RequestControlReq, RunnerWriteEnvelope, Task, TaskAclGrantSpec, TaskAction, TaskControlAction,
+    TaskControlProfile, TaskDataScope, UpdateControlProfileReq,
     TaskExecutor, TaskGrantScope, TaskGrantSubject, TaskManagerClient, TaskOutcome, TaskPhase,
     TaskWaitReason, TaskWaitReasonKind, OPENDAN_AGENT_TURN_TASK_SCHEMA_ID,
 };
 use agent_tool::xllm::XllmDeps;
-use agent_tool::{ShellTaskManager, ZoneShellTaskBackend, ZoneShellTasks};
+use agent_tool::{ZoneTaskMgrBackend, ZoneTaskResolver};
 use libopendan::host::Supervisor;
 use libopendan::protocol::*;
 use libopendan::runner::{TurnTaskEnd, TurnTaskOpen, TurnTaskSink, TurnTaskStatus};
@@ -62,6 +63,14 @@ pub trait TaskService: Send + Sync {
     /// Close as canceled: acknowledge the pending cancel, or request one
     /// first when the stop did not come from TaskMgr.
     async fn canceled(&self, task_id: &str) -> Result<(), String>;
+    /// The session is paused: the task is `Paused`, `message` says why.
+    async fn paused(&self, _task_id: &str, _message: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// The session is not paused (any more): a `Paused` task runs again.
+    async fn resumed(&self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// TaskMgr of the zone this process runs in. The client is taken from the
@@ -69,6 +78,42 @@ pub trait TaskService: Send + Sync {
 pub struct ZoneTaskService;
 
 impl ZoneTaskService {
+    /// The session did what `action` asks: the pending request for it is
+    /// acknowledged, or one is recorded first when the session moved by
+    /// itself.
+    async fn applied(client: &TaskManagerClient, task_id: &str, action: TaskControlAction) -> Result<(), String> {
+        let mut task = client.get_task(task_id).await.map_err(|e| e.to_string())?;
+        if task.pending_control.is_none() {
+            client
+                .request_control(RequestControlReq {
+                    task_id: task_id.to_string(),
+                    action,
+                    request_id: format!("session-{}:{task_id}:{}", action.to_string().to_lowercase(), libopendan::now_ms()),
+                    recursive: false,
+                    expected_revision: None,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            task = client.get_task(task_id).await.map_err(|e| e.to_string())?;
+        }
+        let Some(pending) = task.pending_control.clone() else {
+            return Err(format!("task {task_id} has no pending {action} to acknowledge"));
+        };
+        if pending.action != action {
+            return Err(format!("task {task_id} waits for {} while its session did {action}", pending.action));
+        }
+        client
+            .ack_control(AckControlReq {
+                envelope: envelope(&task),
+                request_id: pending.request_id,
+                applied: true,
+                reject_reason: None,
+            })
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     async fn client() -> Result<TaskManagerClient, String> {
         buckyos_api::get_buckyos_api_runtime()
             .map_err(|e| e.to_string())?
@@ -223,11 +268,13 @@ impl TaskService for ZoneTaskService {
     ) -> Result<(), String> {
         let client = Self::client().await?;
         last_message(&client, task_id, message).await;
-        client
-            .runner_fail(task_id, code, message, detail)
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        let task = client.runner_fail(task_id, code, message, detail).await.map_err(|e| e.to_string())?;
+        if let Some(req) = buckyos_api::turn_notice(&task, &task.creator.user_id) {
+            buckyos_api::get_buckyos_api_runtime().map_err(|e| e.to_string())?
+                .get_msg_center_client().await.map_err(|e| e.to_string())?
+                .notify_send(req).await.map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     async fn canceled(&self, task_id: &str) -> Result<(), String> {
@@ -271,23 +318,66 @@ impl TaskService for ZoneTaskService {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
+
+    async fn paused(&self, task_id: &str, message: &str) -> Result<(), String> {
+        Self::pause(task_id, message).await
+    }
+
+    async fn resumed(&self, task_id: &str) -> Result<(), String> {
+        Self::resume(task_id).await
+    }
 }
 
-/// xllm deps of a zone host: `shell` commands that outlive their wait are
-/// tasks of the zone's TaskMgr (`tool.shell/v1`), answered for by any
-/// process of the host; the process's own task manager is the fallback
-/// when TaskMgr cannot be reached. `read` reads object URLs through the
+impl ZoneTaskService {
+    async fn pause(task_id: &str, message: &str) -> Result<(), String> {
+        let client = Self::client().await?;
+        let task = client.get_task(task_id).await.map_err(|e| e.to_string())?;
+        if task.phase.is_terminal() {
+            return Ok(());
+        }
+        client
+            .runner_progress(task_id, None, Some(message.to_string()))
+            .await
+            .map_err(|e| e.to_string())?;
+        if task.phase == TaskPhase::Paused {
+            return Ok(());
+        }
+        if task.control_profile.pause != ControlAvailability::Available {
+            let task = client.get_task(task_id).await.map_err(|e| e.to_string())?;
+            client
+                .update_control_profile(UpdateControlProfileReq {
+                    envelope: envelope(&task),
+                    profile: TaskControlProfile {
+                        pause: ControlAvailability::Available,
+                        resume: ControlAvailability::Available,
+                        cancel: task.control_profile.cancel.clone(),
+                        updated_at: 0,
+                    },
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Self::applied(&client, task_id, TaskControlAction::Pause).await
+    }
+
+    async fn resume(task_id: &str) -> Result<(), String> {
+        let client = Self::client().await?;
+        let task = client.get_task(task_id).await.map_err(|e| e.to_string())?;
+        if task.phase != TaskPhase::Paused {
+            return Ok(());
+        }
+        Self::applied(&client, task_id, TaskControlAction::Resume).await
+    }
+}
+
+/// xllm deps of a zone host: `shell` commands that outlive their wait stay
+/// tasks of this process (`local:`, handed to the OS when the Loader
+/// ends); tasks a krpc tool started in the zone's TaskMgr (`t-`, e.g.
+/// `ask_user`) are read from TaskMgr. `read` reads object URLs through the
 /// Zone's Providers with the agent's session.
-pub fn zone_xllm_deps(agent_did: &str, owner_user: Option<String>) -> XllmDeps {
+pub fn zone_xllm_deps() -> XllmDeps {
     let mut deps = XllmDeps::default();
-    let shell_tasks = ZoneShellTasks::new(
-        Arc::new(ZoneShellTaskBackend),
-        agent_did,
-        owner_user,
-        deps.local_tasks.clone(),
-    );
-    deps.buckyos_tasks = shell_tasks.resolver(None);
-    deps.shell_tasks = Some(shell_tasks);
+    deps.buckyos_tasks = Some(ZoneTaskResolver::new(Arc::new(ZoneTaskMgrBackend)));
     deps.node_executor = agent_tool::runtime::node::SocksNodeConnector::from_buckyos_runtime()
         .map(|c| c as Arc<dyn agent_tool::runtime::node::NodeExecutorConnector>);
     deps.url_reader = Some(Arc::new(agent_did_object_lib::ObjectUrlReader::builtin()));
@@ -308,27 +398,28 @@ pub struct TurnTasks {
     pub owner: Option<String>,
 }
 
-fn wait_reason(w: &WaitingFor, message: &str) -> TaskWaitReason {
-    // A question asked through a notification: the user's human task.
-    if w.kind == WaitingKind::Input && !w.human_tasks.is_empty() {
-        return TaskWaitReason {
-            kind: TaskWaitReasonKind::HumanInput,
-            code: Some("ask_user".to_string()),
-            related_task_id: w.human_tasks.first().cloned(),
-            message: Some(message.to_string()),
-        };
-    }
-    let (kind, code) = match w.kind {
-        WaitingKind::Children => (TaskWaitReasonKind::ChildTask, "sub_sessions"),
-        WaitingKind::Tool => (TaskWaitReasonKind::Dependency, "tool"),
-        WaitingKind::Event => (TaskWaitReasonKind::External, "event"),
-        WaitingKind::Input => (TaskWaitReasonKind::Other, "input"),
+/// Why a waiting Turn waits, in TaskMgr's terms, from what the session
+/// follows.
+fn wait_reason(status: &TurnTaskStatus) -> TaskWaitReason {
+    let (kind, code) = if !status.children.is_empty() {
+        (TaskWaitReasonKind::ChildTask, "sub_sessions")
+    } else if !status.tasks.is_empty() {
+        (TaskWaitReasonKind::Dependency, "tool")
+    } else if status.needs_input {
+        (TaskWaitReasonKind::Other, "input")
+    } else {
+        (TaskWaitReasonKind::External, "event")
     };
     TaskWaitReason {
         kind,
         code: Some(code.to_string()),
-        related_task_id: None,
-        message: Some(message.to_string()),
+        // The task the Turn waits for (a question's human task included).
+        related_task_id: status
+            .tasks
+            .first()
+            .filter(|_| status.children.is_empty())
+            .cloned(),
+        message: Some(status.message.clone()),
     }
 }
 
@@ -347,6 +438,7 @@ impl TurnTaskSink for TurnTasks {
                     "session_kind": turn.kind,
                     "turn": turn.turn,
                     "inputs": turn.inputs,
+                    "input_keys": turn.input_keys,
                 }),
                 parent_id: turn.parent_task.clone(),
                 idempotency_key: format!(
@@ -360,12 +452,12 @@ impl TurnTaskSink for TurnTasks {
     }
 
     async fn update(&self, task_id: &str, status: &TurnTaskStatus) -> Result<(), String> {
-        match (&status.waiting_for, status.run_state) {
-            (Some(w), RunState::Waiting) => {
-                self.tasks
-                    .waiting(task_id, wait_reason(w, &status.message))
-                    .await
-            }
+        if status.paused.is_some() {
+            return self.tasks.paused(task_id, &status.message).await;
+        }
+        self.tasks.resumed(task_id).await?;
+        match status.run_state {
+            RunState::Waiting => self.tasks.waiting(task_id, wait_reason(status)).await,
             _ => {
                 self.tasks
                     .running(
@@ -463,12 +555,13 @@ impl CancelBridge {
                 format!("stop:task:{task_id}"),
                 ControlCommand::Stop {
                     reason: Some(format!("task {task_id} was canceled")),
-                    // The task of a Goal Session's Turn is one Activation:
-                    // canceling it never ends the Goal.
-                    scope: if e.kind == SessionKind::Goal {
-                        StopScope::Turn
-                    } else {
+                    // The task is one Turn. In a conversation or a Goal
+                    // Session canceling it stops that message / Activation;
+                    // a Work's task is the work itself.
+                    scope: if e.kind == SessionKind::Work {
                         StopScope::Session
+                    } else {
+                        StopScope::Turn
                     },
                 },
             );

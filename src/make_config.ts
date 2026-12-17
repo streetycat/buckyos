@@ -306,6 +306,8 @@ function makeGlobalEnvConfig(
 
 // Build (or rebuild) the user env dir <envRoot>/<zone_id> with provision.
 // Mirrors the create_user_env + create_node_configs part of make_identity_files.
+const START_CONFIG_SCHEMA = "buckyos.start_config.v1";
+
 export async function buildUserEnv(
   params: OODGroupParams,
   envRoot: string,
@@ -339,6 +341,10 @@ export async function buildUserEnv(
     ownerKeyPair: keyPairs.ownerKeyPair,
     deviceKeyPair: keyPairs.deviceKeyPair,
   });
+  const startConfigPath = path.join(userDir, params.node_name, "start_config.json");
+  const startConfig = readJsonObject(startConfigPath);
+  startConfig.schema = START_CONFIG_SCHEMA;
+  writeJson(startConfigPath, startConfig);
   return userDir;
 }
 
@@ -777,6 +783,9 @@ export function copyIdentityOutputs(
 ): LocalDeviceIdentityFiles {
   const startConfigPath = path.join(nodeDir, "start_config.json");
   const startConfig = readJsonObject(startConfigPath);
+  if (startConfig.schema !== START_CONFIG_SCHEMA) {
+    throw new Error(`Invalid schema in ${startConfigPath}; expected ${START_CONFIG_SCHEMA}`);
+  }
   if (startConfig.admin_password_hash !== hashAdminPassword(params.username, "bucky2025")) {
     throw new Error(
       `${startConfigPath} has a stale admin_password_hash for ${params.username}; use a new --env_root and regenerate OOD and SN together`,
@@ -800,7 +809,6 @@ export function copyIdentityOutputs(
   startConfig.device_mini_doc_jwt = localIdentity.deviceMiniDocJwt;
   startConfig.ood_jwt = localIdentity.deviceDocJwt;
   startConfig.enabled_features ??= {};
-  startConfig.ai_provider_config ??= {};
   delete startConfig.BUCKYOS_ROOT;
   delete startConfig.gateway_type;
   delete startConfig.private_key;
@@ -925,6 +933,7 @@ stacks:
     protocol: tls
     hosts:
 ${gatewayHosts.map((host) => `      - "${host}"`).join("\n")}
+    alpn_protocols: ["h2", "http/1.1"]
     identity_manager:
       public_root_path: ../local/identity
       security_root_path: ../security
@@ -1113,33 +1122,10 @@ function applyDevBootTemplate(
   const nodeSettingsKey = `nodes/${params.node_name}/settings`;
   if (Deno.build.os === "linux" &&
     ![...merged.matchAll(BOOT_ENTRY_PATTERN)].some((match) => match[1] === nodeSettingsKey)) {
-    const user = os.userInfo();
-    const runAs = user.uid === 0
-      ? { uid: 65534, gid: 65534 }
-      : { uid: user.uid, gid: user.gid };
-    const workspace = path.resolve(targetDir, "data", "home", params.username, "host-runtime");
-    ensureDir(path.dirname(workspace));
-    if (!fs.existsSync(workspace)) {
-      fs.mkdirSync(workspace, { mode: 0o750 });
-      if (user.uid === 0) fs.chownSync(workspace, runAs.uid, runAs.gid);
-    }
-    const workspaceInfo = fs.lstatSync(workspace);
-    if (!workspaceInfo.isDirectory() || workspaceInfo.uid !== runAs.uid || workspaceInfo.gid !== runAs.gid) {
-      throw new Error(`dev host runtime workspace must be a directory owned by ${runAs.uid}:${runAs.gid}: ${workspace}`);
-    }
-    const settings = {
-      executor: {
-        enabled: true,
-        owner_agents: {
-          enabled: true,
-          workdir_roots: [workspace],
-          computer: "none",
-          run_as: runAs,
-        },
-      },
-    };
-    merged += `\n"${nodeSettingsKey}" = """\n${JSON.stringify(settings, null, 2)}\n"""\n`;
-    added += 1;
+    writeText(
+      path.join(targetDir, "etc", "host_account.json"),
+      `${JSON.stringify({ schema: "buckyos.host_account.v1", account: os.userInfo().username }, null, 2)}\n`,
+    );
   }
 
   writeText(dstBootTemplate, merged);

@@ -1,21 +1,20 @@
 /* ── Users & Agents – mobile first screen (full-width card layout) ── */
 
-import { useMemo, useState } from 'react'
-import { Bot, Search, UserPlus, Server, MessageSquare, Crown, User } from 'lucide-react'
-import { Button, Chip, IconButton } from '@mui/material'
+import { useMemo, type ReactNode } from 'react'
+import { Server, MessageSquare, Crown, User } from 'lucide-react'
+import { Chip } from '@mui/material'
+import type { HeaderMenuItem } from 'buckyos/app-frame'
 import { EntityAvatar } from '../shared/EntityAvatar'
-import { SearchFilterBar } from '../shared/SearchFilterBar'
 import { entityFilterOptions, filterInternalEntities, getInternalEntities, type InternalEntityFilter } from '../shared/entityFilters'
+import { useMobileHeader, useWindowMenu } from '../../../../desktop/windows/MobileNavContext'
+import { ManagementNav } from './ManagementNav'
 import {
   useSelf,
   useAgents,
   useLocalUsers,
   useEntityGroups,
-  useViewerIsAdmin,
 } from '../../hooks/use-users-agents-store'
 import type { SidebarSelection } from '../../datamodel/types'
-import { UserGroupsNavItem } from '../groups/UserGroupsNavItem'
-import { ExclusiveInvitesNavItem } from '../invites/ExclusiveInvitesNavItem'
 import type { AnyEntity, LocalUserEntity, AgentEntity, SelfEntity, EntityGroupEntity } from '../../datamodel/types'
 import { useI18n } from '../../../../i18n/provider'
 import { agentStatusLabelKey } from '../shared/agentLabels'
@@ -274,8 +273,17 @@ interface MobileHomeScreenProps {
   selection: SidebarSelection | null
   onSelect: (sel: SidebarSelection) => void
   onAddUser?: () => void
+  /** An account that may not create Agents is told so when it asks. */
   onAddAgent?: () => void
-  canCreateAgents?: boolean
+  /** The search is the title row's; the shell keeps it while a page is open. */
+  query: string
+  onQueryChange: (query: string) => void
+  filter: InternalEntityFilter
+  onFilterChange: (filter: InternalEntityFilter) => void
+  /** Shown at the top of the list. */
+  notice?: ReactNode
+  /** The screen's scroller (the window's main one). */
+  scrollRef?: (element: HTMLElement | null) => void
 }
 
 export function MobileHomeScreen({
@@ -283,17 +291,29 @@ export function MobileHomeScreen({
   onSelect,
   onAddUser,
   onAddAgent,
-  canCreateAgents = true,
+  query,
+  onQueryChange,
+  filter,
+  onFilterChange,
+  notice,
+  scrollRef,
 }: MobileHomeScreenProps) {
   const { t } = useI18n()
-  const [showSearch, setShowSearch] = useState(false)
-  const [query, setQuery] = useState('')
-  const [filter, setFilter] = useState<InternalEntityFilter>('all')
+  // The title row holds the search; Add Agent and Add User are in its "more" menu.
+  useMobileHeader({ search: { placeholder: t('usersAgents.searchPlaceholder'), value: query } }, (event) => {
+    if (event.kind === 'search') onQueryChange(event.value ?? '')
+  })
+  const menu: HeaderMenuItem[] = []
+  if (onAddAgent) menu.push({ id: 'add-agent', label: t('usersAgents.addAgent'), icon: 'add' })
+  if (onAddUser) menu.push({ id: 'add-user', label: t('usersAgents.addUser'), icon: 'add' })
+  useWindowMenu(menu, (id) => {
+    if (id === 'add-agent') onAddAgent?.()
+    else if (id === 'add-user') onAddUser?.()
+  })
   const self = useSelf()
   const agents = useAgents()
   const localUsers = useLocalUsers()
   const entityGroups = useEntityGroups()
-  const isAdmin = useViewerIsAdmin()
 
   const isEntityActive = (id: string) =>
     selection?.kind === 'entity' ? selection.entityId === id : selection?.kind === 'self' && id === self.id
@@ -308,62 +328,36 @@ export function MobileHomeScreen({
 
   return (
     <div
+      ref={scrollRef}
       className="flex flex-col h-full w-full overflow-y-auto desktop-scrollbar"
       style={{ background: 'var(--cp-bg)' }}
+      data-testid="users-agents-mobile-home"
     >
-      <div className="px-4 pt-4 pb-6 space-y-5">
+      {/* Below the floating title row; the list scrolls under it. */}
+      <div className="px-4 pb-6 space-y-5" style={{ paddingTop: 'calc(var(--buckyos-inset-top, 0px) + 8px)' }}>
+        {notice}
         <div>
-          <div className="flex items-center justify-between mb-2.5">
+          <div className="mb-2.5">
             <span
               className="text-[11px] font-semibold uppercase tracking-[0.18em]"
               style={{ color: 'var(--cp-muted)' }}
+              data-testid="users-agents-internal-label"
             >
-              {t('usersAgents.internalEntities')}
+              <span>{t('usersAgents.internalEntities')}</span> <span className="ua-directory-count">{filteredEntities.length}</span>
             </span>
-            <div className="flex items-center gap-1">
-              <IconButton size="small" onClick={() => setShowSearch((value) => !value)} aria-label={t('usersAgents.searchOrFilter')}>
-                <Search size={14} />
-              </IconButton>
-              {onAddAgent && (
-                <IconButton
-                  size="small"
-                  onClick={onAddAgent}
-                  aria-label={t('usersAgents.addAgent')}
-                  aria-disabled={!canCreateAgents || undefined}
-                  data-testid="users-agents-add-agent"
-                  style={canCreateAgents ? undefined : { opacity: 0.45 }}
-                >
-                  <Bot size={14} />
-                </IconButton>
-              )}
-              {onAddUser && (
-                <IconButton size="small" onClick={onAddUser} aria-label={t('usersAgents.addUser')}>
-                  <UserPlus size={14} />
-                </IconButton>
-              )}
-            </div>
           </div>
 
-          {(showSearch || query || filter !== 'all') && (
-            <>
-              <SearchFilterBar
-                query={query}
-                onQueryChange={setQuery}
-                placeholder={t('usersAgents.searchPlaceholder')}
+          <div className="mb-3 flex flex-wrap gap-1" role="group" aria-label={t('usersAgents.searchOrFilter')} data-testid="users-agents-filters">
+            {entityFilterOptions.map((item) => (
+              <Chip
+                key={item.value}
+                label={t(item.labelKey)}
+                size="small"
+                variant={filter === item.value ? 'filled' : 'outlined'}
+                onClick={() => onFilterChange(item.value)}
               />
-              <div className="mb-3 mt-1 flex flex-wrap gap-1">
-                {entityFilterOptions.map((item) => (
-                  <Chip
-                    key={item.value}
-                    label={t(item.labelKey)}
-                    size="small"
-                    variant={filter === item.value ? 'filled' : 'outlined'}
-                    onClick={() => setFilter(item.value)}
-                  />
-                ))}
-              </div>
-            </>
-          )}
+            ))}
+          </div>
 
           {identityEntities.length > 0 && (
             <div className="grid grid-cols-2 gap-2.5 min-[390px]:grid-cols-3">
@@ -388,21 +382,7 @@ export function MobileHomeScreen({
           )}
         </div>
 
-        {isAdmin ? <Button
-          fullWidth
-          size="small"
-          data-testid="users-agents-deleted-users"
-          aria-current={selection?.kind === 'deleted-users' ? 'page' : undefined}
-          onClick={() => onSelect({ kind: 'deleted-users' })}
-        >{t('usersAgents.deleted.title')}</Button> : null}
-        <UserGroupsNavItem
-          isActive={selection?.kind === 'user-groups'}
-          onClick={() => onSelect({ kind: 'user-groups' })}
-        />
-        <ExclusiveInvitesNavItem
-          isActive={selection?.kind === 'exclusive-invites'}
-          onClick={() => onSelect({ kind: 'exclusive-invites' })}
-        />
+        <ManagementNav selection={selection} onSelect={onSelect} />
 
         {hostedGroups.length > 0 && (
           <div>

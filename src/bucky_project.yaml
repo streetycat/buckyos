@@ -3,6 +3,9 @@ version: "0.7.0"
 base_dir: "."
 
 modules:
+  node_updater:
+    type: rust
+    name: node_updater
   node_daemon:
     type: rust
     name: node_daemon
@@ -39,6 +42,9 @@ modules:
   homestation:
     type: rust
     name: homestation
+  local_models:
+    type: rust
+    name: local_models
   repo_service:
     type: rust
     name: repo_service
@@ -102,6 +108,7 @@ apps:
     
     # 模块指向的 文件/文件夹，每次update的时候都会覆盖更新 
     modules:
+      node_updater: bin/node-updater/
       node_daemon: bin/node-daemon/
       buckyos_agent_daemon: bin/buckyos-agent-daemon/
       system_config: bin/system-config/
@@ -116,6 +123,7 @@ apps:
       nfs_server: bin/nfs-server/
       aiworkspace: bin/aiworkspace/
       homestation: bin/homestation/
+      local_models: bin/local-models/
       repo_service: bin/repo-service/
       node_active: bin/node-active/
       aicc: bin/aicc/
@@ -124,6 +132,7 @@ apps:
       agent_tool: bin/opendan/
       xagent: bin/opendan/xagent
       opendan_web: bin/opendan/web/
+      xcall-bin: bin/xcall
       buckyos-tool-bin: bin/buckyos
       buckyos-tool: libexec/buckyos-tool/
       buckyos-agent: libexec/buckyos-agent/
@@ -134,10 +143,12 @@ apps:
       stop.ps1: bin/stop.ps1
       stop_osx.sh: bin/stop_osx.sh
       desktop: bin/control-panel/web/
-      buckyos_systest: data/cache/buckyos-systest.buckyos.bns.did-0.5.1.pikg
+      buckyos_systest: data/cache/buckyos-systest.buckyos.bns.did-0.5.2.pikg
       text_editor: data/cache/text-editor.buckyos.bns.did-0.1.0.pikg
       jarvis_agent: data/cache/jarvis.buckyos.bns.did-0.7.0.pikg
       paios_images: bin/paios-images/
+      ext_tools: bin/ext-tools/
+      licenses: licenses/
 
     # 数据路径，install_data 的时候如果目标存在，则不会复制，否则从rootfs复制到目标(覆盖安装逻辑)
     data_paths: 

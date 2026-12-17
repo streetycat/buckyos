@@ -5,11 +5,45 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, RETRY_AF
 use reqwest::{Method, StatusCode};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+type ClientKey = (Duration, bool, Option<String>);
+
+static SHARED_CLIENTS: LazyLock<Mutex<HashMap<ClientKey, reqwest::Client>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn shared_client(config: &HttpTransportConfig) -> ProtocolResultValue<reqwest::Client> {
+    let key = (
+        config.connect_timeout,
+        config.follow_redirects,
+        config.proxy.clone(),
+    );
+    let mut clients = SHARED_CLIENTS.lock().expect("shared HTTP clients lock");
+    if let Some(client) = clients.get(&key) {
+        return Ok(client.clone());
+    }
+    let mut builder = reqwest::Client::builder().connect_timeout(config.connect_timeout);
+    if !config.follow_redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    if let Some(proxy) = &config.proxy {
+        builder = builder.proxy(
+            reqwest::Proxy::all(proxy)
+                .map_err(|_| ProtocolError::invalid_configuration("HTTP proxy URL is invalid"))?,
+        );
+    }
+    let client = builder
+        .build()
+        .map_err(|_| ProtocolError::invalid_configuration("failed to construct HTTP client"))?;
+    clients.insert(key, client.clone());
+    Ok(client)
+}
 
 #[derive(Clone)]
 pub(crate) struct HttpTransportConfig {
@@ -159,6 +193,7 @@ impl MultipartBody {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn parts(&self) -> &[MultipartPart] {
         &self.parts
     }
@@ -189,10 +224,6 @@ impl MultipartBody {
 pub(crate) enum HttpBody {
     Empty,
     Json(Value),
-    Bytes {
-        bytes: Bytes,
-        content_type: Option<HeaderValue>,
-    },
     Multipart(MultipartBody),
 }
 
@@ -201,14 +232,6 @@ impl std::fmt::Debug for HttpBody {
         match self {
             Self::Empty => formatter.write_str("HttpBody::Empty"),
             Self::Json(_) => formatter.write_str("HttpBody::Json { value: [REDACTED] }"),
-            Self::Bytes {
-                bytes,
-                content_type,
-            } => formatter
-                .debug_struct("HttpBody::Bytes")
-                .field("byte_len", &bytes.len())
-                .field("content_type_configured", &content_type.is_some())
-                .finish(),
             Self::Multipart(body) => std::fmt::Debug::fmt(body, formatter),
         }
     }
@@ -427,21 +450,7 @@ impl HttpTransport {
                 "HTTP timeouts and body limits must be greater than zero",
             ));
         }
-        let mut builder = reqwest::Client::builder()
-            .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout);
-        if !config.follow_redirects {
-            builder = builder.redirect(reqwest::redirect::Policy::none());
-        }
-        if let Some(proxy) = &config.proxy {
-            builder =
-                builder.proxy(reqwest::Proxy::all(proxy).map_err(|_| {
-                    ProtocolError::invalid_configuration("HTTP proxy URL is invalid")
-                })?);
-        }
-        let client = builder
-            .build()
-            .map_err(|_| ProtocolError::invalid_configuration("failed to construct HTTP client"))?;
+        let client = shared_client(&config)?;
         Ok(Self { client, config })
     }
 
@@ -488,19 +497,18 @@ impl HttpTransport {
                 }
             };
 
+        if request.timeout.is_some_and(|timeout| timeout.is_zero()) {
+            return Err(ProtocolError::invalid_request(
+                "request timeout must be greater than zero",
+            ));
+        }
+        let timeout = request.timeout.unwrap_or(self.config.request_timeout);
         let has_content_type = request.headers.contains_key(CONTENT_TYPE);
         let mut builder = self
             .client
             .request(request.method, &request.url)
-            .headers(request.headers);
-        if let Some(timeout) = request.timeout {
-            if timeout.is_zero() {
-                return Err(ProtocolError::invalid_request(
-                    "request timeout must be greater than zero",
-                ));
-            }
-            builder = builder.timeout(timeout);
-        }
+            .headers(request.headers)
+            .timeout(timeout);
         let request_limit = request
             .max_request_bytes
             .unwrap_or(self.config.max_request_bytes)
@@ -520,24 +528,6 @@ impl HttpTransport {
                     builder.header(CONTENT_TYPE, "application/json").body(body)
                 }
             }
-            HttpBody::Bytes {
-                bytes,
-                content_type,
-            } => {
-                if bytes.len() > request_limit {
-                    return Err(ProtocolError::invalid_request(
-                        "HTTP request exceeds configured byte limit",
-                    ));
-                }
-                let builder = builder.body(bytes);
-                match content_type {
-                    Some(content_type) if !has_content_type => {
-                        builder.header(CONTENT_TYPE, content_type)
-                    }
-                    None => builder,
-                    Some(_) => builder,
-                }
-            }
             HttpBody::Multipart(form) => {
                 if form.total_bytes() > request_limit {
                     return Err(ProtocolError::invalid_request(
@@ -549,13 +539,7 @@ impl HttpTransport {
         };
 
         let response = builder.send().await.map_err(|error| {
-            let kind = if error.is_timeout() {
-                ProtocolErrorKind::Timeout
-            } else {
-                ProtocolErrorKind::Transport
-            };
-            ProtocolError::new(kind, "HTTP request failed")
-                .with_request_id(Some(request_id.clone()))
+            request_failure(&error, timeout).with_request_id(Some(request_id.clone()))
         })?;
         let status = response.status();
         let headers = response.headers().clone();
@@ -610,12 +594,16 @@ impl HttpTransport {
                             }
                         } else {
                             *ended = true;
-                            Some(Err(ProtocolError::new(
-                                ProtocolErrorKind::Transport,
-                                "HTTP response stream disconnected",
-                            )
-                            .with_request_id(Some(request_id))
-                            .with_retry_after(retry_after)))
+                            let error = chunk.err().map(|error| response_failure(&error));
+                            Some(Err(error
+                                .unwrap_or_else(|| {
+                                    ProtocolError::new(
+                                        ProtocolErrorKind::Transport,
+                                        "HTTP response stream disconnected",
+                                    )
+                                })
+                                .with_request_id(Some(request_id))
+                                .with_retry_after(retry_after)))
                         }
                     };
                     futures_util::future::ready(result)
@@ -628,6 +616,45 @@ impl HttpTransport {
             retry_after,
         })
     }
+}
+
+/// A request that got no response, with its root cause (refused, reset,
+/// name resolution, TLS) but never the URL, whose query may hold a secret.
+fn request_failure(error: &reqwest::Error, timeout: Duration) -> ProtocolError {
+    if error.is_timeout() {
+        let message = if error.is_connect() {
+            "HTTP connect timed out".to_owned()
+        } else {
+            format!("HTTP request timed out after {timeout:?}")
+        };
+        return ProtocolError::new(ProtocolErrorKind::Timeout, message);
+    }
+    let stage = if error.is_connect() {
+        "HTTP connect failed"
+    } else {
+        "HTTP request failed"
+    };
+    ProtocolError::new(ProtocolErrorKind::Transport, with_root_cause(stage, error))
+}
+
+fn response_failure(error: &reqwest::Error) -> ProtocolError {
+    if error.is_timeout() {
+        return ProtocolError::new(ProtocolErrorKind::Timeout, "HTTP response timed out");
+    }
+    ProtocolError::new(
+        ProtocolErrorKind::Transport,
+        with_root_cause("HTTP response stream disconnected", error),
+    )
+}
+
+fn with_root_cause(stage: &str, error: &reqwest::Error) -> String {
+    let Some(mut cause) = std::error::Error::source(error) else {
+        return stage.to_owned();
+    };
+    while let Some(next) = cause.source() {
+        cause = next;
+    }
+    format!("{stage}: {cause}")
 }
 
 pub(crate) fn encode_json<T: Serialize>(
@@ -842,10 +869,7 @@ mod tests {
         let transport = HttpTransport::new(HttpTransportConfig::default()).unwrap();
         let mut request = HttpRequest::new(Method::POST, "http://127.0.0.1:1/unreachable");
         request.max_request_bytes = Some(3);
-        request.body = HttpBody::Bytes {
-            bytes: Bytes::from_static(b"1234"),
-            content_type: None,
-        };
+        request.body = HttpBody::Json(serde_json::json!("1234"));
         assert_eq!(
             transport.send(request).await.unwrap_err().kind,
             ProtocolErrorKind::InvalidRequest
@@ -1015,6 +1039,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transports_with_the_same_settings_reuse_one_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(AtomicU64::new(0));
+        let counter = accepted.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut pending = Vec::new();
+                    let mut buffer = [0_u8; 1024];
+                    loop {
+                        let Ok(read) = stream.read(&mut buffer).await else { return };
+                        if read == 0 {
+                            return;
+                        }
+                        pending.extend_from_slice(&buffer[..read]);
+                        while let Some(end) =
+                            pending.windows(4).position(|window| window == b"\r\n\r\n")
+                        {
+                            pending.drain(..end + 4);
+                            stream
+                                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                                .await
+                                .unwrap();
+                        }
+                    }
+                });
+            }
+        });
+
+        let config = HttpTransportConfig {
+            request_timeout: Duration::from_secs(7),
+            ..HttpTransportConfig::default()
+        };
+        for _ in 0..2 {
+            let transport = HttpTransport::new(config.clone()).unwrap();
+            let response = transport
+                .send(HttpRequest::new(Method::GET, format!("http://{address}/")))
+                .await
+                .unwrap();
+            assert_eq!(response.body, Bytes::from_static(b"ok"));
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn per_request_timeout_is_classified_without_exposing_url() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1030,7 +1102,32 @@ mod tests {
         request.timeout = Some(Duration::from_millis(10));
         let error = transport.send(request).await.unwrap_err();
         assert_eq!(error.kind, ProtocolErrorKind::Timeout);
+        assert_eq!(error.message, "HTTP request timed out after 10ms");
         assert!(!format!("{error:?}").contains("query-secret"));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_names_its_cause_without_the_url() {
+        let address = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let transport = HttpTransport::new(HttpTransportConfig::default()).unwrap();
+        let request = HttpRequest::new(
+            Method::GET,
+            format!("http://{address}/?secret=query-secret"),
+        );
+        let error = transport.send(request).await.unwrap_err();
+        assert_eq!(error.kind, ProtocolErrorKind::Transport);
+        assert!(
+            error.message.starts_with("HTTP connect failed: ")
+                && error.message.to_ascii_lowercase().contains("refused"),
+            "{}",
+            error.message
+        );
+        assert!(!format!("{error:?}").contains("query-secret"));
+        assert!(!error.message.contains(&address.to_string()));
     }
 }

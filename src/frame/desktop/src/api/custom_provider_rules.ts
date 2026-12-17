@@ -1,4 +1,5 @@
 import type { ModelCatalog } from '../app/ai-center/datamodel/model-catalog'
+import type { ProviderSetupCatalog } from '../app/ai-center/mock/types'
 import { parseProviderAdvancedRules } from './provider_model_selection'
 
 export type RuleObject = Record<string, unknown>
@@ -10,15 +11,17 @@ export interface CustomRulesDraft {
 export interface ModelRuleDraft {
   alias: string
   routes: string
+  protocol_adapter_id: string
   operations: string
   variants: string
+  /** The instance's inventory price, read-only: Provider rules carry no price. */
   pricing: string
   request_rules: string
   disabled_api_types: string
   scoped_request_rules: Record<string, string>
   effort_options: Record<string, string>
 }
-export type RuleCategory = 'aliases' | 'routes' | 'operations' | 'variants' | 'pricing'
+export type RuleCategory = 'aliases' | 'routes' | 'operations' | 'variants'
 
 export const ruleObject = (value: unknown): RuleObject =>
   value && typeof value === 'object' && !Array.isArray(value) ? value as RuleObject : {}
@@ -27,8 +30,8 @@ export const ruleArray = (value: unknown): RuleObject[] =>
 export const rulesJson = (value: unknown) => JSON.stringify(value, null, 2)
 const emptyCatalog = () => ({
   format: 'buckyos.aicc.provider-rules-catalog', schema_version: 1, schema_revision: 1,
-  revision_seq: 1, provider_profile_id: 'custom', models: [], patterns: [{ match: '*' }],
-  variants: [], model_pricing: [], model_driver_overrides: {},
+  provider_profile_id: 'custom', models: [], patterns: [{ match: '*' }],
+  variants: [], model_driver_overrides: {},
 })
 
 export function createCustomRulesDraft(config: {
@@ -112,23 +115,25 @@ export function providerRulesFile(draft: CustomRulesDraft): RuleObject {
     ]
   }
   delete catalog.model_variants
+  const namesClients = [...ruleArray(catalog.models), ...ruleArray(catalog.patterns)].some((rule) => rule.protocol_adapter_id !== undefined
+    || Object.values(ruleObject(rule.operations)).some((value) => String(value).includes('/')))
+  if ((namesClients || catalog.model_driver_vendor_prefixes !== undefined) && Number(catalog.schema_revision) < 2) catalog.schema_revision = 2
   return catalog
 }
 
 export function parseProviderRulesFile(source: string, base?: CustomRulesDraft): CustomRulesDraft {
   const catalog = ruleObject(JSON.parse(source))
-  const fields = ['format', 'schema_version', 'schema_revision', 'revision_seq', 'provider_profile_id',
-    'reported_cost', 'custom_provider_adapters', 'static_inventory_models', 'model_driver_overrides',
-    'server_default_routes', 'supplemental_inventory_api_types', 'models', 'patterns', 'access_rules',
-    'model_pricing', 'variants']
+  const fields = ['format', 'schema_version', 'schema_revision', 'provider_profile_id',
+    'reported_cost', 'static_inventory_models', 'model_driver_overrides',
+    'model_driver_vendor_prefixes', 'server_default_routes', 'auto_server_defaults', 'discovered_variants',
+    'supplemental_inventory_api_types', 'models', 'patterns', 'access_rules', 'variants']
   if (catalog.format !== 'buckyos.aicc.provider-rules-catalog' || catalog.schema_version !== 1
-    || !Number.isInteger(catalog.schema_revision) || ![0, 1].includes(Number(catalog.schema_revision))
-    || !Number.isSafeInteger(catalog.revision_seq) || Number(catalog.revision_seq) < 0
+    || !Number.isInteger(catalog.schema_revision) || ![0, 1, 2, 3].includes(Number(catalog.schema_revision))
     || typeof catalog.provider_profile_id !== 'string' || !catalog.provider_profile_id.trim()
     || Object.keys(catalog).some((key) => !fields.includes(key))) {
     throw new Error('Invalid .provider.json rules catalog')
   }
-  for (const key of ['models', 'patterns', 'variants', 'model_pricing', 'access_rules', 'custom_provider_adapters', 'static_inventory_models', 'supplemental_inventory_api_types']) {
+  for (const key of ['models', 'patterns', 'variants', 'access_rules', 'static_inventory_models', 'supplemental_inventory_api_types']) {
     if (catalog[key] !== undefined && !Array.isArray(catalog[key])) throw new Error(`${key} must be an array`)
   }
   for (const key of ['model_driver_overrides', 'server_default_routes']) {
@@ -153,15 +158,15 @@ export function modelRuleDraft(file: CustomRulesDraft, id: string, resolved: Rul
   const instance = file.instance_rules
   const catalog = ruleObject(instance.catalog)
   const exact = ruleArray(catalog.models).find((rule) => rule.id === id)
-  const price = ruleArray(catalog.model_pricing).find((rule) => rule.id === id)
   return {
     alias: String(ruleObject(instance.model_driver_overrides)[id] ?? ruleObject(catalog.model_driver_overrides)[id] ?? ''),
     routes: ((ruleObject(instance.server_default_routes)[id] ?? []) as string[]).join(', '),
+    protocol_adapter_id: String(exact?.protocol_adapter_id ?? ruleObject(resolved.rule).protocol_adapter_id ?? ''),
     operations: rulesJson(exact?.operations ?? ruleObject(resolved.rule).operations ?? {}),
     request_rules: rulesJson(exact?.request_rules ?? ruleObject(resolved.rule).request_rules ?? []),
     disabled_api_types: rulesJson(exact?.remove_api_types ?? ruleObject(resolved.rule).remove_api_types ?? []),
     variants: rulesJson(id in file.modelVariants ? file.modelVariants[id] : resolved.variants ?? variantsForModel(file, id) ?? []),
-    pricing: rulesJson(price?.pricing ?? resolved.pricing ?? null),
+    pricing: rulesJson(resolved.pricing ?? null),
     scoped_request_rules: {},
     effort_options: {},
   }
@@ -176,7 +181,6 @@ export function applyModelRuleEdits(file: CustomRulesDraft, edits: Record<string
   const routes = { ...ruleObject(instance.server_default_routes) }
   const catalogRoutes = { ...ruleObject(catalog.server_default_routes) }
   let models = ruleArray(catalog.models)
-  let prices = ruleArray(catalog.model_pricing)
   const variants = { ...next.modelVariants }
   for (const [id, changes] of Object.entries(edits)) {
     try {
@@ -191,9 +195,13 @@ export function applyModelRuleEdits(file: CustomRulesDraft, edits: Record<string
         delete catalogRoutes[id]
         if (tasks.length) routes[id] = [...new Set(tasks)]
       }
-      if (changes.operations !== undefined || changes.request_rules !== undefined || changes.disabled_api_types !== undefined || changes.scoped_request_rules !== undefined) {
+      if (changes.operations !== undefined || changes.protocol_adapter_id !== undefined || changes.request_rules !== undefined || changes.disabled_api_types !== undefined || changes.scoped_request_rules !== undefined) {
         const old = models.find((rule) => rule.id === id) ?? ruleObject(resolved[id]?.rule)
-        const rule = { ...old, id }
+        const rule: RuleObject = { ...old, id }
+        if (changes.protocol_adapter_id !== undefined) {
+          delete rule.protocol_adapter_id
+          if (changes.protocol_adapter_id.trim()) rule.protocol_adapter_id = changes.protocol_adapter_id.trim()
+        }
         if (changes.operations !== undefined) {
           const operations: unknown = JSON.parse(changes.operations)
           if (!operations || typeof operations !== 'object' || Array.isArray(operations)
@@ -235,12 +243,6 @@ export function applyModelRuleEdits(file: CustomRulesDraft, edits: Record<string
           return { ...variant, provider_options: options }
         })
       }
-      if (changes.pricing !== undefined) {
-        const value: unknown = JSON.parse(changes.pricing)
-        if (value !== null && (typeof value !== 'object' || Array.isArray(value))) throw new Error('Pricing must be an object or null')
-        prices = prices.filter((rule) => rule.id !== id)
-        if (value !== null) prices.push({ id, pricing: value })
-      }
     } catch (error) {
       throw new Error(`${id}: ${error instanceof Error ? error.message : String(error)}`)
     }
@@ -251,7 +253,6 @@ export function applyModelRuleEdits(file: CustomRulesDraft, edits: Record<string
   if (catalog.server_default_routes !== undefined || Object.keys(catalogRoutes).length) catalog.server_default_routes = catalogRoutes
   if (catalog.models !== undefined || models.length) catalog.models = models
   next.modelVariants = variants
-  if (catalog.model_pricing !== undefined || prices.length) catalog.model_pricing = prices
   return next
 }
 
@@ -261,11 +262,10 @@ export function previewRules(file: CustomRulesDraft, category: RuleCategory): un
     case 'aliases': return { ...ruleObject(catalog.model_driver_overrides), ...ruleObject(file.instance_rules.model_driver_overrides) }
     case 'routes': return file.instance_rules.server_default_routes ?? {}
     case 'operations': return {
-      models: ruleArray(catalog.models).map(({ id, operations }) => ({ id, operations: operations ?? {} })),
-      patterns: ruleArray(catalog.patterns).map((rule) => ({ match: rule.match, operations: rule.operations ?? {} })),
+      models: ruleArray(catalog.models).map(({ id, protocol_adapter_id, operations }) => ({ id, ...(protocol_adapter_id === undefined ? {} : { protocol_adapter_id }), operations: operations ?? {} })),
+      patterns: ruleArray(catalog.patterns).map((rule) => ({ match: rule.match, ...(rule.protocol_adapter_id === undefined ? {} : { protocol_adapter_id: rule.protocol_adapter_id }), operations: rule.operations ?? {} })),
     }
     case 'variants': return providerRulesFile(file).variants ?? []
-    case 'pricing': return catalog.model_pricing ?? []
   }
 }
 
@@ -379,19 +379,76 @@ export function replaceScopedRequestRules(source: string, apiType: string, rules
   return rulesJson([...remaining, ...rules.map((rule) => ({ ...rule, when: { ...ruleObject(rule.when), api_type: [apiType] } }))])
 }
 
-export function validateRuleEditor(file: CustomRulesDraft, edits: Record<string, Partial<ModelRuleDraft>>, resolved: Record<string, RuleObject>, options: ProviderRuleOptions, adapterId: string): void {
-  const adapter = options.adapters.find((adapter) => adapter.id === adapterId)
+export function splitBinding(value: string): { client?: string; operation: string } {
+  const index = value.indexOf('/')
+  return index < 0 ? { operation: value } : { client: value.slice(0, index), operation: value.slice(index + 1) }
+}
+
+export function bindingLabel(value: string): string {
+  const { client, operation } = splitBinding(value)
+  return client ? `${client} · ${operation}` : operation
+}
+
+/** A custom instance lists its own clients; a Known Provider's come from its catalog entry. */
+export function providerProtocolClients(
+  config: { provider_profile_id: string; protocol_adapter_id: string; protocol_adapters?: Array<{ id: string }> },
+  catalog: Pick<ProviderSetupCatalog, 'providers'> | null,
+): string[] {
+  const primary = config.protocol_adapter_id
+  if (config.provider_profile_id === 'custom') {
+    const listed = (config.protocol_adapters ?? []).map((adapter) => adapter.id)
+    return listed.length > 0 ? listed : [primary]
+  }
+  const extras = catalog?.providers.find((profile) => profile.provider_profile_id === config.provider_profile_id)?.extra_protocol_adapters ?? []
+  return [primary, ...extras.filter((id) => id !== primary)]
+}
+
+export function ruleClients(options: ProviderRuleOptions, clients: string[], primary: string): RuleAdapterDefinition[] {
+  const ordered = [primary, ...clients.filter((id) => id !== primary)]
+  return ordered.map((id) => options.adapters.find((adapter) => adapter.id === id)).filter((adapter) => adapter !== undefined)
+}
+
+export function bindingChoice(value: string, primary: string): string {
+  const { client, operation } = splitBinding(value)
+  return client === primary ? operation : value
+}
+
+export function bindingChoices(clients: RuleAdapterDefinition[], primary: string, apiType: string): string[] {
+  return clients.flatMap((client) => client.operations.filter((operation) => operation.apiTypes.includes(apiType))
+    .map((operation) => client.id === primary ? operation.id : `${client.id}/${operation.id}`))
+}
+
+export function bindingSupported(clients: RuleAdapterDefinition[], primary: string, value: string, apiType: string): boolean {
+  const { client = primary, operation } = splitBinding(value)
+  return clients.some((item) => item.id === client && item.operations.some((candidate) => candidate.id === operation && candidate.apiTypes.includes(apiType)))
+}
+
+export function defaultRuleBinding(row: ModelRuleDraft, resolved: RuleObject, clients: RuleAdapterDefinition[], primary: string, apiType: string): string | undefined {
+  const saved = ruleObject(resolved.rule)
+  const actual = ruleObject(resolved.operations)[apiType]
+  if (typeof actual === 'string' && String(saved.protocol_adapter_id ?? '') === row.protocol_adapter_id && !(apiType in ruleObject(saved.operations))) return actual
+  for (const client of clients) {
+    const operation = client.defaults[apiType]
+    if (operation) return client.id === primary ? operation : `${client.id}/${operation}`
+  }
+  return undefined
+}
+
+export function validateRuleEditor(file: CustomRulesDraft, edits: Record<string, Partial<ModelRuleDraft>>, resolved: Record<string, RuleObject>, options: ProviderRuleOptions, clients: string[]): void {
   for (const id of Object.keys(edits)) {
     const row = modelRuleDraft(file, id, resolved[id])
     const metadata = ruleModelDefinition(id, row, resolved[id] ?? {}, options)
     const operations = ruleObject(JSON.parse(row.operations))
     const variants = ruleArray(JSON.parse(row.variants))
     const routes = row.routes.split(',').map((route) => route.trim()).filter(Boolean)
+    const primary = row.protocol_adapter_id || clients[0]
+    const definitions = ruleClients(options, clients, primary)
     if (routes.some((route) => !options.tasks.includes(route))) throw new Error(`${id}: unknown LLM task`)
     if (row.alias && !metadata) throw new Error(`${id}: select a recognized built-in model`)
     if ((!metadata || metadata.directOnly || !metadata.apiTypes.includes('llm')) && routes.length) throw new Error(`${id}: this model cannot use server-default tasks`)
+    if (row.protocol_adapter_id && !clients.includes(row.protocol_adapter_id)) throw new Error(`${id}: ${row.protocol_adapter_id} is not a protocol client of this provider`)
     for (const [apiType, operation] of Object.entries(operations)) {
-      if (!metadata?.apiTypes.includes(apiType) || !adapter?.operations.some((item) => item.id === operation && item.apiTypes.includes(apiType))) {
+      if (!metadata?.apiTypes.includes(apiType) || typeof operation !== 'string' || !bindingSupported(definitions, primary, operation, apiType)) {
         throw new Error(`${id}: unsupported protocol mapping for ${apiType}`)
       }
     }

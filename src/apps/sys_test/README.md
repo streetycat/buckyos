@@ -4,6 +4,8 @@
 
 页面从 `/sdk/appservice/runtime` 读取应用实例和 Zone 域名，再初始化 Browser SDK。后台优先使用 `BUCKYOS_ZONE_HOST`，否则解析 node-daemon 注入的 `BUCKYOS_ZONE_CONFIG.zone_document`（JSON 或 JWT），避免将应用子域名误当成 Zone 导致 SSO 跳转失败。
 
+启动时 NodeGateway 或 Verify Hub 可能尚未就绪。后台对 Node.js / Deno 的 fetch 传输失败及 HTTP 502/503/504 按递增间隔重试（最长间隔 30 秒），成功后恢复 AppService 接口；身份环境缺失、HTTP 401/403 和登录断言被拒绝仍直接报错。`pnpm test` 包含真实 Deno 子进程的启动回归：网关先拒绝连接、随后返回 503、最后就绪，验证同一进程自动恢复，并验证认证失败不会无限重试。
+
 ## 自测约定
 
 - AppService 验证实例身份与 NodeGateway 服务地址，不要求 SDK 从容器本地文件推断 Zone 域名。
@@ -42,21 +44,27 @@ POST /sdk/appservice/selftest/xllm
 
 ## 客服群与客户链接（Self-host Group 扩展官方例子）
 
-对应 [应用扩展实施 TODO](../../../notepads/self-host-group-extension-todo.md) §11（EXT-10 / EXT-11）：一个真正装在 Zone 里的 App 用“L1 配置 + L2 面板 + 客户链接”服务外部客户。页面上的 `support_group` 卡片有三个按钮，源码在 `web/src/support_group.ts`（页面）与 `support_group.ts`（后台）。
+对应 [应用扩展实施 TODO](../../../notepads/done/self-host-group-extension-todo.md) §11（EXT-10 / EXT-11）：一个真正装在 Zone 里的 App 用“L1 配置 + L2 面板 + 客户链接”服务外部客户。页面上的 `support_group` 卡片有三个按钮，源码在 `web/src/support_group.ts`（页面）与 `support_group.ts`（后台）。
 
 | 步骤 | 谁的身份 | 做了什么 |
 | --- | --- | --- |
 | 创建客服群 | 页面上登录用户在本 App 子域的会话 | `user.list` 取两位成员的 DID → msg-center `group.create`：模板 `support`（`allow_guests`、`post=all_participants`）、具名 Session `support`、群级 `display.announcement`，并把本 App 的 `GET /support/panel` 声明为面板 `tickets`（D-2：面板 host 必须是群主 Zone 的 App 子域） |
-| 生成客户链接 | 页面把自己的会话以 `Authorization: Bearer` 交给后台；后台先问 CP `auth.current_identity` 确认是本 App 实例的安装账号，再用 **App 服务会话**调 `user.app_login.issue {kind:"link", resource:{group_session}, return_path:"/messagehub/guest?group=&session="}` | 得到 `https://<zone>/sso/invite/<id>#s=<secret>`，有效 48 小时；CP 同时以 App 身份预置该账号的 Session 邀请。同一外部标识再次生成复用同一 Limited 账号 |
+| 生成客户链接 | 页面把自己的会话以 `Authorization: Bearer` 交给后台；后台先问 CP `auth.current_identity` 确认是本 App 实例的安装账号，再用 **App 服务会话**调 `user.app_login.issue {kind:"link", resource:{group_session}, return_path:"/support/ticket?group=&session="}` | 得到 `https://<zone>/sso/invite/<id>#s=<secret>`，有效 48 小时；CP 同时以 App 身份预置该账号的 Session 邀请。同一外部标识再次生成复用同一 Limited 账号 |
 | 清理 | 页面用户会话 | `group.delete`。客户账号与链接记录保留，链接到期自动失效 |
 
-客户点链接：未设密码时直接以自己的受限账号进入 `/messagehub/guest`，顶部出现非阻塞的“设置密码”提示（不点即跳过），点“加入”后聊天，侧栏显示“客服工单”面板。设置密码后再点同一链接会要求先输密码，密码登录后回到同一会话。面板内容来自后台 `GET /sdk/appservice/support/summary`（App 服务会话读 `group.list_messages`，只给条数、参与者数和时间，不给正文）。
+客户点链接后，系统将短期会话交接给签发链接的 App 子域，进入 `/support/ticket?group=…&session=…`。客户可以加入工单、读写这一个会话的消息，并可选择设置密码。设置密码后再点同一链接会要求先输密码，密码登录后回到同一会话。面板内容来自后台 `GET /sdk/appservice/support/summary`（App 服务会话读 `group.list_messages`，只给条数、参与者数和时间，不给正文）。
 
 前置：App 实例 owner 在 App Service 的应用详情页打开“本应用为外部客户代登录”开关（`apps.app_login.set`），成员账号（缺省 alice、bob）存在。限制：只有 App 实例的安装账号能生成链接；客户是 Session Only Member，不进群成员表；面板摘要接口对持有群 DID 的任何人可读（只有计数）；`/support/panel` 由 `www` 端点的 `allow_guest: true` 放行，所以 iframe 内无 App 会话也能加载。
 
 该开关默认关闭，创建客服群不会自动打开。关闭时 `user.app_login.issue` 返回 `access_denied`，结构化 `data.reason=zone_method_disabled`、`data.detail=app_login_disabled`；页面据此提示安装账号开启开关。这是应用实例的授权前置条件，Desktop Lite 同样适用。
 
 验收脚本：后端 `test/test_sys_test/support_group_dv.ts`（见文件头）；浏览器 `src/frame/desktop/tests/dv/support-group-link.spec.ts`。
+
+## 普通 App 的文档分享
+
+安装账号在首页点击“打开可编辑的示例文档并邀请协作者”，进入 `/docs/42?mode=edit#comments`，选择定向 DID、Google 邮箱或开放邀请，授予读取或编辑权，然后复制系统返回的 URL。实例安装权限须包含相应的定向或开放分享。文档内容和接受记录保存在应用数据目录的 SQLite 数据库，包含安装实例标识。每次读取、保存和签发都会验证当前会话的安装实例及资源授权。首次以安装者身份打开某一文档编号时会创建该文档。
+
+`resource_share.ts` 实现已登记的单邀请回调、恢复、关闭及撤销。关闭后已接受者保留原授权，撤销指定 DID 会阻止其继续读写。`resource_share_test.ts` 覆盖两个安装实例、相邻文档、访客编辑和所有者读回。真实 Zone 验收见 Desktop 的 `tests/dv/resource-share-targets.spec.ts`。
 
 ## 构建检查
 
@@ -65,7 +73,9 @@ pnpm install
 pnpm build
 ```
 
-SDK 依赖跟随 `buckyos-websdk#main`。每次 `pnpm build` 先更新工作区根目录和 `web/` 的 SDK 依赖，再执行 Deno 后台和浏览器 TypeScript 类型检查，生成可打包的 `dist/`。`pnpm build:web` 和 `web/` 内的 `pnpm build` 也会先更新 SDK，无需手动执行 `pnpm update`。
+SDK 依赖跟随 `buckyos-websdk#main`；有同级 `buckyos-websdk` 源码（或 `BUCKYOS_SDK_TOOL_SOURCE` 指定的源码）时，`.pnpmfile.cjs` 改为链接本地源码，与 Text Editor 相同。每次 `pnpm build` 先更新工作区根目录和 `web/` 的 SDK 依赖，再执行 Deno 后台和浏览器 TypeScript 类型检查，生成可打包的 `dist/`。`pnpm build:web` 和 `web/` 内的 `pnpm build` 也会先更新 SDK，无需手动执行 `pnpm update`。
+
+发布包不包含 `.map` 文件。`prepare.mjs` 使用构建环境已有的 Deno 从 SDK 的 `dist/node.mjs` 解析运行时依赖，只复制入口及其静态、字面量动态导入所需的模块，保留相对目录结构；不整份复制 SDK 的其他入口、CJS 产物和类型声明。SDK 必须自包含于 `dist/`（Node 内置模块除外），依赖缺失或引用外部包时构建失败。类型检查在裁剪前完成，包内 `deno.json` 的 SDK 类型别名指向实际保留的 `node.mjs`。`jsr:` 依赖随包：包内 `deno.json` 打开 `vendor`，构建时 `deno cache` 把用到的模块和各自的 LICENSE 放进 `dist/vendor/`，断网、`DENO_DIR` 为空时也能启动。`pnpm test` 同时验证裁剪后的静态/动态模块加载、调试文件排除和缺失依赖报错。
 
 静态 HTML（含根路径、`index.html` 与 SPA 回退）使用 `Cache-Control: no-store`，不发布基于文件时间和长度的 ETag / Last-Modified；携带旧缓存校验头也返回当前页面。PIKG 解包文件的时间可能固定为 1970 年，同长度的新旧 HTML 不能据此判断未修改。带 hash 的 JS / CSS 保留静态服务器缓存行为。`pnpm test` 同时覆盖同长度、零时间戳页面升级、旧条件请求、GET / HEAD / SPA 回退及资产、404、405 行为；无需更新 SDK 或运行真实模型。
 

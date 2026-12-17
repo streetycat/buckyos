@@ -5,17 +5,21 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use buckyos_api::{AiContent, AiMessage, AiResponse, AiRole, AiToolCall, AiUsage};
+use buckyos_api::{
+    AiContent, AiMessage, AiResponse, AiRole, AiToolCall, AiUsage, ProviderStateCoordinate,
+};
 use serde_json::json;
 
 use crate::deps::{
-    ToolCallCtx,InferenceHook, LLMContextDeps, ToolDispatchError, ToolManager};
+    CheckpointHook, Injection, LLMContextDeps, ToolCallCtx, ToolDispatchError, ToolManager,
+};
 use crate::error::{CheckpointStage, LLMComputeError, ProviderFailure};
 use crate::observation::{Observation, ToolExecStatus};
 use crate::outcome::{ContextOutput, LLMContextOutcome, ResumeFill};
 use crate::request::{LLMContextRequest, OutputSpec};
 use crate::state::{LLMContextSnapshot, LLMContextState};
-use crate::{LLMContext, XmlBehaviorParser, XmlStepRenderer};
+use crate::tests::protocol::{XmlBehaviorParser, XmlStepRenderer};
+use crate::LLMContext;
 
 use super::mocks::*;
 
@@ -136,6 +140,59 @@ async fn persistent_strict_json_errors_terminate_on_fourth_failure() {
     assert!(matches!(error, LLMComputeError::OutputParse(_)));
     assert_eq!(llm.seen().len(), 4, "3 feedbacks, the 4th failure terminates");
     assert_eq!(ctx.snapshot().state.consecutive_errors, 4);
+}
+
+#[tokio::test]
+async fn a_reply_cut_off_while_reasoning_is_asked_again() {
+    let cut_off = || AiResponse {
+        message: AiMessage::new(
+            AiRole::Assistant,
+            vec![AiContent::Thinking {
+                source: ProviderStateCoordinate::unbound(),
+                summary: None,
+                text: Some("still thinking".into()),
+                provider_metadata: None,
+            }],
+        ),
+        usage: Some(AiUsage {
+            output_tokens: Some(8192),
+            reasoning_tokens: Some(8192),
+            ..Default::default()
+        }),
+        finish_reason: Some("max_output_tokens".into()),
+        ..Default::default()
+    };
+    let llm = Arc::new(ScriptedRecordingLlm::new(vec![
+        cut_off(),
+        text_response("done"),
+    ]));
+    let deps = LLMContextDeps::new(llm.clone(), Arc::new(EchoTools));
+    let mut ctx = LLMContext::new(base_request(), deps);
+
+    let LLMContextOutcome::Done { output, .. } = ctx.run().await else {
+        panic!("expected Done");
+    };
+    assert_eq!(
+        output,
+        ContextOutput::Text {
+            content: "done".into()
+        }
+    );
+    let seen = llm.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].len(), seen[0].len() + 1);
+    let nudge = seen[1].last().unwrap();
+    assert_eq!(nudge.role, AiRole::User);
+    assert!(nudge.text_content().contains("output token limit"));
+
+    let llm = Arc::new(ScriptedRecordingLlm::new((0..6).map(|_| cut_off()).collect()));
+    let deps = LLMContextDeps::new(llm.clone(), Arc::new(EchoTools));
+    let mut ctx = LLMContext::new(base_request(), deps);
+    let LLMContextOutcome::Error { error, .. } = ctx.run().await else {
+        panic!("expected Error");
+    };
+    assert!(matches!(error, LLMComputeError::OutputParse(_)));
+    assert_eq!(llm.seen().len(), 4);
 }
 
 #[tokio::test]
@@ -469,16 +526,20 @@ async fn behavior_action_dispatch_failure_ends_run_with_sedimented_partial_step(
 }
 
 #[tokio::test]
-async fn inference_hook_failure_blocks_inference_and_keeps_snapshot_resumable() {
+async fn checkpoint_failure_blocks_inference_and_keeps_snapshot_resumable() {
     struct FailingHook;
-    impl InferenceHook for FailingHook {
-        fn before_inference(&self, _snapshot: &LLMContextSnapshot) -> Result<(), String> {
+    #[async_trait]
+    impl CheckpointHook for FailingHook {
+        async fn before_inference(
+            &self,
+            _snapshot: &LLMContextSnapshot,
+        ) -> Result<Option<Injection>, String> {
             Err("disk full".to_string())
         }
     }
     let llm = Arc::new(ScriptedRecordingLlm::new(vec![text_response("hello")]));
     let deps = LLMContextDeps::new(llm.clone(), Arc::new(EchoTools))
-        .with_inference_hook(Arc::new(FailingHook));
+        .with_checkpoint_hook(Arc::new(FailingHook));
     let mut ctx = LLMContext::new(base_request(), deps);
     let before = ctx.snapshot();
 
@@ -499,11 +560,11 @@ async fn inference_hook_failure_blocks_inference_and_keeps_snapshot_resumable() 
 
     // Once the store is healthy again, only the checkpoint is redone.
     let count = Arc::new(Mutex::new(0));
-    let deps = LLMContextDeps::new(llm.clone(), Arc::new(EchoTools)).with_inference_hook(Arc::new(
-        CountingHook {
+    let deps = LLMContextDeps::new(llm.clone(), Arc::new(EchoTools)).with_checkpoint_hook(
+        Arc::new(CountingHook {
             count: count.clone(),
-        },
-    ));
+        }),
+    );
     let mut resumed = LLMContext::resume(after, ResumeFill::ResumeFromMidRun, deps)
         .expect("checkpoint failure leaves a resumable snapshot");
     assert!(matches!(resumed.run().await, LLMContextOutcome::Done { .. }));
@@ -512,10 +573,14 @@ async fn inference_hook_failure_blocks_inference_and_keeps_snapshot_resumable() 
 }
 
 #[tokio::test]
-async fn inference_hook_failure_in_behavior_mode_surfaces_as_checkpoint_error() {
+async fn checkpoint_failure_in_behavior_mode_surfaces_as_checkpoint_error() {
     struct FailingHook;
-    impl InferenceHook for FailingHook {
-        fn before_inference(&self, _snapshot: &LLMContextSnapshot) -> Result<(), String> {
+    #[async_trait]
+    impl CheckpointHook for FailingHook {
+        async fn before_inference(
+            &self,
+            _snapshot: &LLMContextSnapshot,
+        ) -> Result<Option<Injection>, String> {
             Err("disk full".to_string())
         }
     }
@@ -523,7 +588,7 @@ async fn inference_hook_failure_in_behavior_mode_surfaces_as_checkpoint_error() 
     let mut req = base_request();
     req.behavior_name = "do".into();
     let deps = LLMContextDeps::new(llm.clone(), Arc::new(EchoTools))
-        .with_inference_hook(Arc::new(FailingHook))
+        .with_checkpoint_hook(Arc::new(FailingHook))
         .with_result_parser(Arc::new(XmlBehaviorParser::new()))
         .with_step_renderer(Arc::new(XmlStepRenderer::new()));
     let mut ctx = LLMContext::new(req, deps);

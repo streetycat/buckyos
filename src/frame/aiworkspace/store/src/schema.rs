@@ -1,10 +1,12 @@
 //! Storage DDL (design doc §4.2, §2.11, §7). Version 3 added share entries and `grants.via_entry` (hybrid SSO);
 //! version 4 is FORMAT 1.0 (内核架构改进 §13.6): reference `mode` / `integrity`, the pure-application commit delta,
 //! the retention roots and the usage ledger, `user_state.revision`; version 5 keeps objects in the named
-//! store, retained by bucket bindings (`bucket_key` / `bucket_version`, doc/workspace `BuckyOS AiWorkspace
-//! Durable Data Schema.md`). Older stores are refused, not migrated.
+//! store, retained by bucket bindings (`bucket_key` / `bucket_version`, design/workspace `BuckyOS AiWorkspace
+//! Durable Data Schema.md`); version 6 gives every entity but the root a name (核心 API 调整 R14, R19); version 7
+//! records who created each entity and how each Commit was attributed (权限需求 R6, R16, R31). Only the current document and local formats are accepted.
 
-pub const STORAGE_SCHEMA_VERSION: u32 = 5;
+pub const STORAGE_SCHEMA_VERSION: u32 = 7;
+pub const LOCAL_SCHEMA_VERSION: u32 = 1;
 
 /// The document database: the working form of one portable Workspace.
 pub const DOC_DDL: &str = r#"
@@ -28,7 +30,8 @@ CREATE TABLE entities (
   meta_rev       INTEGER NOT NULL,
   content_rev    INTEGER NOT NULL,
   life_rev       INTEGER NOT NULL,
-  deleted_seq    INTEGER
+  deleted_seq    INTEGER,
+  created_by     TEXT
 ) WITHOUT ROWID;
 
 CREATE TABLE tree_edges (
@@ -79,6 +82,7 @@ CREATE TABLE table_records (
   deleted_seq INTEGER,
   PRIMARY KEY (source_id, record_id)
 ) WITHOUT ROWID;
+CREATE INDEX table_records_created ON table_records(source_id, created_seq, record_id) WHERE deleted_seq IS NULL;
 
 CREATE TABLE richtext_states (
   entity_id      TEXT PRIMARY KEY REFERENCES entities(entity_id),
@@ -115,6 +119,7 @@ CREATE TABLE commits (
   message        TEXT,
   accepted_at    TEXT NOT NULL,
   result_json    TEXT NOT NULL,
+  attribution_json TEXT,
   UNIQUE (principal, idem_key)
 );
 
@@ -187,19 +192,9 @@ pub const REPLICA_TABLES: &[&str] = &[
     "assets",
 ];
 
-/// Deployment-local state: grants, locks, runs, staged uploads. Never exported.
+/// Deployment-local state: permissions, locks, runs, staged uploads. Never exported.
 pub const LOCAL_DDL: &str = r#"
 CREATE TABLE local_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
-
-CREATE TABLE grants (
-  subject         TEXT NOT NULL,
-  scope_entity_id TEXT NOT NULL DEFAULT '',
-  capabilities    INTEGER NOT NULL,
-  via_entry       TEXT,
-  task_digest     TEXT,
-  outputs_json    TEXT,
-  PRIMARY KEY (subject, scope_entity_id)
-) WITHOUT ROWID;
 
 CREATE TABLE publications (
   name        TEXT PRIMARY KEY,
@@ -216,17 +211,6 @@ CREATE TABLE referrers (
   referrer_json TEXT NOT NULL,
   registered_at TEXT NOT NULL,
   PRIMARY KEY (entity_id, referrer_key)
-) WITHOUT ROWID;
-
-CREATE TABLE share_entries (
-  entry_id        TEXT PRIMARY KEY,
-  scope_entity_id TEXT NOT NULL DEFAULT '',
-  capabilities    INTEGER NOT NULL,
-  methods         INTEGER NOT NULL,
-  state           TEXT NOT NULL,
-  expires_at      INTEGER,
-  created_by      TEXT NOT NULL,
-  created_at      INTEGER NOT NULL
 ) WITHOUT ROWID;
 
 CREATE TABLE locks (
@@ -276,5 +260,96 @@ CREATE TABLE staged_assets (
   expires_at TEXT NOT NULL,
   bucket_key TEXT NOT NULL,
   bucket_version INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE acl_entries (
+  subject         TEXT NOT NULL,
+  scope_entity_id TEXT NOT NULL DEFAULT '',
+  allow           INTEGER NOT NULL DEFAULT 0,
+  deny            INTEGER NOT NULL DEFAULT 0,
+  updated_by      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL,
+  PRIMARY KEY (subject, scope_entity_id)
+) WITHOUT ROWID;
+CREATE INDEX acl_entries_scope ON acl_entries(scope_entity_id);
+
+CREATE TABLE acl_groups (
+  group_id    TEXT PRIMARY KEY,
+  title       TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  created_by  TEXT NOT NULL,
+  created_at  TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE acl_members (
+  group_id  TEXT NOT NULL,
+  member    TEXT NOT NULL,
+  via_entry TEXT,
+  added_by  TEXT NOT NULL,
+  added_at  TEXT NOT NULL,
+  PRIMARY KEY (group_id, member)
+) WITHOUT ROWID;
+
+CREATE TABLE acl_macro_bindings (
+  wish_id  TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  mode     TEXT NOT NULL,
+  set_by   TEXT NOT NULL,
+  set_at   TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE acl_audit (
+  seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+  at          TEXT NOT NULL,
+  actor       TEXT NOT NULL,
+  judged_as   TEXT,
+  action      TEXT NOT NULL,
+  target_json TEXT NOT NULL,
+  before_json TEXT,
+  after_json  TEXT
+);
+
+CREATE TABLE publication_reads (
+  entity_id    TEXT PRIMARY KEY,
+  reads        INTEGER NOT NULL DEFAULT 0,
+  last_read_at TEXT
+) WITHOUT ROWID;
+
+CREATE TABLE publication_versions (
+  content_root TEXT PRIMARY KEY,
+  entity_id    TEXT NOT NULL,
+  created_at   TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE share_entries (
+  entry_id   TEXT PRIMARY KEY,
+  group_id   TEXT NOT NULL,
+  methods    INTEGER NOT NULL,
+  state      TEXT NOT NULL,
+  expires_at INTEGER,
+  max_joins  INTEGER,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE staged_commits (
+  principal  TEXT NOT NULL,
+  idem_key   TEXT NOT NULL,
+  part       INTEGER NOT NULL,
+  ops_json   TEXT NOT NULL,
+  bytes      INTEGER NOT NULL,
+  digest     TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  PRIMARY KEY (principal, idem_key, part)
+) WITHOUT ROWID;
+
+CREATE TABLE registered_entries (
+  entry_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, creator TEXT NOT NULL,
+  request TEXT NOT NULL, secret TEXT NOT NULL, share_url TEXT,
+  UNIQUE(creator, request_id)
+) WITHOUT ROWID;
+CREATE TABLE entry_acceptances (
+  entry_id TEXT NOT NULL, member TEXT NOT NULL, reserved_until INTEGER NOT NULL, committed INTEGER NOT NULL,
+  PRIMARY KEY(entry_id, member)
 ) WITHOUT ROWID;
 "#;

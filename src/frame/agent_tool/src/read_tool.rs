@@ -25,7 +25,7 @@ use serde_json::{json, Value as Json};
 
 use crate::file_tools::{FileToolConfig, ReadFileTool};
 use crate::path_utils::expand_home;
-use crate::runtime::files::{FileBackend, PathType};
+use crate::runtime::files::FileBackend;
 use crate::tool::{CallingConventions, TypedToolHandle};
 use crate::{AgentTool, AgentToolError, AgentToolResult, SessionRuntimeContext, ToolSpec};
 
@@ -41,6 +41,10 @@ pub trait ObjectReader: Send + Sync + std::fmt::Debug {
 /// (`agent-did-object-lib`), then windowed like a file.
 #[async_trait]
 pub trait UrlReader: Send + Sync + std::fmt::Debug {
+    async fn read_alias(&self, _ctx: &SessionRuntimeContext, _name: &str, _cwd: &Path, _property: Option<&str>) -> Result<Option<UrlContent>,AgentToolError> {
+        Ok(None)
+    }
+
     /// `property`: a property the object's Profile declares, read instead of
     /// the object's description.
     async fn read_url(
@@ -115,11 +119,12 @@ pub async fn read_named_object(obj_id: &ObjId) -> Result<ObjectContent, String> 
 fn file_object_mime(body: &str) -> Option<String> {
     let file: FileObject = serde_json::from_str(body).ok()?;
     file.meta
-        .get("mime_type")
-        .or_else(|| file.meta.get("mime"))
+        .get("mime")
         .and_then(Json::as_str)
         .map(str::to_string)
 }
+
+const ATTACHMENT_MAX_WAIT_SECS: u64 = 60;
 
 /// `GET <msg-center>/objects/<obj_id>/content`.
 async fn read_message_attachment(
@@ -134,12 +139,29 @@ async fn read_message_attachment(
         .renew_token_from_verify_hub()
         .await
         .map_err(|e| format!("msg-center authentication: {e}"))?;
-    let response = reqwest::Client::new()
-        .get(format!("{base}/objects/{obj_id}/content"))
-        .bearer_auth(runtime.get_session_token().await)
-        .send()
-        .await
-        .map_err(|e| format!("msg-center: {e}"))?;
+    let client = reqwest::Client::new();
+    let mut waited = 0;
+    // An attachment still in another Zone: msg-center says when to ask again.
+    let response = loop {
+        let response = client
+            .get(format!("{base}/objects/{obj_id}/content"))
+            .bearer_auth(runtime.get_session_token().await)
+            .send()
+            .await
+            .map_err(|e| format!("msg-center: {e}"))?;
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|secs| {
+                response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    && waited + secs <= ATTACHMENT_MAX_WAIT_SECS
+            });
+        let Some(secs) = retry_after else { break response };
+        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+        waited += secs;
+    };
     let status = response.status();
     if status == reqwest::StatusCode::NOT_FOUND {
         return Err(format!(
@@ -186,8 +208,7 @@ impl FileBackend for ObjectBackend {
     async fn read(&self, path: &Path) -> Result<Vec<u8>, AgentToolError> {
         let id = path.to_string_lossy();
         let bytes = self.reader.read_object(&id).await?;
-        let head = &bytes[..bytes.len().min(8192)];
-        if head.contains(&0) || std::str::from_utf8(&bytes).is_err() {
+        if crate::file_tools::looks_binary(&bytes) || std::str::from_utf8(&bytes).is_err() {
             return Err(AgentToolError::InvalidArgs(format!(
                 "{id} is not text; use llm_understand_media to look at media objects"
             )));
@@ -197,15 +218,6 @@ impl FileBackend for ObjectBackend {
     async fn write(&self, path: &Path, _bytes: &[u8]) -> Result<(), AgentToolError> {
         Err(AgentToolError::InvalidArgs(format!(
             "{} is an object and cannot be written",
-            path.display()
-        )))
-    }
-    async fn path_type(&self, _path: &Path) -> Result<PathType, AgentToolError> {
-        Ok(PathType::File)
-    }
-    async fn mkdir(&self, path: &Path) -> Result<(), AgentToolError> {
-        Err(AgentToolError::InvalidArgs(format!(
-            "{} is an object store path, not a directory",
             path.display()
         )))
     }
@@ -240,6 +252,10 @@ impl ReadTool {
 
 #[async_trait]
 impl AgentTool for ReadTool {
+    fn idempotent(&self) -> bool {
+        true
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: TOOL_READ.to_string(),
@@ -355,7 +371,14 @@ impl AgentTool for ReadTool {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let mut object = None;
-        let target = parse_read_target(&uri)?;
+        let mut target = parse_read_target(&uri)?;
+        let mut alias_content = None;
+        if matches!(target, ReadTarget::File {..}) && buckyos_api::object_extensions::object_alias_name(&uri) {
+            if let Some(reader) = &self.urls {
+                alias_content = reader.read_alias(ctx,&uri,&self.cfg.root_dir,property).await?;
+                if alias_content.is_some() {target = ReadTarget::Url {url: uri.clone()};}
+            }
+        }
         if property.is_some() && !matches!(target, ReadTarget::Url { .. }) {
             return Err(AgentToolError::InvalidArgs(format!(
                 "`property` applies to object URLs; `{uri}` is a file or a content object"
@@ -370,20 +393,28 @@ impl AgentTool for ReadTool {
                         "unsupported read uri `{url}`: this runtime has no object resolver; use a path, file:///abs/path or an object id (cyfile:…)"
                     ))
                 })?;
-                let content = reader.read_url(ctx, &url, property).await?;
+                let content = match alias_content {Some(content) => content, None => reader.read_url(ctx, &url, property).await?};
                 object = Some(content.details);
                 let text: Arc<dyn ObjectReader> = Arc::new(FetchedText(content.text));
                 (self.object_cfg(text), url)
             }
         };
+        let is_object = object.is_some();
         read_args.insert("path".into(), Json::String(path));
-        let mut result = TypedToolHandle::with_null_host(ReadFileTool::new(cfg))
+        let mut result = TypedToolHandle::new(ReadFileTool::new(cfg))
             .call(ctx, Json::Object(read_args))
             .await?;
         if let (Some(object), Json::Object(details)) = (object, &mut result.details) {
             details.insert("object".into(), object);
         }
-        Ok(result)
+        if is_object {
+            for h in &mut result.hints {
+                if h.once.as_deref() == Some(crate::file_tools::READ_PAGING_HINT_KEY) {
+                    h.text.push_str(" Give the same uri (and property) with it; property reads one property the object declares.");
+                }
+            }
+        }
+        Ok(with_read_dedup(result, &uri, property))
     }
 }
 
@@ -391,8 +422,87 @@ impl ReadTool {
     fn object_cfg(&self, reader: Arc<dyn ObjectReader>) -> FileToolConfig {
         let mut cfg = self.cfg.clone();
         cfg.backend = Arc::new(ObjectBackend { reader });
+        cfg.dfs_root = None;
         cfg.allowed_read_roots.clear();
         cfg
+    }
+}
+
+/// A read of the same thing, window and content as one shown in full
+/// before: the tool manager answers with one line instead of the content
+/// (`dedup`, see [`crate::hints`]). What was read is named by what it
+/// resolved to (the absolute path, the canonical object), so the spellings
+/// of one file are one key; `shown_as` is how this call named it.
+pub fn with_read_dedup(
+    result: AgentToolResult,
+    shown_as: &str,
+    property: Option<&str>,
+) -> AgentToolResult {
+    if result.status != crate::AgentToolStatus::Success {
+        return result;
+    }
+    let d = &result.details;
+    let what = d
+        .pointer("/object/object")
+        .or_else(|| d.get("path"))
+        .and_then(Json::as_str)
+        .unwrap_or(shown_as)
+        .to_string();
+    let line = |k: &str| d.get(k).and_then(Json::as_u64).map(|n| n.to_string()).unwrap_or_default();
+    let window = format!(
+        "{}-{}{}",
+        line("start_line"),
+        line("end_line"),
+        property.map(|p| format!("#{p}")).unwrap_or_default()
+    );
+    let digest = blake3::hash(result.observation_text().as_bytes()).to_hex();
+    let version = d.pointer("/object/version").and_then(Json::as_str).unwrap_or("");
+    let key = format!("read:{what}#{window}:{version}:{}", &digest[..16]);
+    result.with_dedup(key, format!("`{shown_as}` is unchanged"))
+}
+
+/// `read_file` of the `bash` group with `read`'s dedup key.
+pub struct DedupReadFile {
+    inner: Arc<dyn AgentTool>,
+}
+
+impl DedupReadFile {
+    pub fn new(inner: Arc<dyn AgentTool>) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait]
+impl AgentTool for DedupReadFile {
+    fn spec(&self) -> ToolSpec {
+        self.inner.spec()
+    }
+
+    fn calling(&self) -> CallingConventions {
+        self.inner.calling()
+    }
+
+    fn cancellable(&self) -> bool {
+        self.inner.cancellable()
+    }
+
+    fn idempotent(&self) -> bool {
+        self.inner.idempotent()
+    }
+
+    async fn call(
+        &self,
+        ctx: &SessionRuntimeContext,
+        args: Json,
+    ) -> Result<AgentToolResult, AgentToolError> {
+        let what = args
+            .get("path")
+            .and_then(Json::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let result = self.inner.call(ctx, args).await?;
+        Ok(with_read_dedup(result, &what, None))
     }
 }
 
@@ -529,7 +639,7 @@ mod tests {
     const TEXT: &str = "alpha\nbeta\ngamma\ndelta\nepsilon\n";
 
     async fn read_file(ws: &Path, args: Json) -> AgentToolResult {
-        TypedToolHandle::with_null_host(ReadFileTool::new(FileToolConfig::new(ws.to_path_buf())))
+        TypedToolHandle::new(ReadFileTool::new(FileToolConfig::new(ws.to_path_buf())))
             .call(&ctx(), args)
             .await
             .unwrap()
@@ -541,10 +651,14 @@ mod tests {
             .await
     }
 
+    /// The same result, apart from `read`'s dedup key.
     fn same(a: &AgentToolResult, b: &AgentToolResult) {
+        let (mut a, mut b) = (a.clone(), b.clone());
+        a.dedup = None;
+        b.dedup = None;
         assert_eq!(
-            serde_json::to_string(a).unwrap(),
-            serde_json::to_string(b).unwrap()
+            serde_json::to_string(&a).unwrap(),
+            serde_json::to_string(&b).unwrap()
         );
     }
 
@@ -692,6 +806,29 @@ mod tests {
         let both = json!({"uri": "a.txt", "range": "2-3", "first_chunk": "", "property": "", "offset": 0, "limit": 200});
         let r = tool.call(&ctx(), both).await.unwrap();
         assert_eq!(r.details["content"], json!("beta\ngamma\n"));
+    }
+
+    #[tokio::test]
+    async fn zone_files_name_their_cyfs_url() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        let ws = data.join("home/u/ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.txt"), "x\n").unwrap();
+        let mut cfg = FileToolConfig::new(ws.clone());
+        cfg.dfs_root = Some(data.clone());
+        let read = ReadTool::new(cfg.clone()).call(&ctx(), json!({"uri": "a.txt"})).await.unwrap();
+        assert_eq!(read.details["cyfs_url"], "cyfs:///home/u/ws/a.txt");
+        let audit = Arc::new(crate::file_tools::NoopFileWriteAudit);
+        let written = TypedToolHandle::new(crate::file_tools::WriteFileTool::new(cfg.clone(), audit))
+            .call(&ctx(), json!({"path": "b c.md", "content": "y"}))
+            .await
+            .unwrap();
+        assert_eq!(written.details["cyfs_url"], "cyfs:///home/u/ws/b%20c.md");
+        // Outside the data root (or with none): nothing to name.
+        cfg.dfs_root = Some(dir.path().join("elsewhere"));
+        let read = ReadTool::new(cfg).call(&ctx(), json!({"uri": "a.txt"})).await.unwrap();
+        assert!(read.details.get("cyfs_url").is_none(), "{:?}", read.details);
     }
 
     #[derive(Debug)]

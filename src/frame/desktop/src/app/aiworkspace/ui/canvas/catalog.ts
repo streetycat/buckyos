@@ -3,12 +3,12 @@
  * workspace's readable `buckyos.block-def` entities. The menus, the object toolbar, the context menu and the
  * catalog dialog all read this one list. */
 
+import { CalendarDays, CalendarRange, Frame, Image, LetterText, ListChecks, ListTodo, Map as MapIcon, Network, PanelTopBottomDashed, Shapes, Sparkles, Spline, StickyNote, Table, Type, type LucideIcon } from 'lucide-react'
 import type { EntityEnvelope, Json } from '../../api/types'
 import { aiwsText } from '../../i18n'
 import type { WorkspaceStore } from '../../state/store'
 import { blockRegistry, type BlockDefinition, type CatalogGroup, type CatalogInfo, type CatalogVariant } from '../blocks/registry'
 import { controlRegistry, type ContainerDefinition } from '../controls/registry'
-import { MOCK_WISH_DEF_ID } from '../wish/mockWishDef'
 import type { MediaFacts } from '../media/poster'
 
 export interface CatalogEntry {
@@ -27,7 +27,7 @@ export interface CatalogEntry {
   defEntity?: EntityEnvelope
 }
 
-export const STANDARD_ORDER = ['richtext', 'shape:text', 'note', 'shape', 'connector', 'frame', 'mindmap', 'table', 'asset', 'wish']
+export const STANDARD_ORDER = ['richtext', 'shape:text', 'note', 'sticky-note-wall', 'shape', 'connector', 'frame', 'mindmap', 'todo', 'calendar', 'map', 'table', 'asset', 'wish', 'label', 'pdf-frame']
 
 /** A control as an insertable entry: its definition creates the container and the first Block (selected and edited). */
 const controlEntries = new Map<string, BlockDefinition>()
@@ -36,16 +36,33 @@ function controlEntry(def: ContainerDefinition): BlockDefinition {
   if (!entry) {
     entry = {
       type: def.kind, version: def.version, get title() { return def.title }, accepts: [], allowNoSource: true, pureUi: true,
-      defaultSize: { w: 120, h: 44 }, cost: { editor: false, html: false }, Static: () => null, create: def.create,
-      catalog: { group: 'layout', get description() { return def.agent.summary }, needs: 'none', editAfterInsert: true, standard: true },
+      defaultSize: def.defaultSize ?? { w: 120, h: 44 }, cost: { editor: false, html: false }, Static: () => null, create: def.create,
+      // a data control (to-do, calendar, map) is selected after insertion, not edited: it is used right away
+      catalog: { group: def.catalogGroup ?? (def.sizing === 'box' ? 'data' : 'layout'), get description() { return def.agent.summary }, needs: 'none', editAfterInsert: def.sizing !== 'box', standard: true },
     }
     controlEntries.set(def.kind, entry)
   }
   return entry
 }
 
+/** A composite definition as an insertable entry (扩展控件 P1): the host creates the container and its slots' first
+ * Blocks; the container is selected, nothing is edited. */
+let composite: BlockDefinition | undefined
+function compositeEntry(): BlockDefinition | undefined {
+  const def = controlRegistry.get('composite')
+  if (!def) return undefined
+  composite ??= { ...controlEntry(def), type: 'composite', catalog: { group: 'extension', get description() { return def.agent.summary }, needs: 'none', editAfterInsert: false } }
+  return composite
+}
+
 /** An entry's id in test ids and menu ids: the type, or `type-variant`. */
 export const entryId = (entry: CatalogEntry) => (entry.variant ? `${entry.definition.type}-${entry.variant}` : entry.definition.type)
+
+/** The icons of the standard entries (object toolbar, insert catalog), by `entryId`. */
+export const ENTRY_ICONS: Record<string, LucideIcon> = {
+  richtext: LetterText, 'shape-text': Type, note: StickyNote, shape: Shapes, connector: Spline, frame: Frame, mindmap: Network, table: Table, asset: Image, wish: Sparkles,
+  todo: ListTodo, calendar: CalendarDays, map: MapIcon, 'table-todo': ListChecks, 'table-calendar': CalendarRange, 'pdf-frame': PanelTopBottomDashed,
+}
 /** The size an insertion of the entry takes. */
 export const entrySize = (entry: CatalogEntry) => entry.size ?? entry.definition.defaultSize
 
@@ -66,8 +83,10 @@ export function registryEntries(): CatalogEntry[] {
     }
   }
   for (const def of controlRegistry.list()) {
+    // composite instances are inserted from their definitions (the extension entries), never as a bare host
+    if (def.kind === 'composite') continue
     const definition = controlEntry(def)
-    out.push({ key: `control:${def.kind}`, definition, catalog: definition.catalog!, title: definition.title, group: 'layout' })
+    out.push({ key: `control:${def.kind}`, definition, catalog: definition.catalog!, title: definition.title, group: definition.catalog!.group })
   }
   const rank = (entry: CatalogEntry) => { const i = STANDARD_ORDER.indexOf(entry.variant ? `${entry.definition.type}:${entry.variant}` : entry.definition.type); return i < 0 ? 100 : i }
   const { compare } = aiwsText()
@@ -78,9 +97,8 @@ export function registryEntries(): CatalogEntry[] {
 export function extensionEntries(store: WorkspaceStore): CatalogEntry[] {
   const out: CatalogEntry[] = []
   for (const entity of store.outline.all()) {
-    // the Mock wish executor's definition drives wishes; it is not a view to place on a canvas
-    if (entity.deleted || entity.type_id !== 'buckyos.block-def' || entity.entity_id === MOCK_WISH_DEF_ID) continue
-    const host = entity.def_kind ? blockRegistry.get(entity.def_kind) : undefined
+    if (entity.deleted || entity.type_id !== 'buckyos.block-def') continue
+    const host = entity.def_kind === 'composite' ? compositeEntry() : entity.def_kind ? blockRegistry.get(entity.def_kind) : undefined
     if (!host?.catalog || !host.create) continue
     out.push({ key: `def:${entity.entity_id}`, definition: host, catalog: host.catalog, title: entity.title ?? entity.name ?? entity.entity_id, group: 'extension', defEntity: entity })
   }
@@ -103,6 +121,11 @@ export interface InsertRequest {
   /** What is already known of `file` (its poster, size, length; 多媒体对象 §3), else worked out on insertion. */
   facts?: MediaFacts
   config?: Record<string, Json>
+  /** A control instance's named data bindings (`bindings` of the new Cell; 扩展控件 P0). */
+  bindings?: Record<string, string>
+  /** Handed over from elsewhere ("Import to AI Workspace…"): a phone, which views a free canvas, takes it as it takes
+   * handwriting there — by the right to add, not by the mode. */
+  handover?: boolean
 }
 
 /** Data entities of the data tree a definition can show (for "needs data" and "add existing data"). */

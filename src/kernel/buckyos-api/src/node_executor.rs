@@ -29,7 +29,7 @@ pub fn agent_executor_resource(executor_id: &str, profile_id: &str) -> String {
     format!("obj://executor/{executor_id}/{profile_id}")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutorOp {
     OpenStream,
@@ -133,6 +133,14 @@ pub enum ComputerAccess {
 }
 
 impl ComputerAccess {
+    pub fn of_ops<'a>(ops: impl IntoIterator<Item = &'a ExecutorOp>) -> Self {
+        ops.into_iter().fold(ComputerAccess::None, |access, op| match op {
+            ExecutorOp::ComputerAct => ComputerAccess::Control,
+            ExecutorOp::ComputerObserve | ExecutorOp::ComputerInspect => access.max(ComputerAccess::Observe),
+            _ => access,
+        })
+    }
+
     pub fn allows(self, op: ExecutorOp) -> bool {
         match op {
             ExecutorOp::ComputerInspect | ExecutorOp::ComputerObserve => self >= ComputerAccess::Observe,
@@ -173,11 +181,23 @@ pub struct ExecutorProfile {
     pub workdir_roots: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// The Agents that may log in under the profile. A device joined by
+    /// daemon URL keeps none in its record: the control panel fills in the
+    /// one Agent the device is assigned to and switched on for.
+    #[serde(default)]
     pub principals: Vec<String>,
     pub ops: Vec<ExecutorOp>,
+    /// Read from earlier releases' records and ignored.
+    #[serde(default, skip_serializing)]
+    pub baseline: Option<crate::RuntimeBaseline>,
 }
 
 impl ExecutorProfile {
+    /// The most ComputerUse the profile's operations allow.
+    pub fn computer(&self) -> ComputerAccess {
+        ComputerAccess::of_ops(&self.ops)
+    }
+
     pub fn ops_set(&self) -> BTreeSet<ExecutorOp> {
         self.ops.iter().copied().collect()
     }
@@ -244,6 +264,7 @@ pub struct ExecutorLimits {
     pub max_execution_ms: u64,
     pub max_output_bytes_per_stream: u64,
     pub max_file_bytes: u64,
+    pub max_computer_image_bytes: u64,
     pub result_retention_secs: u64,
     pub max_records: u64,
     pub max_store_bytes: u64,
@@ -257,6 +278,7 @@ impl Default for ExecutorLimits {
             max_execution_ms: 3_600_000,
             max_output_bytes_per_stream: 8 * 1024 * 1024,
             max_file_bytes: 1024 * 1024,
+            max_computer_image_bytes: 8 * 1024 * 1024,
             result_retention_secs: 7 * 24 * 3600,
             max_records: 100_000,
             max_store_bytes: 2 * 1024 * 1024 * 1024,
@@ -271,11 +293,18 @@ impl ExecutorLimits {
             || self.max_execution_ms == 0
             || self.max_output_bytes_per_stream == 0
             || self.max_file_bytes == 0
+            || self.max_computer_image_bytes == 0
             || self.result_retention_secs == 0
             || self.max_records == 0
             || self.max_store_bytes == 0
         {
             return Err("executor limits must all be positive".to_string());
+        }
+        if self.max_computer_image_bytes > crate::COMPUTER_MAX_IMAGE_BYTES as u64 {
+            return Err(format!(
+                "max_computer_image_bytes must not exceed {}",
+                crate::COMPUTER_MAX_IMAGE_BYTES
+            ));
         }
         Ok(())
     }
@@ -283,8 +312,8 @@ impl ExecutorLimits {
 
 /// Node policy for the Agents of the node's owner (integration TODO §0 R4):
 /// whether they get a profile on this node without the administrator
-/// writing one per Agent, and what that profile grants at most. The
-/// scheduler multiplies it with each Agent's own runtime settings.
+/// writing one per Agent, and what that profile grants: this node as a
+/// runtime. Every Agent that enabled the node gets the same profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnerAgentsPolicy {
@@ -295,9 +324,12 @@ pub struct OwnerAgentsPolicy {
     /// Operations granted at most; empty means every operation.
     #[serde(default)]
     pub ops: Vec<ExecutorOp>,
-    /// ComputerUse granted at most (an Agent's own setting can only lower it).
+    /// ComputerUse granted.
     #[serde(default)]
     pub computer: ComputerAccess,
+    /// Read from earlier releases' settings and ignored.
+    #[serde(default, skip_serializing)]
+    pub baseline: Option<crate::RuntimeBaseline>,
     /// Form A-system nodes switch to this OS identity; desktop nodes omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_as: Option<ExecutorRunAs>,
@@ -314,6 +346,7 @@ impl OwnerAgentsPolicy {
             env: self.env.clone(),
             principals: vec!["did:owner-agents".into()],
             ops: self.effective_ops(),
+            baseline: None,
         };
         probe.validate("owner-agents")
     }
@@ -330,20 +363,15 @@ impl OwnerAgentsPolicy {
         ops.into_iter().collect()
     }
 
-    /// The profile of one owner Agent: the policy narrowed by the Agent's
-    /// ComputerUse setting.
-    pub fn profile_for(&self, agent_did: &str, computer: ComputerAccess) -> ExecutorProfile {
-        let computer = computer.min(self.computer);
+    /// The profile of one owner Agent on this node.
+    pub fn profile_for(&self, agent_did: &str) -> ExecutorProfile {
         ExecutorProfile {
             run_as: self.run_as.clone(),
             workdir_roots: self.workdir_roots.clone(),
             env: self.env.clone(),
             principals: vec![agent_did.to_string()],
-            ops: self
-                .effective_ops()
-                .into_iter()
-                .filter(|op| computer.allows(*op))
-                .collect(),
+            ops: self.effective_ops(),
+            baseline: None,
         }
     }
 }
@@ -560,6 +588,12 @@ pub const ENV_EXECUTOR_RUN_ID: &str = "EXECUTOR_RUN_ID";
 /// Identity and control-side variables never reach a worker.
 pub fn is_forbidden_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
+    // The run and tool call a command runs for: ids, not credentials (with
+    // each other an idempotency key of what the command creates, e.g. an
+    // `ask_user` question).
+    if matches!(upper.as_str(), "XLLM_RUN_ID" | "XLLM_CALL_ID") {
+        return false;
+    }
     upper.starts_with("BUCKYOS_")
         || upper.starts_with("OPENDAN_")
         || upper.starts_with("XLLM_")
@@ -569,6 +603,15 @@ pub fn is_forbidden_env_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_and_call_ids_pass_while_credentials_do_not() {
+        assert!(!is_forbidden_env_name("XLLM_RUN_ID"));
+        assert!(!is_forbidden_env_name("XLLM_CALL_ID"));
+        assert!(is_forbidden_env_name("XLLM_TASK_ENDPOINT"));
+        assert!(is_forbidden_env_name("BUCKYOS_APPCLIENT_SESSION_TOKEN"));
+        assert!(is_forbidden_env_name("session_token"));
+    }
 
     fn profile() -> ExecutorProfile {
         ExecutorProfile {
@@ -580,6 +623,7 @@ mod tests {
             env: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
             principals: vec!["did:web:jarvis.test.buckyos.io".into()],
             ops: vec![ExecutorOp::OpenStream, ExecutorOp::Exec, ExecutorOp::Read],
+            baseline: None,
         }
     }
 
@@ -633,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn owner_agents_policy_opens_the_node_without_profiles_and_narrows_computer() {
+    fn owner_agents_policy_opens_the_node_without_profiles_and_sets_computer() {
         let mut settings = ExecutorSettings {
             enabled: true,
             allowed_devices: vec!["did:dev:a".into()],
@@ -644,6 +688,7 @@ mod tests {
                 env: BTreeMap::new(),
                 ops: Vec::new(),
                 computer: ComputerAccess::Observe,
+                baseline: None,
                 run_as: None,
             }),
             limits: ExecutorLimits::default(),
@@ -653,18 +698,19 @@ mod tests {
             .owner_agents
             .as_ref()
             .unwrap()
-            .profile_for("did:web:jarvis.test.buckyos.io", ComputerAccess::Control);
+            .profile_for("did:web:jarvis.test.buckyos.io");
         assert!(profile.ops.contains(&ExecutorOp::ComputerObserve));
         assert!(!profile.ops.contains(&ExecutorOp::ComputerAct));
+        assert_eq!(profile.computer(), ComputerAccess::Observe);
+        let headless: Vec<ExecutorOp> = profile.ops.iter().copied().filter(|op| !op.is_computer()).collect();
+        assert_eq!(ComputerAccess::of_ops(&headless), ComputerAccess::None);
+        assert_eq!(ComputerAccess::of_ops(&[ExecutorOp::ComputerAct, ExecutorOp::ComputerInspect]), ComputerAccess::Control);
         assert!(profile.ops.contains(&ExecutorOp::Mkdir) && profile.ops.contains(&ExecutorOp::Stat));
         assert!(profile.ops.contains(&ExecutorOp::Rename) && profile.ops.contains(&ExecutorOp::Remove));
         profile.validate(&owner_agent_profile_id("did:web:jarvis.test.buckyos.io")).unwrap();
-        let none = settings
-            .owner_agents
-            .as_ref()
-            .unwrap()
-            .profile_for("did:web:a", ComputerAccess::None);
-        assert!(!none.ops.iter().any(|op| op.is_computer()));
+        settings.owner_agents.as_mut().unwrap().computer = ComputerAccess::None;
+        let none = settings.owner_agents.as_ref().unwrap().profile_for("did:web:a");
+        assert!(!none.ops.iter().any(|op| op.is_computer()) && none.computer() == ComputerAccess::None);
 
         settings.owner_agents.as_mut().unwrap().enabled = false;
         assert!(settings.validate().is_err(), "closed policy and no profiles");
@@ -705,6 +751,23 @@ mod tests {
 
         config.principal_bindings.get_mut(&agent).unwrap().enabled = false;
         assert!(config.granted_ops("dev", &agent).is_empty());
+    }
+
+    #[test]
+    fn computer_image_limit_defaults_apart_from_files_and_stays_within_the_protocol_cap() {
+        let limits: ExecutorLimits =
+            serde_json::from_value(serde_json::json!({"max_file_bytes": 4096})).unwrap();
+        assert_eq!(limits.max_computer_image_bytes, 8 * 1024 * 1024);
+        limits.validate().unwrap();
+        let mut limits = ExecutorLimits {
+            max_computer_image_bytes: crate::COMPUTER_MAX_IMAGE_BYTES as u64,
+            ..Default::default()
+        };
+        limits.validate().unwrap();
+        limits.max_computer_image_bytes += 1;
+        assert!(limits.validate().is_err());
+        limits.max_computer_image_bytes = 0;
+        assert!(limits.validate().is_err());
     }
 
     #[test]

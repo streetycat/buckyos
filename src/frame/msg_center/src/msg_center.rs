@@ -5,15 +5,17 @@ use crate::owner_session::TokenVerifierSlot;
 use async_trait::async_trait;
 use buckyos_api::{
     get_buckyos_api_runtime, AccessDecision, AccessGroupLevel, AccountBinding, Contact,
-    ContactPatch, ContactQuery, DeliveryEnvelope, DeliveryError, DeliveryRecord,
+    ContactPatch, ContactQuery, DefaultSession, DeliveryEnvelope, DeliveryError, DeliveryRecord,
     DeliveryRecordWithObject, DeliveryReportResult, DeliverySnapshot, DeliveryState,
     DispatchResult, GrantTemporaryAccessResult, ImportContactEntry, ImportReport, IngressContext,
     KEventClient, MailboxAddress, MailboxKind, MailboxRecord, MailboxRecordPage,
-    MailboxRecordWithObject, MsgCenterCreateSessionReq, MsgCenterHandler, MsgEditCapability,
-    MsgReceiptObj, OwnerSessionState, PostSendDelivery, PostSendResult, ReadReceiptState,
+    MailboxRecordWithObject, MsgCenterCreateSessionReq, MsgCenterHandler,
+    MsgCenterGetDefaultSessionReq, MsgCenterListConversationsReq, MsgCenterSetDefaultSessionReq,
+    MsgEditCapability,
+    MsgReceiptObj, OwnerSessionState, PeerConversations, PostSendDelivery, PostSendResult, ReadReceiptState,
     RecipientState, SessionDeliveryOverall, SessionDeliveryTarget, SessionDeliveryView,
     SessionLifecycle, SessionListLifecycleFilter, SessionListOrder, SessionMessageDirection,
-    SessionMessageItem, SessionMessagePage, SessionSummary, SessionSummaryPage,
+    SessionMessageItem, SessionMessagePage, SessionSummaryPage,
     SetGroupSubscribersResult, TransportKind, UiSessionStateEntry,
 };
 use kRPC::{RPCContext, RPCErrors};
@@ -24,13 +26,12 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
+use tokio::sync::Notify;
 
 const DEFAULT_PEEK_LIMIT: usize = 20;
 const MAX_PEEK_LIMIT: usize = 200;
 const DEFAULT_LIST_LIMIT: usize = 50;
 const MAX_LIST_LIMIT: usize = 500;
-const DEFAULT_SESSION_LIST_LIMIT: usize = 50;
-const MAX_SESSION_LIST_LIMIT: usize = 200;
 const DEFAULT_READ_RECEIPT_LIMIT: usize = 100;
 const MAX_READ_RECEIPT_LIMIT: usize = 1000;
 const MAX_DELIVERY_RETRY: u32 = 5;
@@ -48,6 +49,8 @@ const IDEMPOTENCY_BUCKET_TARGET_ROWS: u64 = 2_000;
 const IDEMPOTENCY_GLOBAL_MAX_ROWS: u64 = 100_000;
 const IDEMPOTENCY_GLOBAL_TARGET_ROWS: u64 = 80_000;
 const IDEMPOTENCY_GLOBAL_SWEEP_BATCH_ROWS: u64 = 10_000;
+
+static DELIVERY_QUEUE_WAKE: Notify = Notify::const_new();
 
 /// The account records of this Zone as the last zone sync saw them
 /// (product/users_and_agents/UserType.md).
@@ -108,16 +111,24 @@ pub struct MessageCenter {
     pub(crate) notify_tasks: Arc<crate::notify::NotifyTasksSlot>,
     pub(crate) notify_identity: Arc<RwLock<Option<(DID, Option<String>)>>>,
     pub(crate) notify_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Changes of the owners' default sessions (`default_session.rs`).
+    pub(crate) default_lock: Arc<tokio::sync::Mutex<()>>,
     /// DID → Zone / profile / signing device Zone (`network_directory.rs`).
     pub(crate) directory: Arc<crate::network_directory::DirectorySlot>,
     /// OOD device key used to sign native messages of this Zone's users.
     pub(crate) zone_signer: Arc<crate::network_directory::ZoneSignerSlot>,
+    /// Documents behind signing keys and custody (`buckyos_api::check_custody`).
+    pub(crate) custody: Arc<crate::network_directory::CustodySlot>,
+    /// Logins and requests into other Zones (`buckyos_api::CrossZoneClient`).
+    pub(crate) cross_zone: Arc<crate::network_directory::CrossZoneSlot>,
     /// Serializes friend request state changes (`friend_service.rs`).
     pub(crate) friend_lock: Arc<tokio::sync::Mutex<()>>,
     /// Unauthenticated signed ingress per sender: (window start, count).
     pub(crate) ingress_budget: Arc<std::sync::Mutex<HashMap<String, (u64, u32)>>>,
     /// Where stored messages and their attachments are bound (`buckets.rs`).
     pub(crate) buckets: Arc<crate::buckets::BucketSlot>,
+    /// Attachments being fetched from senders' Zones (`remote_attachment.rs`).
+    pub(crate) remote_fetches: Arc<crate::remote_attachment::RemoteFetches>,
 }
 
 impl MessageCenter {
@@ -156,11 +167,15 @@ impl MessageCenter {
             notify_tasks: Arc::new(crate::notify::NotifyTasksSlot::default()),
             notify_identity: crate::notify::notify_identity_slot(),
             notify_lock: Arc::new(tokio::sync::Mutex::new(())),
+            default_lock: Arc::new(tokio::sync::Mutex::new(())),
             directory: Arc::new(Default::default()),
             zone_signer: Arc::new(Default::default()),
+            custody: Arc::new(Default::default()),
+            cross_zone: Arc::new(Default::default()),
             friend_lock: Arc::new(tokio::sync::Mutex::new(())),
             ingress_budget: Arc::new(std::sync::Mutex::new(HashMap::new())),
             buckets: Arc::new(Default::default()),
+            remote_fetches: Arc::new(Default::default()),
         })
     }
 
@@ -375,6 +390,22 @@ impl MessageCenter {
     /// accounts (a Limited account has no inbox but is still signed for).
     pub(crate) fn is_hosted_identity(&self, did: &DID) -> bool {
         self.is_local_recipient(did) || self.is_zone_account(did)
+    }
+
+    /// This Zone's DID: the runtime's, else the configured receive Zone's host.
+    pub(crate) fn local_zone_did(&self) -> Option<DID> {
+        buckyos_api::get_buckyos_api_runtime()
+            .ok()
+            .map(|runtime| runtime.zone_id.clone())
+            .filter(DID::is_valid)
+            .or_else(|| {
+                self.cyfs_dispatch
+                    .read()
+                    .unwrap()
+                    .target_zone
+                    .as_deref()
+                    .map(|host| DID::new("web", host))
+            })
     }
 
     /// Is this DID hosted by this zone? True for registered recipients, the
@@ -677,7 +708,14 @@ impl MessageCenter {
         }
     }
 
+    pub(crate) fn delivery_queue_wake() -> &'static Notify {
+        &DELIVERY_QUEUE_WAKE
+    }
+
     pub(crate) fn publish_delivery_changed_event(record: &DeliveryRecord, operation: &str) {
+        if operation == "enqueue" {
+            DELIVERY_QUEUE_WAKE.notify_one();
+        }
         let event_id = buckyos_api::delivery_changed_event_id(&record.envelope.transport_did);
         let payload = json!({
             "operation": operation,
@@ -1012,6 +1050,9 @@ impl MessageCenter {
     /// target by every client: it has no row of its own to be read with, so it
     /// is stored READ and never counts towards a session's `unread_count`.
     pub(crate) fn inbound_initial_state(msg: &MsgObject) -> RecipientState {
+        if msg.content.machine.as_ref().and_then(|m| m.intent.as_deref()) == Some("opendan.turn.interrupted") {
+            return RecipientState::Read;
+        }
         match msg.relates_to.as_ref().map(|relation| &relation.rel) {
             Some(MsgRelType::Reaction | MsgRelType::Redact) => RecipientState::Read,
             _ => RecipientState::Unread,
@@ -1175,7 +1216,7 @@ impl MessageCenter {
         }
     }
 
-    async fn is_contact_blocked(
+    pub(crate) async fn is_contact_blocked(
         &self,
         did: &DID,
         owner: Option<DID>,
@@ -1199,7 +1240,7 @@ impl MessageCenter {
 
     /// The target's admission policy towards the principal when the
     /// transport identified one, otherwise towards the sender.
-    async fn decide_inbox_kind(
+    pub(crate) async fn decide_inbox_kind(
         &self,
         sender: &DID,
         principal: Option<&DID>,
@@ -1556,10 +1597,14 @@ impl MessageCenter {
                     }
                 }
 
-                let decision = match self
-                    .decide_inbox_kind(&sender, principal.as_ref(), &recipient, context_id.clone())
-                    .await
-                {
+                let from_group = self.is_notice_of_own_group(&stored_msg, &recipient).await;
+                let decided = if from_group {
+                    Ok(Some(MailboxKind::Inbox))
+                } else {
+                    self.decide_inbox_kind(&sender, principal.as_ref(), &recipient, context_id.clone())
+                        .await
+                };
+                let decision = match decided {
                     Ok(value) => value,
                     Err(error) => {
                         warn!(
@@ -1588,9 +1633,17 @@ impl MessageCenter {
                             recipient.clone(),
                             box_kind,
                             &stored_msg,
-                            Self::inbound_initial_state(&stored_msg),
+                            if crate::friend_service::is_friend_message(&stored_msg) && self.zone_account_user_id(&recipient).is_some() {
+                                RecipientState::Read
+                            } else {
+                                Self::inbound_initial_state(&stored_msg)
+                            },
                             ingress.clone(),
-                            Vec::new(),
+                            if from_group {
+                                vec![format!("group:{}", sender.to_string())]
+                            } else {
+                                Vec::new()
+                            },
                             "inbox",
                         )?);
                         result.delivered_recipients.push(recipient);
@@ -1649,8 +1702,25 @@ impl MessageCenter {
             IdempotencyCommitOutcome::Reused(cached) => return Ok(cached),
             IdempotencyCommitOutcome::Committed => {
                 self.note_records_committed(&mailbox_records).await;
+                if receiver.is_some() {
+                    for record in mailbox_records.iter() {
+                        self.note_received_group_invitation(&record.owner, &stored_msg)
+                            .await;
+                    }
+                }
                 for record in mailbox_records.iter() {
+                    if let Some(data) = crate::friend_service::friend_data(&stored_msg).filter(|d| d.action == buckyos_api::FRIEND_ACTION_REQUEST) {
+                        self.friend_notice(&record.owner, &record.from, &data.request_id, Some(record)).await;
+                    }
                     Self::publish_box_changed_event(record, "upsert");
+                }
+                if crate::friend_service::friend_data(&stored_msg).is_some_and(|d| {
+                    (d.action == buckyos_api::FRIEND_ACTION_REQUEST || d.action == buckyos_api::FRIEND_ACTION_ACCEPT)
+                        && d.profile_hint.as_ref().and_then(|h| h.avatar.as_ref()).is_none()
+                }) {
+                    for recipient in result.delivered_recipients.iter() {
+                        self.spawn_follow_published_profile(recipient, &stored_msg.from);
+                    }
                 }
             }
         }
@@ -2393,124 +2463,6 @@ impl MessageCenter {
         })
     }
 
-    #[allow(dead_code)]
-    async fn list_sessions_internal(
-        &self,
-        owner: DID,
-        limit: Option<usize>,
-        cursor_updated_at_ms: Option<u64>,
-        cursor_session_id: Option<String>,
-        with_object: Option<bool>,
-    ) -> std::result::Result<SessionSummaryPage, RPCErrors> {
-        let limit = Self::clamp_limit(limit, DEFAULT_SESSION_LIST_LIMIT, MAX_SESSION_LIST_LIMIT);
-        // Fetch one extra row to detect whether another page exists.
-        let entries = self
-            .msg_box_db
-            .list_session_index(
-                &owner,
-                limit + 1,
-                cursor_updated_at_ms,
-                cursor_session_id.as_deref(),
-            )
-            .await?;
-        let has_more = entries.len() > limit;
-        let page_entries = entries.into_iter().take(limit).collect::<Vec<_>>();
-
-        let mut items = Vec::with_capacity(page_entries.len());
-        for entry in page_entries {
-            let last_record = self
-                .msg_box_db
-                .list_session_records(&owner, &entry.session_id, 1, None, None, true)
-                .await?
-                .into_iter()
-                .next();
-            let last_record = match last_record {
-                Some(record) => Some(
-                    self.build_record_view(record, Some(with_object.unwrap_or(false)))
-                        .await?,
-                ),
-                None => None,
-            };
-            items.push(SessionSummary {
-                session_id: entry.session_id,
-                last_record,
-                unread_count: entry.unread_count,
-                updated_at_ms: entry.updated_at_ms,
-                last_activity_ms: 0,
-                request_count: 0,
-                lifecycle: SessionLifecycle::Active,
-                state: None,
-            });
-        }
-
-        let (next_cursor_updated_at_ms, next_cursor_session_id) = if has_more {
-            items
-                .last()
-                .map(|item| (Some(item.updated_at_ms), Some(item.session_id.clone())))
-                .unwrap_or((None, None))
-        } else {
-            (None, None)
-        };
-
-        Ok(SessionSummaryPage {
-            items,
-            next_cursor_updated_at_ms,
-            next_cursor_session_id,
-        })
-    }
-
-    #[allow(dead_code)]
-    async fn list_session_internal(
-        &self,
-        owner: DID,
-        session_id: String,
-        limit: Option<usize>,
-        cursor_sort_key: Option<u64>,
-        cursor_record_id: Option<String>,
-        descending: Option<bool>,
-        with_object: Option<bool>,
-    ) -> std::result::Result<SessionMessagePage, RPCErrors> {
-        let session_id = Self::normalize_ui_session_arg("session_id", &session_id)?;
-        let descending = descending.unwrap_or(true);
-        let limit = Self::clamp_limit(limit, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT);
-        let records = self
-            .msg_box_db
-            .list_session_records(
-                &owner,
-                &session_id,
-                limit + 1,
-                cursor_sort_key,
-                cursor_record_id.as_deref(),
-                descending,
-            )
-            .await?;
-        let has_more = records.len() > limit;
-        let page_records = records.into_iter().take(limit).collect::<Vec<_>>();
-
-        let mut items = Vec::with_capacity(page_records.len());
-        for record in page_records {
-            items.push(
-                self.build_session_item(record, with_object.unwrap_or(false))
-                    .await?,
-            );
-        }
-
-        let (next_cursor_sort_key, next_cursor_record_id) = if has_more {
-            items
-                .last()
-                .map(|item| (Some(item.sort_key), Some(item.record_id.clone())))
-                .unwrap_or((None, None))
-        } else {
-            (None, None)
-        };
-
-        Ok(SessionMessagePage {
-            items,
-            next_cursor_sort_key,
-            next_cursor_record_id,
-        })
-    }
-
     async fn peek_box_internal(
         &self,
         mailbox: MailboxAddress,
@@ -3121,6 +3073,16 @@ impl MsgCenterHandler for MessageCenter {
         self.delete_session_internal(owner, session_id).await
     }
 
+    async fn handle_clear_session(
+        &self,
+        owner: DID,
+        session_id: String,
+        ctx: RPCContext,
+    ) -> std::result::Result<OwnerSessionState, RPCErrors> {
+        self.authorize_owner_write(&ctx, &owner).await?;
+        self.clear_session_internal(owner, session_id).await
+    }
+
     async fn handle_get_session_state(
         &self,
         owner: DID,
@@ -3129,6 +3091,34 @@ impl MsgCenterHandler for MessageCenter {
     ) -> std::result::Result<Option<OwnerSessionState>, RPCErrors> {
         self.authorize_owner_read(&ctx, &owner).await?;
         self.get_session_state_internal(owner, session_id).await
+    }
+
+    async fn handle_list_conversations(
+        &self,
+        req: MsgCenterListConversationsReq,
+        ctx: RPCContext,
+    ) -> std::result::Result<PeerConversations, RPCErrors> {
+        self.authorize_owner_read(&ctx, &req.owner).await?;
+        self.list_conversations_internal(req).await
+    }
+
+    async fn handle_get_default_session(
+        &self,
+        req: MsgCenterGetDefaultSessionReq,
+        ctx: RPCContext,
+    ) -> std::result::Result<DefaultSession, RPCErrors> {
+        // It may have to create one.
+        self.authorize_owner_write(&ctx, &req.owner).await?;
+        self.get_default_session_internal(req).await
+    }
+
+    async fn handle_set_default_session(
+        &self,
+        req: MsgCenterSetDefaultSessionReq,
+        ctx: RPCContext,
+    ) -> std::result::Result<DefaultSession, RPCErrors> {
+        self.authorize_owner_write(&ctx, &req.owner).await?;
+        self.set_default_session_internal(req).await
     }
 
     async fn handle_update_record_state(
@@ -3658,7 +3648,7 @@ impl MsgCenterHandler for MessageCenter {
         contact_mgr_owner: Option<DID>,
         ctx: RPCContext,
     ) -> std::result::Result<Contact, RPCErrors> {
-        self.authorize_contact_scope(&ctx, contact_mgr_owner.as_ref(), true)
+        self.authorize_contact_update(&ctx, contact_mgr_owner.as_ref())
             .await?;
         if patch.access_level == Some(AccessGroupLevel::Block) {
             if let Some(owner) = contact_mgr_owner.as_ref().filter(|o| self.is_local_recipient(o)) {
@@ -3702,10 +3692,16 @@ impl MsgCenterHandler for MessageCenter {
         self.authorize_contact_scope(&ctx, contact_mgr_owner.as_ref(), false)
             .await?;
         if !self.user_reads_system_scope(&ctx, contact_mgr_owner.as_ref()).await? {
-            return self
+            let contacts = self
                 .contact_mgr
-                .list_contacts(query, contact_mgr_owner)
-                .await;
+                .list_contacts(query, contact_mgr_owner.clone())
+                .await?;
+            if let Some(owner) = contact_mgr_owner.as_ref() {
+                for contact in contacts.iter().filter(|c| c.source != buckyos_api::ContactSource::Shared) {
+                    self.spawn_follow_published_profile(owner, &contact.did);
+                }
+            }
+            return Ok(contacts);
         }
         // The system scope holds every Zone account for routing; a user sees
         // the Zone's users through its own projected address book only.

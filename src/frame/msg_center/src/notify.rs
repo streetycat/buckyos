@@ -1,4 +1,4 @@
-//! System Notify (`notify.*`, `doc/message_hub/System Notify.md`).
+//! System Notify (`notify.*`, `design/message_hub/System Notify.md`).
 //!
 //! A notification is a `kind = notify` message. Its home record is written
 //! straight into the user's INBOX, in the owner session of its category
@@ -21,7 +21,7 @@ use crate::msg_center::MessageCenter;
 use crate::owner_session::is_in_process_call;
 use async_trait::async_trait;
 use buckyos_api::*;
-use kRPC::{RPCContext, RPCErrors};
+use kRPC::{RPCContext, RPCErrorDetail, RPCErrors};
 use log::{info, warn};
 use name_lib::DID;
 use ndn_lib::{MsgContent, MsgContentFormat, MsgObjKind, MsgObject, NamedObject, ObjId};
@@ -29,13 +29,16 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::Row;
+use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
 const NOTIFY_SWEEP_INTERVAL_SECS: u64 = 30;
 const IDEMPOTENCY_SCOPE_NOTIFY: &str = "notify";
 const NOTIFY_SESSION_ORIGIN: &str = "sysnotify";
-/// Latest records of a conversation looked at to find the user's last
-/// message in it.
+/// Owner-scoped UI state: the owner muted the session.
+const SESSION_MUTED_KEY: &str = "ui.muted";
+/// Latest chat messages of a conversation looked at to find the user's last
+/// one in it.
 const CONVERSATION_SCAN_RECORDS: usize = 30;
 const DEFAULT_LIST_LIMIT: usize = 50;
 const MAX_LIST_LIMIT: usize = 200;
@@ -144,7 +147,7 @@ impl NotifyTasksSlot {
         self.0.read().unwrap().clone()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn set(&self, tasks: Arc<dyn NotifyTasks>) {
         *self.0.write().unwrap() = tasks;
     }
@@ -257,14 +260,6 @@ pub struct NotifyStore {
 
 impl NotifyStore {
     pub async fn open(db: MsgBoxDbMgr) -> Result<Self> {
-        for ddl in [
-            "CREATE TABLE IF NOT EXISTS notifies (notify_id TEXT PRIMARY KEY, owner_did TEXT NOT NULL, requester TEXT NOT NULL, idempotency_key TEXT NOT NULL, state TEXT NOT NULL, created_at_ms BIGINT NOT NULL, row_json TEXT NOT NULL)",
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_notifies_requester_key ON notifies(requester, idempotency_key)",
-            "CREATE INDEX IF NOT EXISTS idx_notifies_owner_created ON notifies(owner_did, created_at_ms)",
-            "CREATE INDEX IF NOT EXISTS idx_notifies_state ON notifies(state)",
-        ] {
-            sqlx::query(ddl).execute(db.pool()).await.map_err(db_error)?;
-        }
         Ok(Self { db })
     }
 
@@ -348,6 +343,39 @@ impl NotifyStore {
             .collect()
     }
 
+    async fn unclosed_of(&self, owner: &DID) -> Result<Vec<NotifyRow>> {
+        let sql = self
+            .db
+            .render_sql("SELECT row_json FROM notifies WHERE state <> 'closed' AND owner_did = ?");
+        sqlx::query(&sql)
+            .bind(owner.to_string())
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(db_error)?
+            .iter()
+            .map(Self::decode)
+            .collect()
+    }
+
+    /// Who sent `owner` something, with the time of their last one.
+    pub(crate) async fn requesters(&self, owner: &DID) -> Result<Vec<(String, u64)>> {
+        let sql = self.db.render_sql(
+            "SELECT requester, MAX(created_at_ms) AS last_at FROM notifies WHERE owner_did = ? GROUP BY requester",
+        );
+        sqlx::query(&sql)
+            .bind(owner.to_string())
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(db_error)?
+            .iter()
+            .map(|row| {
+                let requester: String = row.try_get("requester").map_err(db_error)?;
+                let last_at: i64 = row.try_get("last_at").map_err(db_error)?;
+                Ok((requester, last_at.max(0) as u64))
+            })
+            .collect()
+    }
+
     /// Newest first, after `cursor = (created_at_ms, notify_id)`.
     async fn page(
         &self,
@@ -399,6 +427,11 @@ pub(crate) struct NotifyCaller {
     /// Bare app id, or `system:<service>`.
     pub app_id: Option<String>,
     pub agent_did: Option<DID>,
+    /// The App the call comes from (its service, or a user in its pages),
+    /// unless it is an Agent.
+    pub app_instance: Option<AppInstanceId>,
+    /// A user in a page of the system.
+    pub system_page: bool,
     pub task_principal: Option<(String, String)>,
 }
 
@@ -409,11 +442,12 @@ impl NotifyCaller {
     }
 
     fn may_read(&self, row: &NotifyRow) -> bool {
-        self.system || self.requester == row.requester || self.is_user(row)
+        self.system || self.requester == row.requester || (self.is_user(row)
+            && (row.source.delivery_mode() != NotifyDeliveryMode::ConversationOnly || self.system_page))
     }
 
     fn may_act_for_user(&self, row: &NotifyRow) -> bool {
-        self.system || self.is_user(row)
+        self.system || (self.is_user(row) && self.may_read(row))
     }
 
     fn may_cancel(&self, row: &NotifyRow) -> bool {
@@ -423,6 +457,7 @@ impl NotifyCaller {
 
 impl MessageCenter {
     /// The sender of home records and the zone host of notification links.
+    #[cfg(test)]
     pub fn set_notify_identity(&self, sender: DID, zone_host: Option<String>) {
         *self.notify_identity.write().unwrap() = Some((sender, zone_host));
     }
@@ -440,7 +475,7 @@ impl MessageCenter {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn set_notify_tasks(&self, tasks: Arc<dyn NotifyTasks>) {
         self.notify_tasks.set(tasks);
     }
@@ -502,8 +537,19 @@ impl MessageCenter {
                     .await
                     .map_err(|e| denied(format!("cannot resolve user {sub}: {e}")))?;
                 let app_id = claims.target.appid_claim().to_string();
-                if claims.principal_kind == TokenPrincipalKind::App {
+                let is_app = claims.principal_kind == TokenPrincipalKind::App;
+                if is_app {
                     caller.agent_did = self.agent_of_app(&app_id, Some(&user_did)).await;
+                }
+                match &claims.target {
+                    AuthTarget::App { app_instance_id } => {
+                        let agent = caller.agent_did.is_some()
+                            || (!is_app && self.agent_of_app(&app_id, None).await.is_some());
+                        if !agent {
+                            caller.app_instance = Some(app_instance_id.clone());
+                        }
+                    }
+                    AuthTarget::System { .. } => caller.system_page = !is_app,
                 }
                 caller.app_id = Some(app_id);
                 caller.user_id = Some(sub);
@@ -542,16 +588,26 @@ impl MessageCenter {
             serde_json::from_value(params).map_err(|e| RPCErrors::ParseRequestError(e.to_string()))
         }
         let action = match method {
-            METHOD_NOTIFY_GET | METHOD_NOTIFY_LIST => "read",
+            METHOD_NOTIFY_GET | METHOD_NOTIFY_LIST | METHOD_NOTIFY_SUMMARY
+            | METHOD_NOTIFY_LIST_APPS => "read",
             METHOD_NOTIFY_SEND | METHOD_NOTIFY_ACK | METHOD_NOTIFY_DISMISS
-            | METHOD_NOTIFY_CANCEL => "write",
+            | METHOD_NOTIFY_CANCEL | METHOD_NOTIFY_SET_APP => "write",
             _ => return Err(RPCErrors::UnknownMethod(method.to_string())),
         };
         self.authorize_resource(&ctx, NOTIFY_RBAC_RESOURCE, action)
             .await?;
         let caller = self.notify_caller(&ctx).await?;
         let result = match method {
-            METHOD_NOTIFY_SEND => json!(self.notify_send(&caller, parse(params)?).await?),
+            METHOD_NOTIFY_SEND => {
+                let req = parse(params)?;
+                self.check_app_may_notify(&caller).await?;
+                json!(self.notify_send(&caller, req).await?)
+            }
+            METHOD_NOTIFY_SUMMARY => {
+                json!(self.notify_summary(&ctx, &caller, parse(params)?).await?)
+            }
+            METHOD_NOTIFY_LIST_APPS => json!(self.notify_list_apps(&caller, parse(params)?).await?),
+            METHOD_NOTIFY_SET_APP => json!(self.notify_set_app(&caller, parse(params)?).await?),
             METHOD_NOTIFY_GET => {
                 let req: NotifyGetReq = parse(params)?;
                 json!(self.notify_get(&caller, &req.notify_id).await?)
@@ -579,6 +635,82 @@ impl MessageCenter {
     // ------------------------------------------------------------------
     // send
     // ------------------------------------------------------------------
+
+    async fn validate_event(&self, caller: &NotifyCaller, req: &NotifySendReq) -> Result<()> {
+        let Some(source) = &req.source else { return Ok(()) };
+        let Some(event) = source.event_type.as_deref() else {
+            if source.subject_task_id.is_some() { return Err(denied("task event required")); }
+            return Ok(());
+        };
+        let level = req.level.unwrap_or_default();
+        let service = caller.app_id.as_deref().filter(|_| caller.system);
+        let agent = caller.agent_did.as_ref();
+        let link = source.link.as_deref().unwrap_or_default();
+        if level == NotifyLevel::Urgent || link.contains('\\') || link.chars().any(char::is_control)
+            || link.starts_with("//") || link.len() > 4096 {
+            return Err(denied("invalid event level or target"));
+        }
+        if event == "agent.question" {
+            if level == NotifyLevel::Quiet || agent.is_none() || req.kind != NotifyKind::Input || source.subject_task_id.is_some()
+                || source.call_id.as_deref().or(source.goal_id.as_deref()).is_none_or(|id| id.trim().is_empty())
+                || !(link.is_empty() || link.starts_with('/') || link.starts_with("https://") || link.starts_with("http://")) {
+                return Err(denied("invalid agent question"));
+            }
+            return Ok(());
+        }
+        if req.kind != NotifyKind::Notice { return Err(denied("event requires a notice")); }
+        if let Some(id) = source.subject_task_id.as_deref() {
+            let download = event == "task.failed" && service == Some("system:control-panel");
+            let turn = matches!(event, "ai.credit" | "ai.quota" | "ai.unavailable") && agent.is_some();
+            let application = event == "task.failed" && caller.app_instance.is_some();
+            if !download && !turn && !application { return Err(denied("not the task reporter")); }
+            let task = self.notify_tasks.get().get(id).await?;
+            if application {
+                let app = caller.app_id.as_deref().unwrap_or_default();
+                let principal = caller.task_principal.as_ref().map(|(_, target)| target.as_str());
+                if Some(task.creator.app_id.as_str()) == principal && task.creator.user_id == req.to_user
+                    && matches!(&task.executor, TaskExecutor::App { app_id, .. } if app_id == app)
+                    && task.schema_id != DOWNLOAD_TASK_SCHEMA_ID && task.schema_id != OPENDAN_AGENT_TURN_TASK_SCHEMA_ID
+                    && task.phase.is_terminal() && task.outcome == Some(TaskOutcome::Failed)
+                    && level == NotifyLevel::Timely
+                    && req.idempotency_key == format!("task:failed:{id}:{}", req.to_user)
+                    && link == format!("/app/{app}?{}", notify_query(&[("taskid", id)]))
+                {
+                    return Ok(());
+                }
+                return Err(denied("not this application's failed task"));
+            }
+            let expected = if download {
+                download_notice(&task)
+            } else if task.input["agent_did"].as_str() == agent.map(|d| d.to_string()).as_deref()
+                && task.creator.user_id == req.to_user
+                && caller.task_principal.as_ref().is_some_and(|(_, app)| app == &task.creator.app_id)
+                && matches!(&task.executor, TaskExecutor::App { app_id, .. } if Some(app_id) == caller.app_id.as_ref()) {
+                turn_notice(&task, &req.to_user)
+            } else { None };
+            if expected.as_ref() != Some(req) { return Err(denied("task does not match this notice")); }
+            return Ok(());
+        }
+        let valid = match (service, event, level) {
+            (Some("system:aiworkspace"), "aiws.comment.direct", NotifyLevel::Timely)
+            | (Some("system:aiworkspace"), "aiws.comment.participant", NotifyLevel::Quiet) =>
+                valid_comment_link(link, self.notify_identity().1.as_deref(), &req.idempotency_key, &req.to_user),
+            (Some("system:homestation"), "home.follow" | "home.unfollow", NotifyLevel::Quiet)
+            | (Some("system:msg-center"), "friend.added", NotifyLevel::Quiet) =>
+                notify_route(link, "/app/my-network", &["entity"]),
+            (Some("system:homestation"), "home.comment", NotifyLevel::Timely) =>
+                notify_route(link, "/homestation", &["entry", "comment"]),
+            (Some("system:homestation"), "home.draft.failed", NotifyLevel::Timely) =>
+                notify_route(link, "/homestation", &["draft"]),
+            (Some("system:msg-center"), "friend.request", NotifyLevel::Timely) =>
+                notify_route(link, "/messagehub", &["entityId", "sessionId", "messageId"]),
+            (Some("system:aicc"), "ai.provider_balance", NotifyLevel::Timely) =>
+                link.is_empty() || link.starts_with("https://") || link.starts_with("http://"),
+            _ => false,
+        };
+        if !valid { return Err(denied("unsupported event, sender, target or level")); }
+        Ok(())
+    }
 
     pub(crate) async fn notify_send(
         &self,
@@ -619,6 +751,7 @@ impl MessageCenter {
                 caller.requester
             )));
         }
+        self.validate_event(caller, &req).await?;
         let derived = if caller.agent_did.is_some() {
             NotifyCategory::Agent
         } else {
@@ -651,6 +784,9 @@ impl MessageCenter {
             );
         }
 
+        let owner_action = key.starts_with("xcall:owner:");
+        let compare_prompt = owner_action || source.delivery_mode() == NotifyDeliveryMode::ConversationOnly;
+        let requested = (to_user.clone(), source.event_type.clone(), compare_prompt.then(|| prompt.clone()));
         let _guard = self.notify_lock.lock().await;
         let row = match self.notifies.by_key(&caller.requester, &key).await? {
             Some(row) => row,
@@ -693,6 +829,20 @@ impl MessageCenter {
                 self.notifies.insert(&row).await?
             }
         };
+        if requested.0 != row.to_user
+            || (requested.1 != row.source.event_type && !matches!(
+                (requested.1.as_deref(), row.source.event_type.as_deref()),
+                (Some("aiws.comment.direct" | "aiws.comment.participant"), Some("aiws.comment.direct" | "aiws.comment.participant"))
+                | (Some("agent.question"), None)
+            ))
+            || requested.2.is_some_and(|prompt| req.kind != row.kind || prompt != row.prompt)
+        {
+            return Err(RPCErrors::Detailed(RPCErrorDetail::new(
+                "IDEMPOTENCY_CONFLICT",
+                "Different notification for this idempotency key",
+                None,
+            )));
+        }
         let row = self.continue_send(row).await?;
         drop(_guard);
         self.notify_view(&row).await
@@ -728,7 +878,7 @@ impl MessageCenter {
             self.notifies.update(&row).await?;
         }
         let planned = row.planned.clone().unwrap_or_default();
-        if row.home.is_none() {
+        if row.source.delivery_mode() != NotifyDeliveryMode::ConversationOnly && row.home.is_none() {
             self.ensure_notify_session(&row.owner_did, row.category, &row.sender)
                 .await?;
             let unread = match row.level {
@@ -780,6 +930,9 @@ impl MessageCenter {
                     continue;
                 }
                 let delivery = self.send_copy(&row, &agent, conversation).await?;
+                if row.source.delivery_mode() == NotifyDeliveryMode::ConversationOnly && delivery.platform == "native" && !delivery.ok {
+                    return Err(RPCErrors::ReasonError("native question delivery failed".into()));
+                }
                 row.deliveries.push(delivery);
                 self.notifies.update(&row).await?;
             }
@@ -887,7 +1040,24 @@ impl MessageCenter {
                     .join(" / ")
             ));
         }
-        lines.push(format!("处理：{}", row.url));
+        let question = row.source.delivery_mode() == NotifyDeliveryMode::ConversationOnly;
+        let anchor = Self::question_record(row);
+        if !question || anchor.is_some() {
+            let query = match anchor {
+                Some(q) => notify_query(&[("entityId", &q.from), ("sessionId", &q.session_id), ("messageId", &q.msg_id)]),
+                None => notify_query(&[("notify", &row.notify_id)]),
+            };
+            if let Some((base, _)) = row.url.split_once("?notify=") {
+                let direct = format!("{base}?{query}");
+                let jump = base.strip_prefix("https://").and_then(|s| s.strip_suffix("/messagehub"))
+                    .filter(|host| std::env::var("BUCKYOS_NOTIFY_JUMP_HOST").as_deref() == Ok(*host))
+                    .and_then(|host| notify_jump(host, "messagehub", &query));
+                if let Some(url) = jump {
+                    lines.push(format!("客户端：{url}"));
+                }
+                lines.push(format!("处理：{direct}"));
+            }
+        }
         lines.join("\n")
     }
 
@@ -911,17 +1081,18 @@ impl MessageCenter {
             url: row.url.clone(),
             expires_at_ms: row.expires_at_ms,
         };
+        let question = row.source.delivery_mode() == NotifyDeliveryMode::ConversationOnly;
         Ok(MsgObject {
             from,
             to: vec![to],
             to_session,
-            kind: MsgObjKind::Notify,
+            kind: if question { MsgObjKind::Chat } else { MsgObjKind::Notify },
             created_at_ms: row.created_at_ms,
             content: MsgContent {
                 title: Some(row.title.clone()),
                 format: Some(MsgContentFormat::TextPlain),
                 content: Self::notify_text(row),
-                machine: Some(machine_content(NOTIFY_INTENT, &data)?),
+                machine: Some(machine_content(if question { "buckyos.agent.question" } else { NOTIFY_INTENT }, &data)?),
                 refs: Vec::new(),
             },
             ..Default::default()
@@ -947,6 +1118,8 @@ impl MessageCenter {
             title: Some(category_title(category).to_string()),
             binding: None,
             origin: Some(NOTIFY_SESSION_ORIGIN.to_string()),
+            set_default: false,
+            memory_mode: SessionMemoryMode::Normal,
         })
         .await?;
         Ok(())
@@ -989,11 +1162,12 @@ impl MessageCenter {
                 None,
             )
             .await?;
-        if let IdempotencyCommitOutcome::Committed = outcome {
-            self.note_records_committed(std::slice::from_ref(&record))
-                .await;
-            Self::publish_box_changed_event(&record, "upsert");
+        if let IdempotencyCommitOutcome::Reused(id) = outcome {
+            return self.msg_box_db.get_record(owner, &id).await?
+                .ok_or_else(|| db_error("notification mailbox record is missing"));
         }
+        self.note_records_committed(std::slice::from_ref(&record)).await;
+        Self::publish_box_changed_event(&record, "upsert");
         Ok(record)
     }
 
@@ -1010,20 +1184,9 @@ impl MessageCenter {
             let session_id = entry.session_id;
             let records = self
                 .msg_box_db
-                .list_visible_session_records(
-                    agent,
-                    &session_id,
-                    CONVERSATION_SCAN_RECORDS,
-                    None,
-                    None,
-                    true,
-                    None,
-                )
+                .list_received_chats(agent, &session_id, CONVERSATION_SCAN_RECORDS)
                 .await?;
             for record in records {
-                if record.box_kind != MailboxKind::Inbox || record.msg_kind != MsgObjKind::Chat {
-                    continue;
-                }
                 let speaker = Self::ingress_principal(record.ingress.as_ref())
                     .unwrap_or_else(|| record.from.clone());
                 if &speaker != user {
@@ -1072,6 +1235,9 @@ impl MessageCenter {
         if row.level == NotifyLevel::Quiet {
             return Ok(Vec::new());
         }
+        if row.source.delivery_mode() == NotifyDeliveryMode::CenterOnly {
+            return Ok(Vec::new());
+        }
         let candidates = self.agent_conversations(&agent, &row.owner_did).await?;
         let source = row.source.conversation.as_ref().and_then(|c| {
             candidates
@@ -1079,20 +1245,50 @@ impl MessageCenter {
                 .find(|x| x.to == c.to && x.to_session == c.to_session)
                 .cloned()
         });
+        let default = self.default_conversation(&row.owner_did, &agent).await?;
+        if row.source.delivery_mode() == NotifyDeliveryMode::ConversationOnly {
+            let source = source.or_else(|| candidates.iter().find(|c| {
+                Some(&c.session_id) == row.source.session_id.as_ref()
+                    && (c.platform != "native" || c.to == row.owner_did.to_string())
+            }).cloned());
+            let native = if let Some(chat) = source.as_ref().filter(|c| c.platform == "native" && c.to == row.owner_did.to_string()) {
+                chat.clone()
+            } else if default.platform == "native" {
+                default.clone()
+            } else {
+                let chat = self.get_default_session_internal(MsgCenterGetDefaultSessionReq {
+                    owner: row.owner_did.clone(), peer_did: agent.clone(), native: true,
+                }).await?;
+                Conversation {
+                    session_id: chat.to_session.clone().unwrap_or_else(|| format!("dm:{}", chat.to)),
+                    to: chat.to, to_session: chat.to_session, platform: chat.platform, last_active_at_ms: chat.set_at_ms,
+                }
+            };
+            if native.to != row.owner_did.to_string() || native.platform != "native" {
+                return Err(denied("no private native session for this owner"));
+            }
+            let tunnel = source.filter(|c| c.platform != "native")
+                .or_else(|| (default.platform != "native").then_some(default));
+            return Ok(std::iter::once(native).chain(tunnel).collect());
+        }
         let mut planned: Vec<Conversation> = Vec::new();
         match row.level {
             NotifyLevel::Quiet => {}
-            NotifyLevel::Normal => planned.extend(source),
+            // A Goal speaks for itself, not for the chat it was once created
+            // in.
+            NotifyLevel::Normal if row.source.goal_id.is_some() => planned.push(default),
+            NotifyLevel::Normal => planned.push(source.unwrap_or(default)),
             NotifyLevel::Timely => {
                 planned.extend(source);
-                if let Some(latest) = candidates.first() {
-                    if !planned.iter().any(|p| p.session_id == latest.session_id) {
-                        planned.push(latest.clone());
-                    }
-                }
+                planned.push(default);
             }
-            NotifyLevel::Urgent => planned = candidates,
+            NotifyLevel::Urgent => {
+                planned = candidates;
+                planned.push(default);
+            }
         }
+        let mut seen = HashSet::new();
+        planned.retain(|c| seen.insert(c.session_id.clone()));
         Ok(planned)
     }
 
@@ -1126,6 +1322,12 @@ impl MessageCenter {
             false,
         )?;
         let key = format!("notify:{}:{}", row.notify_id, conversation.session_id);
+        if row.source.delivery_mode() == NotifyDeliveryMode::ConversationOnly && conversation.platform == "native" {
+            let record = self.write_inbox_record(&row.owner_did, msg, RecipientState::Unread, &key).await?;
+            delivery.msg_id = Some(record.msg_id.to_string());
+            delivery.ok = true;
+            return Ok(delivery);
+        }
         match self.post_send_internal(msg, Some(key)).await {
             Ok(result) => {
                 delivery.msg_id = Some(result.msg_id.to_string());
@@ -1201,7 +1403,21 @@ impl MessageCenter {
 
     /// Records the user may read: the home record (when written unread)
     /// and the native copies in the user's INBOX.
-    async fn notice_records(&self, row: &NotifyRow, all: bool) -> Result<Vec<MailboxRecord>> {
+    fn question_record(row: &NotifyRow) -> Option<NotifyRecordRef> {
+        if row.source.delivery_mode() != NotifyDeliveryMode::ConversationOnly { return None; }
+        let native = row.deliveries.iter().find(|d| d.ok && d.platform == "native")?;
+        let from = row.source.agent_did.clone()?;
+        let msg_id = native.msg_id.clone()?;
+        let obj = ObjId::new(&msg_id).ok()?;
+        Some(NotifyRecordRef {
+            owner: row.owner_did.to_string(),
+            session_id: native.to_session.clone().unwrap_or_else(|| format!("dm:{from}")),
+            record_id: Self::build_record_id(&row.owner_did, &MailboxKind::Inbox, &obj, "inbox"),
+            msg_id, from,
+        })
+    }
+
+    fn notice_record_ids(row: &NotifyRow, all: bool) -> Vec<String> {
         let mut ids = Vec::new();
         if let Some(home) = row.home.as_ref() {
             if all || row.home_unread {
@@ -1219,8 +1435,12 @@ impl MessageCenter {
                 "inbox",
             ));
         }
+        ids
+    }
+
+    async fn notice_records(&self, row: &NotifyRow, all: bool) -> Result<Vec<MailboxRecord>> {
         let mut out = Vec::new();
-        for id in ids {
+        for id in Self::notice_record_ids(row, all) {
             if let Some(record) = self.msg_box_db.get_record(&row.owner_did, &id).await? {
                 out.push(record);
             }
@@ -1289,6 +1509,9 @@ impl MessageCenter {
             },
         };
         Ok(NotifyView {
+            activity_policy: row.source.activity_policy(),
+            delivery_mode: row.source.delivery_mode(),
+            question: Self::question_record(row),
             notify_id: row.notify_id.clone(),
             url: row.url.clone(),
             to_user: row.to_user.clone(),
@@ -1371,6 +1594,8 @@ impl MessageCenter {
             let exhausted = page.len() < limit * 2;
             for row in page {
                 cursor = Some((row.created_at_ms, row.notify_id.clone()));
+                if row.source.delivery_mode() == NotifyDeliveryMode::ConversationOnly
+                    && (!req.include_questions || !caller.may_read(&row)) { continue; }
                 if !Self::row_matches(&row, &req) {
                     continue;
                 }
@@ -1391,6 +1616,94 @@ impl MessageCenter {
             }
         }
         Ok(NotifyListResult { items, next_cursor })
+    }
+
+    /// The counts behind badges: what `notify.list {status: [open]}` gives,
+    /// by category, and the unread records of the user's sessions as the
+    /// status bar counts them (no muted session, no system notification).
+    pub(crate) async fn notify_summary(
+        &self,
+        ctx: &RPCContext,
+        caller: &NotifyCaller,
+        req: NotifySummaryReq,
+    ) -> Result<NotifySummary> {
+        let (_, owner) = self
+            .notify_settings_user(caller, req.to_user.as_deref())
+            .await?;
+        if !caller.system {
+            self.authorize_owner_read(ctx, &owner).await?;
+        }
+        let mut notify = NotifyOpenCounts::default();
+        let read: HashSet<String> = self.msg_box_db.list_read_notify_records(&owner).await?;
+        for row in self.notifies.unclosed_of(&owner).await? {
+            if row.source.delivery_mode() == NotifyDeliveryMode::ConversationOnly { continue; }
+            let open = match row.kind {
+                NotifyKind::Notice => {
+                    !row.acked
+                        && !Self::notice_record_ids(&row, false)
+                            .iter()
+                            .any(|id| read.contains(id))
+                }
+                NotifyKind::Input => self.notify_view(&row).await?.status == NotifyStatus::Open,
+            };
+            if !open {
+                continue;
+            }
+            notify.open += 1;
+            match row.category {
+                NotifyCategory::Todo => notify.todo += 1,
+                NotifyCategory::Agent => notify.agent += 1,
+                NotifyCategory::App => notify.app += 1,
+            }
+        }
+        Ok(NotifySummary {
+            notify,
+            messages: MessageUnreadCounts {
+                unread: self.unread_messages(&owner).await?,
+            },
+        })
+    }
+
+    async fn unread_messages(&self, owner: &DID) -> Result<u64> {
+        let muted: HashSet<String> = self
+            .msg_box_db
+            .list_owner_ui_session_states_by_key(owner, SESSION_MUTED_KEY)
+            .await?
+            .into_iter()
+            .filter(|entry| entry.value == json!(true))
+            .map(|entry| entry.session_id)
+            .collect();
+        let states = self.msg_box_db.list_owner_sessions(owner).await?;
+        // The peers of the notification sessions are the notification sender.
+        let mut senders = HashSet::from([self.notify_identity().0]);
+        senders.extend(
+            states
+                .iter()
+                .filter(|s| NotifyCategory::from_session_id(&s.session_id).is_some())
+                .filter_map(|s| s.peer_did.clone()),
+        );
+        let mut excluded: HashSet<String> = senders
+            .iter()
+            .map(|sender| format!("dm:{}", sender.to_string()))
+            .collect();
+        excluded.extend(
+            states
+                .into_iter()
+                .filter(|s| s.peer_did.as_ref().is_some_and(|peer| senders.contains(peer)))
+                .map(|s| s.session_id),
+        );
+        Ok(self
+            .msg_box_db
+            .list_visible_session_index(owner)
+            .await?
+            .into_iter()
+            .filter(|entry| {
+                NotifyCategory::from_session_id(&entry.session_id).is_none()
+                    && !excluded.contains(&entry.session_id)
+                    && !muted.contains(&entry.session_id)
+            })
+            .map(|entry| entry.unread_count)
+            .sum())
     }
 
     fn row_matches(row: &NotifyRow, req: &NotifyListReq) -> bool {

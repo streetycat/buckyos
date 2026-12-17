@@ -9,13 +9,18 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 
+use crate::domain::runtime::{DomainRuntime, NODE_DAEMON_RPC_PATH};
+
 const SHARED_RING_DRAIN_BATCH: usize = 128;
 #[cfg(target_os = "linux")]
 const SHARED_RING_WAIT_TIMEOUT_MS: u64 = 500;
 #[cfg(not(target_os = "linux"))]
 const SHARED_RING_WAIT_TIMEOUT_MS: u64 = 1;
 
-pub async fn start_node_kevent_service(service: Arc<KEventService>) {
+pub async fn start_node_kevent_service(
+    service: Arc<KEventService>,
+    domain_runtime: Arc<DomainRuntime>,
+) {
     info!(
         "start kevent service on http port {} and native tcp port {} for source_node={}",
         KEVENT_SERVICE_MAIN_PORT,
@@ -42,6 +47,10 @@ pub async fn start_node_kevent_service(service: Arc<KEventService>) {
         error!("Failed to add kevent http server: {}", err);
         return;
     }
+    if let Err(err) = runner.add_http_server(NODE_DAEMON_RPC_PATH.to_string(), domain_runtime) {
+        error!("Failed to add node_daemon http server: {}", err);
+        return;
+    }
 
     let native_service = service.clone();
     tokio::spawn(async move {
@@ -50,7 +59,9 @@ pub async fn start_node_kevent_service(service: Arc<KEventService>) {
         }
     });
 
-    runner.run().await;
+    if let Err(err) = runner.run().await {
+        error!("kevent server stopped: {:?}", err);
+    }
 }
 
 fn start_shared_ring_importer(

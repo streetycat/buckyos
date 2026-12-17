@@ -1,4 +1,4 @@
-//! System Notify on the agent side (`doc/message_hub/System Notify.md`).
+//! System Notify on the agent side (`design/message_hub/System Notify.md`).
 //!
 //! A host gives a [`NotifyHost`]: in a zone it is msg-center's `notify.*`
 //! (OpenDAN Loader), [`LocalNotify`] keeps notifications as files of the
@@ -165,13 +165,20 @@ impl NotifyHost for ZoneNotify {
         Self::msg_center().await?.notify_get(notify_id).await.map_err(zone_err)
     }
 
-    async fn list(&self, req: NotifyListReq) -> Result<Vec<NotifyView>> {
-        Ok(Self::msg_center()
-            .await?
-            .notify_list(req)
-            .await
-            .map_err(zone_err)?
-            .items)
+    async fn list(&self, mut req: NotifyListReq) -> Result<Vec<NotifyView>> {
+        let client = Self::msg_center().await?;
+        req.include_questions = true;
+        let mut items = Vec::new();
+        loop {
+            let page = client.notify_list(req.clone()).await.map_err(zone_err)?;
+            items.extend(page.items);
+            let Some(next) = page.next_cursor else { break };
+            if req.cursor.as_ref() == Some(&next) {
+                return Err(zone_err("notify.list returned the same cursor"));
+            }
+            req.cursor = Some(next);
+        }
+        Ok(items)
     }
 
     async fn cancel(&self, notify_id: &str, reason: &str) -> Result<NotifyView> {
@@ -304,6 +311,17 @@ fn cut(text: &str, max: usize) -> String {
     out
 }
 
+fn notify_summary(mut body: String, lookup: &str) -> String {
+    let lookup = &lookup[..lookup.floor_char_boundary(MAX_EVENT_SUMMARY_BYTES - '…'.len_utf8())];
+    let available = MAX_EVENT_SUMMARY_BYTES - lookup.len();
+    if body.len() > available {
+        body.truncate(body.floor_char_boundary(available - '…'.len_utf8()));
+        body.push('…');
+    }
+    body.push_str(lookup);
+    body
+}
+
 /// The bus record of a notification shown in conversation `session` (the
 /// Agent INBOX session): `(key, event)` of the `_notify` subscription.
 pub fn notify_event(data: &NotifyDeliveredData, session: &str) -> (String, AgentEvent) {
@@ -335,10 +353,11 @@ pub fn notify_event(data: &NotifyDeliveredData, session: &str) -> (String, Agent
                 .join(", ")
         ));
     }
-    summary.push_str(&format!(
+    let lookup = format!(
         " — check the current state with `agent-session notify show {}`",
         data.notify_id
-    ));
+    );
+    let summary = notify_summary(summary, &lookup);
     let key = format!("notify:{}:{session}", data.notify_id);
     (
         key,
@@ -350,8 +369,105 @@ pub fn notify_event(data: &NotifyDeliveredData, session: &str) -> (String, Agent
             summary,
             data_ref: None,
             terminal: false,
+            call_id: None,
         },
     )
+}
+
+/// What the user answered, in the words of the card (option labels, text).
+pub fn answer_text(view: &NotifyView) -> Option<String> {
+    let result = view.result.as_ref()?;
+    let options = prompt_options(&view.prompt);
+    let option = result.option().map(|o| {
+        options.iter().find(|x| x.value == o).map_or(o, |x| x.label.as_str()).to_string()
+    });
+    let text = option
+        .into_iter()
+        .chain(result.text().map(str::to_string))
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.is_empty()).then_some(text)
+}
+
+/// The bus record of a closed question for the conversation `session` it
+/// was shown in: its own key, the source of the notification.
+pub fn notify_closed_event(view: &NotifyView, session: &str) -> (String, AgentEvent) {
+    let at = view
+        .closed_at_ms
+        .and_then(|ms| chrono::DateTime::from_timestamp_millis(ms as i64))
+        .map(|t| format!(" at {}", t.format("%Y-%m-%dT%H:%M:%SZ")))
+        .unwrap_or_default();
+    let title = view.prompt.title.clone().unwrap_or_default();
+    let what = match (view.status, answer_text(view)) {
+        (NotifyStatus::Answered, Some(answer)) => format!("the user answered{at}: {}", cut(&answer, 600)),
+        (status, _) => format!(
+            "{}{at}{}",
+            status.as_str(),
+            view.closed_reason.as_deref().map(|r| format!(" ({})", cut(r, 120))).unwrap_or_default()
+        ),
+    };
+    let body = format!("[notify {}] {} — {what}", view.notify_id, cut(&title, 160));
+    let lookup = format!(
+        "; `agent-session notify show {}` has the whole question and answer",
+        view.notify_id
+    );
+    let summary = notify_summary(body, &lookup);
+    (
+        format!("notify-closed:{}:{session}", view.notify_id),
+        AgentEvent {
+            subscription_id: Some(NOTIFY_SUBSCRIPTION.to_string()),
+            source: EventSource::new("system", format!("{NOTIFY_SOURCE_ID}:{}", view.notify_id)),
+            event: NOTIFY_EVENT_CLOSED.to_string(),
+            seq: None,
+            summary,
+            data_ref: None,
+            // Beside the delivery, which may not have been shown yet.
+            terminal: true,
+            call_id: None,
+        },
+    )
+}
+
+/// The UI sessions a closed question is told to: the current session of
+/// every conversation its card was shown in and of its source conversation,
+/// except the session that asked (the answer is its task's result).
+pub async fn conversations_of(agent: &dyn AgentStateClient, view: &NotifyView) -> Vec<RegistryEntry> {
+    let mut wanted: Vec<(String, Option<String>)> = view
+        .deliveries
+        .iter()
+        .filter(|d| d.ok)
+        .map(|d| (d.to.clone(), d.to_session.clone()))
+        .collect();
+    wanted.extend(view.source.conversation.iter().map(|c| (c.to.clone(), c.to_session.clone())));
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let query = RegistryQuery {
+        kind: Some(SessionKind::Ui),
+        ..Default::default()
+    };
+    let mut current: std::collections::BTreeMap<(String, Option<String>), (u64, RegistryEntry)> = Default::default();
+    for entry in agent.sessions().query(&query).await.unwrap_or_default() {
+        if entry.status.run_state == RunState::Finished {
+            continue;
+        }
+        let Ok(cfg) = crate::session::SessionDir::open(&entry.location).and_then(|sd| sd.config()) else {
+            continue;
+        };
+        let Some(out) = cfg.channels.outbound else {
+            continue;
+        };
+        let key = (out.to, out.to_session);
+        let at = cfg.session.created_at_ms;
+        if wanted.contains(&key) && current.get(&key).is_none_or(|(latest, _)| *latest <= at) {
+            current.insert(key, (at, entry));
+        }
+    }
+    current
+        .into_values()
+        .map(|(_, entry)| entry)
+        .filter(|e| view.source.session_id.as_deref() != Some(e.session_id.as_str()))
+        .collect()
 }
 
 // ----------------------------------------------------------------------
@@ -484,6 +600,9 @@ impl NotifyHost for LocalNotify {
         source.agent_did = Some(self.agent_did.clone());
         source.app_id = Some(crate::ids::agent_id_from_did(&self.agent_did));
         let view = NotifyView {
+            delivery_mode: source.delivery_mode(),
+            activity_policy: source.activity_policy(),
+            question: None,
             url: notify_url(None, &id),
             task_id: (req.kind == NotifyKind::Input).then(|| format!("local-task-{id}")),
             notify_id: id,

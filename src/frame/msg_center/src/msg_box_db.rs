@@ -3,7 +3,7 @@
  * ui-session state.
  *
  * beta2.2 split the legacy single `msg_records` table into two tables that
- * mirror the frozen data model (`doc/message_hub/Message Center.md` §2/§6):
+ * mirror the frozen data model (`design/message_hub/Message Center.md` §2/§6):
  *
  *   mailbox_records   MailboxRecord — an owner's reference to one MsgObject
  *                     (INBOX / SENT / GROUP_INBOX / REQUEST_BOX, RecipientState)
@@ -17,7 +17,7 @@
  */
 
 use buckyos_api::{
-    get_rdb_instance_in, msg_center_default_rdb_instance_config, DeliveryEnvelope, DeliveryError,
+    get_rdb_instance_in, DeliveryEnvelope, DeliveryError,
     DeliveryRecord, DeliveryState, IngressContext, MailboxKind, MailboxRecord, RdbBackend,
     RdbPartition, RecipientState, UiSessionStateEntry, MSG_CENTER_RDB_INSTANCE_ID,
     MSG_CENTER_RDB_SCHEMA_POSTGRES, MSG_CENTER_RDB_SCHEMA_SQLITE, MSG_CENTER_SERVICE_NAME,
@@ -37,14 +37,6 @@ static INSTALL_DRIVERS: Once = Once::new();
 
 fn ensure_any_drivers_installed() {
     INSTALL_DRIVERS.call_once(install_default_drivers);
-}
-
-/// Per-session aggregate used by `list_sessions`.
-#[derive(Debug, Clone)]
-pub struct SessionIndexEntry {
-    pub session_id: String,
-    pub updated_at_ms: u64,
-    pub unread_count: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -103,8 +95,9 @@ const DELIVERY_COLUMNS: &str = r#"
 "#;
 
 impl MsgBoxDbMgr {
-    /// Open a pool against `connection`, applying the service spec's DDL and
-    /// the required schema compiled into this version of the service.
+    /// Open a pool against `connection`. A new SQLite database is created from
+    /// the schema compiled into this version of the service; Postgres also
+    /// applies the service spec's DDL.
     pub async fn open(
         connection: &str,
         backend: RdbBackend,
@@ -113,10 +106,9 @@ impl MsgBoxDbMgr {
         ensure_any_drivers_installed();
         let mut opts = AnyPoolOptions::new().max_connections(8);
         if backend == RdbBackend::Sqlite {
-            opts = opts.after_connect(|conn, _meta| {
+            opts = opts.max_lifetime(None).idle_timeout(None).after_connect(|conn, _meta| {
                 Box::pin(async move {
                     conn.execute("PRAGMA foreign_keys = ON;").await?;
-                    conn.execute("PRAGMA journal_mode = WAL;").await?;
                     Ok(())
                 })
             });
@@ -130,6 +122,12 @@ impl MsgBoxDbMgr {
         let inner = Arc::new(MsgBoxDbInner { pool, backend });
         let mgr = Self { inner };
         mgr.apply_schema(schema).await?;
+        if backend == RdbBackend::Sqlite {
+            mgr.pool()
+                .execute("PRAGMA journal_mode = WAL")
+                .await
+                .map_err(|e| RPCErrors::ReasonError(format!("configure msg-center WAL: {e}")))?;
+        }
         Ok(mgr)
     }
 
@@ -155,12 +153,12 @@ impl MsgBoxDbMgr {
         .await
     }
 
-    /// Test / fallback entry: build a default instance config (sqlite) against
-    /// the given connection string. The schema DDL comes from the compiled-in
-    /// default for the chosen backend.
-    #[allow(dead_code)]
+    /// Test entry: build a default instance config (sqlite) against the given
+    /// connection string. The schema DDL comes from the compiled-in default for
+    /// the chosen backend.
+    #[cfg(test)]
     pub async fn open_default_sqlite(connection: &str) -> std::result::Result<Self, RPCErrors> {
-        let cfg = msg_center_default_rdb_instance_config();
+        let cfg = buckyos_api::msg_center_default_rdb_instance_config();
         let schema = cfg.schema.get(&RdbBackend::Sqlite).cloned();
         Self::open(connection, RdbBackend::Sqlite, schema.as_deref()).await
     }
@@ -174,12 +172,28 @@ impl MsgBoxDbMgr {
     }
 
     async fn apply_schema(&self, override_ddl: Option<&str>) -> std::result::Result<(), RPCErrors> {
-        let required_ddl = match self.backend() {
-            RdbBackend::Sqlite => MSG_CENTER_RDB_SCHEMA_SQLITE,
-            RdbBackend::Postgres => MSG_CENTER_RDB_SCHEMA_POSTGRES,
-        };
-        let override_ddl = override_ddl.filter(|ddl| !ddl.trim().is_empty() && *ddl != required_ddl);
-        for ddl in override_ddl.into_iter().chain(std::iter::once(required_ddl)) {
+        if self.backend() == RdbBackend::Sqlite {
+            return buckyos_sqlite_schema::initialize_pool(
+                self.pool(),
+                buckyos_api::MSG_CENTER_RDB_SCHEMA_VERSION as u32,
+                &[
+                    MSG_CENTER_RDB_SCHEMA_SQLITE,
+                    include_str!("groups.sql"),
+                    include_str!("notify.sql"),
+                ],
+                &[],
+            )
+            .await
+            .map_err(|e| RPCErrors::ReasonError(format!("initialize msg-center schema: {e}")));
+        }
+        let override_ddl = override_ddl
+            .filter(|ddl| !ddl.trim().is_empty() && *ddl != MSG_CENTER_RDB_SCHEMA_POSTGRES);
+        let scripts = override_ddl.into_iter().chain([
+            MSG_CENTER_RDB_SCHEMA_POSTGRES,
+            include_str!("groups.sql"),
+            include_str!("notify.sql"),
+        ]);
+        for ddl in scripts {
             for statement in split_sql_statements(ddl) {
                 self.pool().execute(statement.as_str()).await.map_err(|e| {
                     RPCErrors::ReasonError(format!("apply msg-center schema failed: {}", e))
@@ -487,93 +501,35 @@ ON CONFLICT(delivery_id) DO NOTHING
     // Mailbox records
     // ------------------------------------------------------------------
 
+    #[cfg(test)]
     pub async fn upsert_record(
         &self,
         record: &MailboxRecord,
     ) -> std::result::Result<(), RPCErrors> {
-        self.upsert_record_with_msg(record, None).await
-    }
-
-    pub async fn upsert_record_with_msg(
-        &self,
-        record: &MailboxRecord,
-        msg: Option<&MsgObject>,
-    ) -> std::result::Result<(), RPCErrors> {
-        self.upsert_record_row(record, msg).await?;
-        self.touch_message(&record.owner, &record.msg_id, record.created_at_ms)
-            .await?;
-        Ok(())
-    }
-
-    async fn upsert_record_row(
-        &self,
-        record: &MailboxRecord,
-        msg: Option<&MsgObject>,
-    ) -> std::result::Result<(), RPCErrors> {
-        let tags_json = serde_json::to_string(&record.tags).map_err(|error| {
-            RPCErrors::ReasonError(format!(
-                "failed to encode tags of mailbox record {}: {}",
-                record.record_id, error
-            ))
+        let mut tx = self.pool().begin().await.map_err(|error| {
+            RPCErrors::ReasonError(format!("begin mailbox record transaction failed: {error}"))
         })?;
-        let ingress_json =
-            encode_optional_json(record.ingress.as_ref(), &record.record_id, "ingress")?;
-        let msg_from = Some(
-            msg.map(|obj| obj.from.clone())
-                .unwrap_or_else(|| record.from.clone())
-                .to_string(),
-        );
-        let msg_to = Some(
-            msg.and_then(|obj| obj.to.first().cloned())
-                .unwrap_or_else(|| record.to.clone())
-                .to_string(),
-        );
-        let msg_kind = msg.map(|obj| obj.kind).unwrap_or(record.msg_kind);
+        self.upsert_record_with_msg_tx(&mut tx, record, None).await?;
+        tx.commit().await.map_err(|error| {
+            RPCErrors::ReasonError(format!("commit mailbox record transaction failed: {error}"))
+        })
+    }
 
-        let sql = self.render_sql(&format!(
-            r#"
-INSERT INTO mailbox_records ({MAILBOX_COLUMNS})
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(owner, record_id) DO UPDATE SET
-    box_kind = excluded.box_kind,
-    msg_id = excluded.msg_id,
-    msg_kind = COALESCE(excluded.msg_kind, mailbox_records.msg_kind),
-    msg_from = COALESCE(excluded.msg_from, mailbox_records.msg_from),
-    msg_to = COALESCE(excluded.msg_to, mailbox_records.msg_to),
-    state = excluded.state,
-    session_id = excluded.session_id,
-    sort_key = excluded.sort_key,
-    tags_json = excluded.tags_json,
-    ingress_json = COALESCE(excluded.ingress_json, mailbox_records.ingress_json),
-    created_at_ms = mailbox_records.created_at_ms,
-    updated_at_ms = excluded.updated_at_ms
-"#
-        ));
-
-        sqlx::query(&sql)
-            .bind(record.owner.to_string())
-            .bind(record.record_id.clone())
-            .bind(mailbox_kind_name(&record.box_kind).to_string())
-            .bind(record.msg_id.to_string())
-            .bind(Some(msg_obj_kind_name(&msg_kind).to_string()))
-            .bind(msg_from)
-            .bind(msg_to)
-            .bind(recipient_state_name(&record.state).to_string())
-            .bind(record.session_id.clone())
-            .bind(to_sql_i64(record.sort_key))
-            .bind(tags_json)
-            .bind(ingress_json)
-            .bind(to_sql_i64(record.created_at_ms))
-            .bind(to_sql_i64(record.updated_at_ms))
-            .execute(self.pool())
-            .await
-            .map_err(|error| {
-                RPCErrors::ReasonError(format!(
-                    "failed to upsert mailbox record {}: {}",
-                    record.record_id, error
-                ))
-            })?;
-        Ok(())
+    #[cfg(test)]
+    pub async fn touch_message(
+        &self,
+        owner: &DID,
+        msg_id: &ObjId,
+        created_at_ms: u64,
+    ) -> std::result::Result<(), RPCErrors> {
+        let mut tx = self.pool().begin().await.map_err(|error| {
+            RPCErrors::ReasonError(format!("begin message ref transaction failed: {error}"))
+        })?;
+        self.touch_message_tx(&mut tx, owner, msg_id, created_at_ms)
+            .await?;
+        tx.commit().await.map_err(|error| {
+            RPCErrors::ReasonError(format!("commit message ref transaction failed: {error}"))
+        })
     }
 
     pub async fn get_record(
@@ -634,6 +590,47 @@ ON CONFLICT(owner, record_id) DO UPDATE SET
             .await
             .map_err(|e| RPCErrors::ReasonError(e.to_string()))?;
         Ok(result.rows_affected() == 1)
+    }
+
+    /// Refile what `sender` left in `owner`'s REQUEST_BOX with the INBOX: the
+    /// owner has answered the request (became friends, or dropped the
+    /// contact), so the messages stay where they are in the conversation but
+    /// no longer count as an open request. State (read / unread) is kept; a
+    /// record whose INBOX twin already exists is the same message filed twice
+    /// and is dropped. Returns how many records left the REQUEST_BOX.
+    pub async fn settle_requests_from(
+        &self,
+        owner: &DID,
+        sender: &DID,
+    ) -> std::result::Result<u64, RPCErrors> {
+        const TWIN: &str = "SELECT 1 FROM mailbox_records x WHERE x.owner = mailbox_records.owner AND x.record_id = REPLACE(mailbox_records.record_id, '|REQUEST_BOX|', '|INBOX|')";
+        let mut tx = self
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| RPCErrors::ReasonError(e.to_string()))?;
+        let moved = sqlx::query(&self.render_sql(&format!(
+            "UPDATE mailbox_records SET box_kind = 'INBOX', record_id = REPLACE(record_id, '|REQUEST_BOX|', '|INBOX|') WHERE owner = ? AND box_kind = 'REQUEST_BOX' AND msg_from = ? AND NOT EXISTS ({TWIN})"
+        )))
+        .bind(owner.to_string())
+        .bind(sender.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| RPCErrors::ReasonError(e.to_string()))?
+        .rows_affected();
+        let twins = sqlx::query(&self.render_sql(&format!(
+            "DELETE FROM mailbox_records WHERE owner = ? AND box_kind = 'REQUEST_BOX' AND msg_from = ? AND EXISTS ({TWIN})"
+        )))
+        .bind(owner.to_string())
+        .bind(sender.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| RPCErrors::ReasonError(e.to_string()))?
+        .rows_affected();
+        tx.commit()
+            .await
+            .map_err(|e| RPCErrors::ReasonError(e.to_string()))?;
+        Ok(moved + twins)
     }
 
     pub async fn list_mailboxes(
@@ -763,71 +760,6 @@ LIMIT ?
         rows.iter().map(row_to_mailbox_record).collect()
     }
 
-    /// Session index for `list_sessions`: per session id, last activity and
-    /// unread count, newest first, cursor on (updated_at_ms, session_id).
-    pub async fn list_session_index(
-        &self,
-        owner: &DID,
-        limit: usize,
-        cursor_updated_at_ms: Option<u64>,
-        cursor_session_id: Option<&str>,
-    ) -> std::result::Result<Vec<SessionIndexEntry>, RPCErrors> {
-        let cursor_sql = if cursor_updated_at_ms.is_some() {
-            "HAVING (MAX(updated_at_ms) < ? OR (MAX(updated_at_ms) = ? AND session_id < ?))"
-        } else {
-            ""
-        };
-        let sql = self.render_sql(&format!(
-            r#"
-SELECT
-    session_id,
-    MAX(updated_at_ms) AS last_updated_at_ms,
-    SUM(CASE WHEN state = 'UNREAD' THEN 1 ELSE 0 END) AS unread_count
-FROM mailbox_records
-WHERE owner = ? AND session_id IS NOT NULL AND state != 'DELETED'
-GROUP BY session_id
-{cursor_sql}
-ORDER BY last_updated_at_ms DESC, session_id DESC
-LIMIT ?
-"#
-        ));
-
-        let mut query = sqlx::query(&sql).bind(owner.to_string());
-        if let Some(cursor) = cursor_updated_at_ms {
-            let session_id = cursor_session_id.unwrap_or("").to_string();
-            query = query
-                .bind(to_sql_i64(cursor))
-                .bind(to_sql_i64(cursor))
-                .bind(session_id);
-        }
-        let rows = query
-            .bind(limit as i64)
-            .fetch_all(self.pool())
-            .await
-            .map_err(|error| {
-                RPCErrors::ReasonError(format!("failed to list session index: {}", error))
-            })?;
-
-        let mut entries = Vec::with_capacity(rows.len());
-        for row in rows.iter() {
-            let session_id: String = row
-                .try_get("session_id")
-                .map_err(|e| decode_err("session_id", &e))?;
-            let updated_at_ms: i64 = row
-                .try_get("last_updated_at_ms")
-                .map_err(|e| decode_err("last_updated_at_ms", &e))?;
-            let unread_count: i64 = row
-                .try_get("unread_count")
-                .map_err(|e| decode_err("unread_count", &e))?;
-            entries.push(SessionIndexEntry {
-                session_id,
-                updated_at_ms: updated_at_ms.max(0) as u64,
-                unread_count: unread_count.max(0) as u64,
-            });
-        }
-        Ok(entries)
-    }
-
     // ------------------------------------------------------------------
     // Delivery queue
     // ------------------------------------------------------------------
@@ -891,7 +823,7 @@ WHERE delivery_records.state <> 'SENT' OR excluded.state = 'SENT'
 
     /// Insert-if-absent for `post_send`: an existing delivery (idempotent
     /// resubmission) keeps its current state/attempts untouched.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub async fn create_delivery_if_absent(
         &self,
         record: &DeliveryRecord,
@@ -1040,32 +972,6 @@ LIMIT 1
     // Message refs + ui session state (unchanged model)
     // ------------------------------------------------------------------
 
-    pub async fn touch_message(
-        &self,
-        owner: &DID,
-        msg_id: &ObjId,
-        created_at_ms: u64,
-    ) -> std::result::Result<(), RPCErrors> {
-        let sql = self.render_sql(
-            "INSERT INTO msg_refs(owner, msg_id, created_at_ms) VALUES(?, ?, ?)
-             ON CONFLICT(owner, msg_id) DO NOTHING",
-        );
-        sqlx::query(&sql)
-            .bind(owner.to_string())
-            .bind(msg_id.to_string())
-            .bind(to_sql_i64(created_at_ms))
-            .execute(self.pool())
-            .await
-            .map_err(|error| {
-                RPCErrors::ReasonError(format!(
-                    "failed to persist message ref {}: {}",
-                    msg_id.to_string(),
-                    error
-                ))
-            })?;
-        Ok(())
-    }
-
     pub async fn get_idempotency_result<T: DeserializeOwned>(
         &self,
         scope: &str,
@@ -1106,7 +1012,7 @@ LIMIT 1
         Ok(Some(IdempotencyStoredResult { result }))
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub async fn upsert_idempotency_result<T: Serialize>(
         &self,
         scope: &str,
@@ -2167,502 +2073,5 @@ fn split_sql_statements(ddl: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use buckyos_api::TransportKind;
-    use tempfile::tempdir;
-
-    async fn setup_test_mgr() -> (MsgBoxDbMgr, tempfile::TempDir) {
-        let temp_dir = tempdir().unwrap();
-        let db_path = temp_dir.path().join("msg-box.db");
-        let db_path = db_path.to_string_lossy().replace('\\', "/");
-        let conn = format!("sqlite:///{}?mode=rwc", db_path);
-        let mgr = MsgBoxDbMgr::open_default_sqlite(&conn).await.unwrap();
-        (mgr, temp_dir)
-    }
-
-    fn sample_owner() -> DID {
-        DID::from_str("did:bns:alice").unwrap()
-    }
-
-    fn sample_msg_id(seed: char) -> ObjId {
-        serde_json::from_value(Value::String(format!(
-            "mobjchat:{}",
-            seed.to_string().repeat(40)
-        )))
-        .unwrap()
-    }
-
-    fn sample_record(owner: &DID, box_kind: MailboxKind, suffix: &str) -> MailboxRecord {
-        let record_id = format!(
-            "{}|{}|{}",
-            owner.to_string(),
-            mailbox_kind_name(&box_kind),
-            suffix
-        );
-        MailboxRecord {
-            mailbox: buckyos_api::MailboxAddress::new(owner.clone(), Some("topic-1".into()))
-                .unwrap(),
-            record_id,
-            owner: owner.clone(),
-            box_kind,
-            msg_id: sample_msg_id('a'),
-            msg_kind: ndn_lib::MsgObjKind::Chat,
-            state: RecipientState::Unread,
-            from: owner.clone(),
-            from_name: None,
-            to: owner.clone(),
-            session_id: Some("topic-1".to_string()),
-            sort_key: 1_700_000_000_000,
-            tags: vec!["tag".to_string()],
-            ingress: None,
-            created_at_ms: 1_700_000_000_000,
-            updated_at_ms: 1_700_000_000_000,
-        }
-    }
-
-    fn sample_delivery(transport: &DID, target: &DID, seed: char) -> DeliveryRecord {
-        let msg_id = sample_msg_id(seed);
-        DeliveryRecord {
-            delivery_id: format!("dlv-{}-{}", seed, target.to_string()),
-            envelope: DeliveryEnvelope {
-                msg_id,
-                target_did: target.clone(),
-                transport_did: transport.clone(),
-                transport: TransportKind::Tunnel {
-                    platform: "telegram".to_string(),
-                    tunnel_instance_id: "tg-main-tunnel".to_string(),
-                },
-                address: None,
-            },
-            state: DeliveryState::Wait,
-            attempts: 0,
-            next_retry_at_ms: None,
-            external_msg_id: None,
-            delivered_at_ms: None,
-            last_error: None,
-            created_at_ms: 1_700_000_000_000,
-            updated_at_ms: 1_700_000_000_000,
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn open_and_upsert_record_roundtrip() {
-        let (mgr, _tmp) = setup_test_mgr().await;
-        let owner = sample_owner();
-        let record = sample_record(&owner, MailboxKind::Inbox, "one");
-        mgr.upsert_record(&record).await.unwrap();
-        let got = mgr.get_record(&owner, &record.record_id).await.unwrap();
-        assert!(got.is_some());
-        let got = got.unwrap();
-        assert_eq!(got.record_id, record.record_id);
-        assert_eq!(got.box_kind, MailboxKind::Inbox);
-        assert_eq!(got.state, RecipientState::Unread);
-        assert_eq!(got.session_id.as_deref(), Some("topic-1"));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn stale_service_schema_adds_friend_requests_and_preserves_existing_data() {
-        let (mgr, tmp) = setup_test_mgr().await;
-        let owner = sample_owner();
-        let record = sample_record(&owner, MailboxKind::Inbox, "before-upgrade");
-        mgr.upsert_record(&record).await.unwrap();
-        mgr.pool().execute("DROP TABLE friend_requests").await.unwrap();
-        mgr.pool().close().await;
-
-        let stale_ddl = MSG_CENTER_RDB_SCHEMA_SQLITE
-            .split_once("CREATE TABLE IF NOT EXISTS friend_requests")
-            .unwrap()
-            .0;
-        let stale_ddl = format!(
-            "{stale_ddl}\nCREATE TABLE IF NOT EXISTS deployment_metadata (name TEXT PRIMARY KEY);"
-        );
-        let conn = format!("sqlite://{}?mode=rwc", tmp.path().join("msg-box.db").display());
-        let mgr = MsgBoxDbMgr::open(&conn, RdbBackend::Sqlite, Some(&stale_ddl))
-            .await
-            .unwrap();
-        let restored = mgr
-            .get_record(&owner, &record.record_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(restored).unwrap(),
-            serde_json::to_value(&record).unwrap()
-        );
-        mgr.pool()
-            .execute("INSERT INTO deployment_metadata(name) VALUES ('retained')")
-            .await
-            .unwrap();
-        let indexes = sqlx::query(
-            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'friend_requests'",
-        )
-        .fetch_all(mgr.pool())
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|row| row.get::<String, _>("name"))
-        .collect::<Vec<_>>();
-        assert!(indexes.iter().any(|name| name == "idx_friend_requests_owner"));
-        assert!(indexes.iter().any(|name| name == "idx_friend_requests_expire"));
-        mgr.pool()
-            .execute(
-                "INSERT INTO friend_requests (owner_key, request_id, peer_did, direction, state,
-                    created_at_ms, expires_at_ms, updated_at_ms)
-                 VALUES ('did:bns:alice', 'request-1', 'did:bns:bob', 'outgoing', 'pending', 1, 2, 1)",
-            )
-            .await
-            .unwrap();
-        mgr.pool().close().await;
-
-        let mgr = MsgBoxDbMgr::open(&conn, RdbBackend::Sqlite, Some(&stale_ddl))
-            .await
-            .unwrap();
-        for table in ["mailbox_records", "friend_requests", "deployment_metadata"] {
-            let count: i64 = sqlx::query(&format!("SELECT COUNT(*) AS count FROM {table}"))
-                .fetch_one(mgr.pool())
-                .await
-                .unwrap()
-                .get("count");
-            assert_eq!(count, 1, "{table}");
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn list_records_and_state_filter() {
-        let (mgr, _tmp) = setup_test_mgr().await;
-        let owner = sample_owner();
-        let r1 = sample_record(&owner, MailboxKind::Inbox, "one");
-        let mut r2 = sample_record(&owner, MailboxKind::Inbox, "two");
-        r2.state = RecipientState::Read;
-        mgr.upsert_record(&r1).await.unwrap();
-        mgr.upsert_record(&r2).await.unwrap();
-        let all = mgr
-            .list_records(
-                &buckyos_api::MailboxAddress::new(owner.clone(), Some("topic-1".into())).unwrap(),
-                &MailboxKind::Inbox,
-                None,
-                true,
-            )
-            .await
-            .unwrap();
-        assert_eq!(all.len(), 2);
-        let unread = mgr
-            .list_records(
-                &buckyos_api::MailboxAddress::new(owner.clone(), Some("topic-1".into())).unwrap(),
-                &MailboxKind::Inbox,
-                Some(&[RecipientState::Unread]),
-                true,
-            )
-            .await
-            .unwrap();
-        assert_eq!(unread.len(), 1);
-        assert_eq!(unread[0].state, RecipientState::Unread);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn session_index_groups_by_session() {
-        let (mgr, _tmp) = setup_test_mgr().await;
-        let owner = sample_owner();
-        let mut r1 = sample_record(&owner, MailboxKind::Inbox, "one");
-        r1.session_id = Some("s-a".to_string());
-        let mut r2 = sample_record(&owner, MailboxKind::Sent, "two");
-        r2.session_id = Some("s-a".to_string());
-        r2.state = RecipientState::Read;
-        r2.updated_at_ms += 10;
-        let mut r3 = sample_record(&owner, MailboxKind::Inbox, "three");
-        r3.session_id = Some("s-b".to_string());
-        r3.updated_at_ms += 20;
-        for r in [&r1, &r2, &r3] {
-            mgr.upsert_record(r).await.unwrap();
-        }
-
-        let index = mgr
-            .list_session_index(&owner, 10, None, None)
-            .await
-            .unwrap();
-        assert_eq!(index.len(), 2);
-        assert_eq!(index[0].session_id, "s-b");
-        assert_eq!(index[1].session_id, "s-a");
-        assert_eq!(index[1].unread_count, 1);
-
-        let page = mgr
-            .list_session_records(&owner, "s-a", 10, None, None, true)
-            .await
-            .unwrap();
-        assert_eq!(page.len(), 2);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn delivery_take_and_reclaim() {
-        let (mgr, _tmp) = setup_test_mgr().await;
-        let transport = DID::from_str("did:bns:tg-tunnel").unwrap();
-        let target = DID::from_str("did:msgtunnel:1.user.tg-main-tunnel").unwrap();
-        let record = sample_delivery(&transport, &target, 'c');
-        mgr.create_delivery_if_absent(&record).await.unwrap();
-        // Idempotent re-create keeps the row.
-        mgr.create_delivery_if_absent(&record).await.unwrap();
-
-        let taken = mgr
-            .take_next_delivery(&transport, 1_700_000_000_100, true)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(taken.state, DeliveryState::Sending);
-
-        // Nothing else to take.
-        assert!(mgr
-            .take_next_delivery(&transport, 1_700_000_000_100, true)
-            .await
-            .unwrap()
-            .is_none());
-
-        // Lease expiry reclaims the SENDING row back to WAIT.
-        let reclaimed = mgr
-            .reclaim_stale_sending(&transport, 1_700_000_000_200, 1_700_000_000_200)
-            .await
-            .unwrap();
-        assert_eq!(reclaimed, 1);
-        let again = mgr
-            .take_next_delivery(&transport, 1_700_000_000_300, true)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(again.attempts, 1);
-        assert!(again.last_error.is_none() || again.last_error.unwrap().duplicate_risk);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn idempotency_result_hits_until_capacity_sweep_deletes_expired_rows() {
-        let (mgr, _tmp) = setup_test_mgr().await;
-        let stored = serde_json::json!({
-            "ok": true,
-            "msg_id": "mobjchat:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        });
-        mgr.upsert_idempotency_result(
-            "dispatch",
-            "owner-a",
-            "idem-expiring",
-            None,
-            Some("bucket-a"),
-            &stored,
-            100,
-            Some(200),
-        )
-        .await
-        .unwrap();
-
-        let hit: Option<IdempotencyStoredResult<Value>> = mgr
-            .get_idempotency_result("dispatch", "owner-a", "idem-expiring", 150)
-            .await
-            .unwrap();
-        assert!(hit.is_some());
-        let expired: Option<IdempotencyStoredResult<Value>> = mgr
-            .get_idempotency_result("dispatch", "owner-a", "idem-expiring", 201)
-            .await
-            .unwrap();
-        assert!(expired.is_some());
-
-        let below_capacity = mgr
-            .sweep_expired_idempotency_bucket_by_capacity(201, "bucket-a", 10, 5)
-            .await
-            .unwrap();
-        assert_eq!(below_capacity, 0);
-
-        mgr.upsert_idempotency_result(
-            "dispatch",
-            "owner-a",
-            "idem-fresh",
-            None,
-            Some("bucket-a"),
-            &stored,
-            100,
-            Some(300),
-        )
-        .await
-        .unwrap();
-        mgr.upsert_idempotency_result(
-            "dispatch",
-            "owner-a",
-            "idem-other-bucket-expiring",
-            None,
-            Some("bucket-b"),
-            &stored,
-            100,
-            Some(200),
-        )
-        .await
-        .unwrap();
-        let deleted = mgr
-            .sweep_expired_idempotency_bucket_by_capacity(201, "bucket-a", 1, 0)
-            .await
-            .unwrap();
-        assert_eq!(deleted, 1);
-        let fresh: Option<IdempotencyStoredResult<Value>> = mgr
-            .get_idempotency_result("dispatch", "owner-a", "idem-fresh", 201)
-            .await
-            .unwrap();
-        assert!(fresh.is_some());
-        let other_bucket: Option<IdempotencyStoredResult<Value>> = mgr
-            .get_idempotency_result("dispatch", "owner-a", "idem-other-bucket-expiring", 201)
-            .await
-            .unwrap();
-        assert!(other_bucket.is_some());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn idempotency_global_sweep_cleans_every_over_capacity_bucket() {
-        let (mgr, _tmp) = setup_test_mgr().await;
-        let stored = serde_json::json!({"ok": true});
-        for bucket in ["bucket-a", "bucket-b"] {
-            for suffix in 0..2 {
-                mgr.upsert_idempotency_result(
-                    "dispatch",
-                    "owner-a",
-                    &format!("{bucket}-{suffix}"),
-                    None,
-                    Some(bucket),
-                    &stored,
-                    100,
-                    Some(200),
-                )
-                .await
-                .unwrap();
-            }
-        }
-        mgr.upsert_idempotency_result(
-            "dispatch",
-            "owner-a",
-            "bucket-c-0",
-            None,
-            Some("bucket-c"),
-            &stored,
-            100,
-            Some(200),
-        )
-        .await
-        .unwrap();
-
-        let deleted = mgr
-            .sweep_expired_idempotency_buckets_by_capacity(201, 1, 0)
-            .await
-            .unwrap();
-        assert_eq!(deleted, 4);
-
-        for bucket in ["bucket-a", "bucket-b"] {
-            for suffix in 0..2 {
-                let result: Option<IdempotencyStoredResult<Value>> = mgr
-                    .get_idempotency_result(
-                        "dispatch",
-                        "owner-a",
-                        &format!("{bucket}-{suffix}"),
-                        201,
-                    )
-                    .await
-                    .unwrap();
-                assert!(result.is_none());
-            }
-        }
-        let under_capacity: Option<IdempotencyStoredResult<Value>> = mgr
-            .get_idempotency_result("dispatch", "owner-a", "bucket-c-0", 201)
-            .await
-            .unwrap();
-        assert!(under_capacity.is_some());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn idempotency_global_capacity_sweep_handles_high_cardinality_buckets_in_batches() {
-        let (mgr, _tmp) = setup_test_mgr().await;
-        let stored = serde_json::json!({"ok": true});
-        for suffix in 0..4 {
-            mgr.upsert_idempotency_result(
-                "dispatch",
-                "owner-a",
-                &format!("expired-{suffix}"),
-                None,
-                Some(&format!("bucket-{suffix}")),
-                &stored,
-                100,
-                Some(200),
-            )
-            .await
-            .unwrap();
-        }
-        for suffix in 0..2 {
-            mgr.upsert_idempotency_result(
-                "dispatch",
-                "owner-a",
-                &format!("fresh-{suffix}"),
-                None,
-                Some(&format!("fresh-bucket-{suffix}")),
-                &stored,
-                100,
-                Some(300),
-            )
-            .await
-            .unwrap();
-        }
-
-        let mut continue_to_target = false;
-        for expected_remaining in [5, 4, 3, 2] {
-            let (deleted, remaining) = mgr
-                .sweep_expired_idempotency_global_by_capacity(201, 4, 2, 1, continue_to_target)
-                .await
-                .unwrap();
-            assert_eq!(deleted, 1);
-            assert_eq!(remaining, expected_remaining);
-            continue_to_target = remaining > 2;
-        }
-
-        let (deleted, remaining) = mgr
-            .sweep_expired_idempotency_global_by_capacity(201, 4, 2, 1, continue_to_target)
-            .await
-            .unwrap();
-        assert_eq!((deleted, remaining), (0, 2));
-        for suffix in 0..4 {
-            let result: Option<IdempotencyStoredResult<Value>> = mgr
-                .get_idempotency_result("dispatch", "owner-a", &format!("expired-{suffix}"), 201)
-                .await
-                .unwrap();
-            assert!(result.is_none());
-        }
-        for suffix in 0..2 {
-            let result: Option<IdempotencyStoredResult<Value>> = mgr
-                .get_idempotency_result("dispatch", "owner-a", &format!("fresh-{suffix}"), 201)
-                .await
-                .unwrap();
-            assert!(result.is_some());
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn touch_message_and_has_message() {
-        let (mgr, _tmp) = setup_test_mgr().await;
-        let owner = sample_owner();
-        let msg_id = sample_msg_id('b');
-        assert!(!mgr.has_message(&owner, &msg_id).await.unwrap());
-        mgr.touch_message(&owner, &msg_id, 1_700_000_000_000)
-            .await
-            .unwrap();
-        assert!(mgr.has_message(&owner, &msg_id).await.unwrap());
-        // Idempotent.
-        mgr.touch_message(&owner, &msg_id, 1_700_000_000_001)
-            .await
-            .unwrap();
-    }
-
-    #[test]
-    fn rewrite_placeholders_handles_quotes() {
-        assert_eq!(
-            rewrite_placeholders_to_dollar("SELECT ? FROM t WHERE s = '?' AND x = ?"),
-            "SELECT $1 FROM t WHERE s = '?' AND x = $2"
-        );
-    }
-
-    #[test]
-    fn split_sql_statements_basic() {
-        let ddl = "CREATE TABLE a(x INT); CREATE TABLE b(y TEXT);";
-        let stmts = split_sql_statements(ddl);
-        assert_eq!(stmts.len(), 2);
-    }
-}
+#[path = "msg_box_db_tests.rs"]
+mod tests;

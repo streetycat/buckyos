@@ -3,7 +3,10 @@
 import { buckyos, objectUrl } from 'buckyos'
 import type { MsgCenterClient } from 'buckyos'
 import { fetchUserDetail } from '../../api/user_mgr'
+import { onZoneRecovered, subscribeZoneEvents } from '../../api/zone_link'
 import { GROUP_INVITATION_INTENT } from './relation'
+import { attributeSession, canonicalizeDid } from '../../shared/messagehub/projection.ts'
+import type { SessionSummary } from '../../shared/messagehub/wire.ts'
 import type {
   GroupDocInfo,
   GroupInvitationItem,
@@ -59,6 +62,9 @@ interface ByMemberItem {
   group_did?: string
   hosted_here?: boolean
   doc?: unknown
+  /** Invitations into a group hosted elsewhere carry no document, only the profile from the invitation. */
+  profile?: { name?: unknown } | null
+  received_at_ms?: number
   member?: { state?: string; role?: GroupRole | null; invitation_id?: string | null; invited_by?: string | null; expires_at_ms?: number | null } | null
 }
 
@@ -159,6 +165,24 @@ export function createRealNetworkBackend(): NetworkBackend {
 
   const idempotencyKey = () => crypto.randomUUID()
 
+  /** The owner's one-to-one sessions that MessageHub lists under `did` (any lifecycle), never a group's. */
+  const sessionsWithPeer = async (owner: string, did: string): Promise<string[]> => {
+    const contact = await client().getContact(did, owner)
+    const contacts = (contact ? [contact] : []) as unknown as Parameters<typeof canonicalizeDid>[1]
+    const found: string[] = []
+    let cursor: { cursor_updated_at_ms?: number; cursor_session_id?: string } = {}
+    for (;;) {
+      const result = await call<{ items?: SessionSummary[]; next_cursor_updated_at_ms?: number; next_cursor_session_id?: string } | null>('msg.list_sessions', { owner, limit: SESSION_PAGE, with_object: true, lifecycle: 'all', ...cursor })
+      for (const summary of result?.items ?? []) {
+        const attribution = attributeSession(summary, owner)
+        if (!attribution.isGroup && attribution.peerDid && canonicalizeDid(attribution.peerDid, contacts) === did) found.push(summary.session_id)
+      }
+      if (!result?.next_cursor_session_id) break
+      cursor = { cursor_updated_at_ms: result.next_cursor_updated_at_ms, cursor_session_id: result.next_cursor_session_id }
+    }
+    return found
+  }
+
   const backend: NetworkBackend = {
     isMock: false,
     ownerDid,
@@ -175,7 +199,13 @@ export function createRealNetworkBackend(): NetworkBackend {
       return existing ?? client().updateContact(did, { access_level: 'stranger', ...(name ? { name } : {}) }, me)
     },
     updateTags: async (did, change) => client().updateContactTags(did, change, await ownerDid()),
-    removeContact: async (did) => client().removeContact(did, await ownerDid()),
+    removeContact: async (did, options) => {
+      const owner = await ownerDid()
+      // Which conversations are this contact's is read while its bindings still say so.
+      const sessions = options?.deleteSessions ? await sessionsWithPeer(owner, did) : []
+      await client().removeContact(did, owner)
+      for (const sessionId of sessions) await call('msg.delete_session', { owner, session_id: sessionId })
+    },
     blockContact: async (did) => client().blockContact(did, undefined, await ownerDid()),
     unblockContact: async (did) => client().unblockContact(did, await ownerDid()),
     allowMessages: async (did, name) => client().updateContact(did, { access_level: 'allow', ...(name ? { name } : {}) }, await ownerDid()),
@@ -236,9 +266,11 @@ export function createRealNetworkBackend(): NetworkBackend {
       if (!doc) throw new Error('not-found')
       return docInfo(doc)
     },
-    requestJoin: async (groupDid, invite) => {
-      const record = await call<GroupMemberWire>('group.request_join', { group_did: groupDid, ...(invite ? { invite } : {}) })
+    requestJoin: async (groupDid, invite, passphrase) => {
+      const record = await call<GroupMemberWire>('group.request_join', { group_did: groupDid, ...(invite ? { invite } : {}), ...(passphrase !== undefined ? { passphrase } : {}) })
       byMember = null
+      // Joined, but this Zone has not finished its first sync of the group.
+      if (record.sync_pending && record.state === 'active') throw new Error('group-join-sync-pending')
       return record.state === 'pending_admin_approval' ? 'pending_admin_approval' : 'active'
     },
     leaveGroup: async (groupDid) => {
@@ -250,14 +282,17 @@ export function createRealNetworkBackend(): NetworkBackend {
       const result = await listByMember()
       const invitations = (result.invitations ?? []).flatMap((item): GroupInvitationItem[] => {
         const doc = docOf(item.doc)
+        const groupDid = doc?.id ?? item.group_did
         const member = item.member
-        if (!doc || member?.state !== 'invited' || !member.invitation_id || !member.invited_by) return []
+        if (!groupDid || member?.state !== 'invited' || !member.invitation_id || !member.invited_by) return []
+        const groupName = text(doc?.profile?.name) ?? text(item.profile?.name)
         return [{
-          groupDid: doc.id,
-          groupName: text(doc.profile?.name),
+          groupDid,
+          ...(groupName ? { groupName } : {}),
           inviteId: member.invitation_id,
           inviterDid: member.invited_by,
-          role: 'member',
+          role: member.role === 'admin' ? 'admin' : 'member',
+          ...(item.received_at_ms ? { receivedAtMs: item.received_at_ms } : {}),
           ...(member.expires_at_ms ? { expiresAtMs: member.expires_at_ms } : {}),
         }]
       })
@@ -303,13 +338,16 @@ export function createRealNetworkBackend(): NetworkBackend {
     rejectJoinRequest: async (request) => { await call<unknown>('group.reject_member', { group_did: request.groupDid, member_did: request.memberDid, idempotency_key: idempotencyKey() }) },
     subscribe: (listener) => {
       let stopped = false
-      let handle: { close(): Promise<void> } | null = null
-      const online = () => { listener('contacts'); listener('requests'); listener('mailbox'); listener('groups') }
-      window.addEventListener('online', online)
+      let stopEvents: (() => void) | null = null
+      const stopRecovered = onZoneRecovered(() => {
+        byMember = null
+        listener('contacts'); listener('requests'); listener('mailbox'); listener('groups')
+      })
       void ownerDid().then((did) => {
+        if (stopped) return
         const contacts = objectUrl.objEventKey('msg-center', ['owners', did, 'contacts'], 'changed')
         const sessions = objectUrl.objEventPattern('msg-center', ['owners', did, 'sessions'])
-        return buckyos.subscribeKEvent([contacts, sessions], (event) => {
+        stopEvents = subscribeZoneEvents([contacts, sessions], (event) => {
           if (stopped) return
           const id = String(event.eventid ?? '')
           const box = id.split('/').pop()
@@ -324,14 +362,11 @@ export function createRealNetworkBackend(): NetworkBackend {
           listener('mailbox')
           if (box === 'inbox') listener('groups')
         })
-      }).then((subscription) => {
-        if (stopped) void subscription.close()
-        else handle = subscription
       }).catch(() => { /* reloads on reconnect and on each action remain */ })
       return () => {
         stopped = true
-        window.removeEventListener('online', online)
-        if (handle) void handle.close()
+        stopRecovered()
+        stopEvents?.()
       }
     },
   }

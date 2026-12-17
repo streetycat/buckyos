@@ -10,7 +10,7 @@ use crate::acl::{
     compute_permission, summarize_task, trim_task, Principal, TaskPermission,
     SYSTEM_ROLE_ZONE_TRUSTED,
 };
-use crate::json_schema::validate_json_schema;
+use buckyos_api::validate_json_schema;
 use crate::task_store::{now_ms, CreateTaskArgs, MutationOutcome, TaskStore};
 use ::kRPC::*;
 use async_trait::async_trait;
@@ -1190,6 +1190,33 @@ impl TaskManagerHandler for TaskManagerService {
 
     async fn handle_get_task(&self, req: GetTaskReq, ctx: RPCContext) -> Result<Task> {
         let request_ctx = self.authenticate(&ctx).await?;
+        if request_ctx.zone_trusted && request_ctx.app_id == "system:msg-center" {
+            if let Some(mut task) = self.store.get_task(&req.task_id).await? {
+                let turn = turn_notice(&task, &task.creator.user_id).is_some();
+                let app_failure = task.phase.is_terminal() && task.outcome == Some(TaskOutcome::Failed)
+                    && task.creator.app_id.starts_with("app:") && matches!(task.executor, TaskExecutor::App { .. });
+                let download = download_notice(&task).is_some();
+                if download || turn || app_failure {
+                    let facts = if turn {
+                        serde_json::json!({
+                            "agent_did": task.input["agent_did"], "session_id": task.input["session_id"], "turn": task.input["turn"]
+                        })
+                    } else { serde_json::Value::Null };
+                    let failure = task.error.as_ref().filter(|_| turn).and_then(|e| e.detail.as_ref()).map(|d| serde_json::json!({
+                        "kind": d["kind"], "refusal": d["refusal"], "retries_exhausted": d["retries_exhausted"],
+                        "model_unreachable": d["model_unreachable"],
+                    }));
+                    task = trim_task(task, &TaskPermission::default());
+                    task.input = facts;
+                    task.message = None;
+                    task.name.clear();
+                    task.input_digest.clear();
+                    if !download && !turn { task.error = None; }
+                    if let Some(error) = task.error.as_mut() { error.detail = failure; }
+                    return Ok(task);
+                }
+            }
+        }
         let (task, permission) = self.load_visible(&request_ctx, &req.task_id).await?;
         Ok(trim_task(task, &permission))
     }
@@ -1204,8 +1231,16 @@ impl TaskManagerHandler for TaskManagerService {
         let (tasks, next_cursor) = self.store.list_tasks(&req).await?;
         let mut summaries = Vec::new();
         for task in tasks {
-            let permission = compute_permission(&self.store, &principal, &task).await?;
-            if permission.visible() {
+            // This RBAC grant unconditionally includes ReadMeta in compute_permission.
+            // For other callers the full relation and inheritance checks still apply.
+            if principal
+                .view_gate
+                .may_view_user_tasks(&principal, &task.creator.user_id)
+                .await
+                || compute_permission(&self.store, &principal, &task)
+                    .await?
+                    .visible()
+            {
                 summaries.push(summarize_task(&task));
             }
         }
@@ -2446,7 +2481,10 @@ MC4CAQAwBQYDK2VwBCIEIJBRONAzbwpIOwm0ugIQNyZJrDXxZF7HoPWAZesMedOr
         }
         // New downloads resolve to the revision shown in system notifications.
         let download = store.get_schema(DOWNLOAD_TASK_SCHEMA_ID, None).await.unwrap();
-        assert_eq!(download.schema_version, DOWNLOAD_TASK_SCHEMA_NOTIFY_VERSION);
+        assert_eq!(download.schema_version, DOWNLOAD_TASK_SCHEMA_SERVER_VERSION);
+        assert_eq!(download.presentation_schema.as_ref().unwrap()["terminal_notify"], "server");
+        let legacy = store.get_schema(DOWNLOAD_TASK_SCHEMA_ID, Some(DOWNLOAD_TASK_SCHEMA_NOTIFY_VERSION)).await.unwrap();
+        assert!(legacy.presentation_schema.unwrap().get("terminal_notify").is_none());
         assert_eq!(download.system_notify(), Some(TaskSystemNotify::Progress));
 
         // Re-running the bootstrap is a no-op, not an idempotency conflict.
@@ -2460,7 +2498,7 @@ MC4CAQAwBQYDK2VwBCIEIJBRONAzbwpIOwm0ugIQNyZJrDXxZF7HoPWAZesMedOr
                     name: "run tree".into(),
                     schema_id: WORKFLOW_RUN_TREE_TASK_SCHEMA_ID.to_string(),
                     schema_version: None,
-                    input: json!({"request": {"run_id": "r1"}}),
+                    input: json!({"request": {"workflow_id": "w1"}}),
                     executor: CreateTaskExecutor::SelfApp {
                         app_instance_id: None,
                     },
@@ -3880,6 +3918,98 @@ MC4CAQAwBQYDK2VwBCIEIJBRONAzbwpIOwm0ugIQNyZJrDXxZF7HoPWAZesMedOr
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn list_tasks_newest_first_has_stable_cross_partition_cursor_and_acl() {
+        let (service, dir) = setup_service().await;
+        let alice = user_ctx("alice", "app-a");
+        let bob = user_ctx("bob", "app-b");
+        let mut expected = Vec::new();
+        for (label, domain, created_at, visible) in [
+            ("first", StorageDomain::System, 10_i64, true),
+            ("tie-a", StorageDomain::User, 20, true),
+            ("tie-b", StorageDomain::System, 20, true),
+            ("newest", StorageDomain::System, 30, false),
+        ] {
+            let mut req = raw_create_req(label, label);
+            req.storage_domain = Some(domain);
+            let ctx = if visible { &alice } else { &bob };
+            let task = service.handle_create_task(req, ctx.clone()).await.unwrap();
+            let db = if domain == StorageDomain::User {
+                "user.db"
+            } else {
+                "system.db"
+            };
+            let url = format!("sqlite://{}", dir.path().join(db).display());
+            let pool = sqlx::AnyPool::connect(&url).await.unwrap();
+            sqlx::query("UPDATE task SET created_at = ? WHERE task_id = ?")
+                .bind(created_at)
+                .bind(&task.task_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            if visible {
+                expected.push((created_at, task.task_id));
+            }
+        }
+        expected.sort_unstable_by(|a, b| b.cmp(a));
+        let oldest_first = service
+            .handle_list_tasks(ListTasksReq::default(), alice.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            oldest_first
+                .tasks
+                .iter()
+                .map(|task| &task.task_id)
+                .collect::<Vec<_>>(),
+            expected.iter().rev().map(|(_, id)| id).collect::<Vec<_>>(),
+        );
+        let request = ListTasksReq {
+            newest_first: true,
+            limit: Some(1),
+            ..Default::default()
+        };
+        let hidden = service
+            .handle_list_tasks(request.clone(), alice.clone())
+            .await
+            .unwrap();
+        assert!(hidden.tasks.is_empty());
+        let mut cursor = hidden.next_cursor.expect("later visible candidates");
+
+        // The hidden first candidate came from System. A concurrent insertion into User must
+        // not leap ahead of this cursor even though no User rows have been consumed yet.
+        let mut inserted = raw_create_req("inserted", "late-user");
+        inserted.storage_domain = Some(StorageDomain::User);
+        service
+            .handle_create_task(inserted, alice.clone())
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        loop {
+            let page = service
+                .handle_list_tasks(
+                    ListTasksReq {
+                        cursor: Some(cursor),
+                        ..request.clone()
+                    },
+                    alice.clone(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.tasks.len(), 1);
+            let task = &page.tasks[0];
+            seen.push((task.created_at as i64, task.task_id.clone()));
+            if task.storage_domain == StorageDomain::User {
+                assert!(page.next_cursor.as_deref().unwrap().starts_with("v1|end|"));
+            }
+            match page.next_cursor {
+                Some(next) => cursor = next,
+                None => break,
+            }
+        }
+        assert_eq!(seen, expected);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn deleting_local_store_preserves_user_tasks_and_drops_system_tasks() {
         let (service, temp_dir) = setup_service().await;
         let ctx = user_ctx("alice", "app-a");
@@ -3937,6 +4067,7 @@ MC4CAQAwBQYDK2VwBCIEIJBRONAzbwpIOwm0ugIQNyZJrDXxZF7HoPWAZesMedOr
     }
 
     async fn test_db_pool(temp_dir: &tempfile::TempDir, name: &str) -> sqlx::AnyPool {
+        sqlx::any::install_default_drivers();
         let conn = format!(
             "sqlite://{}?mode=rwc",
             temp_dir.path().join(name).to_str().unwrap()
@@ -4014,6 +4145,39 @@ MC4CAQAwBQYDK2VwBCIEIJBRONAzbwpIOwm0ugIQNyZJrDXxZF7HoPWAZesMedOr
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn owner_schema_rejects_invalid_partition_before_initializing_its_peer() {
+        for (ddl, expected) in [
+            (vec!["CREATE TABLE previous_format (n INTEGER)"], "no schema version"),
+            (
+                vec![
+                    "CREATE TABLE task_store_meta (meta_key TEXT PRIMARY KEY, meta_value INTEGER)",
+                    "INSERT INTO task_store_meta VALUES ('schema_version', 999)",
+                ],
+                "schema version 999",
+            ),
+        ] {
+            let dir = tempdir().unwrap();
+            let pool = test_db_pool(&dir, "system.db").await;
+            for statement in ddl {
+                sqlx::query(statement).execute(&pool).await.unwrap();
+            }
+            pool.close().await;
+            let err = open_test_partitions(&dir)
+                .await
+                .err()
+                .expect("invalid partition must fail startup");
+            assert!(err.contains(expected), "{err}");
+            let user = test_db_pool(&dir, "user.db").await;
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_schema")
+                .fetch_one(&user)
+                .await
+                .unwrap();
+            assert_eq!(count, 0);
+            user.close().await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn unversioned_legacy_store_stops_open_without_dropping_tables() {
         let temp_dir = tempdir().unwrap();
         let pool = test_db_pool(&temp_dir, "system.db").await;
@@ -4032,6 +4196,7 @@ MC4CAQAwBQYDK2VwBCIEIJBRONAzbwpIOwm0ugIQNyZJrDXxZF7HoPWAZesMedOr
             .err()
             .expect("store without schema version must fail startup");
         assert!(err.contains("no schema version"), "{err}");
+        assert!(err.contains(buckyos_api::completed_install::PRE_RELEASE_DATA_HINT), "{err}");
         assert_eq!(
             task_ids_in(&temp_dir, "system.db").await,
             vec!["legacy-task".to_string()]

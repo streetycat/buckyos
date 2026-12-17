@@ -35,6 +35,7 @@ export type FileMenuIcon =
   | 'link'
   | 'share'
   | 'download'
+  | 'import'
   | 'rename'
   | 'move'
   | 'trash'
@@ -51,6 +52,14 @@ export type FileMenuIcon =
   | 'move-up'
   | 'move-down'
   | 'permissions'
+  | 'mount'
+  | 'unmount'
+  | 'reconnect'
+  | 'pin'
+  | 'unpin'
+  | 'install'
+  | 'image'
+  | 'send'
 
 export interface FileMenuAction {
   type: 'action'
@@ -84,7 +93,6 @@ export type FileMenuSection = FileMenuEntryItem[]
 
 export interface FileMenuContext {
   contentHandlers?: { key: string; label: string }[]
-  clipboard?: import('../types').ClipboardState | null
   busy?: boolean
   contextToken?: string
   searching?: boolean
@@ -99,18 +107,32 @@ export interface FileMenuContext {
   /** Canonical location url of the invoking pane. */
   currentUrl: string
   viewMode: ViewMode
+  /** Icon-view size (global setting). */
+  iconSize?: import('../data/iconSize').IconSize
   /** Location capabilities — providers trim themselves by these, never by scheme. */
   capabilities: LocationCapabilities
   /** Active sort key (manual ordering actions only make sense under 'manual'). */
   sortKey: SortKey
   /** Existing collections for the "Add to Collection" submenu. */
   collections: { id: string; title: string }[]
+  /** This backend can add mounts (links to `smb://` / `file://` addresses). */
+  mounts?: boolean
   /** Folders offered as quick "Move to" targets. */
   moveTargets: { label: string; path: string }[]
   pane: {
     canOpenInNewTab: boolean
     canOpenInRightPane: boolean
   }
+  /** Handing one file outside BuckyOS (TODO #798 §3): the browser can put this picture on the clipboard (C), its share
+   * sheet takes this file (D: the copy is read when the menu opens), and a phone uses D in place of downloading (B). */
+  delivery?: {
+    copyImage: boolean
+    sendCopy: 'unavailable' | 'idle' | 'preparing' | 'ready' | 'failed'
+    touch: boolean
+  }
+  /** "Import to AI Workspace…" is offered for these entries (AI Workspace installed, files only; TODO
+   * aiws-import-quick-entry §3). */
+  aiwsImport?: boolean
 }
 
 export interface FileMenuProvider {

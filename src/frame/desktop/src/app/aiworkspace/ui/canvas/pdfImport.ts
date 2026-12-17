@@ -2,28 +2,27 @@
  * text, pictures and shapes taken apart by the shared converter (`@pdf/*`), what cannot be taken apart as a raster
  * under them — laid out in a grid, plus a presentation path with one cut step per page on a black stage. This file
  * is the browser host: it reads pages with pdf.js, encodes pictures, renders the rasters through pdf.js's operator
- * filter, uploads (3 at a time, each content once), then commits in batches of 2 000 operations.
+ * filter, uploads (3 at a time, each content once), then writes everything as one Commit.
  *
  *   1 inspect   page count, first page size and picture, what the first page would become (the dialog's estimate)
- *   2 convert   page by page, with progress; cancelling before the first commit leaves the workspace untouched
- *   3 commit    the canvas, its content folder and the original file; the pages; the path
- * A page that fails to convert is kept whole as a picture; a refused batch stops the import and says how far it got. */
+ *   2 convert   page by page, with progress; cancelling leaves the workspace untouched
+ *   3 commit    the canvas, its content folder, the original file, the pages and the path: one Commit, one undo
+ * A page that fails to convert is kept whole as a picture; a refused Commit leaves nothing behind. */
 
-import { batches, buildOperations, ImportReport, type ImportOp, type UploadedAsset } from '@drawio/mod'
+import { allocateKeys, buildOperations, ImportReport, type ImportOp, type UploadedAsset } from '@drawio/mod'
 import { keysAfter } from '@drawio/keys'
-import { convertPdfPage, defaultColumns, extractPage, gridOrigins, OPS, pageScale, readBookmarks, stageOf, type EncodedImage, type ImageRequest, type PdfConvertOptions, type PdfjsDocument, type PdfjsPage, type PdfPage, type PdfPagePlan, type RasterRequest, type RasterResult } from '@pdf/mod'
+import { convertPdfPage, defaultColumns, extractPage, gridOrigins, OPS, pageScale, readBookmarks, stageOf, type EncodedImage, type ImageRequest, type PdfConvertOptions, type PdfjsDocument, type PdfjsPage, type PdfPage, type PdfPagePlan, type PdfOperatorList, type RasterRequest, type RasterResult } from '@pdf/mod'
 import { randomId } from '../../api/ids'
 import type { Json, Operation, ShowStep } from '../../api/types'
 import { aiwsT } from '../../i18n'
 import { createPathOp } from '../../presentation/pathOps'
 import type { WorkspaceStore } from '../../state/store'
-import { openPdfDocument, renderPage, type PDFDocumentProxy, type PDFPageProxy } from '../media/pdfDoc'
+import { openPdfDocument, renderOperators, renderPage, type PDFDocumentProxy, type PDFPageProxy } from '../media/pdfDoc'
+import { submitImport, type ImportCommitProgress } from '../import/submitImport'
 import type { ImportOutcome } from './drawioImport'
 import type { PdfImportSource } from './pdfImportRequest'
 import { createSurfaceOps } from './surfaceOps'
 
-/** Workspace assets are limited to 32 MiB (the original file cannot be kept above). */
-export const ASSET_LIMIT = 32 * 1024 * 1024
 /** More filled or stroked paths than this on a page: its drawing goes to the raster (§4.3, Q4). */
 export const PATH_LIMIT = 3000
 const RASTER_EDGE = 2560
@@ -55,8 +54,8 @@ export interface PdfInspection {
   title: string | null
 }
 
-export function defaultChoices(inspection: PdfInspection, bytes: number): PdfImportChoices {
-  return { from: 1, to: inspection.pageCount, mode: 'editable', complex: 'vectors', unit: 'paragraph', keepOriginal: bytes <= ASSET_LIMIT, createPath: true, columns: defaultColumns(inspection.pageCount), rasterEdge: 2560 }
+export function defaultChoices(inspection: PdfInspection): PdfImportChoices {
+  return { from: 1, to: inspection.pageCount, mode: 'editable', complex: 'vectors', unit: 'paragraph', keepOriginal: true, createPath: true, columns: defaultColumns(inspection.pageCount), rasterEdge: 2560 }
 }
 
 const canvasBlob = (canvas: HTMLCanvasElement, type: string, quality?: number) =>
@@ -129,14 +128,14 @@ async function encodePicture(page: PDFPageProxy, inline: unknown[], request: Ima
 }
 
 /** The page drawn without the operators that became objects, cropped to what is left (§4.5). */
-async function renderRaster(page: PDFPageProxy, opCount: number, world: { w: number; h: number }, request: RasterRequest, edge: number, report: ImportReport): Promise<RasterResult | null> {
-  let mismatch = false
+async function renderRaster(page: PDFPageProxy, operators: PdfOperatorList | null, world: { w: number; h: number }, request: RasterRequest, edge: number, signal?: AbortSignal): Promise<RasterResult | null> {
   const canvas = await renderPage(page, edge, {
-    transparent: true,
-    // the indices are those of the operator list the converter read: never filter another one
-    filter: (index, list) => { if (list.fnArray.length !== opCount) { mismatch = true; return false } return !request.skip.has(index) },
+    transparent: true, importWork: true, signal,
+    ...(request.skip.size ? { filter: (index: number, list: PdfOperatorList) => {
+      if (list !== operators) throw new Error('PDF rendering operator stream changed')
+      return !request.skip.has(index)
+    } } : {}),
   })
-  if (mismatch) { report.add('pdf_raster_failed', 'Page rasters that could not be made', `p${page.pageNumber}`); return null }
   const ctx = canvas.getContext('2d')!
   const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height)
   let x1 = canvas.width, y1 = canvas.height, x2 = -1, y2 = -1
@@ -167,15 +166,15 @@ async function renderRaster(page: PDFPageProxy, opCount: number, world: { w: num
   return { bytes: new Uint8Array(await blob.arrayBuffer()), mediaType: blob.type || 'image/png', rect }
 }
 
-function converterOptions(page: PDFPageProxy, inline: unknown[], opCount: number, choices: Pick<PdfImportChoices, 'mode' | 'unit' | 'rasterEdge'>, report: ImportReport, fileBase: string, idPrefix: string, encode: boolean): PdfConvertOptions {
+function converterOptions(page: PDFPageProxy, operators: PdfOperatorList | null, choices: Pick<PdfImportChoices, 'mode' | 'unit' | 'rasterEdge'>, fileBase: string, idPrefix: string, encode: boolean, signal?: AbortSignal): PdfConvertOptions {
   const base = page.getViewport({ scale: 1 })
   const scale = pageScale(base.width, base.height)
   const world = { w: Math.round(base.width * scale), h: Math.round(base.height * scale) }
   return {
     mode: choices.mode, unit: choices.unit, pathLimit: PATH_LIMIT, idPrefix, fileBase,
     pageTitle: (n) => aiwsT('aiworkspace.pdf.pageTitle', { n }), imageText: () => aiwsT('aiworkspace.pdf.imageMissing'),
-    encodeImage: encode ? (request) => encodePicture(page, inline, request) : () => Promise.resolve({ bytes: new Uint8Array(0), mediaType: 'image/png' }),
-    renderRaster: encode ? (request) => renderRaster(page, opCount, world, request, choices.mode === 'raster' ? choices.rasterEdge : RASTER_EDGE, report)
+    encodeImage: encode ? (request) => encodePicture(page, operators?.argsArray ?? [], request) : () => Promise.resolve({ bytes: new Uint8Array(0), mediaType: 'image/png' }),
+    renderRaster: encode ? (request) => renderRaster(page, operators, world, request, choices.mode === 'raster' ? choices.rasterEdge : RASTER_EDGE, signal)
       // the estimate only asks whether a raster would be needed
       : () => Promise.resolve({ bytes: new Uint8Array(0), mediaType: 'image/png', rect: { x: 0, y: 0, w: 1, h: 1 } }),
   }
@@ -190,14 +189,15 @@ export async function inspectPdf(bytes: Uint8Array, signal?: AbortSignal): Promi
     const page = await doc.getPage(1)
     const base = page.getViewport({ scale: 1 })
     let preview: Blob | null = null
-    try { preview = await canvasBlob(await renderPage(page, 480), 'image/jpeg', 0.85) } catch { /* no picture */ }
     let estimate: PdfInspection['estimate'] = null
     let title: string | null = null
     try {
-      const { page: data, raw } = await extractPage(doc as unknown as PdfjsDocument, page as unknown as PdfjsPage, new Map(), null)
-      const plan = await convertPdfPage(data, new ImportReport(), converterOptions(page, raw.argsArray, data.fnArray.length, { mode: 'editable', unit: 'paragraph', rasterEdge: 2560 }, new ImportReport(), 'pdf', 'x', false))
+      const operators = await renderOperators(page, signal)
+      const { page: data } = await extractPage(doc as unknown as PdfjsDocument, page as unknown as PdfjsPage, new Map(), null, operators ?? { fnArray: [], argsArray: [] })
+      const plan = await convertPdfPage(data, new ImportReport(), converterOptions(page, operators, { mode: 'editable', unit: 'paragraph', rasterEdge: 2560 }, 'pdf', 'x', false, signal))
       estimate = plan.counts
     } catch { /* the import tells */ }
+    try { preview = await canvasBlob(await renderPage(page, 480, { importWork: true, signal }), 'image/jpeg', 0.85) } catch { /* no picture */ }
     try {
       const info = await doc.getMetadata()
       const t = (info.info as { Title?: unknown } | undefined)?.Title
@@ -209,10 +209,10 @@ export async function inspectPdf(bytes: Uint8Array, signal?: AbortSignal): Promi
   }
 }
 
-export interface PdfImportProgress { stage: 'convert' | 'upload' | 'commit'; done: number; total: number }
+export type PdfImportProgress = { stage: 'convert' | 'upload'; done: number; total: number } | ImportCommitProgress
 
 /** Upload pictures by content (each distinct content once, a few at a time). */
-class Uploader {
+export class Uploader {
   private readonly byContent = new Map<string, Promise<UploadedAsset | null>>()
   private running = 0
   private readonly queue: (() => void)[] = []
@@ -274,19 +274,20 @@ export async function importPdf(store: WorkspaceStore, source: PdfImportSource, 
       const page = await doc.getPage(n)
       let plan: PdfPagePlan
       try {
-        const { page: data, raw } = await extractPage(doc as unknown as PdfjsDocument, page as unknown as PdfjsPage, bookmarks, oc)
+        const operators = await renderOperators(page, signal)
+        const { page: data } = await extractPage(doc as unknown as PdfjsDocument, page as unknown as PdfjsPage, bookmarks, oc, operators ?? { fnArray: [], argsArray: [] })
         const complex = choices.mode === 'editable' && choices.complex === 'whole' && data.fnArray.filter((fn) => fn === OPS.constructPath).length > PATH_LIMIT
         if (complex) report.add('pdf_complex_whole', 'Pages with very many paths imported whole as pictures', `p${n}`)
-        plan = await convertPdfPage(data, report, converterOptions(page, raw.argsArray, data.fnArray.length, { ...choices, mode: complex ? 'raster' : choices.mode }, report, fileBase, idPrefix, true))
+        plan = await convertPdfPage(data, report, converterOptions(page, operators, { ...choices, mode: complex ? 'raster' : choices.mode }, fileBase, idPrefix, true, signal))
       } catch (error) {
         if (signal.aborted) throw error
         // the page whole as a picture
         report.add('pdf_page_failed', 'Pages that could not be taken apart imported whole as pictures', `p${n}`)
         const fallback: PdfPage = { number: n, width: page.getViewport({ scale: 1 }).width, height: page.getViewport({ scale: 1 }).height, transform: page.getViewport({ scale: 1 }).transform, fnArray: [], argsArray: [], text: [], fonts: {}, patterns: {}, images: {}, struct: null, links: [], bookmark: bookmarks.get(n) ?? null }
-        plan = await convertPdfPage(fallback, report, { ...converterOptions(page, [], -1, { ...choices, mode: 'raster' }, report, fileBase, idPrefix, true), renderRaster: async () => {
+        plan = await convertPdfPage(fallback, report, { ...converterOptions(page, null, { ...choices, mode: 'raster' }, fileBase, idPrefix, true, signal), renderRaster: async () => {
           const base = page.getViewport({ scale: 1 })
           const s = pageScale(base.width, base.height)
-          const canvas = await renderPage(page, RASTER_EDGE)
+          const canvas = await renderPage(page, choices.mode === 'raster' ? choices.rasterEdge : RASTER_EDGE, { importWork: true, signal })
           const blob = await canvasBlob(canvas, 'image/jpeg', 0.9)
           return { bytes: new Uint8Array(await blob.arrayBuffer()), mediaType: 'image/jpeg', rect: { x: 0, y: 0, w: Math.round(base.width * s), h: Math.round(base.height * s) } }
         } })
@@ -312,47 +313,41 @@ export async function importPdf(store: WorkspaceStore, source: PdfImportSource, 
   close()
   if (signal.aborted) return { ...outcome, error: aiwsT('aiworkspace.pdf.cancelled') }
 
-  // ---- commit: the canvas, its folder and the original; then the pages; then the path
+  // ---- one Commit: the canvas, its folder and the original, the pages, the path
   const title = name.slice(0, 120)
   const { ops: surfaceOps, surfaceId } = createSurfaceOps(store, title, 'free')
   const folderId = `${surfaceId}-content`
   const firstOps: Operation[] = [...surfaceOps]
   let contentAfter: string | null = null
   if (choices.keepOriginal) {
-    progress({ stage: 'commit', done: 0, total: 1 })
-    let original: { object_id: string } | null = source.asset ?? null
+    progress({ stage: 'upload', done: 0, total: 1 })
+    let original: { object_id: string } | null = source.original ?? source.asset ?? null
     let posterId: string | null = null
     try {
-      if (!original && source.bytes.length <= ASSET_LIMIT) original = await store.session.uploadAsset(new Blob([source.bytes as BlobPart], { type: 'application/pdf' }), source.name)
+      if (!original) original = await store.session.uploadAsset(new Blob([source.bytes as BlobPart], { type: 'application/pdf' }), source.name)
       if (preview) posterId = (await store.session.uploadAsset(preview, `${fileBase}.poster.jpg`)).object_id
     } catch {
       report.add('pdf_original_missing', 'The original PDF could not be stored', source.name)
     }
     if (original) {
       contentAfter = keysAfter(null, 1)[0]
-      const payload: Record<string, Json> = { object_id: original.object_id, file_name: source.name.slice(0, 255), page_count: pageCount, ...(posterId ? { poster: posterId } : {}) }
+      // a faithful Office import keeps the Office file, not the PDF LibreOffice made of it (Office 导入 Q12)
+      const payload: Record<string, Json> = source.original
+        ? { object_id: source.original.object_id, file_name: source.original.file_name.slice(0, 255), ...(posterId ? { poster: posterId } : {}) }
+        : { object_id: original.object_id, file_name: source.name.slice(0, 255), page_count: pageCount, ...(posterId ? { poster: posterId } : {}) }
       firstOps.push({ op: 'entity.create', entity_id: randomId('d'), type_id: 'buckyos.asset-ref', parent_id: folderId, order_key: contentAfter, payload })
     }
   }
   const label = aiwsT('aiworkspace.pdf.importLabel', { name })
-  const first = await store.submit({ editId: `import:pdf:${surfaceId}`, label, operations: firstOps })
-  if (first.status !== 'accepted' && first.status !== 'saved_locally') {
-    return { ...outcome, error: aiwsT('aiworkspace.pdf.error.canvasFailed', { reason: first.status === 'rejected' || first.status === 'conflict' ? first.code : first.status }) }
-  }
-  outcome.surfaceId = surfaceId
   const sizes = plans.map((p) => p.pageSize ?? { w: p.bounds.w, h: p.bounds.h })
   const origins = gridOrigins(sizes, Math.max(1, Math.min(choices.columns, 12)))
   const all: ImportOp[] = []
   const frames: { id: string; page: number }[] = []
-  const pageOf = new Map<string, number>()
-  let afterKey: string | null = null
+  const keys = allocateKeys(plans, assets, null, contentAfter)
   for (const [i, plan] of plans.entries()) {
     const origin = { x: origins[i].x + MARGIN, y: origins[i].y + MARGIN }
-    const built = buildOperations(plan, { parentId: surfaceId, origin, afterKey, contentFolderId: folderId, contentAfterKey: contentAfter, assets })
+    const built = buildOperations(plan, { parentId: surfaceId, origin, afterKey: null, contentFolderId: folderId, contentAfterKey: contentAfter, assets, keys: keys[i] })
     const groupId = built.ids.get(plan.id)!
-    afterKey = built.objects.find((o) => o.entity_id === groupId)?.order_key ?? afterKey
-    for (const o of built.objects) if (o.parent_id === folderId) contentAfter = o.order_key
-    for (const o of [...built.objects, ...built.lines]) pageOf.set(o.entity_id, i)
     all.push(...built.objects, ...built.lines)
     const frameId = built.ids.get(`${plan.id}~frame`)
     if (frameId) frames.push({ id: frameId, page: i })
@@ -360,26 +355,19 @@ export async function importPdf(store: WorkspaceStore, source: PdfImportSource, 
     const b = { x: origin.x, y: origin.y, w: sizes[i].w, h: sizes[i].h }
     outcome.bounds = outcome.bounds ? { x: Math.min(outcome.bounds.x, b.x), y: Math.min(outcome.bounds.y, b.y), w: Math.max(outcome.bounds.x + outcome.bounds.w, b.x + b.w) - Math.min(outcome.bounds.x, b.x), h: Math.max(outcome.bounds.y + outcome.bounds.h, b.y + b.h) - Math.min(outcome.bounds.y, b.y) } : b
   }
-  const parts = batches(all)
-  let committedPages = 0
-  for (const [k, operations] of parts.entries()) {
-    progress({ stage: 'commit', done: k, total: parts.length })
-    const result = await store.submit({ editId: `import:pdf:${surfaceId}:${k}`, label: parts.length > 1 ? aiwsT('aiworkspace.pdf.importBatchLabel', { name, part: k + 1, parts: parts.length }) : label, operations: operations as unknown as Operation[] })
-    if (result.status !== 'accepted' && result.status !== 'saved_locally') {
-      const reason = result.status === 'rejected' || result.status === 'conflict' ? (result.detail ? aiwsT('aiworkspace.canvas.codeWithDetail', { code: result.code, detail: String(result.detail) }) : result.code) : result.status
-      return { ...outcome, error: aiwsT('aiworkspace.pdf.error.stopped', { pages: committedPages, reason }) }
-    }
-    // pages wholly written so far (a page's operations end in this batch or before)
-    const lastPage = pageOf.get(operations.at(-1)!.entity_id) ?? 0
-    committedPages = k === parts.length - 1 ? plans.length : lastPage
-  }
+  let pathId: string | null = null
+  const operations: Operation[] = [...firstOps, ...(all as unknown as Operation[])]
   if (choices.createPath && frames.length) {
     const steps: ShowStep[] = frames.map((f) => ({ id: randomId('st'), target: { kind: 'frame', entity_id: f.id }, transition: 'cut' }))
     const path = createPathOp(store, title, 'presentation', { stage: stageOf(sizes), background: '#000000', steps })
-    const result = await store.submit({ editId: `import:pdf:${surfaceId}:path`, label: aiwsT('aiworkspace.pdf.pathLabel', { name }), operations: [path.op] })
-    if (result.status === 'accepted' || result.status === 'saved_locally') outcome.pathId = path.id
-    else report.add('pdf_path_failed', 'The presentation path could not be created', title)
+    operations.push(path.op)
+    pathId = path.id
   }
+  if (signal.aborted) return { ...outcome, created: [], bounds: null, error: aiwsT('aiworkspace.pdf.cancelled') }
+  const failed = await submitImport(store, { editId: `import:pdf:${surfaceId}`, label, operations }, 'pages', progress)
+  if (failed) return { ...outcome, created: [], bounds: null, error: aiwsT('aiworkspace.pdf.error.failed', { reason: failed }) }
+  outcome.surfaceId = surfaceId
+  outcome.pathId = pathId
   report.objects = counts.text + counts.images + counts.shapes
   outcome.summary = aiwsT('aiworkspace.pdf.summary', {
     pages: aiwsT('aiworkspace.drawio.count.pages', { count: plans.length }), text: aiwsT('aiworkspace.pdf.count.text', { count: counts.text }),

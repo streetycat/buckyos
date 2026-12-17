@@ -1,9 +1,11 @@
-/* 流式页交互改进 (doc/workspace/流式页交互改进.md): the page as a document — handles, insertion where the user is,
+/* 流式页交互改进 (design/workspace/流式页交互改进.md): the page as a document — handles, insertion where the user is,
  * keyboard; rich text without an editing step (shortcuts, `/`, format bubble, Markdown paste); the Markdown source
  * ("notepad") mode and its block-level sync; the table as a database grid. Real backend, sample workspace. */
 
 import type { Page } from '@playwright/test'
-import { expect, expectAllCommitted, openWorkspace, setCanvasMode, test, type Api } from './fixtures'
+import { markdownCodec } from '../../src/app/aiworkspace/richtext/markdownSource'
+import { buildRichTextSchema } from '../../src/app/aiworkspace/richtext/schema'
+import { core, expect, expectAllCommitted, openWorkspace, setCanvasMode, test, type Api } from './fixtures'
 
 const ALICE = 'tok-alice'
 const BOB = 'tok-bob'
@@ -16,7 +18,7 @@ const notes = (page: Page) => page.getByTestId('aiws-richtext-notes')
 const frame = (page: Page, cellId: string) => page.getByTestId(`aiws-cell-frame-${cellId}`)
 
 async function order(api: Api, workspaceId: string, parent = 'surface-main'): Promise<string[]> {
-  const children = (await api.rpc(ALICE, 'doc.list_children', { workspace_id: workspaceId, entity_id: parent })).children as { entity_id: string; type_id: string; view_type?: string; kind?: string }[]
+  const children = (await api.children(ALICE, workspaceId, parent)) as { entity_id: string; type_id: string; view_type?: string; kind?: string }[]
   return children.filter((child) => child.type_id === 'buckyos.cell' || child.kind === 'group').map((child) => child.entity_id)
 }
 
@@ -34,7 +36,7 @@ async function newLineAtEnd(page: Page) {
 
 const text = (node: Json): string => (node?.text ?? '') + ((node?.content ?? []) as Json[]).map(text).join('')
 
-test('FP01 the page is a document: no frames, handles on hover, title renamed in place, view mode without handles', async ({ page, api }) => {
+test('FP01 the page is a document: no frames, handles on hover, title renamed in place, view mode offers notes only', async ({ page, api }) => {
   const ws = await api.sample(ALICE, `fp01 ${Date.now()}`)
   await openWorkspace(page, ALICE, ws.workspace_id)
   const notesFrame = frame(page, 'cell-notes')
@@ -62,14 +64,23 @@ test('FP01 the page is a document: no frames, handles on hover, title renamed in
   await expect(page.getByTestId('aiws-page-title')).toHaveText('项目周报')
   await expect.poll(async () => (await api.read(ALICE, ws.workspace_id, 'surface-main')).content.payload.title).toBe('项目周报')
   await expectAllCommitted(page)
-  // view mode reads: no ＋, no "continue writing", no input mode switch, the title is not editable
   await setCanvasMode(page, 'view')
   await notesFrame.hover()
-  await expect(page.locator('[data-testid^="aiws-flow-plus-"]')).toHaveCount(0)
+  await expect(page.getByTestId('aiws-add-open-surface-main')).toHaveCount(0)
   await expect(page.getByTestId('aiws-flow-continue')).toHaveCount(0)
   await expect(page.getByTestId('aiws-md-toggle')).toHaveCount(0)
   await page.getByTestId('aiws-page-title').click()
   await expect(page.getByTestId('aiws-page-title-input')).toHaveCount(0)
+  await notesFrame.hover()
+  await page.getByTestId('aiws-flow-plus-cell-notes').click()
+  const menu = page.getByTestId('aiws-flow-add-menu')
+  await expect(menu.getByRole('menuitem')).toHaveCount(2)
+  await expect(menu.getByTestId('aiws-menu-existing-note')).toBeVisible()
+  await menu.getByTestId('aiws-flow-add-note').click()
+  await page.getByTestId('aiws-note-draft').locator('textarea').fill('查看时留下的讨论')
+  await page.getByTestId('aiws-note-draft-save').click()
+  await expect(page.getByTestId('aiws-flow')).toContainText('查看时留下的讨论')
+  await expectAllCommitted(page)
 })
 
 test('FP02 Markdown shortcuts while typing, Backspace undoes one, Markdown pasted as text becomes formatted', async ({ page, api }) => {
@@ -153,7 +164,8 @@ test('FP03 the / menu: filters, turns the line into a heading, inserts a table r
   expect(now[0]).toBe('cell-notes')
   expect(now.slice(2)).toEqual(['cell-all-tasks', 'cell-open-tasks', 'cell-info', 'cell-diagram'])
   await expect(frame(page, now[1])).toBeVisible()
-  await expect(page.getByTestId(`aiws-cell-title-${now[1]}`)).toHaveText('无标题')
+  // a new table has a name (a counter, 核心 API 调整 R19): the heading shows it until the Block gets a title
+  await expect(page.getByTestId(`aiws-cell-title-${now[1]}`)).toHaveText(/^table-\d+$/)
   await expectAllCommitted(page)
 })
 
@@ -200,9 +212,90 @@ test('FP04 Markdown source ("notepad") mode: typed text reaches the rich text bl
   await expect(notes(page).locator('blockquote')).toContainText('引用一段')
 })
 
+test('FP04 escaped outline survives reopening Markdown source and editing one word', async ({ page, api }) => {
+  const ws = await api.sample(ALICE, `escaped outline ${Date.now()}`)
+  await openWorkspace(page, ALICE, ws.workspace_id)
+  const toggle = frame(page, 'cell-notes').getByTestId('aiws-md-toggle')
+  const source = frame(page, 'cell-notes').getByTestId('aiws-md-source')
+  const outline = ['\\===', '\\- Agent 核心机制\\', '&#x20; \\- chat_route\\', '&#x20;   \\- 选择runtime\\', '&#x20;     \\- work_simple\\', '&#x20;       \\- 最后一行\\'].join('\n')
+  const lines = ['=== - Agent 核心机制', '  - chat_route', '    - 选择runtime', '      - work_simple', '        - 最后一行\\']
+  await toggle.click()
+  await source.fill(outline)
+  await source.press('Control+/')
+  await expect(notes(page).locator('p')).toHaveCount(1)
+  const storedLines = async () => (await api.ast(ALICE, ws.workspace_id, 'notes')).content[0].content
+    .map((node: Json) => node.type === 'hard_break' ? '\n' : node.text).join('').split('\n')
+  await expect.poll(storedLines).toEqual(lines)
+  await openWorkspace(page, ALICE, ws.workspace_id)
+  await toggle.click()
+  await source.fill((await source.inputValue()).replace('选择runtime', '选择环境'))
+  await source.press('Control+/')
+  await expect.poll(storedLines).toEqual(lines.map((line) => line.replace('选择runtime', '选择环境')))
+})
+
+test('FP04 a deeply nested Markdown list can be saved verbatim', async ({ page, api }) => {
+  const ws = await api.sample(ALICE, `deep outline ${Date.now()}`)
+  await openWorkspace(page, ALICE, ws.workspace_id)
+  const block = frame(page, 'cell-notes')
+  await block.getByTestId('aiws-md-toggle').click()
+  const source = block.getByTestId('aiws-md-source')
+  const outline = ['- 机制', '  - 任务', '    - 执行', '      - runtime', '        - 子任务'].join('\n')
+  await source.fill(outline)
+  await source.press('Control+/')
+  await expect(source).toHaveValue(outline)
+  await block.getByTestId('aiws-md-toggle').click()
+  await expect(source).toHaveValue(outline)
+  await block.getByTestId('aiws-md-save-plain').click()
+  await source.press('Control+/')
+  await expect.poll(async () => {
+    const { content } = await api.ast(ALICE, ws.workspace_id, 'notes')
+    return content.flatMap((p: Json) => p.content ?? []).map((node: Json) => node.type === 'hard_break' ? '\n' : node.text).join('')
+  }).toBe(outline)
+  await openWorkspace(page, ALICE, ws.workspace_id)
+  await expect(notes(page).locator('p')).toHaveCount(1)
+  await expect(notes(page).locator('br')).toHaveCount(4)
+})
+
+test('FP04 refreshing with a pending source edit keeps the original in local drafts', async ({ page, api }) => {
+  const ws = await api.sample(ALICE, `source recovery ${Date.now()}`)
+  await openWorkspace(page, ALICE, ws.workspace_id)
+  const block = frame(page, 'cell-notes')
+  await block.getByTestId('aiws-md-toggle').click()
+  const input = '# 变更记录\n\n  \\- 待验证\\'
+  await block.getByTestId('aiws-md-source').evaluate((el, value) => {
+    (el as HTMLTextAreaElement).value = value
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+    location.reload()
+  }, input)
+  await openWorkspace(page, ALICE, ws.workspace_id)
+  const drafts = block.getByTestId('aiws-drafts')
+  await drafts.getByRole('button').first().click()
+  await expect(drafts.locator('textarea[readonly]')).toHaveValue(input)
+})
+
+test('Markdown source preserves a literal indented outline, blank lines, and inline formatting on re-edit', () => {
+  const wasm = core()
+  const schema = buildRichTextSchema(JSON.parse(wasm.richtext_schema()))
+  const codec = markdownCodec(wasm, (id) => id)
+  const br = { type: 'hard_break' }
+  const literal = (text: string) => ({ type: 'text', text })
+  const paragraph = schema.nodeFromJSON({ type: 'paragraph', attrs: { block_id: 'outline' }, content: [
+    literal('==='), br, literal('- Agent'), br, literal('  - chat_route'), br, literal('    - nested'), br,
+    literal('      - deeper'), br, literal('        - deepest'), br, br,
+    literal('1. text'), br, literal('\t # **literal** &amp; [ref](entity:ref) \\ '), br,
+    { type: 'text', text: 'bold', marks: [{ type: 'strong' }] }, literal(' and '),
+    { type: 'text', text: 'code_name', marks: [{ type: 'code' }] }, br, literal('last\\'), br,
+  ] })
+  const source = codec.toMd(paragraph)
+  const parsed = codec.parse(source)
+  expect(parsed).toHaveLength(1)
+  expect(parsed[0].type).toBe('paragraph')
+  expect(schema.nodeFromJSON(parsed[0]).content.toJSON()).toEqual(paragraph.content.toJSON())
+})
+
 test('FP05 source mode and a colleague: changes from elsewhere come in, my typing is kept', async ({ browser, api }) => {
   const ws = await api.sample(ALICE, `fp05 ${Date.now()}`)
-  await api.rpc(ALICE, 'ws.grant', { workspace_id: ws.workspace_id, subject: 'bob', capabilities: ['read', 'update', 'append', 'comment'] })
+  await api.rpc(ALICE, 'acl.set', { workspace_id: ws.workspace_id, changes: [{ subject: 'bob', allow: ['read', 'update', 'append', 'comment'] }] })
   const aliceContext = await browser.newContext({ viewport: { width: 1600, height: 1000 } })
   const bobContext = await browser.newContext({ viewport: { width: 1600, height: 1000 } })
   const alice = await aliceContext.newPage()
@@ -261,24 +354,33 @@ test('FP06 keyboard and handles: Esc selects the Block, arrows walk, Ctrl+Shift+
   await expectAllCommitted(page)
 })
 
-test('FP07 insertion where the user is: ＋ after a Block, and a click below the page continues writing', async ({ page, api }) => {
+test('FP07 insertion where the user is: ＋ before a Block, and a click below the page continues writing', async ({ page, api }) => {
   const ws = await api.sample(ALICE, `fp07 ${Date.now()}`)
   await openWorkspace(page, ALICE, ws.workspace_id)
   await frame(page, 'cell-notes').hover()
   await page.getByTestId('aiws-flow-plus-cell-notes').click()
   await page.getByTestId('aiws-flow-add-richtext').click()
-  // a new text right after the notes, with the caret in it
+  // a new text right before the notes (the first Block), with the caret in it
   await expect.poll(async () => (await order(api, ws.workspace_id)).length).toBe(6)
-  const textCell = (await order(api, ws.workspace_id))[1]
+  const textCell = (await order(api, ws.workspace_id))[0]
+  expect((await order(api, ws.workspace_id))[1]).toBe('cell-notes')
   await expect(frame(page, textCell).locator('.ProseMirror')).toBeFocused()
-  await page.keyboard.type('插在说明后面')
+  await page.keyboard.type('插在说明前面')
   await expectAllCommitted(page)
   const textSource = (await api.read(ALICE, ws.workspace_id, textCell)).content.payload.source_ref.entity_id
-  expect(text(await api.ast(ALICE, ws.workspace_id, textSource))).toContain('插在说明后面')
+  expect(text(await api.ast(ALICE, ws.workspace_id, textSource))).toContain('插在说明前面')
+  // ＋ of a later Block inserts between it and the one above
+  await frame(page, 'cell-open-tasks').hover()
+  await page.getByTestId('aiws-flow-plus-cell-open-tasks').click()
+  await page.getByTestId('aiws-flow-add-group').click()
+  await expect.poll(async () => (await order(api, ws.workspace_id)).length).toBe(7)
+  const placed = await order(api, ws.workspace_id)
+  expect(placed).toEqual([textCell, 'cell-notes', 'cell-all-tasks', placed[3], 'cell-open-tasks', 'cell-info', 'cell-diagram'])
+  expect(placed[3]).not.toBe(textCell)
   // below the last Block (a picture): a click starts a new text there
   await page.getByTestId('aiws-flow-continue').click()
-  await expect.poll(async () => (await order(api, ws.workspace_id)).length).toBe(7)
-  const lastCell = (await order(api, ws.workspace_id))[6]
+  await expect.poll(async () => (await order(api, ws.workspace_id)).length).toBe(8)
+  const lastCell = (await order(api, ws.workspace_id))[7]
   await expect(frame(page, lastCell).locator('.ProseMirror')).toBeFocused()
   await page.keyboard.type('页尾第一段')
   await expectAllCommitted(page)
@@ -288,35 +390,36 @@ test('FP07 insertion where the user is: ＋ after a Block, and a click below the
   await expect(frame(page, lastCell).locator('.ProseMirror')).toBeFocused()
   await page.keyboard.type('页尾第二段')
   await expectAllCommitted(page)
-  expect((await order(api, ws.workspace_id)).length).toBe(7)
+  expect((await order(api, ws.workspace_id)).length).toBe(8)
   const ast = await api.ast(ALICE, ws.workspace_id, lastSource)
   expect((ast.content as Json[]).map(text)).toEqual(['页尾第一段', '页尾第二段'])
 })
 
-test('FP08 the table as a database grid: new rows by typing, a field from the header, tick boxes, keyboard between cells', async ({ page, api }) => {
+test('FP08 the table as a database grid: required fields for new rows, a typed field from field management, tick boxes, keyboard between cells', async ({ page, api }) => {
   const ws = await api.sample(ALICE, `fp08 ${Date.now()}`)
   await openWorkspace(page, ALICE, ws.workspace_id)
   const all = frame(page, 'cell-all-tasks')
-  const rows = async () => (await api.rpc(ALICE, 'doc.query', { workspace_id: ws.workspace_id, source_id: 'tasks' })).rows as { record_id: string; values: Record<string, unknown> }[]
+  const rows = async () => (await api.table(ALICE, ws.workspace_id, { source_id: 'tasks' })).rows as { record_id: string; values: Record<string, unknown> }[]
   // field types show as icons in the header; options as pills
   await expect(all.locator('.aiws-th').first().locator('svg')).toBeVisible()
   await expect(all.getByTestId('aiws-cell-task-40-status').locator('.aiws-pill')).toHaveText('完成')
-  // "+ 新建": type, Enter, type the next one
-  await all.getByTestId('aiws-add-record-cell-all-tasks').click()
-  await page.getByTestId('aiws-new-record-input').fill('第一条新任务')
-  await page.getByTestId('aiws-new-record-input').press('Enter')
-  await expect(page.getByTestId('aiws-new-record-input')).toHaveValue('')
-  await page.getByTestId('aiws-new-record-input').fill('第二条新任务')
-  await page.getByTestId('aiws-new-record-input').press('Enter')
+  const add = all.getByTestId('aiws-add-record-cell-all-tasks')
+  await add.hover()
+  await add.click()
+  const form = page.getByTestId('aiws-table-record-panel')
+  await form.getByLabel('新记录 任务').fill('第一条新任务')
+  await form.getByTestId('aiws-table-record-add-next').click()
+  await expect(form.getByLabel('新记录 任务')).toHaveValue('')
+  await form.getByLabel('新记录 任务').fill('第二条新任务')
+  await form.getByTestId('aiws-table-record-add').click()
   await expect.poll(async () => (await rows()).length).toBe(7)
-  await page.getByTestId('aiws-new-record-input').press('Escape')
-  await expect(page.getByTestId('aiws-new-record-input')).toHaveCount(0)
   await expect(all.getByTestId('aiws-row').filter({ hasText: '第二条新任务' })).toBeVisible()
-  // a field from the header's "+": name and type only
-  await all.getByTestId('aiws-add-field-open-cell-all-tasks').click()
-  await page.getByTestId('aiws-quick-field-name').fill('已复核')
-  await page.getByTestId('aiws-quick-field-type-boolean').click()
-  await page.getByTestId('aiws-quick-field-add').click()
+  await all.getByTestId('aiws-fields-cell-all-tasks').click()
+  const manager = all.getByTestId('aiws-field-manager')
+  await manager.getByLabel('新字段名').fill('已复核')
+  await manager.getByLabel('新字段类型').selectOption('boolean')
+  await manager.getByTestId('aiws-add-field').click()
+  await all.getByTestId('aiws-fields-cell-all-tasks').click()
   await expect(all.locator('.aiws-th').filter({ hasText: '已复核' })).toBeVisible()
   const fieldId = ((await api.read(ALICE, ws.workspace_id, 'tasks')).content.fields as { field_id: string; name: string }[]).find((f) => f.name === '已复核')?.field_id as string
   // a tick box writes with one click
@@ -333,10 +436,13 @@ test('FP08 the table as a database grid: new rows by typing, a field from the he
   await expect(page.getByLabel('负责人 task-41', { exact: true })).toHaveValue('Z')
   await page.keyboard.press('Tab')
   await expect.poll(async () => (await rows()).find((row) => row.record_id === 'task-41')?.values.owner).toBe('Z')
-  // a row is deleted from its hover button
-  await all.getByTestId('aiws-row').filter({ hasText: '第一条新任务' }).hover()
+  // a row is deleted by ticking its head and deleting from the selection bar, asked first (UI 框架 PRD §7.3)
   const added = (await rows()).find((row) => row.values.title === '第一条新任务')?.record_id as string
-  await page.getByTestId(`aiws-delete-record-${added}`).click()
+  await all.getByTestId('aiws-table-menu-cell-all-tasks').click()
+  await page.getByTestId('aiws-ctl-menu-table-select').click()
+  await all.getByTestId(`aiws-row-check-${added}`).check()
+  await all.getByTestId('aiws-table-selection-delete').click()
+  await page.getByTestId('aiws-table-confirm-ok').click()
   await expect.poll(async () => (await rows()).length).toBe(6)
   await expectAllCommitted(page)
 })

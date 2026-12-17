@@ -1,14 +1,14 @@
 //! HTTP surface: kRPC at `/kapi/homestation` (each user's own HomeStation, plus `portal.*`
 //! for anyone), and the cross-node protocol paths under `/home/`: the zone index and
 //! DID lookup at `/home/`, each user's home at `/home/<user>/...` (stream, entries, objects,
-//! chunks, comment views, profile, inbox) and the zone feed at `/home/~zone/...`.
+//! chunks, comment views, profile, inbox, the garden read API) and the zone feed at `/home/~zone/...`.
 
 use crate::audience::Reader;
 use crate::auth::reader_from_request;
 use crate::delivery::HEADER_AUDIENCE;
 use crate::error::{denied, HsError};
 use crate::host::{Host, Viewer};
-use crate::protocol::{normalize_obj_id, obj_type_of, OBJ_TYPE_FILE, ZONE_FEED};
+use crate::protocol::{normalize_obj_id, obj_type_of, OBJ_TYPE_DIR, OBJ_TYPE_FILE, ZONE_FEED};
 use crate::Station;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -26,17 +26,25 @@ pub const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Clone)]
 pub struct AppState {
     pub host: Arc<Host>,
+    /// Standalone mode only: this zone's stand-in verify-hub for other zones' logins.
+    pub hub: Option<Arc<crate::standalone_hub::StandaloneHub>>,
 }
+
+/// Response header that carries an object's Card (base protocol §6.1).
+const DID_DOCUMENT_HEADER: &str = "BuckyOS-DID-Document";
 
 pub fn router(state: AppState) -> Router {
     let objects = Arc::new(crate::obj_provider::provider(state.clone()));
     let objects_root = objects.clone();
+    let cards = objects.clone();
     Router::new()
         .route(crate::obj_provider::OBJ_PATH, any(move |req| crate::obj_provider::serve(objects_root.clone(), req)))
         .route(&format!("{}/{{*rest}}", crate::obj_provider::OBJ_PATH), any(move |req| crate::obj_provider::serve(objects.clone(), req)))
+        .route("/kapi/verify-hub", post(verify_hub))
         .route(KRPC_PATH, post(krpc))
         .route(&format!("{KRPC_PATH}/"), post(krpc))
         .route("/home/", get(zone_index))
+        .route("/home/{user}", get(profile))
         .route("/home/{user}/feed", get(feed))
         .route("/home/{user}/profile", get(profile))
         .route("/home/{user}/comments", get(comments))
@@ -44,10 +52,28 @@ pub fn router(state: AppState) -> Router {
         .route("/home/{user}/objects/{id}", get(object))
         .route("/home/{user}/objects/{id}/content", get(object_content))
         .route("/home/{user}/objects/{id}/ref", get(object_ref))
+        .route("/home/{user}/objects/{id}/save", post(object_save))
         .route("/home/{user}/chunks/{id}", get(chunk))
         .route("/home/{user}/inbox", axum::routing::put(inbox_put).get(inbox_status))
+        .route("/home/{user}/garden/{app}/{*rest}", any(crate::garden::serve))
         .route("/home/{user}/{ns}/@/{key}", get(entry_head))
         .route("/healthz", get(|| async { "ok" }))
+        // A public read of a home object carries its Card, so the https link is the object too.
+        .layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let cards = cards.clone();
+            async move {
+                let path = req.uri().path();
+                let lookup = (req.method() == axum::http::Method::GET && path.starts_with("/home/") && path != "/home/" && path.split('/').nth(3) != Some("garden"))
+                    .then(|| (path.to_string(), req.headers().clone()));
+                let mut response = next.run(req).await;
+                if let Some((path, headers)) = lookup.filter(|_| response.status().is_success()) {
+                    if let Some(card) = crate::obj_provider::card_header(&cards, &path, &headers).await {
+                        response.headers_mut().insert(DID_DOCUMENT_HEADER, card);
+                    }
+                }
+                response
+            }
+        }))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .with_state(state)
 }
@@ -115,7 +141,7 @@ async fn krpc(State(state): State<AppState>, body: Bytes) -> Response {
     }
 }
 
-fn error_response(e: HsError) -> Response {
+pub(crate) fn error_response(e: HsError) -> Response {
     let mut body = json!({ "error": e.code(), "message": e.message() });
     if let Some(denial) = e.denial() {
         body["data"] = json!(denial);
@@ -141,9 +167,7 @@ async fn reader(state: &AppState, station: &Station, headers: &HeaderMap, query:
     let authorization = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
     reader_from_request(
         state.host.auth.as_ref(),
-        state.host.directory.as_ref(),
         station.owner(),
-        &state.host.cfg.zone,
         authorization,
         query.get("access").map(String::as_str),
     )
@@ -156,9 +180,7 @@ async fn viewer(state: &AppState, headers: &HeaderMap, query: &HashMap<String, S
     let authorization = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
     let reader = reader_from_request(
         state.host.auth.as_ref(),
-        state.host.directory.as_ref(),
         "",
-        &state.host.cfg.zone,
         authorization,
         query.get("access").map(String::as_str),
     )
@@ -336,9 +358,7 @@ async fn object_content(State(state): State<AppState>, headers: HeaderMap, Path(
         Ok(None) => return (StatusCode::NOT_FOUND, "content not held here").into_response(),
         Err(e) => return error_response(e),
     };
-    let key = id.clone();
-    let metadata = station.db.call(move |c| crate::objects::import_metadata(c, &key)).await.unwrap_or(Value::Null);
-    let mime = metadata.get("mime").or_else(|| file.body.get("mime_type")).or_else(|| file.body.get("mime")).and_then(Value::as_str).unwrap_or("application/octet-stream").to_string();
+    let mime = file.body.get("mime").and_then(Value::as_str).unwrap_or("application/octet-stream").to_string();
     let (mut content, len) = opened;
     let range = match byte_range(headers.get(header::RANGE).and_then(|v| v.to_str().ok()), len) {
         Ok(r) => r,
@@ -360,9 +380,9 @@ async fn object_content(State(state): State<AppState>, headers: HeaderMap, Path(
         }
     }
     let h = response.headers_mut();
-    if let Ok(v) = HeaderValue::from_str(&mime) {
-        h.insert(header::CONTENT_TYPE, v);
-    }
+    // The user's home is served on the Desktop origin: posted files never run here (D24).
+    let name = file.body.get("name").and_then(Value::as_str).map(str::to_string);
+    ndn_lib::apply_content_policy(h, &mime, name.as_deref(), false);
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(count));
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=86400, immutable"));
@@ -377,13 +397,68 @@ async fn object_ref(State(state): State<AppState>, headers: HeaderMap, Path((use
         return (StatusCode::BAD_REQUEST, "not a file object").into_response();
     }
     match find_object(&state, &user, &headers, &q, &id).await {
+        // A token is one bearer link for every reader, which only a public entry
+        // can afford; a restricted entry's readers go through `/content`, where
+        // each read is judged against its audience (bucket design G3).
+        Ok(Some((station, reader, _))) if reader != Reader::Owner && !matches!(station.object_restricted(&id).await, Ok(false)) => StatusCode::NO_CONTENT.into_response(),
         Ok(Some((station, _, _))) => match station.content_ref(&id).await {
             Ok(Some(found)) => no_store(Json(found).into_response()),
-            Ok(None) => (StatusCode::NOT_FOUND, "not bound").into_response(),
+            // Not bound (yet): an answer, not an error; the reader goes through `/content`.
+            Ok(None) => StatusCode::NO_CONTENT.into_response(),
             Err(e) => error_response(e),
         },
         Ok(None) => (StatusCode::NOT_FOUND, "not found").into_response(),
         Err(r) => r,
+    }
+}
+
+/// `POST /home/<user>/objects/<file or folder id>/save`: hands what the caller reads here to
+/// the caller's own session (nfs-server `bucket.grant_holdings`, for the user and the App
+/// of the session), which then commits it into the caller's files (`commit_object`). Only
+/// an account of this Zone has files; the content must be here, complete. Answers
+/// `{obj_id, kind: "file" | "dir"}`.
+async fn object_save(State(state): State<AppState>, headers: HeaderMap, Path((user, id)): Path<(String, String)>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let id = normalize_obj_id(&id);
+    let kind = match obj_type_of(&id).as_deref() {
+        Some(OBJ_TYPE_FILE) => "file",
+        Some(OBJ_TYPE_DIR) => "dir",
+        _ => return (StatusCode::BAD_REQUEST, "only a file or a folder can be saved").into_response(),
+    };
+    let token = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim).or(q.get("access").map(String::as_str));
+    let Some(token) = token else { return error_response(HsError::Unauthorized("session token required".into())) };
+    let caller = match state.host.auth.authenticate(token).await {
+        Ok(caller) => caller,
+        Err(e) => return error_response(e),
+    };
+    // External and Agent sessions speak for a DID; only an account's session has files here.
+    let app = match caller.app_id.as_deref() {
+        Some(app) if !caller.restricted && !caller.principal.starts_with("did:") => app.to_string(),
+        _ => return error_response(denied(buckyos_api::DenyReason::SessionKindNotAllowed, "object.save")),
+    };
+    let (station, reader, _) = match find_object(&state, &user, &headers, &q, &id).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return (StatusCode::NOT_FOUND, "not found").into_response(),
+        Err(r) => return r,
+    };
+    let complete = match station.store.is_complete(&id).await {
+        Ok(true) => true,
+        Ok(false) if reader == Reader::Owner && kind == "file" => {
+            let _ = station.fetch_content_on_demand(&id).await;
+            station.store.is_complete(&id).await.unwrap_or(false)
+        }
+        Ok(false) => false,
+        Err(e) => return error_response(e),
+    };
+    if !complete {
+        return (StatusCode::NOT_FOUND, "content not held here").into_response();
+    }
+    let granted = match station.store.buckets().await {
+        Ok(buckets) => buckets.grant_holdings(&caller.principal, &app, std::slice::from_ref(&id)).await.map_err(crate::objects::bucket_err),
+        Err(e) => Err(e),
+    };
+    match granted {
+        Ok(()) => no_store(Json(json!({ "obj_id": id, "kind": kind })).into_response()),
+        Err(e) => error_response(e),
     }
 }
 
@@ -465,10 +540,32 @@ fn dispatch_response(reply: crate::ingress::DispatchReply) -> Response {
     response
 }
 
-/// `PUT /home/<user>/inbox`: CYFS dispatch of one named object (§7.4).
+/// `POST /kapi/verify-hub` of a standalone zone: cross-zone logins (`standalone_hub.rs`).
+async fn verify_hub(State(state): State<AppState>, body: Bytes) -> Response {
+    match &state.hub {
+        Some(hub) => no_store(Json(hub.rpc(&body).await).into_response()),
+        None => not_found("no verify-hub here"),
+    }
+}
+
+/// `PUT /home/<user>/inbox`: CYFS dispatch of one named object (§7.4). Only a session of this zone
+/// delivers: another zone's station signs its owner in here first (跨Zone登录断言契约 §5); each
+/// object still carries its publisher's signature.
 async fn inbox_put(State(state): State<AppState>, Path(user): Path<String>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
     let target = state.host.home(&user).inbox();
+    let token = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+    let authenticated = match token {
+        Some(token) => state.host.auth.authenticate(token.trim()).await.is_ok(),
+        None => false,
+    };
+    if !authenticated {
+        return dispatch_response(crate::ingress::DispatchReply {
+            http_status: 401,
+            result: ndn_lib::CyfsDispatchResult::rejected(None, target, "unauthenticated", false),
+            admission: None,
+        });
+    }
     let station = match state.host.station(&user).await {
         Ok(Some(s)) => s,
         Ok(None) => {
@@ -515,12 +612,26 @@ async fn inbox_status(State(state): State<AppState>, Path(user): Path<String>, h
         Err(r) => return r,
     };
     let target = station.home().inbox();
+    // The query is authenticated and answers only the party that delivered the
+    // object, so it is not a way to probe what someone received (CYFS Protocol
+    // "投递结果查询", bucket design G7); everyone else sees "unknown".
+    let token = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+    let caller = match token {
+        Some(token) => state.host.auth.authenticate(token.trim()).await.ok(),
+        None => None,
+    };
+    let Some(caller) = caller else {
+        return dispatch_response(crate::ingress::DispatchReply {
+            http_status: 401,
+            result: ndn_lib::CyfsDispatchResult::rejected(None, target, "unauthenticated", false),
+            admission: None,
+        });
+    };
     let query = q.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&");
     let Ok(id) = ndn_lib::parse_cyfs_dispatch_status_query(&query) else {
         return (StatusCode::BAD_REQUEST, "dispatch-status=<ObjId> required").into_response();
     };
-    let _ = headers;
-    match station.inbox_receipt(&id.to_string()).await {
+    match station.inbox_receipt(&id.to_string(), &caller.did).await {
         Ok(Some(admission)) => {
             let mut result = ndn_lib::CyfsDispatchResult::new(Some(id), target, ndn_lib::CyfsDispatchStatus::Accepted);
             result.source = Some(ndn_lib::CyfsDispatchSource::Upstream);
@@ -536,17 +647,20 @@ async fn inbox_status(State(state): State<AppState>, Path(user): Path<String>, h
 }
 
 impl Station {
-    pub async fn inbox_receipt(&self, obj_id: &str) -> crate::error::HsResult<Option<Option<String>>> {
+    /// The receipt of `obj_id` as `asker` may see it: its sender or the home's owner.
+    pub async fn inbox_receipt(&self, obj_id: &str, asker: &str) -> crate::error::HsResult<Option<Option<String>>> {
         let id = obj_id.to_string();
-        self.db
+        let found = self
+            .db
             .call(move |c| {
                 Ok(rusqlite::OptionalExtension::optional(c.query_row(
-                    "SELECT admission FROM inbox_receipts WHERE obj_id=?1 AND owner=?2",
+                    "SELECT sender, admission FROM inbox_receipts WHERE obj_id=?1 AND owner=?2",
                     rusqlite::params![id, c.owner],
-                    |r| r.get::<_, Option<String>>(0),
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
                 ))?)
             })
-            .await
+            .await?;
+        Ok(found.filter(|(sender, _)| sender == asker || asker == self.owner()).map(|(_, admission)| admission))
     }
 
     pub async fn object_restricted(&self, obj_id: &str) -> crate::error::HsResult<bool> {

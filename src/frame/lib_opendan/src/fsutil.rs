@@ -94,6 +94,69 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     read_json_opt(path)?.ok_or_else(|| OpenDanError::NotFound(path.display().to_string()))
 }
 
+#[derive(serde::Deserialize)]
+struct Tagged {
+    schema: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct Versioned {
+    version: Option<u64>,
+}
+
+/// The mark a persisted JSON file carries: `schema` or a numeric `version`.
+#[derive(Debug, Clone, Copy)]
+pub enum FormatMark<'a> {
+    Schema(&'a str),
+    Version(u64),
+}
+
+fn read_marked_opt(path: &Path, mark: FormatMark, refuse: impl FnOnce(String) -> OpenDanError) -> Result<Option<Vec<u8>>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(OpenDanError::io(path, e)),
+    };
+    let json = |e: serde_json::Error| OpenDanError::json(path, e);
+    let found = match mark {
+        FormatMark::Schema(expected) => match serde_json::from_slice::<Tagged>(&bytes).map_err(json)?.schema {
+            Some(s) if s == expected => return Ok(Some(bytes)),
+            found => found.unwrap_or_else(|| "no schema".into()),
+        },
+        FormatMark::Version(expected) => match serde_json::from_slice::<Versioned>(&bytes).map_err(json)?.version {
+            Some(v) if v == expected => return Ok(Some(bytes)),
+            found => found.map_or_else(|| "no version".into(), |v| format!("version {v}")),
+        },
+    };
+    let expected = match mark {
+        FormatMark::Schema(s) => s.to_string(),
+        FormatMark::Version(v) => format!("version {v}"),
+    };
+    Err(refuse(crate::error::pre_release_message(path.display(), found, expected)))
+}
+
+/// [`read_json_opt`] of a file that must carry `mark`: another mark (or
+/// none) is data of a pre-release build, refused with `refuse(message)`.
+pub fn read_marked_json_opt<T: DeserializeOwned>(
+    path: &Path,
+    mark: FormatMark,
+    refuse: impl FnOnce(String) -> OpenDanError,
+) -> Result<Option<T>> {
+    match read_marked_opt(path, mark, refuse)? {
+        Some(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| OpenDanError::json(path, e)),
+        None => Ok(None),
+    }
+}
+
+/// [`read_marked_json_opt`] with a `schema`.
+pub fn read_schema_json_opt<T: DeserializeOwned>(
+    path: &Path,
+    expected: &str,
+    refuse: impl FnOnce(String) -> OpenDanError,
+) -> Result<Option<T>> {
+    read_marked_json_opt(path, FormatMark::Schema(expected), refuse)
+}
+
 /// Append complete lines in one write + one fsync. Returns the file length
 /// after the append (the new end position).
 pub fn append_batch(path: &Path, data: &[u8]) -> Result<u64> {
@@ -217,11 +280,6 @@ impl ReverseLines {
             pending: Vec::new(),
             bytes_read: 0,
         })
-    }
-
-    pub fn with_block(mut self, block: u64) -> Self {
-        self.block = block.max(1);
-        self
     }
 
     fn fill(&mut self) -> Result<bool> {
@@ -414,13 +472,4 @@ pub fn publish_dir(tmp: &Path, dst: &Path) -> Result<bool> {
     std::fs::rename(tmp, dst).map_err(|e| OpenDanError::io(dst, e))?;
     fsync_dir(parent_of(dst))?;
     Ok(true)
-}
-
-/// Relative path check for attachment references (§4.1 rule 6).
-pub fn is_safe_relative(p: &str) -> bool {
-    let path = Path::new(p);
-    !path.is_absolute()
-        && !path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
 }

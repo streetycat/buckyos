@@ -36,6 +36,13 @@ pub struct SessionSpec {
     pub origin: Option<Origin>,
     #[serde(default)]
     pub objective: String,
+    /// A short name of the work, shown where sessions are listed (cut to
+    /// [`TITLE_MAX_CHARS`]).
+    #[serde(default)]
+    pub title: Option<String>,
+    /// The LLM usecase the session runs on, over its behaviors' own.
+    #[serde(default)]
+    pub model: Option<String>,
     #[serde(default)]
     pub end_condition: EndCondition,
     #[serde(default)]
@@ -64,8 +71,9 @@ pub struct SessionSpec {
     /// Session template policy (`session.policy`).
     #[serde(default)]
     pub policy: SessionPolicy,
-    /// Whether the session gets an input queue. `None`: one is created
-    /// when the host has a queue client.
+    /// What the session's input queue takes. Every session gets a queue when
+    /// the host has a queue client (controls always go through it); `None`
+    /// here: the template did not say, msg / event inputs are taken.
     #[serde(default)]
     pub input_channel: Option<InputChannel>,
     /// Reply coordinates of a session bound to one conversation.
@@ -93,9 +101,12 @@ pub struct SessionSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputChannel {
-    /// No queue: bootstrap material comes from `prompt.initial_inputs`,
-    /// nothing can be posted later.
+    /// The queue only takes controls (`session.input_policy = none`):
+    /// bootstrap material comes from `prompt.initial_inputs`, no msg can be
+    /// posted later.
     None,
+    /// The queue takes msg / event inputs too; the host must have a queue
+    /// client.
     Queue,
 }
 
@@ -119,6 +130,8 @@ impl SessionSpec {
             route_key: None,
             origin: None,
             objective: objective.into(),
+            title: None,
+            model: None,
             end_condition: EndCondition::default(),
             scope: None,
             input_policy: InputPolicy::Any,
@@ -152,14 +165,16 @@ fn same_session_identity(c: &SessionConfig, agent_did: &str, spec: &SessionSpec,
         && c.runtime.runtime_id() == spec.runtime.runtime_id()
 }
 
-/// How long a node runtime found unreachable stays refused before a new
-/// session asks its executor again.
+/// How long a node runtime found unreachable stays refused before whatever
+/// needs it next asks its executor again.
 pub const RUNTIME_RECHECK_MS: u64 = 5_000;
 
-/// The one place a session's session-runtime is chosen (primary-runtime
-/// TODO §3): an explicit choice, else the parent's frozen runtime for a sub
-/// session, else the agent's default. The workspace never takes part: it
-/// keeps its own runtime and directory. The choice is frozen into
+/// The one place a session's working runtime is chosen (runtime lifecycle
+/// TODO §0.3): where its `shell` runs. A chat (UI session) always runs on
+/// the agent's private runtime (M1); any other session takes an explicit
+/// choice, else the parent's frozen runtime, else the private runtime —
+/// the owner's default runtime never decides it. The workspace never takes
+/// part: it keeps its own runtime and directory. The choice is frozen into
 /// `runtime.frozen` before anything else happens; a registered runtime that
 /// is not usable now is refused, never replaced.
 pub async fn freeze_runtime(agent: &dyn AgentStateClient, spec: &mut SessionSpec) -> Result<()> {
@@ -176,71 +191,57 @@ pub async fn freeze_runtime(agent: &dyn AgentStateClient, spec: &mut SessionSpec
         .as_ref()
         .filter(|f| f.selected_by == RuntimeSelection::Inherited)
         .map(|f| f.runtime_id.clone());
+    let chat = spec.kind == SessionKind::Ui;
     let (runtime_id, selected_by) = match (explicit, inherited) {
         (Some(e), _) => (e, RuntimeSelection::Explicit),
-        (None, Some(i)) => (i, RuntimeSelection::Inherited),
-        (None, None) => {
-            let default = agent
-                .runtimes()
-                .list()
-                .await?
-                .into_iter()
-                .find(|r| r.default)
-                .map(|r| r.runtime_id)
-                .unwrap_or_else(|| CONTAINER_RUNTIME.to_string());
-            (default, RuntimeSelection::Default)
-        }
+        (None, Some(i)) if !chat => (i, RuntimeSelection::Inherited),
+        _ => (PRIVATE_RUNTIME.to_string(), RuntimeSelection::Private),
     };
-    let mut record = agent.runtimes().lookup(&runtime_id).await?;
-    // A node runtime found unreachable earlier is asked again before it is
-    // refused: its executor may have come up since (node_daemon opens it
-    // after loading the node's settings, the agent may have checked first).
-    if let Some(r) = record.as_ref().filter(|r| {
-        r.availability != RuntimeAvailability::Available
-            && r.kind.is_node()
-            && r.exec.is_some()
-            && r
-                .checked_at_ms
-                .is_none_or(|t| crate::now_ms().saturating_sub(t) >= RUNTIME_RECHECK_MS)
-    }) {
-        match agent.runtimes().check(&r.runtime_id).await {
-            Ok(checked) => record = Some(checked),
-            Err(e) => log::warn!("runtime {runtime_id} not checked again: {e}"),
-        }
-    }
-    let frozen = match record {
+    let frozen = match crate::runtime::lookup_rechecked(agent, &runtime_id).await? {
         Some(record) => {
-            if record.availability != RuntimeAvailability::Available {
+            if record.lifecycle == RuntimeLifecycle::Retired {
                 return Err(OpenDanError::Bind(format!(
-                    "runtime `{runtime_id}` is not available: {}",
+                    "runtime `{runtime_id}` is retired (withdrawn, expired or unregistered); it is kept for its history only"
+                )));
+            }
+            if !record.usable() {
+                return Err(OpenDanError::Bind(format!(
+                    "runtime `{runtime_id}` is not available: {}; the work can run on the private runtime, or the owner opens `{runtime_id}` in the runtime directory",
                     record
                         .last_error
                         .clone()
                         .unwrap_or_else(|| format!("{:?}", record.availability))
                 )));
             }
+            // A read-only grant hosts no work that writes (R-U11): a plan
+            // or an exploration may still run there.
+            if record.grant.read_only() && spec.kind == SessionKind::Work && !behavior_reads_only(agent, spec).await {
+                return Err(OpenDanError::Bind(format!(
+                    "runtime `{runtime_id}` grants this agent read-only operations ({:?}); work that writes runs on the private runtime or a runtime with write operations",
+                    record.grant.ops
+                )));
+            }
+            if record.connector.is_node() {
+                crate::runtime::check_node_placement(agent, &record).await?;
+            }
             FrozenRuntime {
                 runtime_id: record.runtime_id.clone(),
-                kind: record.kind,
-                exec: record.exec.clone(),
+                connector: record.connector.clone(),
                 revision: record.revision,
                 selected_by,
-                computer: record.computer,
-                baseline: record.baseline,
-                platform: record.platform.clone(),
+                caps: record.caps.clone(),
+                grant: record.grant.clone(),
             }
         }
         // A host that registered no runtimes (tests, bare `xagent`): only
-        // the agent's own environment exists, declared as the container is.
-        None if runtime_id == CONTAINER_RUNTIME => FrozenRuntime {
-            runtime_id: CONTAINER_RUNTIME.into(),
-            kind: RuntimeKind::Container,
-            exec: Some(serde_json::json!({ "kind": "native" })),
+        // the agent's own environment exists.
+        None if runtime_id == PRIVATE_RUNTIME => FrozenRuntime {
+            runtime_id: PRIVATE_RUNTIME.into(),
+            connector: RuntimeConnector::Native { aliases: Vec::new(), computer: None },
             revision: 0,
             selected_by,
-            computer: Default::default(),
-            baseline: buckyos_api::RuntimeBaseline::Extended,
-            platform: RuntimePlatform::local(),
+            caps: RuntimeCaps { platform: RuntimePlatform::local(), ..Default::default() },
+            grant: RuntimeGrant::private(),
         },
         None => {
             return Err(OpenDanError::Bind(format!(
@@ -257,23 +258,39 @@ pub async fn freeze_runtime(agent: &dyn AgentStateClient, spec: &mut SessionSpec
         .and_then(Value::as_str)
     {
         let node_kind = kind == agent_tool::runtime::node::REMOTE_NODE_KIND;
-        if node_kind != frozen.kind.is_node() {
+        if node_kind != frozen.is_node() {
             return Err(OpenDanError::InvalidArgument(format!(
                 "the template declares runtime kind `{kind}`, which cannot run on runtime `{}`",
                 frozen.runtime_id
             )));
         }
     }
-    // The container needs no identity requirement (its native runtime
+    // The private runtime needs no identity requirement (its native runtime
     // derives its own id); every other runtime is required by id at the
     // binding.
-    spec.runtime.requirement.runtime_id = if frozen.kind == RuntimeKind::Container {
+    spec.runtime.requirement.runtime_id = if frozen.connector.is_native() {
         None
     } else {
         Some(frozen.runtime_id.clone())
     };
     spec.runtime.frozen = Some(frozen);
     Ok(())
+}
+
+/// Whether the session's entry behavior only reads (a plan, an
+/// exploration): decided by the catalog's `capabilities.workspace`.
+async fn behavior_reads_only(agent: &dyn AgentStateClient, spec: &SessionSpec) -> bool {
+    match spec.prompt.behavior.as_deref() {
+        Some(b) => agent
+            .behaviors()
+            .get(b)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|b| b.capabilities.workspace)
+            == Some(WorkspaceAccess::ReadOnly),
+        None => false,
+    }
 }
 
 /// Create a session directory under `parent_dir` (any location, §4.1),
@@ -303,7 +320,23 @@ pub async fn create_session(
         });
     }
     let agent_did = agent.agent_did().to_string();
+    if spec.require_cmd_skills {
+        crate::state::check_named_skills(agent.behaviors(), &spec.prompt.cmd_skills).await?;
+    }
     freeze_runtime(agent, &mut spec).await?;
+    // The entry behavior may only read the workspace (a plan): its binding
+    // is narrowed, the grant it hands on to its sub sessions is not.
+    let read_only = match (&spec.workspace, spec.prompt.behavior.as_deref()) {
+        (Some(_), Some(b)) => agent
+            .behaviors()
+            .get(b)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|b| b.capabilities.workspace)
+            == Some(WorkspaceAccess::ReadOnly),
+        _ => false,
+    };
     let sid = match &spec.session_id {
         Some(s) => {
             ids::validate_session_id(s)?;
@@ -321,6 +354,15 @@ pub async fn create_session(
         }
     };
     let driver = spec.driver.clone().unwrap_or_else(|| who.to_string());
+    if let Some(frozen) = &spec.runtime.frozen {
+        if let Err(e) = agent
+            .runtimes()
+            .note_usage(&frozen.runtime_id, &RuntimeUsageEvent::Session { session_id: sid.clone() })
+            .await
+        {
+            log::debug!("runtime {} usage not noted: {e}", frozen.runtime_id);
+        }
+    }
     if spec.prompt.initial_inputs.len() > MAX_PENDING_INPUTS {
         return Err(OpenDanError::InvalidArgument(format!(
             "prompt.initial_inputs holds at most {MAX_PENDING_INPUTS} records"
@@ -334,16 +376,23 @@ pub async fn create_session(
             ));
         }
     }
+    let controls_only = spec.input_channel == Some(InputChannel::None);
+    if controls_only {
+        spec.input_policy = InputPolicy::None;
+    }
     let queue_client = match spec.input_channel {
-        Some(InputChannel::None) => None,
         Some(InputChannel::Queue) => Some(channels.queue_client().ok_or_else(|| {
-            OpenDanError::Channel("the session needs an input queue but the host has no queue client".into())
+            OpenDanError::Channel("the session takes input but the host has no queue client".into())
         })?),
-        None => channels.queue_client(),
+        _ => channels.queue_client(),
     };
-    if queue_client.is_some() && !spec.prompt.initial_inputs.is_empty() {
+    if queue_client.is_some()
+        && !controls_only
+        && !spec.policy.reads_messages
+        && !spec.prompt.initial_inputs.is_empty()
+    {
         return Err(OpenDanError::InvalidArgument(
-            "prompt.initial_inputs is the bootstrap material of a session without an input queue; post to the queue instead".into(),
+            "prompt.initial_inputs is the bootstrap material of a session whose queue takes no msg; post to the queue instead".into(),
         ));
     }
 
@@ -394,6 +443,8 @@ pub async fn create_session(
             route_key: spec.route_key.clone(),
             origin: spec.origin.clone(),
             objective: spec.objective.clone(),
+            title: spec.title.as_deref().and_then(clip_title),
+            model: spec.model.clone(),
             end_condition: spec.end_condition.clone(),
             scope: spec.scope.clone(),
             input_policy: spec.input_policy,
@@ -408,9 +459,14 @@ pub async fn create_session(
         runtime: spec.runtime.clone(),
         workspace: spec.workspace.clone(),
         workspace_binding: crate::runtime::resolve_workspace(agent, spec.workspace.as_ref())
-            .await?,
+            .await?
+            .map(|b| WorkspaceBinding {
+                access: if read_only { WorkspaceAccess::ReadOnly } else { b.access },
+                ..b
+            }),
         artifact_id: spec.artifact_id.clone(),
         subscriptions: spec.subscriptions.clone(),
+        route_group: None,
         channels: Channels {
             inputs,
             outbound: spec.outbound.clone(),
@@ -436,12 +492,11 @@ pub async fn create_session(
             .filter(|f| !f.unavailable_cmd_skills.is_empty())
         {
             return Err(OpenDanError::InvalidArgument(format!(
-                "cmd_skills not available on runtime `{}`: {}; choose another runtime for this work or other manuals",
-                config.runtime.runtime_id(),
+                "{}: put this work on a runtime of one of them, or leave the manual out",
                 unmet
                     .unavailable_cmd_skills
                     .iter()
-                    .map(|u| format!("{} ({})", u.name, u.reason))
+                    .map(|u| format!("`{}` {}", u.name, u.reason))
                     .collect::<Vec<_>>()
                     .join("; ")
             )));
@@ -453,10 +508,21 @@ pub async fn create_session(
         by: who.to_string(),
         objective: spec.objective.clone(),
         at_ms: crate::now_ms(),
+        model: spec.model.clone(),
     };
     let readme = render_readme(&config);
     // ACL: no file-level ACL exists yet (§1.5); `acl` is recorded only.
     let (sd, publish) = SessionDir::publish_new(parent_dir, &config, created, &readme)?;
+    // The host counts what work was created with (`skills_state.json` `usage`): the manuals it froze, or none. A plan
+    // only chooses for its Todos and is not counted.
+    if publish != Publish::AlreadyExists && spec.kind == SessionKind::Work {
+        if let Some(frozen) = config.prompt.frozen.as_ref().filter(|_| !config.prompt.entry_takes_candidates()) {
+            let names: Vec<String> = frozen.cmd_skills.iter().map(|c| c.name.clone()).collect();
+            if let Err(e) = agent.behaviors().note_skills_frozen(&names, &sid).await {
+                log::warn!("session {sid}: skill usage not counted: {e}");
+            }
+        }
+    }
     let existing = sd.config()?;
     if publish == Publish::AlreadyExists
         && !((spec.idempotency_key.is_some() || spec.kind == SessionKind::Ui)
@@ -464,10 +530,7 @@ pub async fn create_session(
     {
         return Err(OpenDanError::SessionIdConflict(sid));
     }
-    let canonical = sd
-        .path()
-        .canonicalize()
-        .unwrap_or_else(|_| sd.path().to_path_buf());
+    let canonical = crate::canonical_path(sd.path()).unwrap_or_else(|_| sd.path().to_path_buf());
     let entry = RegistryEntry {
         session_id: sid.clone(),
         kind: existing.session.kind,
@@ -481,9 +544,18 @@ pub async fn create_session(
         wake_event: existing.channels.wake_event.clone(),
         agent_access: existing.session.acl.agent_access,
         origin: existing.session.origin.clone(),
-        workspace: existing.workspace.clone(),
+        // What the session may do with its workspace: its binding's access.
+        workspace: existing.workspace.clone().map(|w| WorkspaceRef {
+            access: existing
+                .workspace_binding
+                .as_ref()
+                .map(|b| b.access)
+                .unwrap_or(w.access),
+            ..w
+        }),
         artifact_id: existing.artifact_id.clone(),
         objective: existing.session.objective.clone(),
+        title: existing.session.title.clone(),
         scope: existing.session.scope.clone(),
         goal_id: existing
             .session
@@ -498,6 +570,8 @@ pub async fn create_session(
                     .and_then(|o| o.goal.as_ref())
                     .map(|g| g.goal_id.clone())
             }),
+        runtime_id: existing.runtime.frozen.as_ref().map(|f| f.runtime_id.clone()),
+        runtime_unavailable: None,
         status: SessionStatus::created(crate::now_ms()),
         unreachable: false,
         location_rev: 0,
@@ -571,6 +645,89 @@ pub async fn read_session(
     Ok(view)
 }
 
+/// Which records of a session's worklog [`read_session_records`] returns.
+#[derive(Debug, Clone, Default)]
+pub struct RecordRange {
+    /// Only this Turn's.
+    pub turn: Option<u64>,
+    /// From this position on (a page's `next_after`), else from the start.
+    pub after: Option<u64>,
+    /// The ones before this position (a page's `next_before`).
+    pub before: Option<u64>,
+    /// At most this many (1-200).
+    pub limit: usize,
+}
+
+/// A page of a session's original records. Positions and Turn numbers never
+/// change: the worklog only grows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionRecords {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
+    pub records: Vec<WorklogEntry>,
+    /// Where to go on (`None`: nothing follows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_after: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Read a session's records by Turn and position, as an agent-side reader
+/// (`agent_access = status_only` is honoured).
+pub async fn read_session_records(
+    agent: &dyn AgentStateClient,
+    sid: &str,
+    range: &RecordRange,
+) -> Result<SessionRecords> {
+    let entry = agent
+        .sessions()
+        .lookup(sid)
+        .await?
+        .ok_or_else(|| OpenDanError::NotFound(format!("session {sid}")))?;
+    let mut out = SessionRecords {
+        session_id: sid.to_string(),
+        turn: range.turn,
+        records: Vec::new(),
+        next_after: None,
+        next_before: None,
+        note: None,
+    };
+    if entry.agent_access == AgentAccess::StatusOnly {
+        out.note = Some("session exposes its status only (agent_access = status_only)".into());
+        return Ok(out);
+    }
+    let sd = SessionDir::open(&entry.location)?;
+    let committed = sd.state()?.worklog.committed_bytes;
+    let limit = range.limit.clamp(1, 200);
+    if let Some(before) = range.before {
+        let page = sd.worklog().page(committed, range.turn, Some(before), None, limit)?;
+        out.records = page.entries;
+        out.next_before = page.next_before;
+        return Ok(out);
+    }
+    // One page reads a bounded stretch: go on until it holds something.
+    let mut after = range.after.unwrap_or(0);
+    loop {
+        let page = sd
+            .worklog()
+            .page(committed, range.turn, None, Some(after), limit - out.records.len())?;
+        let past = range.turn.is_some_and(|t| {
+            page.entries.is_empty() && out.records.last().and_then(|e| e.body.turn()) == Some(t)
+        });
+        out.records.extend(page.entries);
+        let stuck = page.next_after == after;
+        after = page.next_after;
+        if out.records.len() >= limit || after >= committed || stuck || past {
+            break;
+        }
+    }
+    out.next_after = (after < committed && out.records.len() >= limit).then_some(after);
+    Ok(out)
+}
+
 /// Post a record to a session's input bus through the registry (anyone
 /// with write access to its queue). Publishes the wake event when a waker
 /// is configured. `input_full` (64 pending records) and `queue_missing`
@@ -595,12 +752,19 @@ pub enum SubWorkspace {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SubSessionSpec {
     pub objective: String,
+    /// A short name of the work (cut to [`TITLE_MAX_CHARS`]).
+    #[serde(default)]
+    pub title: Option<String>,
     /// First inputs (text messages from the agent itself).
     #[serde(default)]
     pub msgs: Vec<String>,
     /// Data objects attached to the first message.
     #[serde(default)]
     pub attachments: Vec<(String, Option<String>)>,
+    /// The LLM usecase the sub session runs on (`None`: its behavior's
+    /// model; never inherited from the parent).
+    #[serde(default)]
+    pub model: Option<String>,
     /// Attach an excerpt of the parent's last `n` dialogue records.
     #[serde(default)]
     pub context_recent: usize,
@@ -610,7 +774,8 @@ pub struct SubSessionSpec {
     pub behavior: Option<String>,
     /// The sub session's cmd_skills, chosen now (at most
     /// [`MAX_CMD_SKILLS`]). `None`: a Work parent's frozen choice (the
-    /// manuals still installed), else the template's default.
+    /// manuals still installed and on; a plan freezes none, so its Todos
+    /// take only what it names), else the template's default.
     #[serde(default)]
     pub cmd_skills: Option<Vec<String>>,
     #[serde(default)]
@@ -621,9 +786,17 @@ pub struct SubSessionSpec {
     pub runtime_id: Option<String>,
     #[serde(default)]
     pub report: ReportMode,
-    /// The sub session gets an input queue and may wait for input.
+    /// The sub session takes msg input and may wait for it.
     #[serde(default)]
     pub interactive: bool,
+    /// The sub session takes its parent's msg / event inputs (a Todo's
+    /// updates); it still never waits for input.
+    #[serde(default)]
+    pub queued: bool,
+    /// Messages reach the sub session while it works
+    /// (`SessionPolicy.reads_messages`); it still never waits for one.
+    #[serde(default)]
+    pub reads_messages: bool,
     /// `(run_id, call_id)` of the creating tool call: the idempotency key.
     #[serde(default)]
     pub call: Option<(String, String)>,
@@ -632,33 +805,135 @@ pub struct SubSessionSpec {
     pub key: Option<String>,
 }
 
-/// Last `n` dialogue records of a session (user / assistant text), oldest
-/// first: a labelled excerpt, not the session's context.
+/// An objective longer than this is logged: it is meant to be one or two
+/// sentences of the result, with the details in the first message.
+pub const OBJECTIVE_NOTE_CHARS: usize = 600;
+
+/// Most a dialogue excerpt carries (prompt review TODO P1-7, Q4: by length,
+/// not by time): the latest records that fit, each cut to
+/// [`EXCERPT_RECORD_CHARS`].
+pub const EXCERPT_MAX_CHARS: usize = 3_000;
+pub const EXCERPT_RECORD_CHARS: usize = 600;
+
+/// Last `n` dialogue records of a session (what the user and the agent said),
+/// oldest first, at most [`EXCERPT_MAX_CHARS`]: a labelled excerpt, not the
+/// session's context. What the host added is left out — background lines,
+/// hand-overs (`<process_result>`), format corrections, control notes — and
+/// of a structured reply only its `reply` text is kept.
 pub fn dialogue_excerpt(sd: &SessionDir, n: usize) -> Result<String> {
     if n == 0 {
         return Ok(String::new());
     }
     let state = sd.state()?;
     let mut lines = Vec::new();
+    let mut used = 0usize;
     let mut r = sd.worklog().reverse(state.worklog.committed_bytes, 0)?;
     while lines.len() < n {
         let Some((_, e)) = r.next_json::<WorklogEntry>()? else {
             break;
         };
         let (role, text) = match e.body {
-            WorklogBody::UserMessage { content, .. } => ("user", content),
-            WorklogBody::AssistantMessage { assistant, .. }
-            | WorklogBody::Step { assistant, .. } => ("assistant", assistant),
+            WorklogBody::UserMessage { content, .. } => ("user", excerpt_user_text(&content)),
+            WorklogBody::AssistantMessage { assistant, .. } => ("assistant", excerpt_reply_text(&assistant)),
+            WorklogBody::Step { assistant, correction: false, .. } => ("assistant", excerpt_reply_text(&assistant)),
             _ => continue,
         };
-        if text.trim().is_empty() {
+        let Some(text) = text else {
             continue;
+        };
+        let mut cut: String = text.chars().take(EXCERPT_RECORD_CHARS).collect();
+        if cut.len() < text.len() {
+            cut.push('…');
         }
-        let cut: String = text.trim().chars().take(600).collect();
-        lines.push(format!("[{role}] {cut}"));
+        let line = format!("[{role}] {cut}");
+        if used + line.len() > EXCERPT_MAX_CHARS && !lines.is_empty() {
+            break;
+        }
+        used += line.len() + 1;
+        lines.push(line);
     }
     lines.reverse();
     Ok(lines.join("\n"))
+}
+
+/// What a person said in an input: without the background block, the
+/// hand-over of a returned sub context and the host's own corrections and
+/// notes (`None`: nothing is left).
+fn excerpt_user_text(content: &str) -> Option<String> {
+    let mut text = content.to_string();
+    for (open, close) in [
+        ("<<background_context>>", "<</background_context>>"),
+        ("<process_result", "</process_result>"),
+        ("<plan_todos", "</plan_todos>"),
+    ] {
+        while let Some(at) = text.find(open) {
+            let end = text[at..].find(close).map(|e| at + e + close.len()).unwrap_or(text.len());
+            text.replace_range(at..end, "");
+        }
+    }
+    let text: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("<context_switch "))
+        .collect();
+    let text = text.join("\n");
+    let host = ["Your reply does not meet the required format", "[control]", "[outcome"];
+    (!text.is_empty() && !host.iter().any(|h| text.starts_with(h))).then_some(text)
+}
+
+/// What the agent said: the `reply` of a structured reply (one without a
+/// reply — a routing decision — says nothing to the user), else the text.
+fn excerpt_reply_text(assistant: &str) -> Option<String> {
+    let text = assistant.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let body = text
+        .strip_prefix("```json")
+        .and_then(|t| t.strip_suffix("```"))
+        .unwrap_or(text)
+        .trim();
+    if body.starts_with('{') {
+        if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(body) {
+            return m
+                .get("reply")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(str::to_string);
+        }
+    }
+    Some(text.to_string())
+}
+
+/// The routing group in force for a session and the session that set it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteGroupRef {
+    pub group_id: String,
+    pub session_id: String,
+}
+
+/// The routing group in force for `sid`: its own `route_group`, else the
+/// nearest one along `origin.parent_session`. Read at every call, so a
+/// parent's change reaches the sub sessions it already has.
+pub async fn route_group_of(agent: &dyn AgentStateClient, sid: &str) -> Result<Option<RouteGroupRef>> {
+    let mut cur = Some(sid.to_string());
+    let mut depth = 0;
+    while let Some(id) = cur {
+        depth += 1;
+        if depth > 33 {
+            break;
+        }
+        let Some(entry) = agent.sessions().lookup(&id).await? else {
+            break;
+        };
+        let cfg = SessionDir::open(&entry.location)?.config()?;
+        if let Some(group_id) = cfg.route_group.filter(|g| !g.is_empty()) {
+            return Ok(Some(RouteGroupRef { group_id, session_id: id }));
+        }
+        cur = entry.origin.and_then(|o| o.parent_session);
+    }
+    Ok(None)
 }
 
 /// Nesting depth of `sid` below its root session.
@@ -840,11 +1115,92 @@ async fn decide_locked(
     Ok(target)
 }
 
+fn normalized(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// Is a Work ready to be created (architecture §3.1, §14.5; TODO G1)? One
+/// mechanical check for every entry: a task to do; and for a Goal's Work
+/// (N4), no second unfinished Work of the Goal with the same task, and a
+/// piece of the Goal, never the Goal itself.
+async fn check_ready(
+    agent: &dyn AgentStateClient,
+    pcfg: &SessionConfig,
+    objective: &str,
+    unfinished: &[RegistryEntry],
+) -> Result<()> {
+    let want = normalized(objective);
+    if want.is_empty() {
+        return Err(OpenDanError::InvalidArgument("a work session needs an objective".into()));
+    }
+    if let Some(b) = &pcfg.session.goal {
+        if let Some(same) = unfinished.iter().find(|e| normalized(&e.objective) == want) {
+            return Err(OpenDanError::InvalidArgument(format!(
+                "work session {} of this goal with the same objective is still running: follow it (or stop it) instead of starting it again",
+                same.session_id
+            )));
+        }
+        if let Some(goal) = agent.goals().get(&b.goal_id).await? {
+            if normalized(&goal.objective) == want {
+                return Err(OpenDanError::InvalidArgument(
+                    "a work session takes one bounded piece of the goal, not the goal's whole objective: give it a task it can finish and check".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+
 /// Create a sub session of `parent_sid`: registered with
 /// `origin = {parent_session, report, created_by_call}`, driven by the
 /// parent's driver, not advanced here. Idempotent for the same creating
 /// call. Refused beyond the parent's `max_sub_sessions` (not finished at the
-/// same time) and `max_session_depth`.
+/// same time) and `max_session_depth`, and when it is not ready
+/// ([`check_ready`]).
+/// `usecase` is an LLM usecase of the Zone's usecase table with a model
+/// (`routing.usecases`, the caller's own view). Where AICC cannot be asked
+/// (no BuckyOS runtime, AICC unreachable) it is not checked.
+pub async fn check_zone_usecase(usecase: &str) -> Result<()> {
+    let Ok(rt) = buckyos_api::get_buckyos_api_runtime() else {
+        return Ok(());
+    };
+    let table: buckyos_api::RoutingUsecasesResponse = match rt.get_aicc_client().await {
+        Ok(client) => match client
+            .routing_call(
+                buckyos_api::routing_methods::ROUTING_USECASES,
+                &buckyos_api::RoutingUsecasesRequest::default(),
+            )
+            .await
+        {
+            Ok(table) => table,
+            Err(e) => {
+                log::warn!("opendan.work_model.unchecked {usecase}: routing.usecases: {e}");
+                return Ok(());
+            }
+        },
+        Err(e) => {
+            log::warn!("opendan.work_model.unchecked {usecase}: no AICC client: {e}");
+            return Ok(());
+        }
+    };
+    let row = table.rows.iter().find(|r| r.usecase == usecase && !r.removed);
+    match row {
+        None => Err(OpenDanError::InvalidArgument(format!(
+            "--model {usecase}: the Zone has no such usecase (`buckyos ai routing` lists them)"
+        ))),
+        Some(r) if r.api_type != "llm" => Err(OpenDanError::InvalidArgument(format!(
+            "--model {usecase}: an `{}` usecase, not an LLM one",
+            r.api_type
+        ))),
+        Some(r) if r.coverage == buckyos_api::UsecaseCoverage::Uncovered => Err(OpenDanError::InvalidArgument(format!(
+            "--model {usecase}: the Zone has no model for it ({}); the owner chooses one on the AI Center usecase page — or choose another usecase",
+            r.coverage_reason.as_deref().unwrap_or("uncovered")
+        ))),
+        Some(_) => Ok(()),
+    }
+}
+
 pub async fn create_sub_session(
     agent: &dyn AgentStateClient,
     who: &str,
@@ -880,7 +1236,7 @@ pub async fn create_sub_session(
         Some(binding) => Some(crate::goal::work_admission(agent, &pcfg, &parent_dir, binding).await?),
         None => None,
     };
-    let siblings = match &goal_origin {
+    let unfinished: Vec<RegistryEntry> = match &goal_origin {
         Some(g) => agent
             .sessions()
             .query(&RegistryQuery {
@@ -890,15 +1246,17 @@ pub async fn create_sub_session(
             .await?
             .into_iter()
             .filter(|e| e.kind != SessionKind::Goal && e.status.run_state != RunState::Finished)
-            .count(),
+            .collect(),
         None => agent
             .sessions()
             .children_of(&[parent_sid.to_string()])
             .await?
             .into_iter()
             .filter(|e| e.status.run_state != RunState::Finished)
-            .count(),
+            .collect(),
     };
+    check_ready(agent, &pcfg, &sub.objective, &unfinished).await?;
+    let siblings = unfinished.len();
     if siblings >= policy.max_sub_sessions as usize {
         return Err(OpenDanError::InvalidArgument(format!(
             "session {parent_sid} already has {siblings} unfinished sub sessions (max_sub_sessions = {}); wait for one or stop it",
@@ -914,6 +1272,7 @@ pub async fn create_sub_session(
         )));
     }
     let mut spec = template.spec(sub.objective.clone());
+    spec.title = sub.title.clone();
     spec.idempotency_key = Some(key);
     spec.driver = Some(parent.driver.principal.clone());
     spec.via = format!("session:{parent_sid}");
@@ -956,6 +1315,33 @@ pub async fn create_sub_session(
     spec.policy.max_session_depth = policy.max_session_depth;
     if let Some(b) = sub.behavior.clone() {
         spec.prompt.behavior = Some(b);
+    } else if pcfg.session.kind == SessionKind::Goal && sub.class.is_none() && spec.prompt.behavior.is_some() {
+        // A Goal plans across its Activations: its Work is one bounded task
+        // (TODO B4), not the class default (a plan with Todos), unless it
+        // asks for a class.
+        spec.prompt.behavior = Some(crate::todos::WORK_BEHAVIOR.to_string());
+    }
+    let objective_chars = sub.objective.chars().count();
+    if objective_chars > OBJECTIVE_NOTE_CHARS {
+        // Not refused (prompt review TODO Q3): noted for the prompts' review.
+        log::warn!(
+            "opendan.sub_session.long_objective parent={parent_sid} chars={objective_chars}: the objective is one or two sentences of the result, the details go into --msg"
+        );
+    }
+    spec.model = agent_tool::todo_tools::work_model_arg(sub.model.clone())
+        .map_err(|e| OpenDanError::InvalidArgument(e.to_string()))?;
+    if let Some(model) = &spec.model {
+        if let Some(b) = spec.prompt.behavior.as_deref() {
+            let plan_model = agent_tool::todo_tools::NOT_A_WORK_MODEL[0];
+            if let Some(cfg) = agent.behaviors().get(b).await? {
+                if cfg.model.preferred.as_deref() == Some(plan_model) {
+                    return Err(OpenDanError::InvalidArgument(format!(
+                        "--model {model}: `{b}` is a plan, it runs on {plan_model} and chooses the model of each of its Todos; leave --model out, or create one bounded task with --behavior work_simple"
+                    )));
+                }
+            }
+        }
+        check_zone_usecase(model).await?;
     }
     spec.require_cmd_skills = sub.cmd_skills.is_some();
     spec.prompt.cmd_skills = match &sub.cmd_skills {
@@ -972,9 +1358,10 @@ pub async fn create_sub_session(
             };
             let installed: Vec<String> = agent
                 .behaviors()
-                .skills(Some(SkillKind::Cmd))
+                .skills(Some(SkillKind::Work))
                 .await?
                 .into_iter()
+                .filter(|m| m.enabled && m.scope.work())
                 .map(|m| m.name)
                 .collect();
             chosen.into_iter().filter(|n| installed.contains(n)).collect()
@@ -986,7 +1373,9 @@ pub async fn create_sub_session(
         || !spec.prompt.cmd_skills.is_empty();
     // The workspace: inherited, none, or another registered workspace the
     // agent may use (its own exclusive lease and access checks apply at
-    // creation); the parent's binding never changes.
+    // creation); the parent's binding never changes. The grant is inherited,
+    // not the parent's own narrowing (a plan reads the workspace its Todos'
+    // work sessions write).
     spec.workspace = match &sub.workspace {
         SubWorkspace::Inherit => pcfg.workspace.clone(),
         SubWorkspace::None => None,
@@ -1012,6 +1401,11 @@ pub async fn create_sub_session(
         spec.input_channel = Some(InputChannel::Queue);
         spec.policy.wait_user_msg = WaitPolicy::Allowed;
     }
+    if sub.queued || sub.reads_messages {
+        spec.input_channel = Some(InputChannel::Queue);
+    }
+    spec.policy.reads_messages = sub.reads_messages;
+    spec.policy.memory = policy.memory;
     // First inputs: messages of the agent itself.
     let me = parse_did(agent.agent_did())?;
     let mut texts = sub.msgs.clone();
@@ -1036,7 +1430,9 @@ pub async fn create_sub_session(
         }
         first.push(PostedInput::msg(who, msg, MsgDelivery::default())?);
     }
-    let queued = spec.input_channel == Some(InputChannel::Queue);
+    // What it starts with is there before anyone can say more: never behind
+    // a message of its queue.
+    let queued = spec.input_channel == Some(InputChannel::Queue) && !sub.reads_messages;
     if !queued {
         spec.prompt.initial_inputs = first.clone();
     }

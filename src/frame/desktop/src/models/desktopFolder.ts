@@ -17,6 +17,8 @@
  */
 import type { DesktopFolderEntry, DesktopSeedItem } from '../api/desktop_items'
 import { desktopCatalogIdForLogicalApp } from '../app/backend-apps'
+import { clampWidgetSize, defaultWidgetSize } from '../desktop/widgets/catalog'
+import { isWorkspaceAppId, workspaceAppId } from '../shared/workspaceApps'
 import { coordToSlot } from './layout'
 import type {
   AppDefinition,
@@ -83,12 +85,18 @@ export function widgetText(raw: Record<string, unknown>): string {
 // Resolving shortcuts to apps
 // ---------------------------------------------------------------------------
 
+export function matchesWorkspaceShortcut(ref: string, app?: AppDefinition): boolean {
+  return app?.id === ref && !!app.workspace && !app.workspaceRevoked
+    && workspaceAppId(app.workspace.workspaceId, app.workspace.zoneHost) === ref
+}
+
 /**
  * The app a shortcut opens: the definition with that id, else the first instance of that app (by AppId or by
  * its built-in catalog id). Undefined when the account has no such app; the shortcut is then not shown.
  */
 export function resolveShortcutApp(ref: string, apps: readonly AppDefinition[]): string | undefined {
   const exact = apps.find((app) => app.id === ref)
+  if (isWorkspaceAppId(ref)) return matchesWorkspaceShortcut(ref, exact) ? ref : undefined
   if (exact) return exact.id
   return apps.find(
     (app) => app.logicalAppId && (app.logicalAppId === ref || desktopCatalogIdForLogicalApp(app.logicalAppId) === ref),
@@ -97,7 +105,7 @@ export function resolveShortcutApp(ref: string, apps: readonly AppDefinition[]):
 
 /** What a new shortcut to `app` stores: the AppId of an installed app, so it keeps working across reinstalls. */
 export function shortcutRefForApp(app: AppDefinition): string {
-  return app.logicalAppId ?? app.id
+  return app.workspace || !app.logicalAppId || isWorkspaceAppId(app.logicalAppId) ? app.id : app.logicalAppId
 }
 
 // ---------------------------------------------------------------------------
@@ -113,38 +121,36 @@ interface SeedShortcut {
 }
 
 /**
- * Default shortcuts to built-in apps, in the order the first screens show them. Shortcuts to installed Apps
- * (the Text Editor) are declared by the system's install settings and added by Control Panel.
+ * Default shortcuts to built-in apps, in the order the first screen shows them. The other built-in apps are under
+ * All apps. Shortcuts to installed Apps (the Text Editor) are declared by the system's install settings and added
+ * by Control Panel.
  */
 const SEED_SHORTCUTS: readonly SeedShortcut[] = [
-  { app: 'agent-guide', labelKey: 'apps.agentGuide', fallback: 'Jarvis' },
+  { app: 'agent-guide', labelKey: 'apps.agentGuide', fallback: 'My Agent' },
   { app: 'messagehub', labelKey: 'apps.messagehub', fallback: 'MessageHub' },
-  { app: 'my-network', labelKey: 'apps.myNetwork', fallback: 'My Network' },
-  { app: 'aiworkspace', labelKey: 'apps.aiworkspace', fallback: 'AI Workspace' },
-  { app: 'ai-center', labelKey: 'apps.aiCenter', fallback: 'AI Center' },
-  { app: 'homestation', labelKey: 'apps.homestation', fallback: 'HomeStation' },
   { app: 'files', labelKey: 'apps.files', fallback: 'Files' },
-  { app: 'app-service', labelKey: 'apps.appService', fallback: 'App Service' },
-  { app: 'settings', labelKey: 'apps.settings', fallback: 'Settings' },
-  { app: 'users-agents', labelKey: 'apps.usersAgents', fallback: 'Users & Agents' },
-  { app: 'task-center', labelKey: 'apps.taskCenter', fallback: 'Task Center' },
-  { app: 'preview', labelKey: 'apps.preview', fallback: 'Preview' },
-  { app: 'workflow', labelKey: 'apps.workflow', fallback: 'Workflow' },
+  { app: 'aiworkspace', labelKey: 'apps.aiworkspace', fallback: 'AI Workspace' },
+  { app: 'agent-browser', labelKey: 'apps.agentBrowser', fallback: 'Agent Browser' },
 ]
 
 /** A display name as one file name: no separators or control characters. */
 export function fileNameStem(label: string, fallback: string): string {
   // eslint-disable-next-line no-control-regex
-  const cleaned = label.replace(/[/\\\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().replace(/^\.+/, '')
+  const cleaned = label.replace(/[/\\\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim().replace(/^\.+/, '')
   return cleaned || fallback
 }
 
 /** `stem + extension`, numbered when the name is taken: `Files.lnk`, `Files (2).lnk`, … */
 export function uniqueFileName(stem: string, extension: string, taken: ReadonlySet<string>): string {
   const lowerTaken = new Set([...taken].map((name) => name.toLowerCase()))
-  let candidate = `${stem}${extension}`
-  for (let n = 2; lowerTaken.has(candidate.toLowerCase()); n++) candidate = `${stem} (${n})${extension}`
-  return candidate
+  const encoder = new TextEncoder()
+  const bytes = new Uint8Array(255)
+  for (let n = 1; ; n++) {
+    const suffix = n === 1 ? extension : ` (${n})${extension}`
+    const { read } = encoder.encodeInto(stem, bytes.subarray(encoder.encode(suffix).length))
+    const name = stem.slice(0, read) + suffix
+    if (!lowerTaken.has(name.toLowerCase())) return name
+  }
 }
 
 /** The files a new account's Desktop folder is created with, named in the current language. */
@@ -198,8 +204,8 @@ interface Arrangement {
 }
 
 /**
- * Desktop: the clock and the getting-started note on the left, then rows of shortcuts; the second screen has
- * the content tools. Grid coordinates are column/row.
+ * One screen. Desktop: the clock and the getting-started note on the left, the shortcuts in two rows beside them.
+ * Grid coordinates are column/row.
  */
 const DESKTOP_ARRANGEMENT: Arrangement = {
   widgets: [
@@ -207,25 +213,20 @@ const DESKTOP_ARRANGEMENT: Arrangement = {
     { target: 'widget:notepad', page: 0, x: 0, y: 1, w: 2, h: 3 },
   ],
   rows: [
-    { page: 0, x: 2, y: 0, apps: ['agent-guide', 'messagehub', 'my-network'] },
-    { page: 0, x: 2, y: 1, apps: ['aiworkspace', 'ai-center', 'homestation'] },
-    { page: 0, x: 2, y: 2, apps: ['files', 'app-service', 'settings', 'users-agents', 'task-center'] },
-    { page: 1, x: 0, y: 0, apps: ['preview', OTHER_APPS, 'workflow'] },
+    { page: 0, x: 2, y: 0, apps: ['agent-guide', 'messagehub'] },
+    { page: 0, x: 2, y: 1, apps: ['files', 'aiworkspace', 'agent-browser', OTHER_APPS] },
   ],
 }
 
-/** Phone: four columns, the note spans the screen width. */
+/** Phone: four columns; the note across the top, the clock below it with two shortcuts beside it. */
 const MOBILE_ARRANGEMENT: Arrangement = {
   widgets: [
-    { target: 'widget:clock', page: 0, x: 0, y: 0, w: 2, h: 1 },
-    { target: 'widget:notepad', page: 0, x: 0, y: 1, w: 4, h: 2 },
+    { target: 'widget:notepad', page: 0, x: 0, y: 0, w: 4, h: 2 },
+    { target: 'widget:clock', page: 0, x: 0, y: 2, w: 2, h: 1 },
   ],
   rows: [
-    { page: 0, x: 2, y: 0, apps: ['agent-guide', 'messagehub'] },
-    { page: 0, x: 0, y: 3, apps: ['my-network', 'aiworkspace', 'ai-center', 'homestation'] },
-    { page: 0, x: 0, y: 4, apps: ['files', 'app-service', 'settings', 'users-agents'] },
-    { page: 0, x: 0, y: 5, apps: ['task-center'] },
-    { page: 1, x: 0, y: 0, apps: ['preview', OTHER_APPS, 'workflow'] },
+    { page: 0, x: 2, y: 2, apps: ['agent-guide', 'messagehub'] },
+    { page: 0, x: 0, y: 3, apps: ['files', 'aiworkspace', 'agent-browser', OTHER_APPS] },
   ],
 }
 
@@ -248,11 +249,6 @@ export function defaultSlots(formFactor: FormFactor, present: readonly string[])
   return slots
 }
 
-const defaultWidgetSize: Record<string, { w: number; h: number }> = {
-  clock: { w: 2, h: 1 },
-  notepad: { w: 2, h: 2 },
-}
-
 // ---------------------------------------------------------------------------
 // Layout = folder entries + this device's positions
 // ---------------------------------------------------------------------------
@@ -273,11 +269,11 @@ export interface BuildDesktopLayoutInput {
 
 function itemForEntry(entry: DesktopEntry, input: BuildDesktopLayoutInput): LayoutItem | null {
   if (entry.kind === 'app') {
-    const appId = resolveShortcutApp(entry.app, input.apps)
+    const appId = isWorkspaceAppId(entry.app) ? entry.app : resolveShortcutApp(entry.app, input.apps)
     return appId ? { id: entry.name, type: 'app', appId, w: 1, h: 1 } : null
   }
   if (entry.kind === 'widget') {
-    const size = defaultWidgetSize[entry.widget] ?? { w: 2, h: 2 }
+    const size = defaultWidgetSize(entry.widget)
     const config = Object.fromEntries(Object.entries(entry.raw).filter(([key]) => key !== 'widget'))
     return { id: entry.name, type: 'widget', widgetType: entry.widget, ...size, config }
   }
@@ -323,7 +319,7 @@ export function buildDesktopLayout(input: BuildDesktopLayoutInput): LayoutState 
       const { x, y, w, h, slotIndex, preferredPage, placementType, seq } = previous.item
       ensurePage(previous.page).items.push({
         ...item,
-        ...(item.type === 'widget' ? { w, h } : {}),
+        ...(item.type === 'widget' ? clampWidgetSize(item.widgetType, { w, h }) : {}),
         x, y, slotIndex, placementType, seq,
         preferredPage: preferredPage ?? previous.page,
       })

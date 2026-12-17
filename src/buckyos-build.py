@@ -200,24 +200,58 @@ def _build_sdk_tool_distribution(env: dict[str, str]) -> int:
     return result
 
 
-def _prepare_agent_tools(source: Path | None = None, target: Path | None = None) -> int:
+# Shared TypeScript modules the buckyos-agent commands import from the source tree (`../../frame/…` in its
+# deno.json): copied beside them as `vendor/frame/…`, so the readable sources travel with the commands.
+AGENT_TOOL_SHARED_MODULES = ("frame/aiworkspace/import-table", "frame/aiworkspace/import-drawio", "frame/aiworkspace/import-pdf", "frame/aiworkspace/import-office")
+
+
+def _prepare_agent_tools(source: Path | None = None, target: Path | None = None, src_root: Path | None = None) -> int:
     """Host copy of the buckyos-agent commands (libexec/buckyos-agent): the
     standard AICC commands a host session-runtime runs on the Tool's Deno,
     importing the Tool's SDK beside it."""
     here = Path(__file__).resolve().parent
     source = source or here / "tools" / "buckyos-agent"
     target = target or here / "rootfs" / "libexec" / "buckyos-agent"
+    src_root = src_root or here
     if not (source / "aicc-tool.ts").is_file():
         print(f"buckyos-agent sources not found: {source}")
         return 2
     if target.exists():
         shutil.rmtree(target)
     shutil.copytree(source, target)
+    for module in AGENT_TOOL_SHARED_MODULES:
+        if (src_root / module).is_dir():
+            shutil.copytree(src_root / module, target / "vendor" / module, ignore=shutil.ignore_patterns("*_test.ts", "README.md"))
     config_path = target / "deno.json"
     config = json.loads(config_path.read_text(encoding="utf-8"))
-    config.setdefault("imports", {})["buckyos"] = "../buckyos-tool/dist/node.mjs"
+    imports = config.setdefault("imports", {})
+    imports["buckyos"] = "../buckyos-tool/dist/node.mjs"
+    for key, value in list(imports.items()):
+        if isinstance(value, str) and value.startswith("../../frame/"):
+            imports[key] = "./vendor/" + value[len("../../"):]
     config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return 0
+    command = [sys.executable, str(here / "tools" / "finish_agent_tools_copy.py"), str(target)]
+    deno = os.environ.get("BUCKYOS_SDK_TOOL_DENO") or _find_command("deno")
+    if deno:
+        command.extend(["--deno", deno])
+    return subprocess.run(command).returncode
+
+
+def _prepare_ext_tools(env: dict[str, str]) -> int:
+    # A release payload carries only the pin CI writes into it: installers fetch the tar it names.
+    if env.get("BUCKYOS_EXT_TOOLS_SKIP"):
+        return 0
+    return subprocess.run(
+        [sys.executable, str(Path(__file__).resolve().parent / "tools" / "prepare_ext_tools.py")],
+        env=env,
+    ).returncode
+
+
+def _prepare_license_materials() -> int:
+    return subprocess.run([
+        sys.executable,
+        str(Path(__file__).resolve().parent / "tools" / "prepare_licenses.py"),
+    ]).returncode
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -240,6 +274,9 @@ def main(argv: list[str] | None = None) -> int:
         return 127
 
     env = os.environ.copy()
+    result = _prepare_license_materials()
+    if result != 0:
+        return result
     if not standalone_daemon:
         result = _prepare_sdk_tool_distribution(env)
         if result != 0:
@@ -247,6 +284,8 @@ def main(argv: list[str] | None = None) -> int:
         result = _prepare_agent_tools()
         if result != 0:
             return result
+        # A machine without it runs fine, only without the extension tools: not a build failure.
+        _prepare_ext_tools(env)
 
     env["BUCKYOS_PIKG_COMMAND"] = json.dumps([
         _find_command("node") or "node",

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use agent_tool::agent_memory::{
     fts_enters, fts_tokens, item_search_text, phrase_hit, AmbiguousAlias, DispositionState,
-    GraphView, IndexUse, MemoryItem, RecallOutcome, RecallQuery,
+    GraphView, IndexUse, MemoryItem, RecallOutcome, RecallQuery, MAX_QUERY_TEXT_BYTES,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -65,10 +65,11 @@ impl TopicScope {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecallStatus {
     /// No entry (objects, aliases, tags, text): nothing was looked up.
+    #[default]
     NotTriggered,
     /// Looked up; the lists may be empty (that never means "no such memory").
     Recalled,
@@ -157,8 +158,11 @@ pub struct MemoryQuery {
     pub cursor: Option<PageCursor>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct QueryResult {
+    /// Why there is nothing, when the session does not read Memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub status: RecallStatus,
     pub cognitions: Vec<Hint>,
     pub recent_perceptions: Vec<Hint>,
@@ -206,9 +210,6 @@ pub(super) fn perception_topic_hit(
     r: &PerceptionRecord,
     topic: &TopicScope,
 ) -> Option<Vec<String>> {
-    if r.is_runtime() {
-        return None;
-    }
     let scope = r.scope.as_ref()?;
     let q = topic.query_scope();
     if !scope.matches(&q) {
@@ -336,6 +337,19 @@ pub(super) fn corrections_for<'a>(
     (out, precise)
 }
 
+/// `text` cut to what a recall takes ([`MAX_QUERY_TEXT_BYTES`]), at a
+/// character boundary.
+pub(super) fn clip_query_text(text: &str) -> String {
+    if text.len() <= MAX_QUERY_TEXT_BYTES {
+        return text.to_string();
+    }
+    let mut end = MAX_QUERY_TEXT_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
 pub(super) fn cites_item(r: &PerceptionRecord, item_id: &str) -> bool {
     r.cites
         .iter()
@@ -376,6 +390,16 @@ pub(super) struct Core {
     pub index: Option<IndexUse>,
 }
 
+/// [`Memory::topic_pools`].
+pub(super) struct TopicPools {
+    pub status: RecallStatus,
+    pub pools: [Vec<Hint>; 4],
+    pub ambiguous: Vec<AmbiguousAlias>,
+    pub pending_in_scope: usize,
+    pub last_consolidated_at: Option<String>,
+    pub index: Option<IndexUse>,
+}
+
 pub(super) struct Spec<'a> {
     pub topic: TopicScope,
     pub aliases: &'a [String],
@@ -398,7 +422,9 @@ impl Memory {
         let objects = topic_objects(&view, &spec.topic, caller);
         let q = RecallQuery {
             tags: spec.topic.tags.clone(),
-            text: Some(spec.topic.title.clone()).filter(|t| !t.trim().is_empty()),
+            // A Work's topic is its title and whole objective: its head is
+            // what a recall matches on, the rest would only refuse it.
+            text: Some(clip_query_text(&spec.topic.title)).filter(|t| !t.trim().is_empty()),
             objects: objects.iter().cloned().collect(),
             aliases: spec.aliases.to_vec(),
             scope: Some(spec.topic.query_scope()),
@@ -460,7 +486,7 @@ impl Memory {
         let mut perceptions = Vec::new();
         let mut clarifications = Vec::new();
         for r in &pending {
-            if r.is_runtime() || !record_visible(r, caller) {
+            if !record_visible(r, caller) {
                 continue;
             }
             if r.scope.as_ref().is_some_and(|s| s.matches(&q_scope)) {
@@ -500,11 +526,16 @@ impl Memory {
         })
     }
 
-    /// Initial recall of a topic (A.9): the snapshot is taken before
-    /// reading, so anything written meanwhile shows up as a later change
-    /// (possibly twice; Sessions dedupe by reference and revision).
-    pub fn query_topic(&self, caller: &Caller, q: &TopicQuery) -> MemoryResult<TopicResult> {
-        let snapshot = self.snapshot()?;
+    /// The candidates of a topic recall before any budget, in the four
+    /// pools of [`Budget::allocate`]: validity changes (cognitions whose
+    /// validity is in question, and the unconsolidated corrections behind
+    /// them), plain cognitions (by score), unconsolidated perceptions, and
+    /// clarification questions.
+    pub(super) fn topic_pools(
+        &self,
+        caller: &Caller,
+        q: &TopicQuery,
+    ) -> MemoryResult<TopicPools> {
         let core = self.recall_core(
             caller,
             &Spec {
@@ -515,7 +546,35 @@ impl Memory {
                 now: self.now(),
             },
         )?;
-        if core.status == RecallStatus::NotTriggered {
+        let mut validity = Vec::new();
+        let mut plain = Vec::new();
+        if q.cognitions {
+            for h in core.cognitions {
+                if h.state.is_validity_change() {
+                    validity.push(h);
+                } else {
+                    plain.push(h);
+                }
+            }
+        }
+        validity.extend(core.corrections);
+        Ok(TopicPools {
+            status: core.status,
+            pools: [validity, plain, core.perceptions, core.clarifications],
+            ambiguous: core.ambiguous,
+            pending_in_scope: core.pending_in_scope,
+            last_consolidated_at: core.last_consolidated_at,
+            index: core.index,
+        })
+    }
+
+    /// Initial recall of a topic (A.9): the snapshot is taken before
+    /// reading, so anything written meanwhile shows up as a later change
+    /// (possibly twice; Sessions dedupe by reference and revision).
+    pub fn query_topic(&self, caller: &Caller, q: &TopicQuery) -> MemoryResult<TopicResult> {
+        let snapshot = self.snapshot()?;
+        let p = self.topic_pools(caller, q)?;
+        if p.status == RecallStatus::NotTriggered {
             return Ok(TopicResult {
                 status: RecallStatus::NotTriggered,
                 cognitions: Vec::new(),
@@ -530,21 +589,7 @@ impl Memory {
                 index: None,
             });
         }
-        let mut validity = Vec::new();
-        let mut plain = Vec::new();
-        if q.cognitions {
-            for h in core.cognitions {
-                if h.state.is_validity_change() {
-                    validity.push(h);
-                } else {
-                    plain.push(h);
-                }
-            }
-        }
-        validity.extend(core.corrections);
-        let (delivered, rest) =
-            q.budget
-                .allocate([validity, plain, core.perceptions, core.clarifications]);
+        let (delivered, rest) = q.budget.allocate(p.pools);
         let mut result = TopicResult {
             status: RecallStatus::Recalled,
             cognitions: Vec::new(),
@@ -553,10 +598,10 @@ impl Memory {
             truncated: !rest.is_empty(),
             omitted: rest.iter().map(pending_ref).collect(),
             snapshot,
-            ambiguous_aliases: core.ambiguous,
-            pending_in_scope: core.pending_in_scope,
-            last_consolidated_at: core.last_consolidated_at,
-            index: core.index,
+            ambiguous_aliases: p.ambiguous,
+            pending_in_scope: p.pending_in_scope,
+            last_consolidated_at: p.last_consolidated_at,
+            index: p.index,
         };
         for h in delivered {
             match h.layer {
@@ -638,6 +683,7 @@ impl Memory {
             }
         }
         Ok(QueryResult {
+            note: None,
             status: core.status,
             cognitions: page,
             recent_perceptions: core.perceptions,

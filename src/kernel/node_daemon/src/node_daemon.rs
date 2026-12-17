@@ -1,30 +1,23 @@
-use lazy_static::lazy_static;
-use std::env;
-use std::fmt::format;
-use std::hash::Hash;
-use std::path::{Path, PathBuf};
+use std::net::IpAddr;
+use std::path::Path;
 use std::process::exit;
-use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use std::{collections::HashMap, fs::File};
-use time::macros::format_description;
+use std::collections::{BTreeSet, HashMap};
 use tokio::sync::RwLock;
 
-use clap::{Arg, ArgMatches, Command};
+use clap::ArgMatches;
 use futures::prelude::*;
 use log::*;
 use named_store::NamedDataMgr;
-use serde::{Deserialize, Serialize};
-use serde_json::{from_value, json, Value};
-use simplelog::*;
-use toml;
+use serde::Serialize;
+use serde_json::{json, Value};
 
 use buckyos_api::*;
 use buckyos_kit::*;
+use cyfs_dns_provider::SystemDnsLookup;
 use cyfs_gateway_api::{SnClient, SnZoneInfoResp};
-use jsonwebtoken::jwk::Jwk;
-use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use jsonwebtoken::{DecodingKey, EncodingKey};
 use name_client::*;
 use name_lib::*;
 use ndn_lib::*;
@@ -32,27 +25,32 @@ use package_lib::*;
 
 use crate::active_server::*;
 use crate::app_mgr::*;
+use crate::app_sessions::AppSessions;
+use crate::background_call::BackgroundCall;
 use crate::boot::{
     build_boot_node_gateway_info, build_keep_tunnel_targets, dedup_keep_tunnel_targets,
     discover_oods_in_lan, extract_keep_tunnel_targets_from_gateway_info,
     merge_keep_tunnel_into_gateway_config, read_local_gateway_keep_tunnel_targets,
-    write_boot_node_gateway_config, write_boot_node_gateway_info, NodeRole,
+    merge_zone_locker_bypass_into_gateway_config, write_boot_node_gateway_config,
+    write_boot_node_gateway_info, zone_locker_bypass_hosts, NodeRole,
 };
-use crate::finder::{add_discovered_device_cache, DiscoveredNode, NodeFinder, NodeFinderClient};
-use crate::frame_service_mgr::*;
+use crate::domain::plan::SnNames;
+use crate::domain::remote::LocalOwnerKey;
+use crate::domain::runtime::{DomainRuntime, NodeFacts, RuntimeZone};
+use crate::domain::service::{DnsServices, DomainService, IdentityCertificates};
+use crate::finder::{add_discovered_device_cache, DiscoveredNode, NodeFinder};
 use crate::gateway_name_provider::register_node_gateway_name_provider;
 use crate::gateway_tunnel_probe::probe_key_tunnels_via_gateway;
 use crate::kernel_mgr::*;
 use crate::kevent_server::*;
 use crate::local_app_mgr::LocalAppRunItem;
 use crate::run_item::*;
-use crate::run_plist::begin_run_plist_batch;
+use crate::run_plist::{begin_run_plist_batch, last_run_plist_update};
 use crate::service_pkg::*;
 use crate::sn_zone_info::{load_sn_zone_info, relay_node_for_keep_tunnel, save_sn_zone_info};
 use crate::zone_boot_resolve::{
     boot_resolve_zone_document, install_local_owner_trust, register_zone_resolver_cache,
 };
-use buckyos_api::*;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -69,35 +67,17 @@ enum NodeDaemonErrors {
 
 type Result<T> = std::result::Result<T, NodeDaemonErrors>;
 
+const PUBLISH_README: &str = include_str!("../../../rootfs/data/srv/publish/readme");
 const SN_ZONE_INFO_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+const SN_ZONE_INFO_RETRY_BASE: std::time::Duration = std::time::Duration::from_secs(15);
+const SN_ZONE_INFO_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// A successful report is repeated with every device info update.
+const SN_REPORT_RETRY_BASE: std::time::Duration = std::time::Duration::from_secs(30);
+const SN_REPORT_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 
 // Zone Document 的 Boot 阶段解析（resolve + accept 状态机、Last Known Good
 // State、smooth upgrade 检查）在 zone_boot_resolve.rs，设计依据
-// doc/arch/BuckyOS Booting阶段 resolve-did-document的特殊处理说明.md。
-
-async fn load_app_info(
-    app_id: &str,
-    username: &str,
-    buckyos_api_client: &SystemConfigClient,
-) -> Result<AppDoc> {
-    let app_key = format!("users/{}/apps/{}/config", username, app_id);
-    let get_result = buckyos_api_client
-        .get(app_key.as_str())
-        .await
-        .map_err(|error| {
-            let err_str = format!("get app config failed from system_config! {}", error);
-            warn!("{}", err_str.as_str());
-            return NodeDaemonErrors::SystemConfigError(err_str);
-        })?;
-
-    let app_info = serde_json::from_str(&get_result.value);
-    if app_info.is_ok() {
-        return Ok(app_info.unwrap());
-    }
-    let err_str = format!("parse app info failed! {}", app_info.err().unwrap());
-    warn!("{}", err_str.as_str());
-    return Err(NodeDaemonErrors::SystemConfigError(err_str));
-}
+// design/arch/BuckyOS Booting阶段 resolve-did-document的特殊处理说明.md。
 
 async fn load_node_gateway_config(
     node_host_name: &str,
@@ -975,7 +955,7 @@ async fn wait_ood_device_infos_before_boot_schedule(
 }
 
 async fn do_boot_schedule() -> std::result::Result<(), String> {
-    let mut scheduler_pkg = ServicePkg::new("scheduler".to_string(), get_buckyos_system_bin_dir());
+    let scheduler_pkg = ServicePkg::new("scheduler".to_string(), get_buckyos_system_bin_dir());
     if !scheduler_pkg.try_load().await {
         error!("load scheduler pkg failed!");
         return Err(String::from("load scheduler pkg failed!"));
@@ -1052,13 +1032,8 @@ async fn wait_system_config_ready(
     .await
 }
 
-async fn keep_system_config_service(
-    node_id: &str,
-    device_doc: &DeviceDocument,
-    device_private_key: &EncodingKey,
-    is_restart: bool,
-) -> std::result::Result<(), String> {
-    let mut system_config_service_pkg =
+async fn keep_system_config_service(is_restart: bool) -> std::result::Result<(), String> {
+    let system_config_service_pkg =
         ServicePkg::new("system-config".to_string(), get_buckyos_system_bin_dir());
 
     if !system_config_service_pkg.try_load().await {
@@ -1105,14 +1080,10 @@ async fn keep_system_config_service(
 }
 
 async fn keep_cyfs_gateway_service(
-    node_id: &str,
-    device_doc: &DeviceDocument,
-    node_private_key: &EncodingKey,
     is_reload: bool,
     is_restart: bool,
 ) -> std::result::Result<(), String> {
-    let _ = (node_id, node_private_key);
-    let mut cyfs_gateway_service_pkg =
+    let cyfs_gateway_service_pkg =
         ServicePkg::new("cyfs-gateway".to_string(), get_buckyos_system_bin_dir());
 
     let mut running_state = cyfs_gateway_service_pkg.status(None).await.map_err(|err| {
@@ -1189,7 +1160,70 @@ fn sn_api_url_for_device(
         .or_else(|| device_doc.ddns_sn_url.clone())
 }
 
-fn generate_sn_device_credentials(
+/// `public.<zone>/readme` tells that the Zone is up; it may have been removed
+/// from the kept data.
+fn restore_publish_readme(publish_dir: &Path) -> std::io::Result<bool> {
+    let path = publish_dir.join("readme");
+    if path.exists() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(publish_dir)?;
+    std::fs::write(&path, PUBLISH_README)?;
+    Ok(true)
+}
+
+fn build_domain_runtime(
+    node_identity: &LocalNodeIdentityConfig,
+    device_doc: &DeviceDocument,
+    device_private_key: &EncodingKey,
+    zone_document: &ZoneDocument,
+) -> std::result::Result<Arc<DomainRuntime>, String> {
+    let roots = buckyos_api::identity_roots()?;
+    let owner_name = node_identity.owner_did.id.clone();
+    let facts = NodeFacts {
+        hostname: zone_document_hostname(zone_document),
+        net_id: device_doc.net_id.clone().unwrap_or_default(),
+        public_ips: device_doc.ips.clone(),
+        owner_name: owner_name.clone(),
+        start_config: roots.security_root.join(START_CONFIG_FILE),
+        security_root: roots.security_root.clone(),
+        state_file: buckyos_kit::get_buckyos_service_local_data_dir("node_daemon")
+            .join("domain_state.json"),
+    };
+    let service = zone_document
+        .sn
+        .as_deref()
+        .and_then(SnNames::from_sn_host)
+        .map(|names| {
+            DomainService::new(
+                names,
+                SystemDnsLookup::new(),
+                Arc::new(DnsServices),
+                Arc::new(LocalOwnerKey {
+                    owner_name: owner_name.clone(),
+                    key: node_identity.owner_public_key.clone(),
+                }),
+                Arc::new(IdentityCertificates {
+                    roots: roots.clone(),
+                }),
+            )
+            .with_stored(roots.security_root)
+        });
+    let device_doc = device_doc.clone();
+    let device_private_key = device_private_key.clone();
+    let zone_document = zone_document.clone();
+    let sn_url = sn_api_url_for_device(&device_doc, &zone_document);
+    let zone = RuntimeZone {
+        owner_name,
+        sn_url,
+        sn_device: Arc::new(move || {
+            generate_sn_device_credentials(&device_doc, &device_private_key, &zone_document)
+        }),
+    };
+    Ok(Arc::new(DomainRuntime::new(facts, service, Arc::new(zone))))
+}
+
+pub(crate) fn generate_sn_device_credentials(
     device_doc: &DeviceDocument,
     device_private_key: &EncodingKey,
     zone_document: &ZoneDocument,
@@ -1257,6 +1291,10 @@ async fn desktop_daemon_main(skip_app_ids: &Vec<String>) -> Result<()> {
     let app_list: HashMap<String, LocalAppInstanceConfig> = app_list.unwrap();
 
     let app_stream = stream::iter(app_list);
+    #[expect(
+        unused_variables,
+        reason = "the stream is never awaited, so applist.json apps are never ensured; awaiting it is a behavior change pending a decision"
+    )]
     let app_task = app_stream.for_each_concurrent(2, |(app_id_with_name, app_cfg)| async move {
         if skip_app_ids.contains(&app_id_with_name) {
             info!(
@@ -1300,8 +1338,6 @@ async fn desktop_daemon() -> Result<()> {
             return NodeDaemonErrors::SystemConfigError("desktop_daemon failed!".to_string());
         });
     }
-
-    Ok(())
 }
 
 async fn node_main(
@@ -1309,7 +1345,7 @@ async fn node_main(
     is_ood: bool,
     is_desktop: bool,
     buckyos_api_client: &SystemConfigClient,
-    device_doc: &DeviceDocument,
+    app_sessions: &mut AppSessions,
 ) -> Result<bool> {
     //control replica instance to target state
     let node_config = load_node_config(node_host_name, buckyos_api_client)
@@ -1323,6 +1359,16 @@ async fn node_main(
         warn!("node_config.is_running is set to false manually, will restart node_daemon...");
         return Ok(false);
     }
+
+    app_sessions.zone_reached(
+        buckyos_get_unix_timestamp(),
+        node_config
+            .apps
+            .iter()
+            .filter(|(_, app)| app.target_state == ServiceInstanceState::Started)
+            .map(|(app_instance_id, _)| app_instance_id.clone()),
+    );
+    let app_sessions = &*app_sessions;
 
     let _run_plist_batch = begin_run_plist_batch();
     stop_orphan_native_apps(&node_config).await;
@@ -1376,9 +1422,29 @@ async fn node_main(
         .map(ToString::to_string)
         .collect::<Vec<String>>();
 
-    let app_stream = stream::iter(node_config.apps);
-    let app_task = app_stream.for_each_concurrent(4, |(app_id_with_name, app_cfg)| async move {
+    let node_apps: Vec<AppServiceInstanceConfig> = node_config.apps.values().cloned().collect();
+    let node_apps = &node_apps;
+    crate::model_runtime::sweep(
+        &crate::model_runtime::ModelEnv::production(),
+        node_host_name,
+        node_apps,
+    )
+    .await;
+    let run_app = |(app_id_with_name, app_cfg): (AppInstanceId, AppServiceInstanceConfig)| async move {
         let app_run_item = AppRunItem::new(&app_id_with_name, app_cfg.clone());
+
+        if app_sessions.is_lost(&app_id_with_name) {
+            match app_run_item.stop(None).await {
+                Ok(()) => app_sessions.stopped(&app_id_with_name),
+                Err(err) => {
+                    error!(
+                        "stop app {} whose session ended failed: {}",
+                        app_id_with_name, err
+                    );
+                    return;
+                }
+            }
+        }
 
         let target_state = RunItemTargetState::from_instance_state(&app_cfg.target_state);
         let _ = ensure_run_item_state(&app_run_item, target_state)
@@ -1391,7 +1457,19 @@ async fn node_main(
                 );
                 return NodeDaemonErrors::SystemConfigError(app_id_with_name.to_string());
             });
-    });
+        app_run_item.carry_out_removal(node_apps).await;
+    };
+    let (model_apps, other_apps): (Vec<_>, Vec<_>) = node_config
+        .apps
+        .into_iter()
+        .partition(|(_, app)| app.node_execution_spec.app_type == AppType::Model);
+    let app_task = stream::iter(other_apps).for_each_concurrent(4, &run_app);
+    // Model engines hold memory pools: what stops this round is stopped before anything starts.
+    let model_task = crate::model_runtime::stops_then_starts(
+        model_apps,
+        |(_, app)| app.target_state != ServiceInstanceState::Started,
+        &run_app,
+    );
 
     if is_desktop {
         let mut skip_app_ids = app_ids;
@@ -1401,7 +1479,7 @@ async fn node_main(
         });
     }
 
-    tokio::join!(kernel_task, app_task);
+    tokio::join!(kernel_task, app_task, model_task);
     Ok(true)
 }
 
@@ -1440,33 +1518,33 @@ async fn stop_orphan_native_apps(node_config: &NodeConfig) {
     }
 }
 
-async fn get_system_config_client(
-    is_ood: bool,
-    session_token: String,
-) -> std::result::Result<SystemConfigClient, String> {
-    if is_ood {
-        let system_config_client = SystemConfigClient::new(None, Some(session_token.as_str()));
-        return Ok(system_config_client);
-    } else {
-        unimplemented!();
-    }
-}
-
 async fn node_daemon_main_loop(
     node_id: &str,
     node_host_name: &str,
     is_ood: bool,
     is_desktop: bool,
 ) -> Result<()> {
+    crate::ext_tools::spawn_reconciler(node_host_name.to_string());
+    crate::model_runtime::spawn_detector(node_host_name.to_string());
     let mut loop_step = 0;
-    let mut is_running = true;
     let mut last_register_time = 0;
     let mut node_gateway_config_id: Option<ObjId> = None;
     let mut node_gateway_info_id: Option<ObjId> = None;
     let mut keep_tunnel_config_id: Option<ObjId> = None;
     let mut network_observer = NetworkObserver::new(NetworkObserverConfig::default());
     let mut device_sampler = DeviceSystemInfoSampler::new();
-    let mut last_zone_info_refresh: Option<Instant> = None;
+    let mut app_sessions = AppSessions::new(last_run_plist_update());
+    let mut zone_info_refresh = BackgroundCall::new(
+        SN_ZONE_INFO_REFRESH_INTERVAL,
+        SN_ZONE_INFO_RETRY_BASE,
+        SN_ZONE_INFO_RETRY_MAX,
+    );
+    let mut sn_report = BackgroundCall::new(
+        std::time::Duration::ZERO,
+        SN_REPORT_RETRY_BASE,
+        SN_REPORT_RETRY_MAX,
+    );
+    let mut device_ips: Option<BTreeSet<IpAddr>> = None;
     let mut sn_zone_info = match load_sn_zone_info() {
         Ok(zone_info) => zone_info,
         Err(err) => {
@@ -1519,33 +1597,30 @@ async fn node_daemon_main_loop(
             )
         })?;
         let device_private_key = buckyos_runtime.device_private_key.as_ref().unwrap();
-        if last_zone_info_refresh
-            .as_ref()
-            .is_none_or(|last_refresh| last_refresh.elapsed() >= SN_ZONE_INFO_REFRESH_INTERVAL)
-        {
-            last_zone_info_refresh = Some(Instant::now());
-            let previous_relay_node = relay_node_for_keep_tunnel(
-                device_doc,
-                zone_document.sn.as_deref(),
-                sn_zone_info.as_ref(),
-            );
-            match refresh_sn_zone_info(device_doc, device_private_key, &zone_document).await {
-                Ok(new_zone_info) => {
-                    let new_relay_node = relay_node_for_keep_tunnel(
+        match zone_info_refresh.take_result().await {
+            Some(Ok(new_zone_info)) => {
+                let relay_node = |zone_info: &Option<SnZoneInfoResp>| {
+                    relay_node_for_keep_tunnel(
                         device_doc,
                         zone_document.sn.as_deref(),
-                        new_zone_info.as_ref(),
+                        zone_info.as_ref(),
+                    )
+                };
+                let previous_relay_node = relay_node(&sn_zone_info);
+                let new_relay_node = relay_node(&new_zone_info);
+                if previous_relay_node != new_relay_node {
+                    info!(
+                        "SN relay node changed: {:?} -> {:?}",
+                        previous_relay_node, new_relay_node
                     );
-                    if previous_relay_node != new_relay_node {
-                        info!(
-                            "SN relay node changed: {:?} -> {:?}",
-                            previous_relay_node, new_relay_node
-                        );
-                    }
-                    sn_zone_info = new_zone_info;
                 }
-                Err(err) => warn!("refresh SN zone info failed: {}", err),
+                sn_zone_info = new_zone_info;
             }
+            Some(Err(err)) => warn!("refresh SN zone info failed: {}", err),
+            None => {}
+        }
+        if let Some(Err(err)) = sn_report.take_result().await {
+            warn!("report ood info to sn failed: {}", err);
         }
         let now = buckyos_get_unix_timestamp();
         if now - last_register_time > 30 {
@@ -1569,13 +1644,30 @@ async fn node_daemon_main_loop(
             debug!("update device info: {:?}", device_info);
             update_device_info(&device_info, &system_config_client).await;
             publish_device_info_kevent(&device_info).await;
+            let ips: BTreeSet<IpAddr> = device_info.all_ip.iter().copied().collect();
+            if device_ips.as_ref().is_some_and(|known| *known != ips) {
+                sn_report.network_changed();
+                zone_info_refresh.network_changed();
+            }
+            device_ips = Some(ips);
             //TODO：SN的上报频率不用那么快
-            report_ood_info_to_sn(&device_info, device_private_key, &zone_document).await;
+            if sn_report.is_due() {
+                let zone_document = zone_document.clone();
+                sn_report.start(async move {
+                    report_ood_info_to_sn(&device_info, device_private_key, &zone_document).await
+                });
+            }
             last_register_time = now;
         }
+        if zone_info_refresh.is_due() {
+            let zone_document = zone_document.clone();
+            zone_info_refresh.start(async move {
+                refresh_sn_zone_info(device_doc, device_private_key, &zone_document).await
+            });
+        }
 
-        if (is_ood) {
-            keep_system_config_service(node_id, device_doc, device_private_key, false)
+        if is_ood {
+            keep_system_config_service(false)
                 .await
                 .map_err(|err| {
                     error!("start system_config_service failed! {}", err);
@@ -1590,15 +1682,14 @@ async fn node_daemon_main_loop(
             is_ood,
             is_desktop,
             &system_config_client,
-            device_doc,
+            &mut app_sessions,
         )
         .await;
 
         if main_result.is_err() {
             error!("node_main failed! {}", main_result.err().unwrap());
             if let Err(err) =
-                keep_cyfs_gateway_service(node_id, device_doc, device_private_key, false, false)
-                    .await
+                keep_cyfs_gateway_service(false, false).await
             {
                 warn!(
                     "keep cyfs_gateway service after node_main failure failed! {}",
@@ -1607,11 +1698,13 @@ async fn node_daemon_main_loop(
             }
             tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
         } else {
-            is_running = main_result.unwrap();
+            let is_running = main_result.unwrap();
             if !is_running {
                 break;
             }
             let mut gateway_info_keep_tunnels: Vec<String> = Vec::new();
+            // 网关 Zone locker 例外名单的来源：与 keep-tunnel 同一份路由。
+            let mut gateway_info_routes: Option<Value> = None;
             let mut pending_static_gateway_info: Option<(Value, String)> = None;
             let gateway_info_path =
                 buckyos_kit::get_buckyos_system_etc_dir().join("node_gateway_info.json");
@@ -1620,6 +1713,7 @@ async fn node_daemon_main_loop(
             if let Ok(new_node_gateway_info) = new_node_gateway_info {
                 gateway_info_keep_tunnels =
                     extract_keep_tunnel_targets_from_gateway_info(&new_node_gateway_info);
+                gateway_info_routes = Some(new_node_gateway_info.clone());
                 let (new_node_gateway_info_id_value, new_node_gateway_info_str) =
                     build_named_object_by_json("node_gateway_info", &new_node_gateway_info);
                 let need_write = match node_gateway_info_id.as_ref() {
@@ -1663,6 +1757,7 @@ async fn node_daemon_main_loop(
                 {
                     gateway_info_keep_tunnels =
                         extract_keep_tunnel_targets_from_gateway_info(&local_gateway_info);
+                    gateway_info_routes = Some(local_gateway_info);
                 }
             }
 
@@ -1671,7 +1766,7 @@ async fn node_daemon_main_loop(
                 load_node_gateway_config(node_host_name, &system_config_client).await;
 
             if new_node_gateway_config.is_ok() {
-                let mut need_reload = false;
+                let need_reload;
                 let mut need_restart = false;
                 let new_node_gateway_config = new_node_gateway_config.unwrap();
                 let sn = zone_document.sn.clone();
@@ -1709,8 +1804,14 @@ async fn node_daemon_main_loop(
                 }
                 keep_tunnel_config_id = Some(new_keep_tunnel_config_id);
 
+                let zone_locker_bypass =
+                    zone_locker_bypass_hosts(gateway_info_routes.as_ref(), &keep_tunnels);
                 let new_node_gateway_config =
                     merge_keep_tunnel_into_gateway_config(new_node_gateway_config, &keep_tunnels);
+                let new_node_gateway_config = merge_zone_locker_bypass_into_gateway_config(
+                    new_node_gateway_config,
+                    &zone_locker_bypass,
+                );
                 let (new_node_gateway_config_id, new_node_gateway_config_str) =
                     build_named_object_by_json("nodeconfig", &new_node_gateway_config);
                 if node_gateway_config_id.is_none() {
@@ -1736,14 +1837,7 @@ async fn node_daemon_main_loop(
                         .unwrap();
                 }
 
-                let keep_result = keep_cyfs_gateway_service(
-                    node_id,
-                    device_doc,
-                    device_private_key,
-                    need_reload,
-                    need_restart,
-                )
-                .await;
+                let keep_result = keep_cyfs_gateway_service(need_reload, need_restart).await;
 
                 if let Some((gateway_info, generation)) = pending_static_gateway_info.as_ref() {
                     match keep_result.as_ref() {
@@ -1843,22 +1937,13 @@ async fn generate_boot_session_token(
     return Ok(device_session_token_jwt);
 }
 
-fn generate_node_daemon_login_token(
-    device_doc: &DeviceDocument,
-    device_private_key: &EncodingKey,
-) -> std::result::Result<String, String> {
-    let (_, mut assertion) = generate_service_login_assertion(
-        device_doc.name.as_str(),
-        "node-daemon",
-        device_doc.name.as_str(),
-        device_private_key,
-    )
-    .map_err(|err| err.to_string())?;
-    assertion.aud = Some(SYSTEM_CONFIG_BOOTSTRAP_AUDIENCE.to_string());
-    assertion.token = None;
-    assertion
-        .generate_jwt(Some(device_doc.name.clone()), device_private_key)
-        .map_err(|err| err.to_string())
+/// `None` only when the file is absent: a node that cannot read its identity must not activate again.
+fn local_node_identity(path: &Path) -> std::result::Result<Option<LocalNodeIdentityConfig>, String> {
+    match path.try_exists() {
+        Ok(false) => Ok(None),
+        Ok(true) => load_local_node_identity_config(path).map(Some),
+        Err(err) => Err(format!("check {} failed: {}", path.display(), err)),
+    }
 }
 
 async fn async_main(matches: ArgMatches) -> std::result::Result<(), String> {
@@ -1895,6 +1980,11 @@ async fn async_main(matches: ArgMatches) -> std::result::Result<(), String> {
         if product.container_enabled() { "enabled" } else { "disabled" }
     );
     crate::paios_images::spawn_preload();
+    match restore_publish_readme(&get_buckyos_publish_dir()) {
+        Ok(true) => info!("restored the missing readme of the public directory"),
+        Ok(false) => {}
+        Err(error) => warn!("restore the public readme failed: {error}"),
+    }
 
     init_name_lib(&real_machine_config.web3_bridge)
         .await
@@ -1906,8 +1996,11 @@ async fn async_main(matches: ArgMatches) -> std::result::Result<(), String> {
 
     //load node identity config
     let node_identity_file = get_buckyos_system_etc_dir().join("node_identity.json");
-    let mut node_identity = load_local_node_identity_config(&node_identity_file);
-    if node_identity.is_err() {
+    let node_identity = local_node_identity(&node_identity_file).map_err(|err| {
+        error!("load node identity config failed! {}", err);
+        err
+    })?;
+    let Some(node_identity) = node_identity else {
         let desktop_task = if is_desktop {
             info!("start desktop daemon...");
             let task_handle = tokio::task::spawn(desktop_daemon());
@@ -1918,27 +2011,25 @@ async fn async_main(matches: ArgMatches) -> std::result::Result<(), String> {
 
         if enable_active {
             //befor start node_active_service ,try check and upgrade self
-            info!("node_identity.json load error or not found, start node active service...");
+            info!("node_identity.json not found, start node active service...");
             start_node_active_service().await;
             info!("node active service returned,restart node_daemon ...");
             exit(0);
         } else {
-            error!(
-                "load node identity config failed! {}",
-                node_identity.err().unwrap()
-            );
+            error!("{} not found", node_identity_file.display());
             warn!("Would you like to enable activation mode? (Use `--enable_active` to proceed)");
         }
 
         if desktop_task.is_some() {
-            desktop_task.unwrap().await.unwrap();
+            if let Err(err) = desktop_task.unwrap().await.unwrap() {
+                error!("desktop daemon failed: {}", err);
+            }
             info!("desktop daemon returned,exit node_daemon...");
             exit(0);
         } else {
-            return Err(String::from("load node identity config failed!"));
+            return Err(String::from("node_identity.json not found"));
         }
-    }
-    let node_identity = node_identity.unwrap();
+    };
     info!(
         "node_identity.json load OK,  zone_did:{}, owner_did:{}.",
         node_identity.zone_did.to_string(),
@@ -2099,26 +2190,29 @@ async fn async_main(matches: ArgMatches) -> std::result::Result<(), String> {
         sn_host_name.as_deref(),
     );
     dedup_keep_tunnel_targets(&mut keep_tunnels);
-    if let Err(err) = write_boot_node_gateway_config(&keep_tunnels) {
+    let zone_locker_bypass = zone_locker_bypass_hosts(Some(&boot_gateway_info), &keep_tunnels);
+    if let Err(err) = write_boot_node_gateway_config(&keep_tunnels, &zone_locker_bypass) {
         warn!("write boot node_gateway.json failed: {}", err);
     }
     if let Err(err) = crate::node_executor_host::write_boot_executor_acl() {
         warn!("write boot node_executor_acl.json failed: {}", err);
     }
+    crate::boot::write_cross_zone_socks_credentials(&get_buckyos_system_etc_dir()).map_err(
+        |err| {
+            error!("write cross_zone_socks.json failed! {}", err);
+            String::from("write cross_zone_socks.json failed!")
+        },
+    )?;
 
-    keep_cyfs_gateway_service(
-        node_id.as_str(),
-        &device_doc,
-        &device_private_key,
-        false,
-        true,
-    )
+    keep_cyfs_gateway_service(false, true)
     .await
     .map_err(|err| {
         error!("start cyfs_gateway for boot failed: {}", err);
         String::from("start cyfs_gateway for boot failed!")
     })?;
 
+    let local_device_doc = device_doc.clone();
+    let local_device_key = device_private_key.clone();
     unsafe {
         std::env::set_var(
             "BUCKYOS_ZONE_DOC",
@@ -2140,11 +2234,10 @@ async fn async_main(matches: ArgMatches) -> std::result::Result<(), String> {
         })?;
 
     //init kernel_service:system_config service
-    let mut syc_cfg_client: SystemConfigClient;
-    let boot_config: serde_json::Value;
+    let syc_cfg_client: SystemConfigClient;
     let mut boot_config_result_str = "".to_string();
     if is_ood {
-        keep_system_config_service(node_id.as_str(), &device_doc, &device_private_key, false)
+        keep_system_config_service(false)
             .await
             .map_err(|err| {
                 error!("start system_config_service failed! {}", err);
@@ -2337,9 +2430,19 @@ async fn async_main(matches: ArgMatches) -> std::result::Result<(), String> {
         node_identity.zone_did.to_host_name()
     );
 
+    let domain_runtime = build_domain_runtime(
+        &node_identity,
+        &local_device_doc,
+        &local_device_key,
+        &zone_document,
+    )?;
+    // The gateway holds the certificate and the DNS credential.
+    if zone_document.get_default_zone_gateway().as_deref() == Some(device_name.as_str()) {
+        domain_runtime.spawn();
+    }
     let kevent_service = get_kevent_service(&device_name);
     tokio::task::spawn(async move {
-        start_node_kevent_service(kevent_service).await;
+        start_node_kevent_service(kevent_service, domain_runtime).await;
         warn!("kevent service returned, node_daemon will continue without kevent http endpoint");
     });
 
@@ -2387,426 +2490,5 @@ pub(crate) fn run(matches: ArgMatches) -> std::result::Result<(), String> {
 mod system_config_boot_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use named_store::{NamedLocalStore, StoreLayout, StoreTarget};
-    use std::sync::Arc;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    const TEST_OWNER_PRIVATE_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
-MC4CAQAwBQYDK2VwBCIEIJBRONAzbwpIOwm0ugIQNyZJrDXxZF7HoPWAZesMedOr
------END PRIVATE KEY-----"#;
-    const TEST_OWNER_PUBLIC_X: &str = "T4Quc1L6Ogu4N2tTKOvneV1yYnBcmhP89B_RsuFsJZ8";
-
-    fn create_temp_pkg_env_path(test_name: &str) -> PathBuf {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("node-daemon-{test_name}-{unique}"));
-        std::fs::create_dir_all(path.join("pkgs")).unwrap();
-        path
-    }
-
-    fn cleanup_temp_pkg_env_path(path: &Path) {
-        let _ = std::fs::remove_dir_all(path);
-    }
-
-    struct EmptyNameProvider;
-
-    #[async_trait::async_trait]
-    impl name_client::NsProvider for EmptyNameProvider {
-        fn get_id(&self) -> String {
-            "empty-test-provider".to_string()
-        }
-
-        async fn query(
-            &self,
-            name: &str,
-            _record_type: Option<name_client::RecordType>,
-            _from_ip: Option<std::net::IpAddr>,
-        ) -> name_lib::NSResult<name_client::NameInfo> {
-            Ok(name_client::NameInfo::new(name))
-        }
-
-    }
-
-    async fn ensure_name_client_for_tests() {
-        if name_client::GLOBAL_NAME_CLIENT.get().is_none() {
-            let client = name_client::NameClient::new(name_client::NameClientConfig {
-                enable_cache: true,
-                cache_backend: name_client::CacheBackend::Memory,
-                ..Default::default()
-            });
-            let _ = name_client::GLOBAL_NAME_CLIENT.set(client);
-            let _ = name_client::IS_NAME_LIB_INITED.set(true);
-        }
-        let client = name_client::GLOBAL_NAME_CLIENT.get().unwrap();
-        client.add_dns_provider(Box::new(EmptyNameProvider)).await;
-        client.lock_document(
-            DID::new("bns", "alice"),
-            DidDocType::Owner,
-            test_owner_document(),
-            name_client::LockOptions {
-                scope: "node-daemon-test".to_string(),
-                simulate_history: true,
-                ..Default::default()
-            },
-        );
-    }
-
-    fn same_zone_device_ip_options(target_did: &DID) -> ResolveIpOptions {
-        ResolveIpOptions::verified_same_zone_device(VerifiedSameZoneDevice::from_verified_relation(
-            target_did.clone(),
-            DID::new("bns", "alice"),
-            SameZoneEvidenceSource::VerifiedOwnerZoneDeviceRelation,
-        ))
-    }
-
-    fn unique_test_id(prefix: &str) -> String {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        format!("{}-{}", prefix, nanos)
-    }
-
-    fn test_owner_key() -> Jwk {
-        serde_json::from_value(json!({
-            "kty": "OKP",
-            "crv": "Ed25519",
-            "x": "Bb325f2ed0XSxrPS5sKQaX7ylY9Jh9rfevXiidKA1zc"
-        }))
-        .unwrap()
-    }
-
-    fn test_cache_owner_key() -> Jwk {
-        serde_json::from_value(json!({
-            "kty": "OKP",
-            "crv": "Ed25519",
-            "x": TEST_OWNER_PUBLIC_X
-        }))
-        .unwrap()
-    }
-
-    fn test_owner_document() -> EncodedDocument {
-        let owner = OwnerDocument::new(
-            DID::new("bns", "alice"),
-            "alice".to_string(),
-            "alice@test".to_string(),
-            test_cache_owner_key(),
-        );
-        owner
-            .encode(Some(
-                &EncodingKey::from_ed_pem(TEST_OWNER_PRIVATE_KEY.as_bytes()).unwrap(),
-            ))
-            .unwrap()
-    }
-
-    fn test_zone_with_oods(oods: Vec<OODDescriptionString>) -> ZoneDocument {
-        let mut zone_document = ZoneDocument::new(
-            DID::new("web", "test-zone"),
-            DID::new("bns", "test-owner"),
-            test_owner_key(),
-        );
-        zone_document.oods = oods;
-        zone_document
-    }
-
-    #[test]
-    fn first_ood_ignores_gateway_entries() {
-        let zone_document = test_zone_with_oods(vec![
-            OODDescriptionString::new("gate1".to_string(), DeviceNodeType::Gateway, None, None),
-            OODDescriptionString::new("ood1".to_string(), DeviceNodeType::OOD, None, None),
-            OODDescriptionString::new("ood2".to_string(), DeviceNodeType::OOD, None, None),
-        ]);
-
-        assert_eq!(first_ood_name(&zone_document), Some("ood1"));
-        assert!(is_first_ood(&zone_document, "ood1"));
-        assert!(!is_first_ood(&zone_document, "ood2"));
-        assert_eq!(
-            ood_device_names(&zone_document),
-            vec!["ood1".to_string(), "ood2".to_string()]
-        );
-    }
-
-    #[test]
-    fn first_ood_treats_ood_only_as_ood() {
-        let zone_document = test_zone_with_oods(vec![
-            OODDescriptionString::new("gate1".to_string(), DeviceNodeType::Gateway, None, None),
-            OODDescriptionString::new("ood-only".to_string(), DeviceNodeType::OODOnly, None, None),
-            OODDescriptionString::new("ood2".to_string(), DeviceNodeType::OOD, None, None),
-        ]);
-
-        assert_eq!(first_ood_name(&zone_document), Some("ood-only"));
-        assert!(is_first_ood(&zone_document, "ood-only"));
-        assert_eq!(
-            ood_device_names(&zone_document),
-            vec!["ood-only".to_string(), "ood2".to_string()]
-        );
-    }
-
-    fn discovered_node_for_cache(peer_did: DID, endpoint_ip: std::net::IpAddr) -> DiscoveredNode {
-        let mut device_doc = DeviceDocument::new(
-            "ood2",
-            "Bb325f2ed0XSxrPS5sKQaX7ylY9Jh9rfevXiidKA1zc".to_string(),
-        );
-        device_doc.id = peer_did;
-        device_doc.zone_did = Some(DID::new("bns", "alice"));
-        device_doc.owner = DID::new("bns", "alice");
-        let mut device_info = DeviceInfo::from_device_doc(&device_doc);
-        device_info.arch.clear();
-        device_info.os.clear();
-        device_info.update_time = buckyos_get_unix_timestamp();
-        device_info.device_doc.ips.push(endpoint_ip);
-        device_info.all_ip.push(endpoint_ip);
-        let device_doc_jwt = device_doc
-            .encode(Some(
-                &EncodingKey::from_ed_pem(TEST_OWNER_PRIVATE_KEY.as_bytes()).unwrap(),
-            ))
-            .unwrap()
-            .to_string();
-
-        DiscoveredNode {
-            node_id: "ood2".to_string(),
-            device_doc,
-            device_info,
-            device_doc_jwt,
-            addr: std::net::SocketAddr::new(endpoint_ip, 2980),
-            rtcp_port: 2980,
-            last_seen: buckyos_get_unix_timestamp(),
-            from_cache: false,
-        }
-    }
-
-    fn index_test_pkg(pkg_env_path: &Path, unique_name: &str, version: &str) -> (String, String) {
-        let owner = DID::from_str("did:bns:test").unwrap();
-        let pkg_name = format!("{}.{}", PackageEnvConfig::get_default_prefix(), unique_name);
-        let pkg_meta = PackageMeta::new(pkg_name.as_str(), version, "test", &owner, None);
-        let pkg_meta_str = serde_json::to_string(&pkg_meta).unwrap();
-        let (meta_obj_id, _) = pkg_meta.gen_obj_id();
-        let meta_obj_id_str = meta_obj_id.to_string();
-        let meta_db = MetaIndexDb::create_or_open(pkg_env_path.join("pkgs/meta_index.db")).unwrap();
-        let package_id = pkg_meta.get_package_id();
-
-        meta_db
-            .add_pkg_meta(
-                meta_obj_id_str.as_str(),
-                pkg_meta_str.as_str(),
-                pkg_meta.author.as_str(),
-                None,
-            )
-            .unwrap();
-        meta_db
-            .set_pkg_version(
-                package_id.name.as_str(),
-                pkg_meta.author.as_str(),
-                pkg_meta.version.as_str(),
-                meta_obj_id_str.as_str(),
-                pkg_meta.version_tag.as_deref(),
-            )
-            .unwrap();
-
-        (pkg_name, meta_obj_id_str)
-    }
-
-    fn build_static_web_gateway_info(dir_pkg_id: &str, dir_pkg_objid: &str) -> Value {
-        json!({
-            "app_info": {
-                "portal": {
-                    "app_id": "portal",
-                    "dir_pkg_id": dir_pkg_id,
-                    "dir_pkg_objid": dir_pkg_objid
-                }
-            }
-        })
-    }
-
-    #[test]
-    fn static_web_directory_package_requires_exact_object_id() {
-        let app_info = json!({ "dir_pkg_id": "portal-web#1.0.0" });
-        let error = resolve_static_dir_pkg_id(app_info.as_object().unwrap()).unwrap_err();
-        assert!(error.to_string().contains("Package Meta ObjectId"));
-    }
-
-    async fn create_test_store_mgr(base_dir: &Path) -> NamedDataMgr {
-        let store = NamedLocalStore::get_named_store_by_path(base_dir.join("named_store"))
-            .await
-            .unwrap();
-        let store_id = store.store_id().to_string();
-        let store_ref = Arc::new(tokio::sync::Mutex::new(store));
-
-        let store_mgr = NamedDataMgr::new();
-        store_mgr.register_store(store_ref).await;
-        store_mgr
-            .add_layout(StoreLayout::new(
-                1,
-                vec![StoreTarget {
-                    store_id,
-                    device_did: String::new(),
-                    capacity: None,
-                    used: None,
-                    readonly: false,
-                    enabled: true,
-                    weight: 1,
-                }],
-                0,
-                0,
-            ))
-            .await;
-
-        store_mgr
-    }
-
-    #[tokio::test]
-    async fn test_discovered_device_cache_updates_resolve_did_and_ips() {
-        ensure_name_client_for_tests().await;
-        let peer_name = format!("{}.alice", unique_test_id("node-daemon-peer"));
-        let peer_did = DID::new("bns", peer_name.as_str());
-        let endpoint_ip = "192.168.1.22".parse().unwrap();
-        let node = discovered_node_for_cache(peer_did.clone(), endpoint_ip);
-        let mut discovered = HashMap::new();
-        discovered.insert(node.node_id.clone(), node);
-
-        assert!(name_client::resolve_ips(peer_did.to_string().as_str())
-            .await
-            .is_err());
-
-        add_discovered_device_cache(&discovered);
-
-        assert!(name_client::resolve_ips(peer_did.to_string().as_str())
-            .await
-            .is_err());
-        assert_eq!(
-            name_client::resolve_ips_with_options(
-                peer_did.to_string().as_str(),
-                same_zone_device_ip_options(&peer_did),
-            )
-            .await
-            .unwrap(),
-            vec![endpoint_ip]
-        );
-        let resolved_doc = name_client::resolve_did(&peer_did, Some(DidDocType::Device))
-            .await
-            .unwrap();
-        let resolved_device_doc = DeviceDocument::decode(&resolved_doc, None).unwrap();
-        assert_eq!(resolved_device_doc.id, peer_did);
-
-        let resolved_info = name_client::resolve_did_ex(
-            &peer_did,
-            Some(name_client::DOC_TYPE_INFO),
-            name_client::Revision::current(),
-            name_client::ResolveOpts::default(),
-        )
-        .await
-        .unwrap();
-        assert!(resolved_info.type_state.is_none());
-        assert!(!resolved_info.is_disabled());
-    }
-
-    #[tokio::test]
-    async fn test_index_static_dir_pkg_meta_from_named_store_populates_env_meta_db() {
-        let pkg_env_path = create_temp_pkg_env_path("index_static_dir_pkg_meta_from_named_store");
-        let store_mgr = create_test_store_mgr(pkg_env_path.as_path()).await;
-        let owner = DID::from_str("did:bns:test").unwrap();
-        let pkg_name = "portal-web".to_string();
-        let pkg_meta = PackageMeta::new(pkg_name.as_str(), "1.0.0", "test", &owner, None);
-        let (meta_obj_id, pkg_meta_str) = pkg_meta.gen_obj_id();
-        store_mgr
-            .put_object(&meta_obj_id, pkg_meta_str.as_str())
-            .await
-            .unwrap();
-
-        let resolved_pkg_id =
-            PackageId::get_pkgid_with_objid("portal-web#1.0.0", Some(meta_obj_id.clone())).unwrap();
-        index_static_dir_pkg_meta_from_named_store(
-            pkg_env_path.as_path(),
-            resolved_pkg_id.as_str(),
-            &store_mgr,
-        )
-        .await
-        .unwrap();
-
-        let pkg_env = PackageEnv::new(pkg_env_path.clone());
-        let (indexed_meta_obj_id, indexed_meta) = pkg_env
-            .get_pkg_meta(resolved_pkg_id.as_str())
-            .await
-            .unwrap();
-
-        cleanup_temp_pkg_env_path(&pkg_env_path);
-        assert_eq!(indexed_meta_obj_id, meta_obj_id.to_string());
-        assert_eq!(indexed_meta.name, "portal-web");
-        assert_eq!(indexed_meta.version, pkg_meta.version);
-    }
-
-    #[tokio::test]
-    async fn test_ensure_node_gateway_dir_pkgs_installed_accepts_exact_strict_pkg() {
-        let pkg_env_path =
-            create_temp_pkg_env_path("ensure_node_gateway_dir_pkgs_installed_accepts_exact");
-        let (pkg_name, meta_obj_id) = index_test_pkg(&pkg_env_path, "portal-web", "1.0.0");
-        let strict_dir = pkg_env_path
-            .join("pkgs")
-            .join(pkg_name)
-            .join(ObjId::new(meta_obj_id.as_str()).unwrap().to_filename());
-        std::fs::create_dir_all(&strict_dir).unwrap();
-        std::fs::create_dir_all(pkg_env_path.join("portal-web")).unwrap();
-
-        let gateway_info = build_static_web_gateway_info("portal-web", meta_obj_id.as_str());
-        let (installed, result) =
-            ensure_node_gateway_dir_pkgs_installed_in_env(pkg_env_path.as_path(), &gateway_info)
-                .await;
-
-        cleanup_temp_pkg_env_path(&pkg_env_path);
-        result.unwrap();
-        assert!(!installed);
-    }
-
-    #[tokio::test]
-    async fn test_ensure_node_gateway_dir_pkgs_installed_repairs_friendly_path_for_exact_pkg() {
-        let pkg_env_path =
-            create_temp_pkg_env_path("ensure_node_gateway_dir_pkgs_installed_repairs_friendly");
-        let (pkg_name, meta_obj_id) = index_test_pkg(&pkg_env_path, "portal-web", "1.0.0");
-        let strict_dir = pkg_env_path
-            .join("pkgs")
-            .join(pkg_name)
-            .join(ObjId::new(meta_obj_id.as_str()).unwrap().to_filename());
-        std::fs::create_dir_all(&strict_dir).unwrap();
-
-        let gateway_info = build_static_web_gateway_info("portal-web", meta_obj_id.as_str());
-        let (installed, result) =
-            ensure_node_gateway_dir_pkgs_installed_in_env(pkg_env_path.as_path(), &gateway_info)
-                .await;
-        let friendly_is_dir = pkg_env_path.join("portal-web").is_dir();
-
-        cleanup_temp_pkg_env_path(&pkg_env_path);
-        result.unwrap();
-        assert!(installed);
-        assert!(friendly_is_dir);
-    }
-
-    #[tokio::test]
-    async fn test_ensure_node_gateway_dir_pkgs_installed_does_not_accept_friendly_dir_for_exact_pkg(
-    ) {
-        let pkg_env_path =
-            create_temp_pkg_env_path("ensure_node_gateway_dir_pkgs_installed_requires_exact");
-        let (_, meta_obj_id) = index_test_pkg(&pkg_env_path, "portal-web", "1.0.0");
-        let friendly_dir = pkg_env_path.join("portal-web");
-        std::fs::create_dir_all(&friendly_dir).unwrap();
-
-        let gateway_info = build_static_web_gateway_info("portal-web", meta_obj_id.as_str());
-        let (installed, result) =
-            ensure_node_gateway_dir_pkgs_installed_in_env(pkg_env_path.as_path(), &gateway_info)
-                .await;
-
-        cleanup_temp_pkg_env_path(&pkg_env_path);
-        assert!(!installed);
-        let err = result.expect_err("friendly dir should not satisfy exact pkg objid");
-        match err {
-            NodeDaemonErrors::ReasonError(msg) => {
-                assert!(msg.contains("portal-web"));
-                assert!(msg.contains("after install failed") || msg.contains("install static web"));
-            }
-            other => panic!("unexpected error: {}", other),
-        }
-    }
-}
+#[path = "node_daemon_tests.rs"]
+mod tests;

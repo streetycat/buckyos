@@ -9,6 +9,7 @@ import { fetchCurrentAccount, type CurrentAccount } from '../../api/account'
 import { userTypeCanCreateAgents } from '../../api/user_type'
 import { createAgent } from '../../api/user_mgr'
 import { desktopUIStore } from '../../models/DesktopUIDataModel'
+import { appPath, systemAppAddress } from '../standalone/address'
 import { useMobileBackHandler } from '../../desktop/windows/MobileNavContext'
 import { openUsersAgents } from '../users-agents/launch'
 import { ChannelPage } from './ChannelPage'
@@ -21,6 +22,7 @@ import {
   useAgentNameCheck,
   useAgentRuntimeDirectory,
   useAgentTemplates,
+  useBecomesMainAgent,
   useOwnProfile,
   useProductInfo,
   writeStoredDraft,
@@ -31,15 +33,18 @@ import {
   AGENT_SETUP_PAGES,
   applyTemplateToDraft,
   buildAgentCreateRequest,
+  chosenExtraRuntimes,
   classifyAgentError,
   draftDisplayName,
   isTelegramBotToken,
   newAgentSetupDraft,
   ownerChannelBinding,
+  AGENT_SETUP_APP_ID,
   pickTemplate,
   runsOnHost,
   templatesForLoader,
   usableImageUrl,
+  withMainAgentRule,
   type AgentSetupDraft,
   type AgentSetupPage,
   type AgentSetupSource,
@@ -58,9 +63,9 @@ const stepGroups: Array<{ key: string; pages: AgentSetupPage[] }> = [
 
 /** Sends the user to sign in again and brings them back to this wizard; the draft stays in storage. */
 function relogin(source: AgentSetupSource, agentId: string | null) {
-  const back = new URL('/', window.location.origin)
-  back.searchParams.set('agent_setup', source)
-  if (agentId) back.searchParams.set('agent_id', agentId)
+  const back = desktopUIStore.isStandalone()
+    ? new URL(systemAppAddress(AGENT_SETUP_APP_ID, appPath('', { source, agent_id: agentId })), window.location.origin)
+    : new URL(`/?${new URLSearchParams({ agent_setup: source, ...(agentId ? { agent_id: agentId } : {}) })}`, window.location.origin)
   const login = new URL('/login', window.location.origin)
   login.searchParams.set('redirect_url', back.toString())
   window.location.assign(login.toString())
@@ -101,7 +106,11 @@ function WizardFrame({ children, footer, page }: { children: React.ReactNode; fo
   const { t } = useI18n()
   return (
     <div className="flex h-full min-h-0 flex-col bg-[color:var(--cp-bg)]" data-testid="agent-setup">
-      <header className="shrink-0 border-b px-4 pb-3 pt-4 sm:px-6" style={{ borderColor: 'var(--cp-border)' }}>
+      {/* On a phone the host's title row floats over the top and its bars over the bottom (`--buckyos-inset-*`). */}
+      <header
+        className="shrink-0 border-b px-4 pb-3 sm:px-6"
+        style={{ borderColor: 'var(--cp-border)', paddingTop: 'calc(1rem + var(--buckyos-inset-top, 0px))' }}
+      >
         <div className="mx-auto max-w-2xl">
           {/* On phones the shell's title bar already names the app. */}
           <div className={clsx('items-center gap-2', page ? 'hidden sm:flex' : 'flex')}>
@@ -116,7 +125,10 @@ function WizardFrame({ children, footer, page }: { children: React.ReactNode; fo
         <div className="mx-auto max-w-2xl">{children}</div>
       </div>
       {footer ? (
-        <footer className="shrink-0 border-t px-4 py-3 sm:px-6" style={{ borderColor: 'var(--cp-border)' }}>
+        <footer
+          className="shrink-0 border-t px-4 pt-3 sm:px-6"
+          style={{ borderColor: 'var(--cp-border)', paddingBottom: 'calc(0.75rem + var(--buckyos-inset-bottom, 0px))' }}
+        >
           <div className="mx-auto flex max-w-2xl flex-wrap items-center justify-end gap-2">{footer}</div>
         </footer>
       ) : null}
@@ -127,10 +139,13 @@ function WizardFrame({ children, footer, page }: { children: React.ReactNode; fo
 export function AgentSetupWizard({
   source,
   agentId,
+  templateId,
   windowId,
 }: {
   source: AgentSetupSource
   agentId?: string
+  /** Preselected: a template just installed. */
+  templateId?: string
   windowId?: string
 }) {
   const { t } = useI18n()
@@ -180,24 +195,27 @@ export function AgentSetupWizard({
       </WizardFrame>
     )
   }
-  return <WizardBody account={account.account} source={source} initialAgentId={agentId ?? null} windowId={windowId} />
+  return <WizardBody account={account.account} source={source} initialAgentId={agentId ?? null} initialTemplateId={templateId ?? null} windowId={windowId} />
 }
 
 function WizardBody({
   account,
   source,
   initialAgentId,
+  initialTemplateId,
   windowId,
 }: {
   account: CurrentAccount
   source: AgentSetupSource
   initialAgentId: string | null
+  initialTemplateId: string | null
   windowId?: string
 }) {
   const { t } = useI18n()
-  const [draft, setDraft] = useState<AgentSetupDraft>(
-    () => readStoredDraft(account.user_id, source) ?? newAgentSetupDraft(source, crypto.randomUUID()),
-  )
+  const [draft, setDraft] = useState<AgentSetupDraft>(() => {
+    const draft = readStoredDraft(account.user_id, source) ?? newAgentSetupDraft(source, crypto.randomUUID())
+    return initialTemplateId ? { ...draft, templateId: initialTemplateId } : draft
+  })
   const [statusAgentId, setStatusAgentId] = useState<string | null>(() => initialAgentId ?? draft.submittedAgentId)
   const [botToken, setBotToken] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -208,6 +226,8 @@ function WizardBody({
   const directory = runtimeDirectory.state.status === 'ready' ? runtimeDirectory.state.directory : null
   const host = directory?.runtimes.find((offer) => offer.runtime_id === 'host') ?? null
   const ownProfile = useOwnProfile(account.user_id)
+  const mainAgent = useBecomesMainAgent(account.user_id)
+  const becomesMain = mainAgent.becomesMain
   const product = useProductInfo()
   // From the desktop guide an untouched `jarvis` follows the suggestion the name check returns.
   const nameCheck = useAgentNameCheck(draft.name, statusAgentId === null, (result) => {
@@ -230,7 +250,8 @@ function WizardBody({
     [templates.state],
   )
   const selectedTemplate = pickTemplate(compatibleTemplates, draft.templateId)
-  const effectiveDraft = selectedTemplate ? applyTemplateToDraft(draft, selectedTemplate) : draft
+  const ruledDraft = withMainAgentRule(draft, becomesMain)
+  const effectiveDraft = selectedTemplate ? applyTemplateToDraft(ruledDraft, selectedTemplate) : ruledDraft
   const templateIcon = usableImageUrl(selectedTemplate?.icon)
   const displayName = draftDisplayName(effectiveDraft)
   const telegramIdentity = ownProfile.state.status === 'ready' ? ownerChannelBinding(ownProfile.state.detail, 'telegram') : null
@@ -259,7 +280,7 @@ function WizardBody({
     if (submitting || runtimeDirectory.state.status !== 'ready') return
     setSubmitting(true)
     setSubmitError(null)
-    const request = buildAgentCreateRequest({ ...effectiveDraft, channel }, botToken, host, directory)
+    const request = buildAgentCreateRequest({ ...effectiveDraft, channel }, botToken, host, directory, becomesMain)
     const { data, error } = await createAgent(request)
     setSubmitting(false)
     if (data) {
@@ -287,6 +308,12 @@ function WizardBody({
     if (classified.kind === 'owner_identity_missing') {
       setDraft((current) => ({ ...current, ...freshKey, page: 'channel' }))
       ownProfile.reload()
+      setSubmitError(classified)
+      return
+    }
+    if (classified.kind === 'main_agent_read_only') {
+      setDraft((current) => ({ ...current, ...freshKey, page: 'permissions' }))
+      mainAgent.reload()
       setSubmitError(classified)
       return
     }
@@ -337,17 +364,17 @@ function WizardBody({
         <Alert
           severity="info"
           data-testid="agent-setup-slot-occupied"
-          action={<Button size="small" variant="text" onClick={() => { void openUsersAgents({ entityId: slot.agent_id }); closeWindow() }}>{t('agentSetup.slot.manage')}</Button>}
         >
           <p className="font-semibold">{t('agentSetup.slot.title')}</p>
           <p>{t('agentSetup.slot.occupied', undefined, { agent: slot.agent_id })}</p>
+          <Button size="small" variant="text" sx={{ mt: 1, whiteSpace: 'nowrap' }} onClick={() => { void openUsersAgents({ entityId: slot.agent_id }); closeWindow() }}>{t('agentSetup.slot.manage')}</Button>
         </Alert>
       </WizardFrame>
     )
   }
 
   const nameReady = nameCheck.state.status === 'checked' && nameCheck.state.result.available
-  const tokenReady = channel === 'telegram' && isTelegramBotToken(botToken)
+  const channelReady = channel === 'none' || isTelegramBotToken(botToken)
   const relogHere = () => relogin(source, null)
 
   const yes = t('agentSetup.yes')
@@ -360,7 +387,7 @@ function WizardBody({
     [t('agentSetup.loader.label'), 'OpenDAN'],
     [t('agentSetup.template.label'), selectedTemplate ? `${selectedTemplate.show_name || selectedTemplate.name} v${selectedTemplate.version}` : '-'],
     [t('agentSetup.template.autoUpdate'), effectiveDraft.templateAutoUpdate ? yes : no],
-    [t('agentSetup.confirm.channel'), t('agentSetup.summary.channelOptional')],
+    [t('agentSetup.confirm.channel'), t('agentSetup.summary.channelNext')],
   ]
 
   const back = pageIndex > 0 ? (
@@ -395,7 +422,8 @@ function WizardBody({
     case 'permissions':
       body = (
         <PermissionsPage
-          draft={draft}
+          draft={ruledDraft}
+          becomesMain={becomesMain}
           update={update}
           account={account}
           host={host}
@@ -438,23 +466,7 @@ function WizardBody({
           onBotTokenChange={setBotToken}
         />
       )
-      footer = (
-        <>
-          {back}
-          <span className="flex-1" />
-          <Button
-            variant="outlined"
-            data-testid="agent-setup-skip-channel"
-            onClick={() => {
-              setBotToken('')
-              setDraft((current) => ({ ...current, channel: 'none', page: 'confirm' }))
-            }}
-          >
-            {t('agentSetup.channel.skip')}
-          </Button>
-          {next(tokenReady, 'confirm')}
-        </>
-      )
+      footer = <>{back}{next(channelReady, 'confirm')}</>
       break
     case 'confirm':
       body = (
@@ -481,6 +493,8 @@ function WizardBody({
             avatarFallback={templateIcon}
             host={host}
             onHost={runsOnHost(effectiveDraft, host, directory)}
+            extraRuntimes={chosenExtraRuntimes(effectiveDraft, directory)}
+            becomesMain={becomesMain}
           />
         </>
       )

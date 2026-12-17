@@ -6,12 +6,14 @@
  * one user: a change in one tab reaches the other as a `storage` event, the
  * way a TaskMgr kevent would.
  */
-import { NOTIFY_CHOICE_CONTROL_ID, NOTIFY_INTENT, NOTIFY_TEXT_CONTROL_ID, notifySessionId, type CanonValue, type HumanTaskPrompt, type MessageObject, type NotifyCategory, type NotifyKind, type NotifyLevel, type NotifyMessageData, type NotifySource, type NotifyStatus } from '../protocol/msgobj'
+import { NOTIFY_CHOICE_CONTROL_ID, NOTIFY_INTENT, NOTIFY_TEXT_CONTROL_ID, notifyCategorySessionId, type HumanTaskPrompt, type NotifyCategory, type NotifyKind, type NotifyLevel, type NotifyMessageData, type NotifySource, type NotifyStatus, type ndn } from 'buckyos'
+import type { MessageObject } from '../../../components/conversation/model/msgobj'
 import { isNotifyClosed, NOTIFY_ACTION_DISMISS, TASK_ERR_ALREADY_COMPLETED, TASK_ERR_REVISION_CONFLICT, type NotifyAnswer, type NotifyResult, type NotifyView } from '../notify/model'
 import type { NotifyBackend, NotifyListQuery, NotifyTaskState } from '../notify/watch'
 import { sessionKey } from '../sessionModel'
 import type { Entity, Session } from '../types'
-import { getMockEntityDid, MOCK_SELF_DID } from './data'
+import { getMockEntityDid } from './data'
+import { MOCK_SELF_DID } from '../../../components/conversation/mock/ids'
 
 /** The system notify sender of the mock zone (its Zone DID). */
 export const MOCK_NOTIFY_SENDER = 'did:web:zone.buckyos.mock'
@@ -108,7 +110,7 @@ const copyId = (id: string) => `msg-${id}-copy`
 
 function seedNotify(seed: Seed, now: number): MockNotify {
   const at = now - seed.minutesAgo * MINUTE
-  const category = notifySessionId(seed.category)
+  const category = notifyCategorySessionId(seed.category)
   const view: MockNotify['view'] = {
     notify_id: seed.id,
     url: `/messagehub?notify=${seed.id}`,
@@ -165,9 +167,9 @@ function message(notify: MockNotify, home: boolean, now: number): MessageObject 
     from: home ? MOCK_NOTIFY_SENDER : CODER,
     to: [MOCK_SELF_DID],
     to_session: sessionId,
-    kind: 'notify',
+    kind: view.question ? 'chat' : 'notify',
     created_at_ms: Math.min(view.created_at_ms, now),
-    content: { title: view.prompt.title, format: 'text/plain', content: plainText(view), machine: { intent: NOTIFY_INTENT, data: structuredClone(data) as unknown as Record<string, CanonValue> } },
+    content: { title: view.prompt.title, format: 'text/plain', content: plainText(view), machine: { intent: view.question ? 'buckyos.agent.question' : NOTIFY_INTENT, data: structuredClone(data) as unknown as Record<string, ndn.CanonValue> } },
     ui_message_id: home ? homeId(view.notify_id) : copyId(view.notify_id),
     ui_session_id: sessionId,
     ...(home ? {} : { ui_sender_name: 'CodeAssistant' }),
@@ -211,7 +213,7 @@ export function mockNotifySessions(now: number): Session[] {
   }
   const unread = (category: NotifyCategory) => SEEDS.filter(seed => seed.category === category && UNREAD_HOME.has(seed.id)).length
   return [
-    ...(['todo', 'agent', 'app'] as const).map(category => session(notifySessionId(category), MOCK_NOTIFY_SENDER, titles[category], unread(category))),
+    ...(['todo', 'agent', 'app'] as const).map(category => session(notifyCategorySessionId(category), MOCK_NOTIFY_SENDER, titles[category], unread(category))),
     session(MOCK_NOTIFY_AGENT_SESSION, CODER, 'Docs Preview', SEEDS.filter(seed => seed.copy).length),
   ]
 }
@@ -307,7 +309,8 @@ export class MockNotifyBackend implements NotifyBackend {
 
   async list(query: NotifyListQuery) {
     const views = Object.values(this.load()).map(notify => this.viewOf(notify))
-      .filter(view => !query.status || query.status.includes(view.status))
+      .filter(view => query.include_questions || view.delivery_mode !== 'conversation_only')
+      .filter(view => (!query.status || query.status.includes(view.status)) && (!query.kind || view.kind === query.kind) && (!query.agent_did || view.source.agent_did === query.agent_did) && (!query.session_id || view.source.session_id === query.session_id) && (!query.goal_id || view.source.goal_id === query.goal_id))
       .sort((a, b) => b.created_at_ms - a.created_at_ms)
     return views.slice(0, query.limit ?? 50)
   }
@@ -384,6 +387,27 @@ export class MockNotifyBackend implements NotifyBackend {
     const now = Date.now()
     Object.assign(task, { phase: 'Terminal', outcome: 'Succeeded', revision: task.revision + 1, completedAt: now, committedBy: `${by}|${via}`, result: { kind: 'human', action: answer.dismiss ? NOTIFY_ACTION_DISMISS : 'answer', values: { ...(answer.option ? { option: answer.option } : {}), ...(answer.text ? { text: answer.text } : {}) }, submitted_by: by, submitted_at: now } })
     this.save(state, notifyId)
+  }
+
+  /** An Agent asks (`ask_user`): an open `input` answered in words. Returns its id. */
+  ask(source: NotifySource, title: string): string {
+    const state = this.load()
+    const id = `nt-ask-${Object.keys(state).length + 1}`
+    state[id] = seedNotify({ id, kind: 'input', category: 'agent', title, source, minutesAgo: 0 }, Date.now())
+    this.save(state, id)
+    return id
+  }
+
+  askInChat(title: string) {
+    const id = this.ask(agent({ event_type: 'agent.question', call_id: 'mock-ask', conversation }), title)
+    const [state, notify] = this.record(id)
+    const view = notify.view
+    delete view.home
+    view.question = { owner: MOCK_SELF_DID, from: CODER, session_id: MOCK_NOTIFY_AGENT_SESSION, record_id: 'rec-' + id, msg_id: copyId(id) }
+    view.delivery_mode = 'conversation_only'
+    view.activity_policy = 'hidden'
+    this.save(state, id)
+    return { id, chat: message(notify, false, Date.now()) }
   }
 
   /** The sender or the sweeper closes it: `expired`, or canceled with a reason. */

@@ -1,5 +1,6 @@
 import type { Translate } from '../datamodel/format'
 import type { EffectiveTag, FeedItemView, ReaderIdentity, ReadingEntry } from '../datamodel/types'
+import { ndn } from 'buckyos'
 import type { PreviewReaderKey } from '../store/context'
 
 export const GENERATION_TAGS = new Set(['ai_full', 'ai_assisted', 'low_quality'])
@@ -32,26 +33,31 @@ export function tagLabel(t: Translate, tag: EffectiveTag): string {
     case 'low_quality':
       return inferred ? t('homestation.tags.lowQualityInferred', 'Possibly low quality · local inference') : t('homestation.tags.lowQuality', 'Low quality')
     default:
-      return `#${tag.label}`
+      return ndn.feedTagDimension(tag.tag) === 'topic' ? `#${tag.label}` : ndn.feedTagValue(tag.label)
   }
 }
 
+/** The status a post carries (F7): the preset as its ID (the system list has no labels yet) and the post's own words. */
+export function statusLabel(status: ndn.FeedUserStatus | undefined): string {
+  return [status?.preset, status?.text?.trim()].filter(Boolean).join(' · ')
+}
+
 export function reasonLabel(t: Translate, reading: ReadingEntry): string {
-  const ref = reading.reason.refs.find(entry => entry.kind !== 'intent') ?? reading.reason.refs[0]
-  const intent = reading.reason.refs.find(entry => entry.kind === 'intent')
-  const name = ref?.label ?? ''
+  const name = reading.reason.refs[0]?.label ?? ''
   switch (reading.reason.code) {
     case 'followed':
       return t('homestation.reason.followed', 'Because you follow {{name}}', { name })
     case 'friend':
       return t('homestation.reason.friend', 'From your friend {{name}}', { name })
     case 'subscription':
-      return intent ? t('homestation.reason.intent', 'Matches your subscription “{{name}}”', { name: intent.label }) : t('homestation.reason.subscription', 'From your subscription {{name}}', { name })
+      return t('homestation.reason.subscription', 'From your subscription {{name}}', { name })
     case 'collector':
       return t('homestation.reason.collector', 'Recommended by collector {{name}}', { name })
     case 'topic':
       return t('homestation.reason.topic', 'Matches your topic {{name}}', { name })
     case 'rule':
       return t('homestation.reason.rule', 'Shown by your rule {{name}}', { name })
+    case 'own':
+      return t('homestation.reason.own', 'You posted this')
   }
 }

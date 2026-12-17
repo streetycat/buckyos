@@ -1,12 +1,12 @@
-/* PDF import (doc/workspace/BuckyOS AI Workspace PDF 导入与放映方案讨论.md §10 P0): a three-page PDF of mixed
+/* PDF import (design/workspace/BuckyOS AI Workspace PDF 导入与放映方案讨论.md §10 P0): a three-page PDF of mixed
  * proportions (a coloured slide with text, a picture and a box; a slide whose Chinese text uses a predefined CMap and
  * a font the file does not embed; a portrait page) imported from the main menu becomes one new canvas with three page
  * groups and a presentation path; its text is editable, its picture an asset, and the show crops each step to its
  * page. A dropped PDF first asks whether it is a file or pages. Screenshots go to test-results/aiworkspace-pdf/. */
 
 import type { Page } from '@playwright/test'
-import { mainMenu, openCanvas, test, expect, type Api } from './fixtures'
-import { deck } from './pdfFiles'
+import { chooseFromDevice, chooseFromZone, mainMenu, openCanvas, openWorkspacePage, test, expect, type Api } from './fixtures'
+import { deck, spacedText, overflowText } from './pdfFiles'
 
 const ALICE = 'tok-alice'
 const SHOTS = 'test-results/aiworkspace-pdf'
@@ -43,9 +43,7 @@ test('PI-01 a three-page PDF from the main menu: one canvas, page groups with ed
   test.setTimeout(120_000)
   const ws = await canvasWorkspace(api, `pi-01 ${Date.now()}`)
   await openCanvas(page, ALICE, ws.workspace_id)
-  const chooser = page.waitForEvent('filechooser')
-  await mainMenu(page, 'aiws-menu-insert', 'aiws-menu-import-pdf')
-  await (await chooser).setFiles({ name: 'deck.pdf', mimeType: 'application/pdf', buffer: deck() })
+  await chooseFromZone(page, () => mainMenu(page, 'aiws-menu-insert', 'aiws-menu-import-file', 'aiws-menu-import-pdf'), { name: 'deck.pdf', mimeType: 'application/pdf', buffer: deck() })
   const dialog = page.getByTestId('aiws-pdf-dialog')
   await expect(dialog.getByTestId('aiws-pdf-pages')).toContainText('共 3 页')
   await expect(dialog.getByTestId('aiws-pdf-preview')).toBeVisible()
@@ -114,6 +112,7 @@ test('PI-01 a three-page PDF from the main menu: one canvas, page groups with ed
   await expect(page.getByTestId(`aiws-canvas-block-${groups[0].entity_id}`)).toBeVisible()
   await page.screenshot({ path: `${SHOTS}/pi01-canvas.png` })
   const titleBlock = page.getByTestId(`aiws-canvas-block-${title!.e.entity_id}`)
+  await expect(titleBlock.locator('svg.aiws-pdf-text text')).toContainText(['Quarterly Review'])
   await titleBlock.dblclick()
   const editor = page.getByTestId(`aiws-shape-edit-${title!.e.entity_id}`)
   if (!(await editor.isVisible())) await titleBlock.dblclick()
@@ -122,10 +121,12 @@ test('PI-01 a three-page PDF from the main menu: one canvas, page groups with ed
   await page.keyboard.type('Annual Review')
   await page.keyboard.press('Enter')
   await expect.poll(async () => (await api.read(ALICE, ws.workspace_id, title!.e.entity_id)).content.payload.config.text).toBe('Annual Review')
+  await expect(titleBlock.locator('svg.aiws-pdf-text')).toHaveCount(0)
+  await expect.poll(async () => (await api.read(ALICE, ws.workspace_id, title!.e.entity_id)).content.payload.config.pdf_source.text_layout).toBeUndefined()
   await page.keyboard.press('Escape')
 
   // the show: step 2 crops the stage to page 2 (a 16:9 page on a 16:9 stage fills it)
-  await mainMenu(page, 'aiws-top-play')
+  await mainMenu(page, 'aiws-menu-collab', 'aiws-top-play')
   await expect(page.getByTestId('aiws-start-show')).toBeVisible()
   await page.getByTestId('aiws-start-show-go').click()
   await expect(page.getByTestId('aiws-show')).toBeVisible({ timeout: 30_000 })
@@ -187,4 +188,161 @@ test('PI-02 a dropped PDF asks: inserted as a file, or cancelled without writing
   const fileRef = (await api.read(ALICE, ws.workspace_id, file.source_id)).content.payload.object_id
   const kept = children(after, surface.content_folder_id).find((e) => e.media_type === 'application/pdf')
   expect((await api.read(ALICE, ws.workspace_id, kept.entity_id)).content.payload.object_id).toBe(fileRef)
+})
+
+test('PI-03 editable PDF keeps fragment gaps and compressed advances after import and refresh', async ({ page, api }) => {
+  test.setTimeout(120_000)
+  const ws = await canvasWorkspace(api, `pi-03 ${Date.now()}`)
+  await openCanvas(page, ALICE, ws.workspace_id)
+  await chooseFromDevice(page, () => mainMenu(page, 'aiws-menu-insert', 'aiws-menu-import-file', 'aiws-menu-import-pdf'), { name: 'spaced.pdf', mimeType: 'application/pdf', buffer: spacedText() })
+  const dialog = page.getByTestId('aiws-pdf-dialog')
+  await expect(dialog.getByTestId('aiws-pdf-pages')).toContainText('共 1 页')
+  await dialog.getByTestId('aiws-pdf-start').click()
+  await expect(dialog).toHaveCount(0, { timeout: 60_000 })
+  const report = page.getByTestId('aiws-import-report')
+  await expect(report).toHaveCount(0)
+  const outline = await api.outline(ALICE, ws.workspace_id)
+  const configs = await Promise.all(outline.filter((e: Json) => e.view_type === 'shape' && !e.deleted).map(async (e: Json) => ({ id: e.entity_id, config: (await api.read(ALICE, ws.workspace_id, e.entity_id)).content.payload.config })))
+  const fragments = configs.flatMap(({ id, config }) => (config.pdf_source?.text_layout?.spans ?? []).map((span: Json) => ({ id, span })))
+  const hello = fragments.find(({ span }) => span.text === 'hello')!
+  const world = fragments.find(({ span }) => span.text === 'world')!
+  const compressed = fragments.find(({ span }) => span.text === 'MMMMMMMM')!
+  expect(hello).toBeTruthy()
+  expect(world).toBeTruthy()
+  expect(compressed).toBeTruthy()
+  expect(world.id).toBe(hello.id)
+  expect(world.span.x - hello.span.x - hello.span.width).toBeCloseTo(1.7 * 6.4, 1)
+  expect(compressed.span.width).toBeCloseTo(8 * 0.833 * 20 * 0.5 * 6.4, 1)
+  expect(compressed.span.size).toBe(128)
+  const check = async () => {
+    for (const { id, span } of [hello, world, compressed]) {
+      const rendered = page.getByTestId(`aiws-shape-${id}`).locator('svg.aiws-pdf-text text').filter({ hasText: new RegExp(`^${span.text}$`) })
+      await expect(rendered).toHaveCount(1)
+      const geometry = await rendered.evaluate((node) => {
+        const el = node as SVGTextElement
+        const first = el.getStartPositionOfChar(0), last = el.getEndPositionOfChar(el.getNumberOfChars() - 1)
+        return { x: first.x, y: first.y, advance: last.x - first.x }
+      })
+      expect(geometry.x).toBeCloseTo(span.x, 1)
+      expect(geometry.y).toBeCloseTo(span.y, 1)
+      expect(geometry.advance).toBeCloseTo(span.width, 1)
+    }
+  }
+  await check()
+  await page.screenshot({ path: `${SHOTS}/pi03-fragment-layout.png` })
+  const imported = outline.find((e: Json) => e.kind === 'surface' && e.entity_id !== 'sf-p' && !e.deleted)
+  await openWorkspacePage(page, ALICE, ws.workspace_id, imported.entity_id)
+  await page.reload()
+  await check()
+})
+
+test('PI-04 layout overflow preserves the opaque background and all text in one page raster', async ({ page, api }) => {
+  test.setTimeout(120_000)
+  const ws = await canvasWorkspace(api, `pi-04 ${Date.now()}`)
+  await openCanvas(page, ALICE, ws.workspace_id)
+  await chooseFromDevice(page, () => mainMenu(page, 'aiws-menu-insert', 'aiws-menu-import-file', 'aiws-menu-import-pdf'), { name: 'overflow.pdf', mimeType: 'application/pdf', buffer: overflowText() })
+  const dialog = page.getByTestId('aiws-pdf-dialog')
+  await expect(dialog.getByTestId('aiws-pdf-pages')).toContainText('共 1 页')
+  await dialog.getByTestId('aiws-pdf-start').click()
+  await expect(dialog).toHaveCount(0, { timeout: 60_000 })
+  const report = page.getByTestId('aiws-import-report')
+  await expect(report.locator('[data-kind="pdf_text_layout_limit"]')).toBeVisible()
+  await report.getByTestId('aiws-import-report-close').click()
+  const outline = await api.outline(ALICE, ws.workspace_id)
+  const surface = outline.find((e: Json) => e.kind === 'surface' && e.entity_id !== 'sf-p' && !e.deleted)
+  const group = children(outline, surface.entity_id)[0]
+  const objects = children(outline, group.entity_id)
+  expect(objects.map((e: Json) => e.view_type)).toEqual(['frame', 'asset'])
+  const raster = objects[1]
+  const config = (await api.read(ALICE, ws.workspace_id, raster.entity_id)).content.payload.config
+  expect(config.pdf_source.kind).toBe('raster')
+  const block = page.getByTestId(`aiws-canvas-block-${raster.entity_id}`)
+  const image = block.locator('img')
+  await expect(image).toBeVisible()
+  const pixels = await image.evaluate(async (node) => {
+    const image = node as HTMLImageElement
+    await image.decode()
+    const canvas = document.createElement('canvas')
+    canvas.width = image.naturalWidth
+    canvas.height = image.naturalHeight
+    const ctx = canvas.getContext('2d')!
+    ctx.drawImage(image, 0, 0)
+    const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height)
+    let dark = 0, gray = 0
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] < 240) continue
+      if (data[i] < 80 && data[i + 1] < 80 && data[i + 2] < 80) dark++
+      if (data[i] > 120 && data[i] < 190 && Math.abs(data[i] - data[i + 1]) < 3 && Math.abs(data[i] - data[i + 2]) < 3) gray++
+    }
+    return { dark, gray }
+  })
+  expect(pixels.dark).toBeGreaterThan(1000)
+  expect(pixels.gray).toBeGreaterThan(10000)
+  await page.screenshot({ path: `${SHOTS}/pi04-overflow-background.png` })
+})
+
+test('PI-05 an import is one Commit, sent in parts: a refused one leaves nothing; one undo takes it back, one redo restores it', async ({ page, api }) => {
+  test.setTimeout(120_000)
+  const ws = await canvasWorkspace(api, `pi-05 ${Date.now()}`)
+  await openCanvas(page, ALICE, ws.workspace_id)
+  // parts of 4 KB: this three-page import goes through `doc.stage` the way a 30 MB one does
+  await page.evaluate(() => {
+    const w = window as unknown as { __aiwsTestHooks?: Record<string, unknown> }
+    w.__aiwsTestHooks ??= { editors: {} }
+    w.__aiwsTestHooks.commitPartBytes = 4096
+  })
+  const sent: string[] = []
+  let refuse = true
+  await page.route('**/kapi/aiworkspace', async (route) => {
+    let body: Json = null
+    try { body = route.request().postDataJSON() } catch { /* not JSON */ }
+    if (body?.method === 'doc.stage' || body?.method === 'doc.commit') sent.push(body.method)
+    if (refuse && body?.method === 'doc.commit' && Array.isArray(body.params?.staged)) {
+      await route.fulfill({ json: { result: { status: 'rejected', code: 'QUOTA_LIMIT', retryable: false, detail: 'the workspace is full', errors: [{ code: 'QUOTA_LIMIT', retryable: false, detail: 'the workspace is full' }] }, sys: [body.sys?.[0]] } })
+      return
+    }
+    await route.continue()
+  })
+  const start = async () => {
+    await chooseFromZone(page, () => mainMenu(page, 'aiws-menu-insert', 'aiws-menu-import-file', 'aiws-menu-import-pdf'), { name: 'deck.pdf', mimeType: 'application/pdf', buffer: deck() })
+    const dialog = page.getByTestId('aiws-pdf-dialog')
+    await expect(dialog.getByTestId('aiws-pdf-pages')).toContainText('共 3 页')
+    await dialog.getByTestId('aiws-pdf-start').click()
+    await expect(dialog).toHaveCount(0, { timeout: 60_000 })
+  }
+  const live = async () => (await api.outline(ALICE, ws.workspace_id)).filter((e: Json) => !e.deleted)
+  const before = await live()
+  const head = await api.headSeq(ALICE, ws.workspace_id)
+
+  // the final commit is refused: no canvas, no pages, no path — and nothing to undo
+  await start()
+  const report = page.getByTestId('aiws-import-report')
+  await expect(report.getByTestId('aiws-import-error')).toContainText('导入没有写入')
+  await expect(report.getByTestId('aiws-import-error')).toContainText('QUOTA_LIMIT')
+  await report.getByTestId('aiws-import-report-close').click()
+  expect(sent.filter((m) => m === 'doc.stage').length).toBeGreaterThan(1)
+  expect(await api.headSeq(ALICE, ws.workspace_id)).toBe(head)
+  expect((await live()).map((e: Json) => e.entity_id).sort()).toEqual(before.map((e: Json) => e.entity_id).sort())
+
+  // accepted: every part, one Commit
+  refuse = false
+  sent.length = 0
+  await start()
+  await expect.poll(async () => (await live()).filter((e: Json) => e.kind === 'surface').length).toBe(2)
+  expect(sent.filter((m) => m === 'doc.commit')).toHaveLength(1)
+  expect(sent.filter((m) => m === 'doc.stage').length).toBeGreaterThan(1)
+  expect(await api.headSeq(ALICE, ws.workspace_id)).toBe(head + 1)
+  const imported = await live()
+  expect(imported.some((e: Json) => e.type_id === 'buckyos.show-path')).toBe(true)
+  await report.getByTestId('aiws-import-report-close').click()
+  await expect(page.getByTestId('aiws-undo')).toHaveText(/撤销 1/)
+
+  // one undo: the canvas, its pages, the kept file and the path are gone together
+  await page.getByTestId('aiws-undo').click()
+  await expect.poll(async () => (await live()).map((e: Json) => e.entity_id).sort()).toEqual(before.map((e: Json) => e.entity_id).sort())
+  expect(await api.headSeq(ALICE, ws.workspace_id)).toBe(head + 2)
+  // one redo: all of it back
+  await page.getByTestId('aiws-redo').click()
+  await expect.poll(async () => (await live()).map((e: Json) => e.entity_id).sort()).toEqual(imported.map((e: Json) => e.entity_id).sort())
+  expect(await api.headSeq(ALICE, ws.workspace_id)).toBe(head + 3)
 })

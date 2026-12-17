@@ -92,7 +92,6 @@ export type FileEntryId = string
 export type ListItemKey = string
 export type CollectionId = string
 export type TopicId = string
-export type DeviceId = string
 export type LocationUrl = string
 export type DfsPath = string
 export type ISODateTime = string
@@ -127,9 +126,19 @@ Every tab and pane stores a canonical URL:
 | <code>dfs://</code> | Folder | <code>dfs:///home/Pictures</code> |
 | <code>view://</code> | View | <code>view://recent</code>, <code>view://topic/topic-kyoto</code> |
 | <code>collection://</code> | Collection/group | <code>collection://reading-list/papers</code> |
+| <code>device://</code> | The computer behind a Desktop Lite node (NFSP <code>host</code> realm) | <code>device://w3f2a9c1d07/Users/alice</code>, Windows <code>device://w3f2a9c1d07/C:/Users</code> |
 
-Bare paths normalize to <code>dfs://</code>. DFS locations are displayed as bare paths; other locations retain
-their scheme. Trailing slashes are removed except for the root.
+Bare paths normalize to <code>dfs://</code>. DFS locations are displayed as bare paths; computer
+locations as readable <code>file:///</code> URIs (never as <code>device://</code>); other locations
+retain their scheme. Trailing slashes are removed except for the root.
+
+The <code>device://</code> authority is not a node name: it is the Files window's sudo-session key
+(<code>data/hostRealm.ts</code>). The computer is unlocked per window with BuckyOS sudo, so the global
+reader registry, the folder-op router and the Preview resolvers find that window's connection from
+the URL alone; another window, or the same window after it relocked, does not reach it. "Copy path"
+gives the RFC 8089 <code>file:///</code> URI of a computer location (percent-encoded like Node's
+<code>pathToFileURL</code>), and the address bar accepts a pasted <code>file:</code> URI (encoded or
+not) and opens the matching computer folder in the window.
 
 ~~~ts
 export interface CollectionUrlParts {
@@ -205,11 +214,11 @@ export interface FileEntry {
   kind: FileKind
   /** Current original DFS/display location, not persistent identity. */
   path: DfsPath | LocationUrl
-  /** Prototype-only device anchor until device:// or referral integration exists. */
-  devicePath?: string
   /** Externally usable URL supplied by access metadata. */
   publicUrl?: string
   thumbnailUrl?: string
+  /** The backend's read address (the computer's are expiring capability URLs). */
+  readUrl?: string
   operations?: Partial<Record<'rename' | 'move' | 'delete' | 'download' | 'share' | 'copy',
     'available' | 'denied' | 'unsupported' | 'loading'>>
   /** Omitted for folders and when the source did not request base attributes. */
@@ -241,6 +250,11 @@ strings, zero sizes, or false metadata merely to satisfy rendering.
 
 ### 2.4 Sidebar projections
 
+Fixed entries head the sidebar and need no source: My files (the signed-in user's home), Recent
+(<code>view://recent</code>), Published (<code>/srv/publish</code>) and Library
+(<code>/srv/library</code>), then the pinned folders. They are always shown; opening one the account
+cannot read reports the access error like any other folder.
+
 ~~~ts
 export interface DfsNode {
   id: string
@@ -248,20 +262,19 @@ export interface DfsNode {
   path: DfsPath | LocationUrl
   icon?: string
   kind: 'home' | 'public' | 'shared' | 'privacy' | 'generic'
-  children?: DfsNode[]
 }
 
-export interface DeviceRoot {
-  path: string
-  label: string
-}
-
-export interface DeviceNode {
-  id: DeviceId
+/** One folder of a lazily loaded sidebar tree (DFS or the computer). */
+export interface TreeFolder {
   name: string
-  host: string
-  status: 'online' | 'offline' | 'syncing'
-  roots: DeviceRoot[]
+  url: LocationUrl
+  /** The backend says this account cannot open it. */
+  locked?: boolean
+}
+
+/** The computer behind a Desktop Lite node, from NFSP hello.realms (`host`). */
+export interface HostInfo {
+  label: string
 }
 
 export interface TopicGroup {
@@ -290,9 +303,23 @@ export interface CollectionSummary {
 }
 ~~~
 
-<code>DfsNode</code>, <code>DeviceNode</code>, <code>Topic</code>, and
+<code>DfsNode</code>, <code>HostInfo</code>, <code>Topic</code>, and
 <code>CollectionSummary</code> are sidebar projections, not one combined bootstrap DTO. Each
-source has its own loading/error state in the formal state model.
+source has its own loading/error state in the formal state model. Folder trees (the DFS roots and
+the unlocked computer) load their sub-folders on expand (<code>dfsFolderChildren</code> /
+<code>hostChildren</code>: dirs only, by name, one page plus "More…", first page cached per
+session) and start collapsed: only folders the user expanded by hand stay open
+(<code>files.tree:&lt;url&gt;</code> = <code>'true'</code>); later navigation reveals the current
+location's ancestors. The front end does not filter roots by role — the tree shows what nfs_server
+lists.
+
+The Devices section exists only when <code>hello.realms</code> contains <code>host</code> (Desktop Lite,
+Zone owner). Locked, it is one row (the computer's name + a lock); the row opens the system BuckyOS
+sudo dialog (<code>aud: nfs-server</code>, 30 minutes). The grant lives only in that window's memory
+and is dropped when the window closes; an expired grant (or a server <code>SUDO_REQUIRED</code>)
+relocks the window, interactions ask for sudo again and retry, and a tab standing on a computer
+location shows a locked placeholder with an Unlock button. Share, collections, permissions and AI
+meta are not offered for computer items.
 
 The prototype's <code>TriggerRule</code> and <code>FileBrowserSnapshot</code> are Mock fixture
 shapes. No rendered view consumes the trigger list or the snapshot indexes directly, so neither is
@@ -664,12 +691,6 @@ interface TabState {
   revision: number
   locationKind?: LocationKind
 }
-export interface ClipboardState {
-  entries: FileEntry[]
-  mode: 'cut' | 'copy' | 'references' | 'text'
-  text?: string
-  token: string
-}
 ~~~
 
 Switching tabs restores that tab's selection/search. Navigating to another location clears its
@@ -679,9 +700,16 @@ capture entries, listing keys and context, then revalidate the context before su
 completion reconciles only captured tab revisions; successful entity moves/deletions also remove
 those IDs from unchanged source-tab selections, without clearing newer selections.
 
-Clipboard tokens prevent an older operation from clearing newer clipboard contents. Successful
-moves remove only their own entries; skipped, failed and cancelled entries remain pending.
-Copy records the signed local identity in `FileEntry.copyRef`; Paste creates a task. Successful copies retain the clipboard. Reference and text intents cannot be pasted as file content; native input shortcuts retain text editing behavior.
+Copy, Cut and drags follow the desktop clipboard spec (`design/desktop/BuckyOS 剪贴板管理与拖拽支持规范.md`,
+`data/transfer.ts`): they write the Zone reference list with names and `cyfs://` links to the system clipboard or the
+drag, plus the handle of a desktop transfer record that holds the captured entries
+(`application/vnd.buckyos-files.entries+json`). There is no window clipboard state: a pending cut is the record
+(`desktopTransfers.cutOf`), Esc withdraws it, and a paste reserves its items, consumes the ones that moved and releases
+skipped, failed and cancelled ones, which stay pending. Paste reads only what the current paste carries: a live Files
+record, then Zone references from any App (copy into a folder, references in a collection), local files (upload),
+BuckyOS addresses (after the user chooses), text (explained). A stale cut handle with references asks before copying.
+Copy records the signed local identity in `FileEntry.copyRef`; Paste creates a task. Native input shortcuts retain text
+editing behavior.
 
 In-memory session snapshots (bounded to twenty pane sessions) retain tabs, history and scroll when
 the mobile shell unmounts Files to show Preview. Remount clears captured selections. Preview carries
@@ -927,7 +955,7 @@ The sidebar uses separate states so one unavailable source does not blank the en
 ~~~ts
 export interface FileBrowserSidebarState {
   dfs: DataState<DfsNode[]>
-  devices: DataState<DeviceNode[]>
+  host: DataState<HostInfo | null>
   topics: DataState<Topic[]>
   collections: DataState<CollectionSummary[]>
 }
@@ -1044,7 +1072,7 @@ The store in <code>data/transfers.ts</code> tracks executor work and preflight s
 outcomes. UI preflight checks target names through the operation adapter and uses the same conflict
 dialog as moves. Native folder selection preserves <code>webkitRelativePath</code> by creating/checking
 parent folders. External local-file drops upload to the highlighted writable folder; unsupported
-folder drops and local uploads into Collections/Views show an explicit explanation. Internal dragging uses a session token and captured source context, moves into the receiving pane's writable folder, and adds references into a Collection. Modifier-copy into a folder submits the same copy task used by Paste. Dragging never creates a content upload from a system reference.
+folder drops and local uploads into Collections/Views show an explicit explanation. Dragging Files items writes the same content as Copy with a drag record's handle: within one realm it moves into the writable folder it lands in (Ctrl/Alt copies, Shift moves), across realms it copies, and it adds references into a Collection; Zone references dropped from other Apps are copied. A drop lands in the folder under the pointer: a folder row of the list or grid, a folder of the navigation tree, or a place or Collection of the navigation area (highlighted in place while hovering); anywhere else in a pane it lands in the pane's own location, and anywhere else in the navigation area it is refused. A folder never takes itself or an ancestor of itself, and a read-only or broken folder row takes nothing (the backend still checks every write). Local files dropped on a folder upload into it. Modifier-copy into a folder submits the same copy task used by Paste. Dragging never creates a content upload from a system reference.
 
 Retry callbacks are held outside the shared task DTO and re-run destination preparation and
 conflict checks. A late NFSP name conflict never overwrites; retry returns through preflight.
@@ -1122,6 +1150,7 @@ recursive children and directories, including partial directories, rather than o
 | Wire field / source | UI projection | Rule |
 |---|---|---|
 | Native `stat/list.target.copy_ref` | `FileEntry.copyRef` | Serialized signed identity, separate from a collection's long-lived Ref; no file bytes |
+| Native `list.target.attrs.obj_id` (`ident` group) | `FileEntry.objId` | Only when the entry itself is an object (an object-bucket projection). The whole-file digest nfs_server still returns for plain files (`sha256:`) is dropped. Read by the system file picker (`sysdlg/select`) |
 | `copy_capabilities.supported` plus authenticated schema probe | `FolderWriteOps.supportsCopy/copyUnavailableReason` | Open commands only after the service and TaskMgr schema are ready |
 | `copy_submit.task_id` | `BatchTask.taskId` | Returned immediately; the task outlives the NFSP hello session and browser page |
 | Task progress `{journal:{version,task_id},summary}` | Aggregate counts, copied bytes, progress | Durable summary/checkpoint; detailed records remain server-side |
@@ -1161,6 +1190,40 @@ Journal summaries currently aggregate persisted rows; very large trees incur lin
 work per checkpoint. No latency guarantee is claimed for million-file copies. See the product
 [copy acceptance record](../../../../../../product/bucky_file/filebrowser_copy_TODO.md) for commands,
 real service results and screenshots.
+
+### 4.10 Mounts and the navigation area's menu
+
+A mount is a folder of the Zone that is a link to another address: a network share (`smb://`) or a
+folder of the device the file service runs on (`file://`). `data/mounts.ts` holds the shapes and the
+backend registry (`MountSource`: `list / add / remove / reconnect / discover / browse`);
+`data/nfsp/mounts.ts` maps the nfs-server `mount.*` methods
+([nfs_server.md §15](../../../../../../product/bucky_file/nfs_server.md)), `mock/mounts.ts` is the mock
+(a made-up network: `?fbMount=offline | noshares | nolan`). The NFSP source registers only when
+`hello.features` contains `mount`; `useMountsAvailable()` hides every entry point otherwise.
+
+| Wire field / source | UI projection | Rule |
+|---|---|---|
+| `list.target.attrs.mount` (`{id, target, state, error?}`) | `FileEntry.mount: FileMount` | Present on the mount's own folder only; never carries a password |
+| `list.target.kind = "symlink"` with `attrs.mount` | `FileEntry.kind = 'folder'`, `mount.state = 'offline'` | An unconnected mount stays the folder the user made; opening it reports the listing error |
+| `list.target.attrs.flags` contains `mount` (tree listing) | `TreeFolder.mount` | Unconnected mounts are not folders of the tree |
+| `mount.list.schemes` | `MountSchemes` | `file.sudo` = the owner still has to confirm the BuckyOS sudo password; `smb.listShares = false` = the share name is typed |
+| Error `reason` (`smb_auth`, `smb_host`, `smb_share`, `smb_unavailable`, `mount_*`, `link_privilege`) | `UiError` with `messageKey = filebrowser.mount.error.<reason>` and `details.reason` | The wizard branches on `details.reason`: `smb_auth` opens the account fields, `mount_name` marks the name field |
+| `move` error `reason = "cross_device"` | copy, then delete the source | Same fallback the computer's folders use (`data/folderOps.ts`) |
+
+Calls that touch a folder of the device carry `MountCallOptions.sudoToken`; the NFSP source keeps one
+sudo session per token in memory (one hello for the wizard's calls) and drops it on the first failure. Account passwords live in the
+wizard's state only until the call returns.
+
+Commands: `add-mount` (blank-area menu, the toolbar's New menu, the phone's add sheet), `unmount`
+(replaces `delete` on a mount: the confirmation names the address that keeps the files) and
+`reconnect` (only on an unconnected mount). A mount offers no Share entry.
+
+The navigation area (favorites, folder tree, AI topics, collections, the computer) opens a context
+menu on right click and on long press (`menu/useRowMenu.ts`). `menu/sidebarMenu.ts` builds it as
+`FileMenuSection[]`, so the desktop popup and the phone sheet render it unchanged; its commands carry
+the `nav-` prefix and act on the row that was pressed, never on the pane's selection. Pinned folders
+are an external store (`data/pins.ts`, `localStorage['files.pins']`) shared by both sidebars and the
+menu; renaming a pinned folder from the tree keeps the pin.
 
 ## 5. Pagination, sorting, filtering, and aggregation
 
@@ -1273,7 +1336,7 @@ Search is a separate scoped query and MUST NOT be emulated by filtering only the
 | Runtime <code>Error</code> object | Volatile | Integration normalizes to <code>UiError</code> |
 | Set/Map selection storage | Volatile | Runtime representation only |
 | <code>Date.now()</code> tab IDs | Volatile | Session-local implementation |
-| Device navigation string <code>DeviceName:/path</code> | Volatile | No registered device reader |
+| <code>device://</code> authority (window sudo-session key) | Volatile | Per-window session binding, never persisted |
 | Mock transfer executor stage timing | Volatile | Real executor imports and finalizes SDK named objects, then calls NFSP commit_object |
 | Human-readable source label | Volatile | Presentation/provenance copy |
 | Toast duration and menu anchors | Volatile | Rendering behavior |
@@ -1382,7 +1445,7 @@ export const mockSearchPage: SearchResultPage = {
 | Collection structure | Nested group and reference to a real folder |
 | Duplicate target | Same target referenced twice with different item keys |
 | Broken reference | Preserved occurrence marked broken |
-| Device states | Online, syncing, and offline |
+| Computer (host realm) | <code>?fbHost=1</code>: locked/unlocked, wrong password ("wrong"), expiry (<code>?fbHostTtl=</code>), no-access folders, copies to and from the Zone |
 | Topic | Multiple grouping axes and overlapping file IDs |
 | Preview enrichment | Full metadata, missing metadata, Story present/empty |
 | Search | Traditional, AI, empty, partial/degraded, error, cursor continuation |
@@ -1391,9 +1454,9 @@ export const mockSearchPage: SearchResultPage = {
 | Upload | Queued through success, retryable failure, conflict, cancellation |
 
 The Mock implements the normal/boundary rows above (10k folder, public URL, soft link,
-nested/duplicate/broken Collection references, all device statuses, topics, empty folder
+nested/duplicate/broken Collection references, the mock computer, topics, empty folder
 buckets) plus the deterministic scenarios: fetch errors and retry recovery
-(<code>view://demo/error</code>, <code>view://demo/flaky</code>, reachable from the advanced-mode
+(<code>view://demo/error</code>, <code>view://demo/flaky</code>, reachable from the mock-only
 Diagnostics section), unknown-total paging (<code>view://demo/unknown-total</code>), partial and
 failing search (<code>partial:</code>/<code>error:</code>/<code>unknown:</code> query prefixes),
 sidebar source failure (<code>?fbFail=</code>), schema validation failures (the form dialogs),
@@ -1564,9 +1627,10 @@ Items 1–5 and 11 are DONE in the prototype; items 6–9 are DONE in the NFSP i
    story/triggers_active</code>) into the entry projection via the preview enricher
    (<code>data/usePreview.ts</code>); v1 nfs-server only persists the <code>user</code>
    namespace, so AI enrichment stays absent until its pipeline exists.
-10. Replace the current device navigation placeholder with a registered device/referral reader.
-    The NFSP sidebar source returns an empty device list (explicit empty state, no fabricated
-    data) until referral readers exist.
+10. ~~Replace the current device navigation placeholder with a registered device/referral reader.~~
+    Done for Desktop Lite: the <code>device://</code> reader lists the NFSP <code>host</code> realm
+    through the window's sudo session (<code>data/hostRealm.ts</code>, <code>data/nfsp/host.ts</code>).
+    Devices of a full (non-Lite) Zone and cross-node referral readers remain a later stage.
 11. ~~Add explicit async states for sidebar sources and partial Preview metadata.~~ Done —
     <code>data/sidebarSources.ts</code>, <code>data/usePreview.ts</code>.
 12. Keep share UI feature-gated until authorization and data-plane cap enforcement are complete.

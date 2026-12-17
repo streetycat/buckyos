@@ -36,6 +36,20 @@ fn system_of(req: &LlmInferenceRequest) -> String {
         .join("\n")
 }
 
+/// The explicit final report that ends a work session.
+fn done(text_: &str) -> buckyos_api::AiResponse {
+    tool_call("done", "report", json!({ "report": text_, "outcome": "succeeded", "is_end": true }))
+}
+
+/// Inputs that opened or joined a Turn with a sub session's state.
+fn child_batches(wl: &[WorklogEntry]) -> usize {
+    wl.iter()
+        .filter(|e| matches!(&e.body,
+            WorklogBody::TurnStarted { inputs, .. } | WorklogBody::InputBatch { inputs, .. }
+                if inputs.iter().any(|i| i.src == INTERNAL_CHILD_SRC)))
+        .count()
+}
+
 fn template_spec(class: &str, objective: &str) -> libopendan::api::SessionSpec {
     let mut spec = SessionTemplate::load(class, None).unwrap().spec(objective);
     spec.prompt.llm_context = json!({ "tools": { "enabled": true } });
@@ -59,32 +73,34 @@ fn write(path: &std::path::Path, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
-/// E13: the work template is one Turn without an input queue. Its first
-/// input is persisted with the configuration, consumed through the same
-/// receipts, and survives a restart between creation and the first drive.
+/// E13: the queue of the work template takes controls only, and the
+/// session ends with its explicit final report. Its first input is persisted with the configuration,
+/// consumed through the same receipts, and survives a restart between
+/// creation and the first drive.
 #[tokio::test]
-async fn work_template_runs_one_turn_without_a_queue() {
+async fn work_template_takes_no_message_and_runs_until_its_final_report() {
     let env = Env::new();
     let mut spec = template_spec("work", "summarize the note");
     assert_eq!(spec.input_channel, Some(InputChannel::None));
     spec.prompt.initial_inputs = vec![msg("the note: buy milk"), msg("and eggs")];
     let sd = env.create_work(spec).await;
     let cfg = sd.config().unwrap();
-    assert!(cfg.channels.kmsg().is_none(), "no queue although the host has a client");
+    assert!(cfg.channels.kmsg().is_some(), "a queue for controls");
+    assert_eq!(cfg.session.input_policy, InputPolicy::None);
     assert_eq!(cfg.session.policy.wait_user_msg, WaitPolicy::FinishFailed);
     assert_eq!(cfg.prompt.initial_inputs.len(), 2);
-    // Nothing can be posted later.
+    // No message can be posted later.
     let agent = env.agent();
     let err = libopendan::post_input(agent.as_ref(), sd.sid(), &msg("late"))
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("no input queue"), "{err}");
+    assert!(err.to_string().contains("takes no messages"), "{err}");
 
     let llm = ScriptedLlm::new(|req, _| {
         let u = last_user_text(req);
         assert!(u.contains("buy milk") && u.contains("and eggs"), "{u}");
         assert!(u.contains("hook=\"on_init\""), "{u}");
-        text("milk and eggs")
+        done("milk and eggs")
     });
     let r = drive(&sd, &env.deps(llm.clone()), StopWhen::TurnClosed).await;
     match &r {
@@ -111,10 +127,12 @@ async fn work_template_runs_one_turn_without_a_queue() {
 async fn bootstrap_inputs_are_consumed_one_by_one() {
     let env = Env::new();
     let mut spec = template_spec("work", "handle each input");
+    // Its own end: two Turns, each ended by a plain reply.
     spec.end_condition = EndCondition {
         kind: EndConditionType::MaxTurns,
         detail: json!({ "n": 2 }),
     };
+    spec.policy.completion = CompletionPolicy::Natural;
     spec.prompt.input.mode = InputMode::Single;
     spec.prompt.initial_inputs = vec![msg("first"), msg("second")];
     let sd = env.create_work(spec).await;
@@ -181,9 +199,9 @@ async fn turn_closed_reports_the_open_turn_and_then_its_result() {
         .unwrap();
     let r = drive(&sd, &deps, StopWhen::TurnClosed).await;
     match &r {
-        DriveResult::TurnOpen { turn, waiting_for, .. } => {
+        DriveResult::TurnOpen { turn, needs_input, .. } => {
             assert_eq!(*turn, 1);
-            assert_eq!(waiting_for.as_ref().unwrap().kind, WaitingKind::Input);
+            assert!(*needs_input);
         }
         other => panic!("{other:?}"),
     }
@@ -401,7 +419,7 @@ async fn agent_state_implementations_behave_alike() {
         let s2 = system.clone();
         let llm = ScriptedLlm::new(move |req, _| {
             *s2.lock().unwrap() = system_of(req);
-            text("hi")
+            done("hi")
         });
         let deps = frozen_deps(env, agent.clone(), llm);
         let r = drive(&sd, &deps, StopWhen::TurnClosed).await;
@@ -576,6 +594,7 @@ fn spawn_host(env: &Env, llm: Arc<dyn LlmClient>, parent: &SessionDir) -> HostDe
         session_cli: None,
         session_helpers: Vec::new(),
         app_tools: Vec::new(),
+        context_windows: None,
         options: RunnerOptions {
             poll_interval: Duration::from_millis(50),
             max_wait: Duration::from_secs(20),
@@ -590,6 +609,7 @@ fn spawn_host(env: &Env, llm: Arc<dyn LlmClient>, parent: &SessionDir) -> HostDe
         notify: None,
         share: None,
         runtime_id: None,
+        notifier: None,
     }
 }
 
@@ -605,23 +625,26 @@ fn is_child(req: &LlmInferenceRequest) -> bool {
     system_of(req).contains("child work")
 }
 
-/// E21: a parent without a queue hands work to two sub sessions and ends
-/// its run. The session does not finish while it must hear from them: the
-/// Turn stays open, their ends arrive as input of that same Turn, and the
-/// parent concludes. Each sub session has its own lease, Turn and run; the
-/// same creating call never makes a second one.
+/// E21: a parent without a queue hands work to two sub sessions and
+/// replies: that closes its Turn, the session does not finish while it must
+/// hear from them, their ends open its next Turn and the parent concludes
+/// with its final report. Each sub session has its own lease, Turn and run;
+/// the same creating call never makes a second one.
 #[tokio::test]
 async fn a_parent_waits_for_its_reporting_sub_sessions() {
     let env = Env::new();
     let parent = env.create_work(parent_spec("delegate and summarize")).await;
     let llm = ScriptedLlm::new(|req, _| {
         if is_child(req) {
-            return text(&format!("child result of {}", if system_of(req).contains("child work A") { "A" } else { "B" }));
+            return done(&format!("child result of {}", if system_of(req).contains("child work A") { "A" } else { "B" }));
         }
-        let u = render(&req.messages);
-        if u.contains("event=\"finished\"") {
-            assert!(u.contains("child result of A") || u.contains("child result of B"), "{u}");
-            return text("summary of both");
+        let all = render(&req.messages);
+        let heard = ["child result of A", "child result of B"].iter().filter(|r| all.contains(*r)).count();
+        if heard == 2 {
+            return done("summary of both");
+        }
+        if heard == 1 {
+            return text("one child reported, waiting for the other");
         }
         if has_tool_result(req, "s2").is_some() {
             return text("delegated, done for now");
@@ -632,24 +655,20 @@ async fn a_parent_waits_for_its_reporting_sub_sessions() {
         tool_call("s1", "spawn", json!({ "objective": "child work A", "report": "final", "key": "a" }))
     });
     let host = spawn_host(&env, llm.clone(), &parent);
-    let out = run_session(&host, &parent, StopWhen::TurnClosed, StopSignal::default(), false).await;
-    match &out.result {
-        DriveResult::TurnClosed { turn, status, answer, .. } => {
-            assert_eq!((*turn, *status), (1, TurnStatus::Completed));
-            assert_eq!(answer.as_deref(), Some("summary of both"));
-        }
-        other => panic!("{other:?}"),
-    }
+    let out = run_session(&host, &parent, StopWhen::Finished, StopSignal::default(), false).await;
+    assert!(
+        matches!(&out.result, DriveResult::Finished { outcome: Some(Outcome::Succeeded), .. }),
+        "{:?}",
+        out.result
+    );
     assert!(out.children.is_empty(), "{:?}", out.children);
     let st = parent.state().unwrap();
     assert!(st.is_finished());
-    assert_eq!((st.turn_seq, st.turns_completed), (1, 1), "the Turn stayed open for the children");
+    assert_eq!(st.final_report.as_ref().unwrap().report, "summary of both");
+    assert!(st.turn_seq >= 2, "the reply closed the first Turn");
+    assert_eq!(st.turns_completed, st.turn_seq);
     let wl = read_worklog(&parent);
-    assert!(
-        wl.iter().any(|e| matches!(&e.body, WorklogBody::InputBatch { inputs, .. }
-            if inputs.iter().any(|i| i.src == INTERNAL_CHILD_SRC))),
-        "the children's end joined the open Turn"
-    );
+    assert!(child_batches(&wl) >= 1, "the children's end opened a Turn");
     let agent = env.agent();
     let children = agent.sessions().children_of(&[parent.sid().to_string()]).await.unwrap();
     assert_eq!(children.len(), 2);
@@ -659,7 +678,7 @@ async fn a_parent_waits_for_its_reporting_sub_sessions() {
         let sd = SessionDir::open(&c.location).unwrap();
         let cs = sd.state().unwrap();
         assert_eq!((cs.turn_seq, cs.turns_completed), (1, 1), "its own Turn");
-        assert!(sd.config().unwrap().channels.kmsg().is_none());
+        assert_eq!(sd.config().unwrap().session.input_policy, InputPolicy::None);
         assert!(sd.binding_opt().unwrap().is_some(), "bound by its own first drive");
     }
     // The same call again: the same sub session.
@@ -683,43 +702,45 @@ async fn a_parent_waits_for_its_reporting_sub_sessions() {
     );
 }
 
-/// E21 (`--wait`): the creating call is suspended on `session:<sid>` and
-/// answered from the registry when the sub session ends — as that call's
-/// tool result, not as an event as well.
+/// E21 (`--wait`): a session follows its sub sessions outside the loop:
+/// the creating call returns "still running" on `session:<sid>` at once,
+/// the reply closes the Turn and keeps the run (F18), and the sub session's
+/// end opens the next Turn in that same run.
 #[tokio::test]
-async fn a_waited_sub_session_answers_the_suspended_call() {
+async fn a_waited_sub_session_ends_into_the_kept_run() {
     let env = Env::new();
     let parent = env.create_work(parent_spec("delegate and wait")).await;
     let llm = ScriptedLlm::new(|req, _| {
         if is_child(req) {
-            return text("forty-two");
+            return done("forty-two");
+        }
+        let last = last_user_text(req);
+        if last.contains("forty-two") {
+            assert!(last.contains("event=\"finished\""), "{last}");
+            return done("the child said forty-two");
         }
         match has_tool_result(req, "s1") {
             Some(r) => {
-                assert!(r.contains("forty-two") && r.contains("\"status\":\"finished\""), "{r}");
-                assert!(!render(&req.messages).contains("event=\"finished\""));
-                text("the child said forty-two")
+                assert!(r.contains("still running"), "{r}");
+                text("waiting for the child")
             }
             None => tool_call("s1", "spawn", json!({ "objective": "child work", "report": "final", "wait": true, "key": "w" })),
         }
     });
     let host = spawn_host(&env, llm.clone(), &parent);
-    let out = run_session(&host, &parent, StopWhen::TurnClosed, StopSignal::default(), false).await;
+    let out = run_session(&host, &parent, StopWhen::Finished, StopSignal::default(), false).await;
     assert!(
-        matches!(&out.result, DriveResult::TurnClosed { status: TurnStatus::Completed, answer, .. }
-            if answer.as_deref() == Some("the child said forty-two")),
+        matches!(&out.result, DriveResult::Finished { outcome: Some(Outcome::Succeeded), .. }),
         "{:?}",
         out.result
     );
     let st = parent.state().unwrap();
     assert!(st.is_finished());
-    assert_eq!(llm.count(), 3, "parent twice, child once");
-    let wl = read_worklog(&parent);
-    assert!(
-        !wl.iter().any(|e| matches!(&e.body, WorklogBody::InputBatch { inputs, .. } | WorklogBody::TurnStarted { inputs, .. }
-            if inputs.iter().any(|i| i.src == INTERNAL_CHILD_SRC))),
-        "the end was consumed as the tool result"
-    );
+    assert_eq!(st.final_report.as_ref().unwrap().report, "the child said forty-two");
+    assert_eq!((st.turn_seq, st.turns_completed), (2, 2), "the reply closed Turn 1, the end opened Turn 2");
+    assert_eq!(llm.count(), 4, "parent three times, child once");
+    assert_eq!(parent.runs().list().unwrap().len(), 1, "one run throughout");
+    assert_eq!(child_batches(&read_worklog(&parent)), 1, "the end came once, as input");
 }
 
 /// §4.11: the number of unfinished sub sessions and their nesting are
@@ -759,7 +780,7 @@ async fn sub_session_limits_and_unreported_children() {
         "an unbound child uses its own SessionDir"
     );
     // The parent finishes without waiting for a child that does not report.
-    let llm = ScriptedLlm::new(|_, _| text("done alone"));
+    let llm = ScriptedLlm::new(|_, _| done("done alone"));
     let r = drive(&parent, &env.deps(llm), StopWhen::TurnClosed).await;
     assert!(matches!(r, DriveResult::TurnClosed { status: TurnStatus::Completed, .. }), "{r:?}");
     assert!(parent.state().unwrap().is_finished());
@@ -834,10 +855,11 @@ async fn the_drivers_own_stop_signal_stops_the_session() {
 }
 
 /// E14: semi-subscription state that arrives while a run executes is shown
-/// right before the hand-over input of the context being entered — one
-/// receipt, the snapshot first — and only that version is cleared.
+/// as a background line at the head of the hand-over input of the context
+/// being entered — one message, one receipt — and only that version is
+/// cleared.
 #[tokio::test]
-async fn semi_snapshot_precedes_a_context_switch_input() {
+async fn semi_state_heads_a_context_switch_input() {
     let env = Env::new();
     let mut spec = work_spec("plan, then review");
     spec.prompt.llm_context = behavior_llm_context();
@@ -864,10 +886,10 @@ async fn semi_snapshot_precedes_a_context_switch_input() {
         }
         _ => {
             let users = user_texts(req);
-            let (snapshot, input) = (&users[users.len() - 2], &users[users.len() - 1]);
+            let input = &users[users.len() - 1];
             assert!(
-                snapshot.starts_with("<semi_subscription_snapshot>") && snapshot.contains("doc is at v7"),
-                "{snapshot}"
+                input.starts_with("<<background_context>>") && input.contains("doc is at v7"),
+                "{input}"
             );
             assert!(input.contains("hook=\"on_context_switch\""), "{input}");
             text("<response><report end=\"true\"><![CDATA[reviewed]]></report></response>")
@@ -892,10 +914,10 @@ async fn semi_snapshot_precedes_a_context_switch_input() {
     assert_eq!(switched, vec!["doc:7".to_string()], "the snapshot is part of the hand-over receipt");
 }
 
-/// E22: an interactive sub session asks its parent. The parent hears
-/// `needs_input` as an input of its open Turn and answers through the
-/// child's queue; the child goes on with the answer and its end is then
-/// reported like any other.
+/// E22: an interactive sub session asks its parent. The parent's reply
+/// closed its Turn; it hears `needs_input` as the input of its next Turn and
+/// answers through the child's queue; the child goes on with the answer and
+/// its end is then reported like any other.
 #[tokio::test]
 async fn an_interactive_sub_session_asks_its_parent() {
     let env = Env::new();
@@ -905,7 +927,7 @@ async fn an_interactive_sub_session_asks_its_parent() {
         if is_child(req) {
             // Behavior loop of the child: ask, then deliver.
             return if all.contains("the color is blue") {
-                text("<response><report end=\"true\"><![CDATA[painted blue]]></report></response>")
+                text("<response><report end=\"true\" outcome=\"succeeded\"><![CDATA[painted blue]]></report></response>")
             } else {
                 text("<response><report><![CDATA[which color?]]></report><next_behavior>WAIT_USER_MSG</next_behavior></response>")
             };
@@ -913,7 +935,7 @@ async fn an_interactive_sub_session_asks_its_parent() {
         let u = last_user_text(req);
         if u.contains("event=\"finished\"") {
             assert!(u.contains("painted blue"), "{u}");
-            return text("the child painted it blue");
+            return done("the child painted it blue");
         }
         if has_tool_result(req, "a1").is_some() {
             return text("answered the child");
@@ -943,15 +965,17 @@ async fn an_interactive_sub_session_asks_its_parent() {
     host.assembler = Arc::new(BehaviorAssembler::default());
     host.options.max_wait = Duration::from_secs(30);
     let agent = env.agent();
-    let out = run_session(&host, &parent, StopWhen::TurnClosed, StopSignal::default(), false).await;
+    let out = run_session(&host, &parent, StopWhen::Finished, StopSignal::default(), false).await;
     assert!(
-        matches!(&out.result, DriveResult::TurnClosed { status: TurnStatus::Completed, answer, .. }
-            if answer.as_deref() == Some("the child painted it blue")),
-        "{:?}",
-        out.result
+        matches!(&out.result, DriveResult::Finished { outcome: Some(Outcome::Succeeded), .. }),
+        "{:?} {:?}",
+        out.result,
+        parent.state().unwrap().last_error
     );
     let st = parent.state().unwrap();
-    assert_eq!((st.turn_seq, st.turns_completed), (1, 1));
+    assert_eq!(st.final_report.as_ref().unwrap().report, "the child painted it blue");
+    assert_eq!(st.turns_completed, st.turn_seq);
+    assert!(st.turn_seq >= 2, "every reply closed a Turn: {}", st.turn_seq);
     let children = agent.sessions().children_of(&[parent.sid().to_string()]).await.unwrap();
     assert_eq!(children.len(), 1);
     let child = SessionDir::open(&children[0].location).unwrap();
@@ -965,8 +989,8 @@ async fn an_interactive_sub_session_asks_its_parent() {
 
 /// E21 (`--report progress`) / §4.15: progress of a sub session is kept as
 /// semi-subscription state and shown before the next controlled input; what
-/// needs attention is an input; and a parent that would finish while a
-/// reporting sub session is unsettled keeps its Turn open waiting for it.
+/// needs attention is an input; and a parent replying while a reporting sub
+/// session is unsettled closes its Turn and keeps its run waiting for it.
 #[tokio::test]
 async fn progress_is_observed_and_the_parent_waits_for_children() {
     let env = Env::new();
@@ -1015,17 +1039,17 @@ async fn progress_is_observed_and_the_parent_waits_for_children() {
         "{r:?}"
     );
     let entry = agent.sessions().lookup(child.sid()).await.unwrap().unwrap();
-    assert_eq!(entry.status.waiting_for, Some(WaitingKind::Input));
+    assert!(entry.status.needs_input);
     assert!(entry.status.turn_open);
 
     let csid = child.sid().to_string();
     let llm = ScriptedLlm::new(move |req, _| {
         let users = user_texts(req);
-        let (snapshot, input) = (&users[users.len() - 2], &users[users.len() - 1]);
+        let input = &users[users.len() - 1];
         assert!(
-            snapshot.contains("<semi_subscription_snapshot>")
-                && snapshot.contains(&format!("sub session {csid} is waiting")),
-            "{snapshot}"
+            input.starts_with("<<background_context>>")
+                && input.contains(&format!("sub session {csid} is waiting")),
+            "{input}"
         );
         assert!(
             input.contains("event=\"needs_input\"") && input.contains(&format!("source=\"session:{csid}\"")),
@@ -1036,21 +1060,18 @@ async fn progress_is_observed_and_the_parent_waits_for_children() {
     let mut deps = env.deps(llm.clone());
     deps.options.max_wait = Duration::from_millis(300);
     let r = drive(&parent, &deps, StopWhen::TurnClosed).await;
-    match &r {
-        DriveResult::TurnOpen { turn, waiting_for, .. } => {
-            assert_eq!(*turn, 1);
-            let w = waiting_for.as_ref().unwrap();
-            assert_eq!(w.kind, WaitingKind::Children);
-            assert_eq!(w.refs, vec![child.sid().to_string()]);
-        }
-        other => panic!("{other:?}"),
-    }
+    assert!(
+        matches!(&r, DriveResult::TurnClosed { turn: 1, status: TurnStatus::Completed, .. }),
+        "{r:?}"
+    );
     let st = parent.state().unwrap();
-    assert!(!st.is_finished() && st.open_turn.is_some() && st.live_run.is_none());
+    assert!(!st.is_finished() && st.open_turn.is_none() && st.live_run.is_some());
+    assert_eq!(st.run_state, RunState::Waiting);
+    assert_eq!(st.wait_children, vec![child.sid().to_string()]);
     assert_eq!(llm.count(), 1);
     // The same state is not delivered twice.
     let r = drive(&parent, &deps, StopWhen::TurnClosed).await;
-    assert!(matches!(r, DriveResult::TurnOpen { .. }), "{r:?}");
+    assert!(matches!(r, DriveResult::Idle { .. }), "{r:?}");
     assert_eq!(llm.count(), 1);
 }
 
@@ -1107,7 +1128,7 @@ async fn a_waited_child_hands_the_workspace_back_to_its_parent() {
     let llm = ScriptedLlm::new(|req, _| {
         if is_child(req) {
             if has_tool_result(req, "child-write").is_some() {
-                return text("child updated the project");
+                return done("child updated the project");
             }
             return tool_call(
                 "child-write",
@@ -1116,16 +1137,20 @@ async fn a_waited_child_hands_the_workspace_back_to_its_parent() {
             );
         }
         if has_tool_result(req, "parent-write").is_some() {
-            return text("parent completed the project");
+            return done("parent completed the project");
+        }
+        // The child's end is the parent's input.
+        if last_user_text(req).contains("child updated the project") {
+            return tool_call(
+                "parent-write",
+                "shell",
+                json!({"command":"echo parent >> \"$OPENDAN_WORKSPACE_DIR/handover.txt\""}),
+            );
         }
         match has_tool_result(req, "delegate") {
             Some(result) => {
-                assert!(result.contains("child updated the project"), "{result}");
-                tool_call(
-                    "parent-write",
-                    "shell",
-                    json!({"command":"echo parent >> \"$OPENDAN_WORKSPACE_DIR/handover.txt\""}),
-                )
+                assert!(result.contains("still running"), "{result}");
+                text("waiting for the child")
             }
             None => tool_call(
                 "delegate",
@@ -1139,9 +1164,10 @@ async fn a_waited_child_hands_the_workspace_back_to_its_parent() {
     let mut host = spawn_host(&env, llm.clone(), &parent);
     host.options.max_wait = Duration::from_millis(100);
     let parent_deps = host.runner_deps(&parent, StopSignal::default()).await.unwrap();
+    // The reply closes Turn 1; the run waits for the child.
     let waiting = drive(&parent, &parent_deps, StopWhen::TurnClosed).await;
     assert!(
-        matches!(waiting, DriveResult::TurnOpen { .. }),
+        matches!(waiting, DriveResult::TurnClosed { turn: 1, .. }),
         "{waiting:?}"
     );
     let children = host
@@ -1168,12 +1194,11 @@ async fn a_waited_child_hands_the_workspace_back_to_its_parent() {
     ));
     let run_id = parent.state().unwrap().live_run.unwrap().run_id;
     let original = parent.runs().record(&run_id).unwrap();
+    // A background command of the parent's run (not a sub session it
+    // delegated to): the hand-over is not safe.
     let mut unsafe_record = original.clone();
-    let mut unresolved = unsafe_record.inflight[0].clone();
-    unresolved.call_id = "unresolved-background-write".into();
-    unresolved.tool = "shell".into();
-    unresolved.args = "{}".into();
-    unsafe_record.inflight.push(unresolved);
+    unsafe_record.host.as_mut().unwrap().extra["tasks"] =
+        serde_json::json!(["local:shell:unresolved-background-write"]);
     {
         let _run_lock = parent.runs().try_lock(&run_id).unwrap().unwrap();
         parent.runs().store().write_record(&unsafe_record).unwrap();
@@ -1183,16 +1208,17 @@ async fn a_waited_child_hands_the_workspace_back_to_its_parent() {
         drive(&child, &child_deps, StopWhen::Finished).await,
         DriveResult::Busy { .. }
     ));
-    assert_eq!(llm.count(), 1);
-    {
-        let _lease = parent
-            .acquire(parent_deps.holder())
-            .unwrap()
-            .into_result("parent")
-            .unwrap();
-        let _run_lock = parent.runs().try_lock(&run_id).unwrap().unwrap();
-        parent.runs().store().write_record(&original).unwrap();
-    }
+    assert_eq!(llm.count(), 2);
+    // The command ended: its execution directory recorded the exit, even
+    // though the run still lists it and nobody read its end.
+    let exec = parent
+        .runs()
+        .dir()
+        .join(&run_id)
+        .join("exec")
+        .join("unresolved-background-write");
+    std::fs::create_dir_all(&exec).unwrap();
+    std::fs::write(exec.join("exit"), "0").unwrap();
     let child_result = drive(&child, &child_deps, StopWhen::Finished).await;
     assert!(
         matches!(
@@ -1204,6 +1230,15 @@ async fn a_waited_child_hands_the_workspace_back_to_its_parent() {
         ),
         "{child_result:?}"
     );
+    {
+        let _lease = parent
+            .acquire(parent_deps.holder())
+            .unwrap()
+            .into_result("parent")
+            .unwrap();
+        let _run_lock = parent.runs().try_lock(&run_id).unwrap().unwrap();
+        parent.runs().store().write_record(&original).unwrap();
+    }
     let result = drive(&parent, &parent_deps, StopWhen::TurnClosed).await;
     assert!(
         matches!(
@@ -1219,7 +1254,41 @@ async fn a_waited_child_hands_the_workspace_back_to_its_parent() {
         std::fs::read_to_string(directory.join("handover.txt")).unwrap(),
         "child\nparent\n"
     );
-    assert_eq!(llm.count(), 5);
+    assert_eq!(llm.count(), 6);
+}
+
+/// A Work stopped before it ever ran ends as stopped while another writer
+/// holds its workspace.
+#[tokio::test]
+async fn an_unstarted_work_stops_while_its_workspace_is_busy() {
+    let env = Env::new();
+    let directory = env.root.join("shared-project");
+    std::fs::create_dir(&directory).unwrap();
+    let mut spec = template_spec("work", "never started");
+    spec.workspace = Some(env.workspace(&directory).await);
+    let sd = env.create_work(spec).await;
+    let llm = ScriptedLlm::new(|_, _| text("a stopped Work does not infer"));
+    let mut deps = env.deps(llm.clone());
+    let workspace = sd.config().unwrap().workspace.unwrap().workspace_id;
+    let _writer = env
+        .agent()
+        .locks()
+        .acquire(&format!("workspace:{workspace}"), deps.holder())
+        .unwrap()
+        .into_result("writer")
+        .unwrap();
+    let busy = drive(&sd, &deps, StopWhen::Finished).await;
+    assert!(matches!(busy, DriveResult::Busy { .. }), "{busy:?}");
+    let stop = StopSignal::default();
+    stop.request();
+    deps.stop = stop;
+    let r = drive(&sd, &deps, StopWhen::Finished).await;
+    assert!(
+        matches!(r, DriveResult::Finished { outcome: Some(Outcome::Stopped), .. }),
+        "{r:?}"
+    );
+    assert_eq!(sd.state().unwrap().outcome, Some(Outcome::Stopped));
+    assert_eq!(llm.count(), 0);
 }
 
 #[tokio::test]
@@ -1234,7 +1303,7 @@ async fn the_host_completes_a_workspace_delegation_chain_without_wait_timeouts()
         let system = system_of(req);
         if system.contains("grandchild work") {
             return if has_tool_result(req, "write-c").is_some() {
-                text("grandchild finished")
+                done("grandchild finished")
             } else {
                 tool_call(
                     "write-c",
@@ -1243,13 +1312,14 @@ async fn the_host_completes_a_workspace_delegation_chain_without_wait_timeouts()
                 )
             };
         }
-        let (delegate, write, objective, command, answer) = if system.contains("child work") {
+        let (delegate, write, objective, command, answer, sub_answer) = if system.contains("child work") {
             (
                 "delegate-c",
                 "write-b",
                 "grandchild work",
                 "echo child >> \"$OPENDAN_WORKSPACE_DIR/handover.txt\"",
                 "child finished",
+                "grandchild finished",
             )
         } else {
             (
@@ -1258,13 +1328,18 @@ async fn the_host_completes_a_workspace_delegation_chain_without_wait_timeouts()
                 "child work",
                 "echo parent >> \"$OPENDAN_WORKSPACE_DIR/handover.txt\"",
                 "parent finished",
+                "child finished",
             )
         };
         if has_tool_result(req, write).is_some() {
-            return text(answer);
+            return done(answer);
+        }
+        // The sub session's end is this session's input.
+        if last_user_text(req).contains(sub_answer) {
+            return tool_call(write, "shell", json!({"command":command}));
         }
         if has_tool_result(req, delegate).is_some() {
-            return tool_call(write, "shell", json!({"command":command}));
+            return text("waiting for the sub session");
         }
         tool_call(
             delegate,
@@ -1281,7 +1356,7 @@ async fn the_host_completes_a_workspace_delegation_chain_without_wait_timeouts()
         run_session(
             &host,
             &parent,
-            StopWhen::TurnClosed,
+            StopWhen::Finished,
             StopSignal::default(),
             false,
         ),
@@ -1291,8 +1366,8 @@ async fn the_host_completes_a_workspace_delegation_chain_without_wait_timeouts()
     assert!(
         matches!(
             result.result,
-            DriveResult::TurnClosed {
-                status: TurnStatus::Completed,
+            DriveResult::Finished {
+                outcome: Some(Outcome::Succeeded),
                 ..
             }
         ),
@@ -1303,7 +1378,7 @@ async fn the_host_completes_a_workspace_delegation_chain_without_wait_timeouts()
         std::fs::read_to_string(directory.join("handover.txt")).unwrap(),
         "grandchild\nchild\nparent\n"
     );
-    assert_eq!(llm.count(), 8);
+    assert_eq!(llm.count(), 10);
 }
 
 #[tokio::test]
@@ -1322,6 +1397,9 @@ async fn stopping_a_workspace_handoff_interrupts_the_child_and_parent() {
                 json!({"command":"touch \"$OPENDAN_WORKSPACE_DIR/child-started\"; sleep 30"}),
             );
         }
+        if has_tool_result(req, "delegate").is_some() {
+            return text("waiting for the child");
+        }
         tool_call(
             "delegate",
             "spawn",
@@ -1334,7 +1412,7 @@ async fn stopping_a_workspace_handoff_interrupts_the_child_and_parent() {
     let child_stop = stop.clone();
     let driven = parent.clone();
     let run = tokio::spawn(async move {
-        run_session(&host, &driven, StopWhen::TurnClosed, child_stop, false).await
+        run_session(&host, &driven, StopWhen::Finished, child_stop, false).await
     });
     for _ in 0..100 {
         if directory.join("child-started").exists() {
@@ -1348,13 +1426,13 @@ async fn stopping_a_workspace_handoff_interrupts_the_child_and_parent() {
         .await
         .expect("stop cannot wait for the handoff timeout")
         .unwrap();
+    // The reply closed the parent's Turn while the child worked: the stop
+    // finishes the waiting session.
     assert!(
         matches!(
             result.result,
-            DriveResult::TurnClosed {
-                status: TurnStatus::Stopped,
-                ..
-            }
+            DriveResult::Finished { outcome: Some(Outcome::Stopped), .. }
+                | DriveResult::TurnClosed { status: TurnStatus::Stopped, .. }
         ),
         "{result:?}"
     );
@@ -1377,6 +1455,137 @@ async fn system_text_of(sd: &SessionDir) -> String {
         .system_text(&sd.config().unwrap(), None)
         .await
         .unwrap()
+}
+
+/// A plan chooses manuals for its Todos and takes none itself (skills system TODO S07): the names given to it are
+/// candidates it sees once, its prompt has no `## Commands`, and work it creates gets only what is named for it.
+#[tokio::test]
+async fn a_plan_sees_candidates_and_hands_on_nothing() {
+    use libopendan::runner::{InputMaterial, SessionAssembler};
+    let env = Env::new();
+    write_catalog(&env);
+    write(
+        &env.agent_root.join("behaviors/planner.toml"),
+        "[prompt]\nmode = \"function_call\"\nsystem = \"PLANNER\"\n[capabilities]\ncmd_skills = \"candidates\"\n",
+    );
+    write(&env.agent_root.join("cmd_skills/admin/SKILL.md"), "---\ndescription: settings <and> diagnosis\n---\nADMIN manual");
+    write(&env.agent_root.join("cmd_skills/image/SKILL.md"), "---\ndescription: images\n---\nIMAGE manual");
+    write(&env.agent_root.join("cmd_skills/off/SKILL.md"), "---\ndescription: off\n---\nOFF manual");
+    libopendan::skills::set_enabled(&env.agent_root, SkillKind::Work, "off", false, None, APP).unwrap();
+    let agent = env.agent();
+    let ch = env.channels();
+    let mut ui = frozen_spec("conversation");
+    ui.policy.max_sub_sessions = 32;
+    ui.policy.max_session_depth = 4;
+    let ui = env.create_work(ui).await;
+    let sub = |key: &str, behavior: Option<&str>, names: Option<&[&str]>| SubSessionSpec {
+        objective: "child".into(),
+        key: Some(key.into()),
+        behavior: behavior.map(str::to_string),
+        cmd_skills: names.map(|n| n.iter().map(|s| s.to_string()).collect()),
+        report: ReportMode::None,
+        ..Default::default()
+    };
+    let plan = create_sub_session(agent.as_ref(), APP, ui.sid(), sub("plan", Some("planner"), Some(&["admin", "image"])), ch.as_ref()).await.unwrap();
+    let cfg = plan.config().unwrap();
+    let frozen = cfg.prompt.frozen.clone().unwrap();
+    assert!(frozen.cmd_skills.is_empty() && cfg.prompt.cmd_skills.is_empty(), "a plan freezes no manual");
+    assert_eq!(frozen.skill_candidates.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["admin", "image"]);
+    assert!(!system_text_of(&plan).await.contains("## Commands"));
+    assert!(libopendan::skills::load_state(&env.agent_root).unwrap().usage.is_empty(), "a plan is not counted as work done with or without a manual");
+
+    // Its first input names them; later inputs do not repeat them.
+    let material = InputMaterial { hook: "on_init".into(), runtime_status: json!({"kind": "native"}), ..Default::default() };
+    let mut state = plan.state().unwrap();
+    let first = BehaviorAssembler::default().render_input(&cfg, &state, &cfg.prompt.templates, &material).await.unwrap().unwrap_or_default();
+    assert!(first.contains("<skill_candidates>\n- admin: settings &lt;and&gt; diagnosis\n- image: images\n</skill_candidates>"), "{first}");
+    state.bootstrap_done = true;
+    let later = BehaviorAssembler::default().render_input(&cfg, &state, &cfg.prompt.templates, &material).await.unwrap().unwrap_or_default();
+    assert!(!later.contains("skill_candidates"), "{later}");
+
+    // A disabled candidate is left out without a word; one named for a work is refused.
+    let err = create_sub_session(agent.as_ref(), APP, ui.sid(), sub("plan-off", Some("planner"), Some(&["off"])), ch.as_ref()).await.unwrap_err();
+    assert!(err.to_string().contains("work skill `off` is off: disabled by owner"), "{err}");
+
+    // The plan's work: nothing is inherited, a Todo's choice is all it gets.
+    let bare = create_sub_session(agent.as_ref(), APP, plan.sid(), sub("t1", Some("do"), None), ch.as_ref()).await.unwrap();
+    assert!(skill_names(&bare).is_empty(), "no --skill, no manual");
+    let chosen = create_sub_session(agent.as_ref(), APP, plan.sid(), sub("t2", Some("do"), Some(&["image"])), ch.as_ref()).await.unwrap();
+    assert_eq!(skill_names(&chosen), ["image"]);
+    let usage = libopendan::skills::load_state(&env.agent_root).unwrap().usage;
+    assert_eq!(usage[libopendan::skills::USAGE_NONE].recent_sessions, [bare.sid().to_string()]);
+    assert_eq!(usage["work:image"].frozen, 1);
+}
+
+/// A work runs on the LLM usecase its creator chose, over its behavior's (prompt review TODO §5 M1): never
+/// inherited, refused for a plan, and only an LLM usecase name.
+#[tokio::test]
+async fn a_work_runs_on_the_usecase_its_creator_chose() {
+    let env = Env::new();
+    write_catalog(&env);
+    write(
+        &env.agent_root.join("behaviors/worker.toml"),
+        "[prompt]\nmode = \"function_call\"\nsystem = \"WORKER\"\n[model]\npreferred = \"llm.chat\"\n",
+    );
+    write(
+        &env.agent_root.join("behaviors/planner.toml"),
+        "[prompt]\nmode = \"function_call\"\nsystem = \"PLANNER\"\n[model]\npreferred = \"llm.plan\"\n",
+    );
+    let agent = env.agent();
+    let ch = env.channels();
+    let mut ui = frozen_spec("conversation");
+    ui.prompt.llm_context = json!({ "model": "llm.chat", "tools": { "enabled": true } });
+    ui.policy.max_sub_sessions = 32;
+    ui.policy.max_session_depth = 4;
+    let ui = env.create_work(ui).await;
+    let sub = |key: &str, behavior: &str, model: Option<&str>| SubSessionSpec {
+        objective: "child work".into(),
+        key: Some(key.into()),
+        msgs: vec!["go".into()],
+        behavior: Some(behavior.into()),
+        model: model.map(str::to_string),
+        report: ReportMode::None,
+        ..Default::default()
+    };
+    let models = Arc::new(Mutex::new(Vec::new()));
+    let seen = models.clone();
+    let llm = ScriptedLlm::new(move |req, _| {
+        seen.lock().unwrap().push(req.model_alias.clone());
+        done("ok")
+    });
+    let deps = frozen_deps(&env, agent.clone(), llm);
+
+    let code = create_sub_session(agent.as_ref(), APP, ui.sid(), sub("code", "worker", Some("llm.code")), ch.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(code.config().unwrap().session.model.as_deref(), Some("llm.code"));
+    let plain = create_sub_session(agent.as_ref(), APP, ui.sid(), sub("plain", "worker", None), ch.as_ref())
+        .await
+        .unwrap();
+    for sd in [&code, &plain] {
+        let r = drive(sd, &deps, StopWhen::Finished).await;
+        assert!(r.is_finished(), "{r:?}");
+    }
+    assert_eq!(*models.lock().unwrap(), ["llm.code", "llm.chat"], "the chosen usecase, else the behavior's");
+
+    // Work split off a work starts from its behavior's model again.
+    let split = create_sub_session(agent.as_ref(), APP, code.sid(), sub("split", "worker", None), ch.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(split.config().unwrap().session.model, None);
+
+    // A plan keeps its own model; the plan's model, the fallback and anything but a usecase name are refused.
+    let err = create_sub_session(agent.as_ref(), APP, ui.sid(), sub("plan", "planner", Some("llm.code")), ch.as_ref())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("`planner` is a plan"), "{err}");
+    for bad in ["llm.plan", "llm.fallback", "gpt-6@openai", "llm.code.x", "code"] {
+        let key = format!("bad-{bad}");
+        let err = create_sub_session(agent.as_ref(), APP, ui.sid(), sub(&key, "worker", Some(bad)), ch.as_ref())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(&format!("--model {bad}")), "{bad}: {err}");
+    }
 }
 
 /// A Zone host's sessions name the objects they start from (agent-object-url TODO A5): stable lines in the
@@ -1415,14 +1624,14 @@ async fn work_sessions_take_the_cmd_skills_chosen_at_creation() {
     write_catalog(&env);
     write(&env.agent_root.join("behaviors/explore.toml"), "[prompt]\nmode = \"behavior\"\nsystem = \"EXPLORE\"\n");
     write(
-        &env.agent_root.join("cmd_skills/admin.md"),
+        &env.agent_root.join("cmd_skills/admin/SKILL.md"),
         "---\nname: admin\ndescription: settings and diagnosis\nrequires: the buckyos command\n---\nADMIN-V1 manual\n",
     );
-    write(&env.agent_root.join("cmd_skills/image.md"), "---\ndescription: images\n---\nIMAGE-V1 manual");
-    write(&env.agent_root.join("cmd_skills/ui_core.md"), "UI manual");
+    write(&env.agent_root.join("cmd_skills/image/SKILL.md"), "---\ndescription: images\n---\nIMAGE-V1 manual");
+    write(&env.agent_root.join("cmd_skills/ui_core/SKILL.md"), "---\nscope: ui\n---\nUI manual");
     let agent = env.agent();
     let ch = env.channels();
-    let listed = agent.behaviors().skills(Some(SkillKind::Cmd)).await.unwrap();
+    let listed = agent.behaviors().skills(Some(SkillKind::Work)).await.unwrap();
     assert_eq!(listed.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["admin", "image", "ui_core"]);
     assert_eq!(listed[0].description, "settings and diagnosis");
     assert_eq!(listed[0].requires, "the buckyos command");
@@ -1459,7 +1668,7 @@ async fn work_sessions_take_the_cmd_skills_chosen_at_creation() {
     assert!(!system_text_of(&plain).await.contains("## Commands"));
 
     let err = create("bad1", ui.sid().into(), Some(&["nope"])).await.unwrap_err();
-    assert!(err.to_string().contains("no cmd_skill `nope`") && err.to_string().contains("admin, image, ui_core"), "{err}");
+    assert!(err.to_string().contains("no work skill `nope`"), "{err}");
     let err = create("bad2", ui.sid().into(), Some(&["a", "b", "c", "d", "e", "f", "g", "h", "i"])).await.unwrap_err();
     assert!(err.to_string().contains("at most 8"), "{err}");
     let err = create("bad3", ui.sid().into(), Some(&["admin", "admin"])).await.unwrap_err();
@@ -1481,22 +1690,27 @@ async fn work_sessions_take_the_cmd_skills_chosen_at_creation() {
         scope: None,
         evidence: Vec::new(),
         skills,
-        after: Vec::new(),
+        after: Some(Vec::new()),
         batch: None,
         runtime_id: None,
         workspace: None,
+        model: None,
         behavior: None,
     };
     let t1 = store.update(|l| l.add(todo("with", vec!["image".into()]), 1)).unwrap();
     let t2 = store.update(|l| l.add(todo("without", Vec::new()), 1)).unwrap();
-    let opts = libopendan::todos::ExploreOptions::default();
-    let d1 = libopendan::todos::dispatch(agent.as_ref(), APP, ch.as_ref(), &w1, &t1, &opts).await.unwrap();
-    let d2 = libopendan::todos::dispatch(agent.as_ref(), APP, ch.as_ref(), &w1, &t2, &opts).await.unwrap();
-    assert_eq!(skill_names(&SessionDir::open(&d1.path).unwrap()), ["image"]);
-    assert_eq!(skill_names(&SessionDir::open(&d2.path).unwrap()), ["admin", "image"]);
+    let opts = libopendan::todos::DispatchOptions::default();
+    let dispatched = |s: libopendan::todos::Scheduled| match s {
+        libopendan::todos::Scheduled::Dispatched(d) => d.path,
+        other => panic!("not dispatched: {other:?}"),
+    };
+    let d1 = dispatched(libopendan::todos::dispatch(agent.as_ref(), APP, ch.as_ref(), &w1, &t1, &opts).await.unwrap());
+    let d2 = dispatched(libopendan::todos::dispatch(agent.as_ref(), APP, ch.as_ref(), &w1, &t2, &opts).await.unwrap());
+    assert_eq!(skill_names(&SessionDir::open(&d1).unwrap()), ["image"]);
+    assert_eq!(skill_names(&SessionDir::open(&d2).unwrap()), ["admin", "image"]);
 
     // Changing a manual: the running Work keeps its frozen text.
-    write(&env.agent_root.join("cmd_skills/admin.md"), "ADMIN-V2 manual");
+    write(&env.agent_root.join("cmd_skills/admin/SKILL.md"), "ADMIN-V2 manual");
     assert!(system_text_of(&w1).await.contains("ADMIN-V1 manual"));
     let w4 = create("w4", ui.sid().into(), Some(&["admin"])).await.unwrap();
     assert!(system_text_of(&w4).await.contains("ADMIN-V2 manual"));
@@ -1506,26 +1720,73 @@ async fn work_sessions_take_the_cmd_skills_chosen_at_creation() {
     let pkg = libopendan::skills::SkillPackage {
         package: "extra-skills".into(),
         version: "1.0.0".into(),
-        pikg_digest: None,
+        pikg: None,
+        imported_from: None,
         files: [(
-            "cmd_skills/extra.md".to_string(),
+            "cmd_skills/extra/SKILL.md".to_string(),
             libopendan::skills::SkillFile {
                 content: base64::engine::general_purpose::STANDARD.encode("---\ndescription: extra\n---\nEXTRA manual"),
-                executable: false,
             },
         )]
         .into_iter()
         .collect(),
     };
-    let r = agent.behaviors().install_skills(&pkg, false, APP).await.unwrap();
+    let r = libopendan::skills::install(&env.agent_root, &pkg, false, APP, None).unwrap();
     assert_eq!(r.skills[0].origin, "installed");
     let w5 = create("w5", ui.sid().into(), Some(&["admin", "extra"])).await.unwrap();
     assert!(system_text_of(&w5).await.contains("### extra\nEXTRA manual"));
-    agent.behaviors().remove_skill(SkillKind::Cmd, "extra", APP).await.unwrap();
+    libopendan::skills::remove(&env.agent_root, SkillKind::Work, "extra", APP).unwrap();
     let err = create("w6", ui.sid().into(), Some(&["extra"])).await.unwrap_err();
-    assert!(err.to_string().contains("no cmd_skill `extra`"), "{err}");
+    assert!(err.to_string().contains("no work skill `extra`"), "{err}");
     assert!(system_text_of(&w5).await.contains("EXTRA manual"), "frozen before the removal");
     // An inherited manual removed since is left out, not an error.
     let w7 = create("w7", w5.sid().into(), None).await.unwrap();
     assert_eq!(skill_names(&w7), ["admin"]);
+}
+
+/// What a prompt shows of objects (prompt mechanics TODO E1–E4): `<runtime>` is readable lines (no time, no probe
+/// fields), a plan keeps its `<runtimes>` table, and template variables placed whole render as text.
+#[tokio::test]
+async fn the_runtime_block_and_template_objects_read_as_text() {
+    use libopendan::runner::{DefaultAssembler, InputMaterial, SessionAssembler};
+    let env = Env::new();
+    let sd = env.create_work(work_spec("readable objects")).await;
+    let cfg = sd.config().unwrap();
+    let mut state = sd.state().unwrap();
+    let status = json!({
+        "id": "rt-native", "kind": "native", "os": "linux", "arch": "x86_64", "platform": "linux",
+        // A status of an earlier release still says the declared environment: not shown.
+        "hostname": "pve", "cwd": "/s", "shell": "/usr/bin/bash", "shell_kind": "bash", "baseline": "standard",
+        "tools": ["bash"], "current_time": "2026-11-26T10:00:00-1000", "timezone": "HST",
+        "workspace": { "workspace_id": "ws-1", "runtime_id": "host", "directory": "/w", "access": "read_only", "same_runtime": true },
+        "runtimes": {
+            "view": "all", "working": "host",
+            "private": { "id": "private", "os": "linux", "available": true, "computer": "none", "desc": "the agent's own container" },
+            "lines": ["- host: Owner PC — native; macos; available; computer: none [owner default]"],
+        },
+    });
+    let mut material = InputMaterial { hook: HOOK_ON_INIT.into(), runtime_status: status, ..Default::default() };
+    let assembler = DefaultAssembler::default();
+    let text = assembler.render_input(&cfg, &state, &InputTemplates::default(), &material).await.unwrap().unwrap();
+    assert!(text.contains(concat!(
+        "<runtime>\n",
+        "- your working runtime `host` (linux): commands run here on pve, cwd /s, shell bash\n",
+        "- your private runtime `private` (linux, available): the agent's own container\n",
+        "- workspace ws-1 at /w on runtime host (read only; on this runtime: cd there or use absolute paths)\n",
+        "</runtime>\n<runtimes>\n- host: Owner PC — native; macos; available; computer: none [owner default]\n</runtimes>\n",
+    )), "{text}");
+    assert!(!text.contains("current_time") && !text.contains("x86_64") && !text.contains('{'), "{text}");
+
+    // A hand-over: the submission stays JSON; objects placed whole read as text.
+    state.internal_continuation = Some("plan".into());
+    state.process_result = Some(json!({ "behavior": "check", "status": "ok", "result": "done", "submission": { "answer": 42 } }));
+    material.hook = HOOK_ON_CONTEXT_SWITCH.into();
+    let templates = InputTemplates {
+        on_context_switch: Some("{{ handover.process_result }}|{{ handover.process_result.submission }}|{{ input }}\n{{ runtime.status }}".into()),
+        ..Default::default()
+    };
+    let text = assembler.render_input(&cfg, &state, &templates, &material).await.unwrap().unwrap();
+    assert!(text.starts_with("status: ok|{\"answer\":42}|\n- your working runtime `host` (linux)"), "{text}");
+    let builtin = assembler.render_input(&cfg, &state, &InputTemplates::default(), &material).await.unwrap().unwrap();
+    assert!(builtin.contains("<process_result behavior=\"check\" status=\"ok\">{\"answer\":42}</process_result>"), "{builtin}");
 }

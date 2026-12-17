@@ -3,12 +3,12 @@ use crate::msg_box_db::MsgBoxDbMgr;
 use crate::msg_center::MessageCenter;
 use crate::msg_tunnel::DeliveryExecutor;
 use crate::network_directory::test_support::StaticDirectory;
-use crate::network_directory::{DidProfile, DirectoryError, NetworkDirectory, ZoneSigner};
+use crate::test_cross_zone::{connect, documents, sign_as, zone_server, ZONE_A, ZONE_B};
+use buckyos_api::{CustodyResolver, ResolveFailure, StaticCustodyResolver};
 use crate::owner_session::{SessionTokenVerifier, ZoneAgentInfo};
-use crate::test_group_service::http_fixture;
 use buckyos_api::{
     bind_token_principal_kind, bind_token_target, AccessGroupLevel, AuthTarget, Contact,
-    ContactQuery, DeliveryRecord, DeliveryRecordWithObject, DeliveryState, FriendRequest,
+    ContactQuery, DeliveryRecord, DeliveryRecordWithObject, DeliveryState, FriendRequest, FriendRequestDirection,
     FriendRequestPage, FriendRequestResult, FriendState, LookupKind, LookupResult, MailboxAddress,
     MailboxKind, MsgCenterHandler, SystemServiceId, TokenPrincipalKind, TokenUse,
 };
@@ -24,7 +24,6 @@ use tempfile::{tempdir, TempDir};
 const ZONE_A_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIJBRONAzbwpIOwm0ugIQNyZJrDXxZF7HoPWAZesMedOr\n-----END PRIVATE KEY-----";
 const ZONE_A_DEVICE: &str = "T4Quc1L6Ogu4N2tTKOvneV1yYnBcmhP89B_RsuFsJZ8";
 const ZONE_B_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIF5zplRSY5MsYbBMdbzItH90daUlrx/OflPm8Kp9m2j1\n-----END PRIVATE KEY-----";
-const ZONE_B_DEVICE: &str = "mL_tm5diVGGkpt_6WmCZQxUsee4rHacyz7mx7TkKb-0";
 
 fn user(name: &str, zone: &str) -> DID {
     DID::new("web", &format!("{name}.{zone}"))
@@ -149,14 +148,15 @@ async fn pump(c: &MessageCenter) -> usize {
 }
 
 /// Alice on Zone A and Bob on Zone B, each Zone signing with its OOD device
-/// and reaching the other without configured routes.
+/// and reaching the other without configured routes: senders log in at the
+/// other Zone's verify-hub by assertion.
 struct TwoZones {
     a: MessageCenter,
     b: MessageCenter,
     alice: DID,
     bob: DID,
     device_a: DID,
-    directory: Arc<StaticDirectory>,
+    documents: Arc<StaticCustodyResolver>,
     _keep: (
         TempDir,
         TempDir,
@@ -165,83 +165,78 @@ struct TwoZones {
     ),
 }
 
+/// Serve both centers, each as its Zone, and connect them to each other.
+async fn link(
+    a: &MessageCenter,
+    b: &MessageCenter,
+    documents: &Arc<StaticCustodyResolver>,
+) -> (String, String, tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
+    sign_as(a, &ZONE_A, documents.clone());
+    sign_as(b, &ZONE_B, documents.clone());
+    let serve = |center: MessageCenter, request| async move {
+        crate::cyfs_dispatch::serve(&center, request).await
+    };
+    let (url_a, sa) = zone_server(a.clone(), &ZONE_A, serve).await;
+    let (url_b, sb) = zone_server(b.clone(), &ZONE_B, serve).await;
+    connect(a, &ZONE_A, documents, HashMap::from([("b.example".to_string(), url_b.clone())]));
+    connect(b, &ZONE_B, documents, HashMap::from([("a.example".to_string(), url_a.clone())]));
+    (url_a, url_b, sa, sb)
+}
+
 async fn two_zones(tag: &str) -> TwoZones {
     let alice = user("alice", "a.example");
     let bob = user("bob", "b.example");
-    let device_a = DID::new("dev", ZONE_A_DEVICE);
-    let device_b = DID::new("dev", ZONE_B_DEVICE);
     let (a, ta) = open(&format!("{tag}-a"), "a.example", &[alice.clone()]).await;
     let (b, tb) = open(&format!("{tag}-b"), "b.example", &[bob.clone()]).await;
-    let directory = StaticDirectory::with(vec![
-        (alice.clone(), LookupKind::User, "Alice", "a.example"),
-        (bob.clone(), LookupKind::User, "Bob", "b.example"),
-        (device_a.clone(), LookupKind::Device, "ood-a", "a.example"),
-        (device_b.clone(), LookupKind::Device, "ood-b", "b.example"),
-    ]);
-    for (center, key, device) in [(&a, ZONE_A_KEY, &device_a), (&b, ZONE_B_KEY, &device_b)] {
-        center.directory.set(directory.clone());
-        center.zone_signer.set(ZoneSigner {
-            key: EncodingKey::from_ed_pem(key.as_bytes()).unwrap(),
-            kid: format!("{}#main_key", device.to_string()),
-        });
-    }
-    let serve = |center: MessageCenter| {
-        http_fixture(move |req| {
-            let center = center.clone();
-            async move { crate::cyfs_dispatch::serve(&center, req).await }
-        })
-    };
-    let (url_a, sa) = serve(a.clone()).await;
-    let (url_b, sb) = serve(b.clone()).await;
-    a.cyfs_dispatch
-        .write()
-        .unwrap()
-        .zone_origins
-        .insert("b.example".into(), url_b);
-    b.cyfs_dispatch
-        .write()
-        .unwrap()
-        .zone_origins
-        .insert("a.example".into(), url_a);
+    let documents = Arc::new(documents(&[
+        (&ZONE_A, vec![alice.clone()]),
+        (&ZONE_B, vec![bob.clone()]),
+    ]));
+    let (_url_a, _url_b, sa, sb) = link(&a, &b, &documents).await;
     TwoZones {
         a,
         b,
         alice,
         bob,
-        device_a,
-        directory,
+        device_a: ZONE_A.device(),
+        documents,
         _keep: (ta, tb, sa, sb),
     }
 }
 
-/// `inner`, except that the next `timeouts` lookups of `did` time out.
-struct SlowDirectory {
-    inner: Arc<StaticDirectory>,
+/// `inner`, except that the next `failures` lookups of `did` time out.
+struct SlowResolver {
+    inner: Arc<StaticCustodyResolver>,
     did: DID,
-    timeouts: std::sync::Mutex<usize>,
+    failures: std::sync::Mutex<usize>,
 }
 
-impl SlowDirectory {
-    fn new(inner: Arc<StaticDirectory>, did: DID, timeouts: usize) -> Arc<Self> {
+impl SlowResolver {
+    fn new(inner: Arc<StaticCustodyResolver>, did: DID, failures: usize) -> Arc<Self> {
         Arc::new(Self {
             inner,
             did,
-            timeouts: std::sync::Mutex::new(timeouts),
+            failures: std::sync::Mutex::new(failures),
         })
     }
 }
 
 #[async_trait::async_trait]
-impl NetworkDirectory for SlowDirectory {
-    async fn describe(&self, did: &DID) -> Result<DidProfile, DirectoryError> {
+impl CustodyResolver for SlowResolver {
+    async fn resolve(
+        &self,
+        did: &DID,
+        doc_type: Option<name_lib::DidDocType>,
+        revision: name_client::Revision,
+    ) -> Result<name_lib::EncodedDocument, ResolveFailure> {
         if did == &self.did {
-            let mut left = self.timeouts.lock().unwrap();
+            let mut left = self.failures.lock().unwrap();
             if *left > 0 {
                 *left -= 1;
-                return Err(DirectoryError::Timeout);
+                return Err(ResolveFailure::Timeout);
             }
         }
-        self.inner.describe(did).await
+        self.inner.resolve(did, doc_type, revision).await
     }
 }
 
@@ -446,6 +441,49 @@ async fn removing_a_contact_withdraws_requests_and_keeps_history() {
     assert!(unknown.to_string().contains("not-found"));
 }
 
+async fn dm_counts(c: &MessageCenter, owner: &DID, peer: &DID) -> (u64, u64) {
+    let session = format!("dm:{}", peer.to_string());
+    c.msg_box_db
+        .list_visible_session_index(owner)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.session_id == session)
+        .map(|entry| (entry.request_count, entry.unread_count))
+        .unwrap_or_default()
+}
+
+/// An accepted request leaves its message in the request box; deleting the
+/// friend afterwards must not turn it into a new request (nor a new unread).
+#[tokio::test]
+async fn removing_a_former_requester_does_not_raise_a_request_again() {
+    let zone = "z.example";
+    let alice = user("alice", zone);
+    let bob = user("bob", zone);
+    let (c, _tmp) = open("remove-requester", zone, &[alice.clone(), bob.clone()]).await;
+    let sent = send_request(&c, &bob, &alice).await;
+    let request = requests(&c, &alice)
+        .await
+        .into_iter()
+        .find(|r| r.direction == FriendRequestDirection::Incoming)
+        .expect("alice got the request");
+    assert_eq!(request.request_id, sent.request.unwrap().request_id);
+    assert_eq!(dm_counts(&c, &alice, &bob).await.0, 1);
+    respond(&c, &alice, &request.request_id, "accept").await;
+    assert_eq!(friend_state(&c, &alice, &bob).await, FriendState::Friend);
+    // Accepting answers the request: nothing is left open while they are friends.
+    let (requests_now, unread_before) = dm_counts(&c, &alice, &bob).await;
+    assert_eq!(requests_now, 0);
+    rpc(&c, "contact.remove_contact", json!({"did":bob,"contact_mgr_owner":alice}))
+        .await
+        .unwrap();
+    assert!(contact(&c, &alice, &bob).await.is_none());
+    assert_eq!(dm_counts(&c, &alice, &bob).await, (0, unread_before));
+    // The conversation and its history stay.
+    assert_eq!(dm_records(&c, &alice, &bob, MailboxKind::Inbox).await, 1);
+    assert_eq!(dm_records(&c, &alice, &bob, MailboxKind::RequestBox).await, 0);
+}
+
 #[tokio::test]
 async fn lookup_merges_relations_zone_and_resolved_candidates() {
     let zone = "z.example";
@@ -517,6 +555,88 @@ async fn lookup_merges_relations_zone_and_resolved_candidates() {
     assert_eq!(missing.error.unwrap().code, "not-found");
     let bad = lookup("did:web:g.example?nothing=1").await;
     assert_eq!(bad.error.unwrap().code, "invalid-input");
+}
+
+#[tokio::test]
+async fn exact_lookup_enriches_an_unnamed_contact_without_changing_the_address_book() {
+    let zone = "z.example";
+    let alice = user("alice", zone);
+    let peer = DID::new("web", "demo.buckyos.io");
+    let (c, _tmp) = open("lookup-unnamed-contact", zone, &[alice.clone()]).await;
+    c.contact_mgr
+        .mutate_contact(
+            Some(&alice),
+            &peer,
+            Some(buckyos_api::ContactSource::AutoInferred),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    let directory = StaticDirectory::with(vec![(
+        peer.clone(),
+        LookupKind::User,
+        "Demo User",
+        "demo.buckyos.io",
+    )]);
+    let public_avatar = "https://demo.buckyos.io/person.png";
+    directory
+        .0
+        .lock()
+        .unwrap()
+        .get_mut(&peer.to_string())
+        .unwrap()
+        .avatar = Some(public_avatar.into());
+    c.directory.set(directory.clone());
+    let lookup = || async {
+        let result: LookupResult = serde_json::from_value(
+            rpc(
+                &c,
+                "contact.lookup",
+                json!({"input":peer.to_string(),"contact_mgr_owner":alice}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(result.error.is_none());
+        let candidate = result.candidates.into_iter().next().unwrap();
+        assert_eq!(candidate.did, peer);
+        assert!(candidate.relation.is_contact);
+        candidate
+    };
+
+    let enriched = lookup().await;
+    assert_eq!(enriched.name.as_deref(), Some("Demo User"));
+    assert_eq!(enriched.avatar.as_deref(), Some(public_avatar));
+    assert_eq!(
+        enriched.reachability.zone.as_deref(),
+        Some("demo.buckyos.io")
+    );
+    let stored = contact(&c, &alice, &peer).await.unwrap();
+    assert_eq!(stored.name, peer.to_string());
+    assert!(stored.avatar.is_none());
+
+    // One DID can publish both a Zone and an Owner. Only the latter names the person.
+    c.directory.set(StaticDirectory::with(vec![(
+        peer.clone(), LookupKind::Zone, "Demo Zone", "demo.buckyos.io",
+    )]));
+    let zone_only = lookup().await;
+    assert!(zone_only.name.is_none());
+    assert!(zone_only.avatar.is_none());
+    c.directory.set(StaticDirectory::with(vec![]));
+    assert!(lookup().await.name.is_none());
+
+    c.directory.set(directory);
+    c.contact_mgr
+        .mutate_contact(Some(&alice), &peer, None, |contact| {
+            contact.name = "Work contact".into();
+            contact.avatar = Some("https://z.example/saved.png".into());
+        })
+        .await
+        .unwrap();
+    let saved = lookup().await;
+    assert_eq!(saved.name.as_deref(), Some("Work contact"));
+    assert_eq!(saved.avatar.as_deref(), Some("https://z.example/saved.png"));
 }
 
 #[tokio::test]
@@ -663,6 +783,10 @@ impl SessionTokenVerifier for AccountsVerifier {
 }
 
 fn token_context(sub: &str, kind: TokenPrincipalKind, holder: &str) -> RPCContext {
+    signed_context(sub, kind, AuthTarget::system(SystemServiceId::parse(holder).unwrap()))
+}
+
+fn signed_context(sub: &str, kind: TokenPrincipalKind, target: AuthTarget) -> RPCContext {
     let mut token = RPCSessionToken {
         token_type: RPCSessionTokenType::JWT,
         token: None,
@@ -671,14 +795,14 @@ fn token_context(sub: &str, kind: TokenPrincipalKind, holder: &str) -> RPCContex
         iss: Some(buckyos_api::VERIFY_HUB_UNIQUE_ID.into()),
         jti: None,
         sub: Some(sub.to_string()),
-        appid: Some(holder.into()),
+        appid: None,
         sudo: false,
         extra: HashMap::new(),
     };
     bind_token_principal_kind(&mut token, kind);
     bind_token_target(
         &mut token,
-        &AuthTarget::system(SystemServiceId::parse(holder).unwrap()),
+        &target,
         TokenUse::Session,
     )
     .unwrap();
@@ -687,6 +811,146 @@ fn token_context(sub: &str, kind: TokenPrincipalKind, holder: &str) -> RPCContex
         token: Some(token.generate_jwt(None, &key).unwrap()),
         from_ip: Some("127.0.0.1".parse().unwrap()),
         ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn bound_agent_subject_and_app_use_the_owners_contacts_and_notifications() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct AgentVerifier {
+        owner: DID,
+        agent: DID,
+        writable: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl SessionTokenVerifier for AgentVerifier {
+        async fn verify(&self, token: &str) -> Result<RPCSessionToken, RPCErrors> {
+            Verifier.verify(token).await
+        }
+        async fn authorize(&self, _: &str, resource: &str, _: &str) -> Result<(), RPCErrors> {
+            assert!(resource.ends_with("/contacts") || resource == "obj://msg-center/notify");
+            Ok(())
+        }
+        async fn resolve_user_did(&self, id: &str) -> Result<DID, RPCErrors> {
+            Ok(user(id, "z.example"))
+        }
+        async fn zone_agent(&self, did: &DID) -> Result<Option<ZoneAgentInfo>, RPCErrors> {
+            Ok((did == &self.agent).then(|| ZoneAgentInfo {
+                owner: self.owner.clone(),
+                allow_group: false,
+            }))
+        }
+        async fn authorize_agent_contact_update(
+            &self,
+            token: &str,
+            agent: &DID,
+            owner: &DID,
+        ) -> Result<(), RPCErrors> {
+            self.verify(token).await?;
+            assert_eq!((agent, owner), (&self.agent, &self.owner));
+            self.writable
+                .load(Ordering::SeqCst)
+                .then_some(())
+                .ok_or_else(|| RPCErrors::NoPermission("read-only agent".into()))
+        }
+    }
+    let alice = user("alice", "z.example");
+    let bob = user("bob", "z.example");
+    let agent = user("jarvis", "z.example");
+    let (c, _tmp) = open(
+        "owner-contacts",
+        "z.example",
+        &[alice.clone(), bob.clone(), agent.clone()],
+    )
+    .await;
+    c.set_notify_identity(hub(), Some("z.example".into()));
+    c.directory.set(StaticDirectory::with(vec![]));
+    c.upsert_zone_user_contacts(
+        vec![crate::contact_mgr::ZoneUserContactSeed {
+            did: bob.clone(),
+            name: "Bob".into(),
+            avatar: None,
+            note: None,
+            bindings: vec![],
+            tags: vec![],
+        }],
+        Some(alice.clone()),
+    )
+    .await
+    .unwrap();
+    let verifier = Arc::new(AgentVerifier {
+        owner: alice.clone(),
+        agent: agent.clone(),
+        writable: AtomicBool::new(true),
+    });
+    c.set_token_verifier(verifier.clone());
+    let target = AuthTarget::app("jarvis.z.example@alice".parse().unwrap());
+    for (ctx, label) in [
+        (
+            signed_context(&agent.to_string(), TokenPrincipalKind::Agent, target.clone()),
+            "did",
+        ),
+        (
+            token_context(&agent.to_string(), TokenPrincipalKind::Agent, "control-panel"),
+            "did-panel",
+        ),
+        (signed_context("alice", TokenPrincipalKind::App, target), "app"),
+    ] {
+        let lookup = |owner: &DID| {
+            c.contact_ext_rpc(
+                "contact.lookup",
+                json!({"input":"Bob","contact_mgr_owner":owner}),
+                ctx.clone(),
+            )
+        };
+        assert_eq!(
+            lookup(&alice).await.unwrap()["candidates"][0]["did"],
+            bob.to_string()
+        );
+        assert!(lookup(&bob).await.is_err());
+        let update = |owner: &DID| {
+            c.handle_update_contact(
+                bob.clone(),
+                buckyos_api::ContactPatch {
+                    note: Some(label.into()),
+                    ..Default::default()
+                },
+                Some(owner.clone()),
+                ctx.clone(),
+            )
+        };
+        verifier.writable.store(true, Ordering::SeqCst);
+        assert_eq!(update(&alice).await.unwrap().note.as_deref(), Some(label));
+        assert!(update(&bob).await.is_err());
+        assert!(matches!(
+            c.handle_update_contact(bob.clone(), Default::default(), None, ctx.clone())
+                .await,
+            Err(RPCErrors::NoPermission(_))
+        ));
+        verifier.writable.store(false, Ordering::SeqCst);
+        assert!(matches!(update(&alice).await, Err(RPCErrors::NoPermission(_))));
+        assert!(lookup(&alice).await.is_ok());
+        verifier.writable.store(true, Ordering::SeqCst);
+        let mut projection = crate::contact_mgr::ContactProjection::default();
+        projection.read_only_owners.insert(alice.to_string());
+        c.contact_mgr.set_projection(projection);
+        assert!(matches!(update(&alice).await, Err(RPCErrors::NoPermission(_))));
+        c.contact_mgr.set_projection(Default::default());
+        let send = |user| {
+            c.handle_notify(
+                buckyos_api::METHOD_NOTIFY_SEND,
+                json!(buckyos_api::NotifySendReq::notice(
+                    user,
+                    "Owner notice",
+                    "",
+                    label
+                )),
+                ctx.clone(),
+            )
+        };
+        let sent = send("alice").await.unwrap();
+        assert_eq!(sent["source"]["agent_did"], agent.to_string());
+        assert!(send("bob").await.is_err());
     }
 }
 
@@ -741,42 +1005,22 @@ async fn tags_are_written_only_by_their_owner() {
 async fn friend_request_and_chat_cross_two_zones() {
     let alice = user("alice", "a.example");
     let bob = user("bob", "b.example");
-    let device_a = DID::new("dev", ZONE_A_DEVICE);
-    let device_b = DID::new("dev", ZONE_B_DEVICE);
+    let device_a = ZONE_A.device();
+    let device_b = ZONE_B.device();
     let (a, _ta) = open("zone-a", "a.example", &[alice.clone()]).await;
     let (b, _tb) = open("zone-b", "b.example", &[bob.clone()]).await;
     let directory = StaticDirectory::with(vec![
         (alice.clone(), LookupKind::User, "Alice", "a.example"),
         (bob.clone(), LookupKind::User, "Bob", "b.example"),
-        (device_a.clone(), LookupKind::Device, "ood-a", "a.example"),
-        (device_b.clone(), LookupKind::Device, "ood-b", "b.example"),
         (user("ghost", "b.example"), LookupKind::User, "Ghost", "b.example"),
     ]);
-    for (center, key, device) in [(&a, ZONE_A_KEY, &device_a), (&b, ZONE_B_KEY, &device_b)] {
-        center.directory.set(directory.clone());
-        center.zone_signer.set(ZoneSigner {
-            key: EncodingKey::from_ed_pem(key.as_bytes()).unwrap(),
-            kid: format!("{}#main_key", device.to_string()),
-        });
-    }
-    let serve = |center: MessageCenter| {
-        http_fixture(move |req| {
-            let center = center.clone();
-            async move { crate::cyfs_dispatch::serve(&center, req).await }
-        })
-    };
-    let (url_a, _sa) = serve(a.clone()).await;
-    let (url_b, _sb) = serve(b.clone()).await;
-    a.cyfs_dispatch
-        .write()
-        .unwrap()
-        .zone_origins
-        .insert("b.example".into(), url_b);
-    b.cyfs_dispatch
-        .write()
-        .unwrap()
-        .zone_origins
-        .insert("a.example".into(), url_a);
+    a.directory.set(directory.clone());
+    b.directory.set(directory.clone());
+    let documents = Arc::new(documents(&[
+        (&ZONE_A, vec![alice.clone()]),
+        (&ZONE_B, vec![bob.clone(), user("ghost", "b.example")]),
+    ]));
+    let (url_a, _url_b, _sa, _sb) = link(&a, &b, &documents).await;
 
     let sent = send_request(&a, &alice, &bob).await.request.unwrap();
     assert_eq!(
@@ -810,7 +1054,7 @@ async fn friend_request_and_chat_cross_two_zones() {
         .load_message(&ndn_lib::ObjId::new(sent.msg_id.as_deref().unwrap()).unwrap())
         .await
         .unwrap();
-    let replay = crate::cyfs_dispatch::send(&route, &msg, Some(&jwt), &ndn_lib::NamedObject::gen_obj_id(&msg).0)
+    let replay = crate::cyfs_dispatch::send(Some(&a), &route, &msg, Some(&jwt), &ndn_lib::NamedObject::gen_obj_id(&msg).0)
         .await
         .unwrap();
     assert!(replay.ok);
@@ -834,7 +1078,7 @@ async fn friend_request_and_chat_cross_two_zones() {
     assert_eq!(pump(&b).await, 1);
     assert_eq!(dm_records(&a, &alice, &bob, MailboxKind::Inbox).await, 1);
 
-    // Unsigned objects without a Bearer token are refused.
+    // Nothing gets in without a session of the receiving Zone.
     let unsigned = MsgObject {
         from: bob.clone(),
         to: vec![alice.clone()],
@@ -842,15 +1086,17 @@ async fn friend_request_and_chat_cross_two_zones() {
         created_at_ms: MessageCenter::now_ms(),
         ..Default::default()
     };
-    let report = crate::cyfs_dispatch::send(
-        &crate::cyfs_dispatch::auto_route(&b, &alice).await.unwrap(),
-        &unsigned,
-        None,
-        &ndn_lib::NamedObject::gen_obj_id(&unsigned).0,
-    )
-    .await
-    .unwrap();
-    assert!(!report.ok);
+    let (id, body) = ndn_lib::NamedObject::gen_obj_id(&unsigned);
+    let refused = reqwest::Client::new()
+        .put(format!("{url_a}{}", crate::cyfs_dispatch::user_inbox_path(&alice)))
+        .header("host", "a.example")
+        .header("content-type", "application/cyfs-named-object+json")
+        .header(ndn_lib::CYFS_HEADER_OBJ_ID, id.to_string())
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 401);
 
     // Zone B serves the agreed path only for the users it hosts.
     let ghost = user("ghost", "b.example");
@@ -868,6 +1114,7 @@ async fn friend_request_and_chat_cross_two_zones() {
         )
         .unwrap();
     let report = crate::cyfs_dispatch::send(
+        Some(&a),
         &crate::cyfs_dispatch::auto_route(&a, &ghost).await.unwrap(),
         &to_ghost,
         Some(&signed),
@@ -877,7 +1124,7 @@ async fn friend_request_and_chat_cross_two_zones() {
     .unwrap();
     assert!(!report.ok);
 
-    // A device of another Zone cannot sign for Alice.
+    // A device of another Zone cannot sign for Alice, even inside Alice's session.
     let forged = MsgObject {
         from: alice.clone(),
         to: vec![bob.clone()],
@@ -892,6 +1139,7 @@ async fn friend_request_and_chat_cross_two_zones() {
         )
         .unwrap();
     let report = crate::cyfs_dispatch::send(
+        Some(&a),
         &crate::cyfs_dispatch::auto_route(&a, &bob).await.unwrap(),
         &forged,
         Some(&wrong),
@@ -902,24 +1150,21 @@ async fn friend_request_and_chat_cross_two_zones() {
     assert!(!report.ok);
 }
 
-/// Zone B cannot tell yet which Zone signed Alice's request (name service
-/// timeout): that is a retryable refusal, not a signer mismatch, and the
+/// Zone B cannot tell yet which Zone Alice's device belongs to (name service
+/// timeout): the login is a retryable refusal, not a custody mismatch, and the
 /// next attempt goes through (issue #684).
 #[tokio::test]
 async fn unresolved_signer_zone_is_retried_not_dead() {
     let z = two_zones("slow-signer").await;
-    z.b.directory.set(SlowDirectory::new(
-        z.directory.clone(),
-        z.device_a.clone(),
-        1,
-    ));
+    z.b.custody
+        .set(SlowResolver::new(z.documents.clone(), z.device_a.clone(), 1));
     send_request(&z.a, &z.alice, &z.bob).await;
 
     let refused = pump_once(&z.a).await.unwrap();
     assert_eq!(refused.state, DeliveryState::Wait);
     let error = refused.last_error.unwrap();
     assert!(error.retryable);
-    assert_eq!(error.message, "signing-key-unavailable");
+    assert_eq!(error.error_code.as_deref(), Some("cross-zone-auth-rejected"));
     assert_eq!(
         requests(&z.a, &z.alice).await[0]
             .delivery
@@ -935,23 +1180,34 @@ async fn unresolved_signer_zone_is_retried_not_dead() {
     );
 }
 
-/// Zone custody is refused only on definite answers; a Zone lookup that timed
-/// out leaves it undecided instead of reading as a mismatch (issue #684).
+/// The custody of a signed message is refused only on definite answers; a
+/// lookup that timed out leaves it undecided instead of reading as a
+/// mismatch (issue #684).
 #[tokio::test]
 async fn zone_custody_is_undecided_while_a_zone_is_unresolved() {
-    use crate::cyfs_dispatch::zone_signs_for;
+    use crate::cyfs_dispatch::verify_signed_message_with;
     let z = two_zones("custody").await;
-    let device_b = DID::new("dev", ZONE_B_DEVICE);
-    assert_eq!(zone_signs_for(&z.b, &z.device_a, &z.alice).await, Ok(true));
-    assert_eq!(zone_signs_for(&z.b, &device_b, &z.alice).await, Ok(false));
-    z.b.directory.set(SlowDirectory::new(
-        z.directory.clone(),
-        z.device_a.clone(),
-        1,
-    ));
+    let msg = MsgObject {
+        from: z.alice.clone(),
+        to: vec![z.bob.clone()],
+        kind: MsgObjKind::Chat,
+        created_at_ms: MessageCenter::now_ms(),
+        ..Default::default()
+    };
+    let sign = |zone: &crate::test_cross_zone::TestZone| {
+        let signer = zone.signer();
+        msg.to_jwt(signer.key(), &signer.kid).unwrap()
+    };
+    assert!(verify_signed_message_with(&sign(&ZONE_A), &z.b).await.is_ok());
     assert_eq!(
-        zone_signs_for(&z.b, &z.device_a, &z.alice).await,
-        Err(DirectoryError::Timeout)
+        verify_signed_message_with(&sign(&ZONE_B), &z.b).await.unwrap_err(),
+        (http::StatusCode::FORBIDDEN, "signer-mismatch")
+    );
+    z.b.custody
+        .set(SlowResolver::new(z.documents.clone(), z.alice.clone(), 1));
+    assert_eq!(
+        verify_signed_message_with(&sign(&ZONE_A), &z.b).await.unwrap_err(),
+        (http::StatusCode::SERVICE_UNAVAILABLE, "signing-key-unavailable")
     );
 }
 
@@ -959,11 +1215,8 @@ async fn zone_custody_is_undecided_while_a_zone_is_unresolved() {
 #[tokio::test]
 async fn resending_a_request_requeues_its_dead_delivery() {
     let z = two_zones("requeue").await;
-    z.b.directory.set(SlowDirectory::new(
-        z.directory.clone(),
-        z.device_a.clone(),
-        usize::MAX,
-    ));
+    z.b.custody
+        .set(SlowResolver::new(z.documents.clone(), z.device_a.clone(), usize::MAX));
     let sent = send_request(&z.a, &z.alice, &z.bob).await.request.unwrap();
     assert_eq!(pump(&z.a).await, 0);
     assert_eq!(
@@ -974,7 +1227,7 @@ async fn resending_a_request_requeues_its_dead_delivery() {
         Some(buckyos_api::FriendDeliveryState::Failed)
     );
 
-    z.b.directory.set(z.directory.clone());
+    z.b.custody.set(z.documents.clone());
     let again = send_request(&z.a, &z.alice, &z.bob).await.request.unwrap();
     assert_eq!(again.request_id, sent.request_id);
     assert_eq!(
@@ -1454,4 +1707,224 @@ async fn listed_system(c: &MessageCenter, ctx: RPCContext) -> Vec<Contact> {
     c.handle_list_contacts(ContactQuery::default(), None, ctx)
         .await
         .unwrap()
+}
+
+/// The inbox takes a message only from the sender its session names, only
+/// for a session opened to `msg_inbox`, and only a session of its own Zone.
+#[tokio::test]
+async fn inbox_takes_only_the_sender_its_session_names() {
+    use buckyos_api::{SessionCeiling, SessionScope};
+    use http_body_util::{BodyExt, Full};
+    let z = two_zones("inbox-session").await;
+    let put = |token: String, from: &DID| {
+        let msg = MsgObject {
+            from: from.clone(),
+            to: vec![z.bob.clone()],
+            kind: MsgObjKind::Chat,
+            created_at_ms: MessageCenter::now_ms(),
+            ..Default::default()
+        };
+        let (id, body) = ndn_lib::NamedObject::gen_obj_id(&msg);
+        http::Request::builder()
+            .method("PUT")
+            .uri(crate::cyfs_dispatch::user_inbox_path(&z.bob))
+            .header("host", "b.example")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", ndn_lib::CYFS_CONTENT_TYPE_NAMED_OBJECT_JSON)
+            .header(ndn_lib::CYFS_HEADER_OBJ_ID, id.to_string())
+            .body(Full::new(bytes::Bytes::from(body)).map_err(|e| match e {}).boxed())
+            .unwrap()
+    };
+    let session = |zone, scopes: Vec<SessionScope>| {
+        crate::test_cross_zone::mint(
+            zone,
+            &z.alice.to_string(),
+            &SessionCeiling::restricted(scopes),
+            buckyos_api::TokenUse::Session,
+        )
+    };
+    let inbox = vec![SessionScope::MsgInbox];
+    let status = |response: http::Response<_>| response.status();
+    let mallory = user("mallory", "a.example");
+    assert_eq!(
+        status(crate::cyfs_dispatch::serve(&z.b, put(session(&ZONE_B, inbox.clone()), &mallory)).await),
+        http::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status(crate::cyfs_dispatch::serve(&z.b, put(session(&ZONE_B, vec![SessionScope::MsgGroup]), &z.alice)).await),
+        http::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status(crate::cyfs_dispatch::serve(&z.b, put(session(&ZONE_A, inbox.clone()), &z.alice)).await),
+        http::StatusCode::UNAUTHORIZED
+    );
+    let accepted = crate::cyfs_dispatch::serve(&z.b, put(session(&ZONE_B, inbox), &z.alice)).await;
+    assert_ne!(accepted.status(), http::StatusCode::UNAUTHORIZED);
+    assert_ne!(accepted.status(), http::StatusCode::FORBIDDEN);
+}
+
+/// V-11: msg-center judges message signers by the shared custody table.
+#[tokio::test]
+async fn message_signers_follow_the_shared_custody_table() {
+    use buckyos_api::custody_cases::{cases, resolver, Outcome};
+    let (c, _tmp) = open("custody-table", "target.example", &[]).await;
+    c.custody.set(Arc::new(resolver()));
+    for case in cases() {
+        let msg = MsgObject {
+            from: DID::from_str(case.principal).unwrap(),
+            to: vec![user("bob", "target.example")],
+            kind: MsgObjKind::Chat,
+            created_at_ms: 1,
+            ..Default::default()
+        };
+        let jwt = msg
+            .to_jwt(
+                &EncodingKey::from_ed_pem(case.key_pem.as_bytes()).unwrap(),
+                &format!("{}#main_key", case.device),
+            )
+            .unwrap();
+        let outcome = match crate::cyfs_dispatch::verify_signed_message_with(&jwt, &c).await {
+            Ok(_) => Outcome::Allowed,
+            Err((http::StatusCode::SERVICE_UNAVAILABLE, _)) => Outcome::Retry,
+            Err(_) => Outcome::Refused,
+        };
+        assert_eq!(outcome, case.outcome, "{} for {}", case.device, case.principal);
+    }
+}
+
+async fn contact_settles(c: &MessageCenter, owner: &DID, peer: &DID, expect: impl Fn(&Contact) -> bool) -> Contact {
+    for _ in 0..100 {
+        if let Some(found) = contact(c, owner, peer).await.filter(|found| expect(found)) {
+            return found;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("contact {} of {} never settled: {:?}", peer.to_string(), owner.to_string(), contact(c, owner, peer).await);
+}
+
+#[tokio::test]
+async fn contacts_of_other_zones_follow_the_profile_their_zone_publishes() {
+    let alice = user("alice", "a.example");
+    let bob = user("bob", "b.example");
+    let (a, _ta) = open("zone-a", "a.example", &[alice.clone()]).await;
+    let (b, _tb) = open("zone-b", "b.example", &[bob.clone()]).await;
+    let directory = StaticDirectory::with(vec![
+        (alice.clone(), LookupKind::User, "Alice", "a.example"),
+        (bob.clone(), LookupKind::User, "Bob", "b.example"),
+    ]);
+    let set_avatar = |did: &DID, avatar: Option<&str>| {
+        directory.0.lock().unwrap().get_mut(&did.to_string()).unwrap().avatar = avatar.map(str::to_string);
+    };
+    set_avatar(&alice, Some("data:image/png;base64,QTE="));
+    set_avatar(&bob, Some("data:image/png;base64,QjE="));
+    a.directory.set(directory.clone());
+    b.directory.set(directory.clone());
+    let documents = Arc::new(documents(&[(&ZONE_A, vec![alice.clone()]), (&ZONE_B, vec![bob.clone()])]));
+    let _link = link(&a, &b, &documents).await;
+
+    let too_large = format!("data:image/jpeg;base64,{}", "A".repeat(32 * 1024 - 22));
+    a.contact_mgr
+        .upsert_zone_user_contacts(
+            vec![crate::contact_mgr::ZoneUserContactSeed {
+                did: alice.clone(),
+                name: "Alice".into(),
+                avatar: Some(too_large),
+                note: None,
+                bindings: Vec::new(),
+                tags: Vec::new(),
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+    send_request(&a, &alice, &bob).await;
+    assert_eq!(pump(&a).await, 1);
+    assert_eq!(requests(&b, &bob).await[0].peer_avatar, None);
+    let seen = contact_settles(&b, &bob, &alice, |c| c.avatar.as_deref() == Some("data:image/png;base64,QTE=")).await;
+    assert_eq!(seen.avatar.as_deref(), Some("data:image/png;base64,QTE="));
+    assert_eq!(seen.name, "Alice");
+
+    let incoming = requests(&b, &bob).await;
+    respond(&b, &bob, &incoming[0].request_id, "accept").await;
+    assert_eq!(pump(&b).await, 1);
+    let seen = contact_settles(&a, &alice, &bob, |c| c.avatar.is_some()).await;
+    assert_eq!(seen.avatar.as_deref(), Some("data:image/png;base64,QjE="));
+    assert_eq!(seen.name, "Bob");
+
+    set_avatar(&bob, Some("data:image/png;base64,QjI="));
+    directory.0.lock().unwrap().get_mut(&bob.to_string()).unwrap().name = Some("Robert".into());
+    listed(&a, &alice).await;
+    let seen = contact_settles(&a, &alice, &bob, |c| c.avatar.as_deref() == Some("data:image/png;base64,QjI=")).await;
+    assert_eq!(seen.name, "Bob");
+
+    set_avatar(&bob, None);
+    listed(&a, &alice).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(contact(&a, &alice, &bob).await.unwrap().avatar.as_deref(), Some("data:image/png;base64,QjI="));
+
+    rpc(&a, "contact.remove_friend", json!({"did": bob, "contact_mgr_owner": alice})).await.unwrap();
+    set_avatar(&bob, Some("data:image/png;base64,QjM="));
+    listed(&a, &alice).await;
+    let seen = contact_settles(&a, &alice, &bob, |c| c.avatar.as_deref() == Some("data:image/png;base64,QjM=")).await;
+    assert_eq!(seen.friend_state, FriendState::None);
+}
+
+#[tokio::test]
+async fn an_acceptance_brings_the_picture_of_who_accepted() {
+    let alice = user("alice", "a.example");
+    let bob = user("bob", "b.example");
+    let (a, _ta) = open("zone-a", "a.example", &[alice.clone()]).await;
+    let (b, _tb) = open("zone-b", "b.example", &[bob.clone()]).await;
+    let directory = StaticDirectory::with(vec![
+        (alice.clone(), LookupKind::User, "Alice", "a.example"),
+        (bob.clone(), LookupKind::User, "Bob", "b.example"),
+    ]);
+    directory.0.lock().unwrap().get_mut(&bob.to_string()).unwrap().avatar = Some("data:image/png;base64,T0xE".into());
+    a.directory.set(directory.clone());
+    b.directory.set(directory.clone());
+    let documents = Arc::new(documents(&[(&ZONE_A, vec![alice.clone()]), (&ZONE_B, vec![bob.clone()])]));
+    let _link = link(&a, &b, &documents).await;
+    let largest = format!("data:image/jpeg;base64,{}", "B".repeat(32 * 1024 - 23));
+    b.contact_mgr
+        .upsert_zone_user_contacts(
+            vec![crate::contact_mgr::ZoneUserContactSeed {
+                did: bob.clone(),
+                name: "Bob".into(),
+                avatar: Some(largest.clone()),
+                note: None,
+                bindings: Vec::new(),
+                tags: Vec::new(),
+            }],
+            None,
+        )
+        .await
+        .unwrap();
+
+    send_request(&a, &alice, &bob).await;
+    assert_eq!(pump(&a).await, 1);
+    let incoming = requests(&b, &bob).await;
+    respond(&b, &bob, &incoming[0].request_id, "accept").await;
+    assert_eq!(pump(&b).await, 1);
+    let seen = contact_settles(&a, &alice, &bob, |c| c.friend_state == FriendState::Friend).await;
+    assert_eq!(seen.avatar.as_deref(), Some(largest.as_str()));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(contact(&a, &alice, &bob).await.unwrap().avatar.as_deref(), Some(largest.as_str()));
+}
+
+#[test]
+fn a_hint_replaces_an_older_avatar_but_not_a_name_the_owner_gave() {
+    let did = user("bob", "b.example");
+    let mut contact = Contact {
+        name: "My Bob".into(),
+        avatar: Some("old".into()),
+        ..serde_json::from_value(json!({"did": did, "name": did, "source": "auto_inferred", "is_verified": false,
+            "bindings": [], "access_level": "stranger", "created_at": 1, "updated_at": 1})).unwrap()
+    };
+    crate::friend_service::follow_profile(&mut contact, &buckyos_api::FriendProfileHint { name: Some("Bob".into()), avatar: Some("new".into()) });
+    assert_eq!((contact.name.as_str(), contact.avatar.as_deref()), ("My Bob", Some("new")));
+    crate::friend_service::follow_profile(&mut contact, &buckyos_api::FriendProfileHint { name: None, avatar: None });
+    assert_eq!(contact.avatar.as_deref(), Some("new"));
+    contact.name = did.to_string();
+    crate::friend_service::follow_profile(&mut contact, &buckyos_api::FriendProfileHint { name: Some("Bob".into()), avatar: None });
+    assert_eq!(contact.name, "Bob");
 }

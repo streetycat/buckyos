@@ -31,7 +31,7 @@ export const sharesEn: Record<string, string> = {
   'share.dialog.expiry.never': 'Does not expire',
   'share.dialog.expiry.custom': 'On a date…',
   'share.dialog.expiryAt': 'Expires {{date}} ({{zone}})',
-  'share.dialog.allowDownload': 'Allow downloading',
+  'share.dialog.allowDownload': 'Show a download button (visitors can still save what they can view)',
   'share.dialog.create': 'Create link',
   'share.dialog.creating': 'Creating…',
   'share.dialog.created': 'Link created',
@@ -62,8 +62,6 @@ export const sharesEn: Record<string, string> = {
   'share.dialog.target.back': 'Back',
   'share.dialog.site.title': 'Publishing a website',
   'share.dialog.site.body': 'Running this folder as a managed website is not available yet. You can copy it into the Public folder (anyone can open it without signing in) or share it as a link.',
-  'share.dialog.pikg.body': 'This is an app package. Install it with App Service to run it on your BuckyOS.',
-  'share.dialog.pikg.open': 'Open App Service',
   'share.dialog.blocked.named_store_unavailable': 'Sharing is not available on this server.',
   'share.dialog.blocked.share_host_unavailable': 'Share links are not set up on this server.',
 
@@ -175,6 +173,9 @@ export const sharesEn: Record<string, string> = {
   'myContent.date': 'Date',
 
   'share.handoff.messagehub.banner': 'Choose who to send {{name}} to',
+  'share.received.files': '{{count}} files',
+  'share.received.expired': 'This share has ended. Share it again from the other app.',
+  'share.received.readFailed': 'The shared files could not be read. Share them again from the other app.',
   'share.handoff.homestation.banner': 'Shared from Files',
 }
 
@@ -210,7 +211,7 @@ export const sharesZh: Record<string, string> = {
   'share.dialog.expiry.never': '不自动到期',
   'share.dialog.expiry.custom': '指定日期…',
   'share.dialog.expiryAt': '{{date}} 到期（{{zone}}）',
-  'share.dialog.allowDownload': '允许下载',
+  'share.dialog.allowDownload': '显示下载按钮（访客仍可保存能查看的内容）',
   'share.dialog.create': '创建链接',
   'share.dialog.creating': '正在创建…',
   'share.dialog.created': '链接已创建',
@@ -241,8 +242,6 @@ export const sharesZh: Record<string, string> = {
   'share.dialog.target.back': '返回',
   'share.dialog.site.title': '发布网站',
   'share.dialog.site.body': '把这个文件夹作为受管理的网站运行尚未提供。你可以把它复制到 Public 文件夹（任何人无需登录即可打开），或以链接分享。',
-  'share.dialog.pikg.body': '这是一个应用包。用 App Service 安装后即可在你的 BuckyOS 上运行。',
-  'share.dialog.pikg.open': '打开 App Service',
   'share.dialog.blocked.named_store_unavailable': '此服务器暂不支持分享。',
   'share.dialog.blocked.share_host_unavailable': '此服务器尚未配置分享链接。',
 
@@ -276,7 +275,7 @@ export const sharesZh: Record<string, string> = {
   'myContent.tab.all': '全部',
   'myContent.tab.links': '分享链接',
   'myContent.tab.apps': '应用发出',
-  'myContent.tab.public': 'Public',
+  'myContent.tab.public': '公开',
   'myContent.tab.sites': '网站与服务',
   'myContent.search': '按名称或路径搜索',
   'myContent.showHidden': '显示已隐藏',
@@ -354,5 +353,8 @@ export const sharesZh: Record<string, string> = {
   'myContent.date': '日期',
 
   'share.handoff.messagehub.banner': '选择要把 {{name}} 发给谁',
+  'share.received.files': '{{count}} 个文件',
+  'share.received.expired': '这次分享已经结束，请回到原来的应用重新分享。',
+  'share.received.readFailed': '读取不到分享的文件，请回到原来的应用重新分享。',
   'share.handoff.homestation.banner': '来自“文件”的分享',
 }

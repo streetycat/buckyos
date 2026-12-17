@@ -8,8 +8,8 @@ use super::{
     HttpResponse, NativeTaskCodec, NativeTaskHandle, NativeTaskInput, NativeTaskOperation,
     NativeTaskOutput, NativeTaskState, OperationBinding, OperationCodec, OperationDescriptor,
     ProtocolError, ProtocolErrorKind, ProtocolEvent, ProtocolExecution, ProtocolOutput,
-    ProtocolResultValue, ProtocolStream, ProviderArtifactRef, ResolvedCredential, SseConfig,
-    SseFrame, StreamingHttpResponse,
+    ProtocolResultValue, ProtocolStream, ProviderArtifactRef, SseConfig, SseFrame,
+    StreamingHttpResponse,
 };
 use crate::video::VideoScenario;
 use async_trait::async_trait;
@@ -23,11 +23,9 @@ use buckyos_api::{
     VideoEditRequest, VideoExtendRequest, VisionCaptionRequest, VisionDetectRequest,
     VisionOcrRequest, VisionSegmentRequest,
 };
-use bytes::Bytes;
 use futures_util::{stream, StreamExt};
-use reqwest::header::{HeaderName, HeaderValue, CONTENT_TYPE};
+use reqwest::header::{HeaderValue, CONTENT_TYPE};
 use reqwest::{Method, StatusCode, Url};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -45,18 +43,19 @@ pub(crate) const GEMINI_PREDICT_LONG_RUNNING_OPERATION_ID: &str = "models.predic
 /// without hand-written rules. Highest wins:
 /// `interactions.background` > `models.predictLongRunning` > `interactions.create`.
 const BACKGROUND_INTERACTIONS_PRIORITY: u8 = 30;
-const PREDICT_LONG_RUNNING_PRIORITY: u8 = 20;
+pub(super) const PREDICT_LONG_RUNNING_PRIORITY: u8 = 20;
 const INTERACTIONS_PRIORITY: u8 = 10;
 
-const GEMINI_PROVIDER_NAMESPACE: &str = "gemini";
+pub(super) const GEMINI_PROVIDER_NAMESPACE: &str = "gemini";
 const DEFAULT_MAX_REQUEST_BYTES: usize = 100 * 1024 * 1024;
 const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
+#[cfg(test)]
 pub(crate) fn gemini_api_key(
     reference: &str,
     secret: impl Into<String>,
-) -> ProtocolResultValue<ResolvedCredential> {
-    ResolvedCredential::named_header(reference, "x-goog-api-key", secret)
+) -> ProtocolResultValue<super::ResolvedCredential> {
+    super::ResolvedCredential::named_header(reference, "x-goog-api-key", secret)
 }
 
 pub(crate) fn gemini_interactions_adapter() -> (AdapterDescriptor, CodecRegistration) {
@@ -70,6 +69,9 @@ pub(crate) fn gemini_interactions_adapter() -> (AdapterDescriptor, CodecRegistra
                     features::TOOL_CALL,
                     features::JSON_SCHEMA,
                     features::VISION,
+                    features::DOCUMENT,
+                    features::AUDIO_UNDERSTAND,
+                    features::VIDEO_UNDERSTAND,
                     features::WEB_SEARCH,
                 ],
             ),
@@ -112,14 +114,6 @@ pub(crate) fn gemini_interactions_adapter() -> (AdapterDescriptor, CodecRegistra
         ],
         false,
     );
-    let embeddings = operation(
-        GEMINI_EMBED_CONTENT_OPERATION_ID,
-        vec![
-            binding(ApiType::EmbeddingText, [ExecutionMode::Immediate], []),
-            binding(ApiType::EmbeddingMultimodal, [ExecutionMode::Immediate], []),
-        ],
-        false,
-    );
     let mut background_interactions = operation(
         GEMINI_BACKGROUND_INTERACTIONS_OPERATION_ID,
         vec![
@@ -130,6 +124,9 @@ pub(crate) fn gemini_interactions_adapter() -> (AdapterDescriptor, CodecRegistra
                     features::TOOL_CALL,
                     features::JSON_SCHEMA,
                     features::VISION,
+                    features::DOCUMENT,
+                    features::AUDIO_UNDERSTAND,
+                    features::VIDEO_UNDERSTAND,
                     features::WEB_SEARCH,
                 ],
             ),
@@ -145,29 +142,20 @@ pub(crate) fn gemini_interactions_adapter() -> (AdapterDescriptor, CodecRegistra
         ],
         true,
     );
-    let mut video = operation(
-        GEMINI_PREDICT_LONG_RUNNING_OPERATION_ID,
-        vec![
-            binding(ApiType::VideoGenerate, [ExecutionMode::NativeTask], []),
-            binding(ApiType::VideoExtend, [ExecutionMode::NativeTask], []),
-        ],
-        false,
-    );
     set_default_priority(&mut interactions, INTERACTIONS_PRIORITY);
     set_default_priority(
         &mut background_interactions,
         BACKGROUND_INTERACTIONS_PRIORITY,
     );
-    set_default_priority(&mut video, PREDICT_LONG_RUNNING_PRIORITY);
     let descriptor = AdapterDescriptor {
         protocol_family_id: "gemini".to_string(),
         protocol_adapter_id: GEMINI_ADAPTER_ID.to_string(),
         interface_generation: "interactions-v1beta".to_string(),
         base_adapter_id: None,
-        component_adapter_ids: Vec::new(),
         status: AdapterStatus::Preview,
-        probe_priority: 0,
-        probe_path: Some("interactions".to_owned()),
+        custom_provider_selectable: false,
+        default_base_url: super::DEFAULT_CLIENT_BASE_URL.to_owned(),
+        probe: None,
         credential: super::AdapterCredentialContract::named_header("x-goog-api-key"),
         operations: BTreeMap::from([
             (interactions.operation_id.clone(), interactions.clone()),
@@ -175,8 +163,6 @@ pub(crate) fn gemini_interactions_adapter() -> (AdapterDescriptor, CodecRegistra
                 background_interactions.operation_id.clone(),
                 background_interactions.clone(),
             ),
-            (embeddings.operation_id.clone(), embeddings.clone()),
-            (video.operation_id.clone(), video.clone()),
         ]),
     };
     let direct_types = [
@@ -194,47 +180,29 @@ pub(crate) fn gemini_interactions_adapter() -> (AdapterDescriptor, CodecRegistra
         ApiType::VideoEdit,
         ApiType::VideoExtend,
     ];
-    let mut operation_codecs: Vec<Arc<dyn OperationCodec>> = direct_types
+    let operation_codecs = direct_types
         .into_iter()
         .map(|api_type| {
             Arc::new(GeminiInteractionCodec::new(interactions.clone(), api_type))
                 as Arc<dyn OperationCodec>
         })
         .collect();
-    operation_codecs.extend([
-        Arc::new(GeminiEmbeddingCodec::new(
-            embeddings.clone(),
-            ApiType::EmbeddingText,
-        )) as Arc<dyn OperationCodec>,
-        Arc::new(GeminiEmbeddingCodec::new(
-            embeddings,
-            ApiType::EmbeddingMultimodal,
-        )) as Arc<dyn OperationCodec>,
-    ]);
-    let mut native_task_codecs: Vec<Arc<dyn NativeTaskCodec>> =
-        [ApiType::VideoGenerate, ApiType::VideoExtend]
-            .into_iter()
-            .map(|api_type| {
-                Arc::new(GeminiVideoCodec::new(video.clone(), api_type)) as Arc<dyn NativeTaskCodec>
-            })
-            .collect();
-    native_task_codecs.extend(
-        [
-            ApiType::Llm,
-            ApiType::VisionOcr,
-            ApiType::VisionCaption,
-            ApiType::VisionDetect,
-            ApiType::VisionSegment,
-            ApiType::AudioSpeechRecognition,
-        ]
-        .into_iter()
-        .map(|api_type| {
-            Arc::new(GeminiBackgroundInteractionCodec::new(
-                background_interactions.clone(),
-                api_type,
-            )) as Arc<dyn NativeTaskCodec>
-        }),
-    );
+    let native_task_codecs = [
+        ApiType::Llm,
+        ApiType::VisionOcr,
+        ApiType::VisionCaption,
+        ApiType::VisionDetect,
+        ApiType::VisionSegment,
+        ApiType::AudioSpeechRecognition,
+    ]
+    .into_iter()
+    .map(|api_type| {
+        Arc::new(GeminiBackgroundInteractionCodec::new(
+            background_interactions.clone(),
+            api_type,
+        )) as Arc<dyn NativeTaskCodec>
+    })
+    .collect();
     (
         descriptor,
         CodecRegistration {
@@ -244,7 +212,7 @@ pub(crate) fn gemini_interactions_adapter() -> (AdapterDescriptor, CodecRegistra
     )
 }
 
-fn operation(
+pub(super) fn operation(
     operation_id: &str,
     bindings: Vec<OperationBinding>,
     supports_cancel: bool,
@@ -259,13 +227,13 @@ fn operation(
     }
 }
 
-fn set_default_priority(operation: &mut OperationDescriptor, priority: u8) {
+pub(super) fn set_default_priority(operation: &mut OperationDescriptor, priority: u8) {
     for binding in &mut operation.bindings {
         binding.default_priority = priority;
     }
 }
 
-fn binding<const N: usize>(
+pub(super) fn binding<const N: usize>(
     api_type: ApiType,
     modes: impl IntoIterator<Item = ExecutionMode>,
     features: [&str; N],
@@ -711,14 +679,6 @@ fn encode_llm(
 fn encode_text_response_format(format: &LlmResponseFormat) -> ProtocolResultValue<Value> {
     match format.format_type {
         LlmResponseFormatType::Text => Ok(json!({"type":"text", "mime_type":"text/plain"})),
-        LlmResponseFormatType::Json | LlmResponseFormatType::JsonObject => {
-            if format.json_schema.is_some() {
-                return Err(ProtocolError::invalid_request(
-                    "Gemini JSON response format must not include json_schema",
-                ));
-            }
-            Ok(json!({"type":"text", "mime_type":"application/json"}))
-        }
         LlmResponseFormatType::JsonSchema => {
             let schema = format.json_schema.as_ref().ok_or_else(|| {
                 ProtocolError::invalid_request(
@@ -745,11 +705,7 @@ fn encode_interaction_content(
             AiContent::Text { text } => Ok(json!({"type":"text", "text":text})),
             AiContent::Image { source } => encode_resource(source, "image", call.context),
             AiContent::Document { source, title } => {
-                let mut value = encode_resource(source, "document", call.context)?;
-                if let (Some(title), Some(object)) = (title, value.as_object_mut()) {
-                    object.insert("display_name".to_string(), Value::String(title.clone()));
-                }
-                Ok(value)
+                encode_document(source, title.as_deref(), call.context)
             }
             AiContent::ToolUse { .. } | AiContent::Thinking { .. } => {
                 Err(ProtocolError::invalid_request(
@@ -804,6 +760,10 @@ fn encode_assistant_steps(
         return Ok(());
     }
     let mut model_content = Vec::new();
+    // Gemini refuses a turn whose first function call has no thought
+    // signature before it. History AICC did not record (a caller's own) has
+    // none, so that turn gets the documented stand-in, as GenerateContent does.
+    let mut signed = false;
     let flush_model_output = |model_content: &mut Vec<Value>, input: &mut Vec<Value>| {
         if !model_content.is_empty() {
             input.push(json!({
@@ -819,11 +779,7 @@ fn encode_assistant_steps(
                 model_content.push(encode_resource(source, "image", call.context)?);
             }
             AiContent::Document { source, title } => {
-                let mut value = encode_resource(source, "document", call.context)?;
-                if let (Some(title), Some(object)) = (title, value.as_object_mut()) {
-                    object.insert("display_name".to_string(), Value::String(title.clone()));
-                }
-                model_content.push(value);
+                model_content.push(encode_document(source, title.as_deref(), call.context)?);
             }
             AiContent::ToolUse {
                 call_id,
@@ -831,6 +787,13 @@ fn encode_assistant_steps(
                 args,
             } => {
                 flush_model_output(&mut model_content, input);
+                if !signed {
+                    input.push(json!({
+                        "type":"thought",
+                        "signature":super::gemini_generate_content::SKIP_THOUGHT_SIGNATURE
+                    }));
+                    signed = true;
+                }
                 input.push(json!({
                     "type":"function_call", "id":call_id, "name":name, "arguments":args
                 }));
@@ -859,6 +822,7 @@ fn encode_assistant_steps(
                         "signature".to_string(),
                         Value::String(signature.to_string()),
                     );
+                    signed = true;
                 }
                 input.push(Value::Object(thought));
             }
@@ -905,11 +869,7 @@ fn encode_tool_result(
             AiToolResultContent::Text { text } => Ok(json!({"type":"text", "text":text})),
             AiToolResultContent::Image { source } => encode_resource(source, "image", call.context),
             AiToolResultContent::Document { source, title } => {
-                let mut value = encode_resource(source, "document", call.context)?;
-                if let (Some(title), Some(object)) = (title, value.as_object_mut()) {
-                    object.insert("display_name".to_string(), Value::String(title.clone()));
-                }
-                Ok(value)
+                encode_document(source, title.as_deref(), call.context)
             }
         })
         .collect()
@@ -966,7 +926,7 @@ fn encode_vision_ocr(
 ) -> ProtocolResultValue<()> {
     body.insert("input".to_string(), Value::Array(vec![
         json!({"type":"text", "text":"Extract all text from this document and return structured OCR JSON."}),
-        encode_resource(&request.document, resource_kind(&request.document, "document"), call.context)?,
+        encode_resource(&request.document, resource_kind(&request.document, "document", call.context), call.context)?,
     ]));
     body.insert(
         "response_format".to_string(),
@@ -1127,26 +1087,30 @@ fn encode_text_to_image(
     body: &mut Map<String, Value>,
 ) -> ProtocolResultValue<()> {
     body.insert("input".to_string(), Value::String(request.prompt.clone()));
-    let mut response_format = image_response_format(request.output.as_ref())?;
-    let mut config = Map::new();
-    if let Some(ratio) = &request.aspect_ratio {
-        response_format.insert("aspect_ratio".to_string(), ratio.clone().into());
-    }
-    if let Some(seed) = request.seed {
-        config.insert("seed".to_string(), seed.into());
-    }
     context.ignore_unsupported_options(
         "Gemini Interactions image",
-        &[("n", request.n.is_some_and(|n| n != 1))],
+        &[
+            ("n", request.n.is_some_and(|n| n != 1)),
+            ("negative_prompt", request.negative_prompt.is_some()),
+            ("quality", request.quality.is_some()),
+            ("style", request.style.is_some()),
+            (
+                "output.size",
+                request
+                    .output
+                    .as_ref()
+                    .is_some_and(|output| output.size.is_some()),
+            ),
+        ],
     );
-    body.insert(
-        "response_format".to_string(),
-        Value::Object(response_format),
-    );
-    if !config.is_empty() {
-        body.insert("generation_config".to_string(), Value::Object(config));
-    }
-    Ok(())
+    apply_image_options(
+        body,
+        request.output.as_ref(),
+        request.size.as_deref(),
+        request.aspect_ratio.as_deref(),
+        request.seed,
+        context,
+    )
 }
 
 fn encode_image_to_image(
@@ -1164,32 +1128,75 @@ fn encode_image_to_image(
         input.push(encode_resource(image, "image", call.context)?);
     }
     body.insert("input".to_string(), Value::Array(input));
-    body.insert(
-        "response_format".to_string(),
-        Value::Object(image_response_format(request.output.as_ref())?),
+    call.context.ignore_unsupported_options(
+        "Gemini Interactions image edit",
+        &[
+            ("negative_prompt", request.negative_prompt.is_some()),
+            ("quality", request.quality.is_some()),
+            ("strength", request.strength.is_some()),
+        ],
     );
-    Ok(())
+    apply_image_options(
+        body,
+        request.output.as_ref(),
+        request
+            .output
+            .as_ref()
+            .and_then(|output| output.size.as_deref()),
+        request.aspect_ratio.as_deref(),
+        request.seed,
+        call.context,
+    )
 }
 
-fn image_response_format(
+/// Image output options of both image API types. `size` is the contract's
+/// canonical spelling (lowercase `WxH`, an uppercase `K` tier or `auto`);
+/// Interactions only takes tiers (`512` for half a K), so an exact pixel size
+/// is dropped with a warning and `auto` leaves the choice to the model.
+fn apply_image_options(
+    body: &mut Map<String, Value>,
     output: Option<&buckyos_api::AiOutputOptions>,
-) -> ProtocolResultValue<Map<String, Value>> {
+    size: Option<&str>,
+    aspect_ratio: Option<&str>,
+    seed: Option<u64>,
+    context: &CodecContext,
+) -> ProtocolResultValue<()> {
     let mut format = Map::from_iter([("type".to_string(), json!("image"))]);
-    if let Some(output) = output {
-        if let Some(mime) = &output.media_type {
-            if mime != "image/jpeg" {
-                return Err(ProtocolError::new(
-                    ProtocolErrorKind::UnsupportedOperation,
-                    "Gemini Interactions image response format only supports image/jpeg",
-                ));
-            }
-            format.insert("mime_type".to_string(), json!(mime));
+    if let Some(mime) = output.and_then(|output| output.media_type.as_ref()) {
+        if mime != "image/jpeg" {
+            return Err(ProtocolError::new(
+                ProtocolErrorKind::UnsupportedOperation,
+                "Gemini Interactions image response format only supports image/jpeg",
+            ));
         }
-        if let Some(size) = &output.size {
-            format.insert("image_size".to_string(), json!(size));
-        }
+        format.insert("mime_type".to_string(), json!(mime));
     }
-    Ok(format)
+    let tier = size.filter(|size| *size != "auto" && size.ends_with('K'));
+    context.ignore_unsupported_options(
+        "Gemini Interactions image",
+        &[(
+            "size",
+            size.is_some_and(|size| size != "auto") && tier.is_none(),
+        )],
+    );
+    if let Some(tier) = tier {
+        let tier = if tier == "0.5K" { "512" } else { tier };
+        format.insert("image_size".to_string(), json!(tier));
+    }
+    if let Some(ratio) = aspect_ratio {
+        let ratio = buckyos_api::parse_aspect_ratio(ratio)
+            .map(|(width, height)| {
+                let (width, height) = buckyos_api::reduce_ratio(width, height);
+                format!("{width}:{height}")
+            })
+            .unwrap_or_else(|| ratio.to_string());
+        format.insert("aspect_ratio".to_string(), json!(ratio));
+    }
+    body.insert("response_format".to_string(), Value::Object(format));
+    if let Some(seed) = seed {
+        body.insert("generation_config".to_string(), json!({"seed": seed}));
+    }
+    Ok(())
 }
 
 fn encode_tts(
@@ -1434,6 +1441,18 @@ fn apply_interaction_parameters(
                 "resolved Gemini parameter `{name}` is not supported"
             )));
         }
+        // Rule options (thinking level, speech config) fill the request's own
+        // generation_config; they must not drop its max tokens, seed or stops.
+        if name == "generation_config" {
+            if let (Some(Value::Object(request)), Value::Object(options)) =
+                (body.get_mut(name), value)
+            {
+                for (key, option) in options {
+                    request.entry(key.clone()).or_insert_with(|| option.clone());
+                }
+                continue;
+            }
+        }
         body.insert(name.clone(), value.clone());
     }
     if let Some(value) = parameters.get(features::WEB_SEARCH) {
@@ -1535,6 +1554,19 @@ fn validate_response_format(format: &Map<String, Value>) -> ProtocolResultValue<
     Ok(())
 }
 
+/// A canonical document block in the content type its MIME names. Content
+/// blocks carry no title field in the Interactions schema, so a title is
+/// dropped with a warning.
+fn encode_document(
+    source: &ResourceRef,
+    title: Option<&str>,
+    context: &CodecContext,
+) -> ProtocolResultValue<Value> {
+    context
+        .ignore_unsupported_options("Gemini Interactions content", &[("title", title.is_some())]);
+    encode_resource(source, resource_kind(source, "document", context), context)
+}
+
 fn encode_resource(
     source: &ResourceRef,
     kind: &str,
@@ -1546,6 +1578,27 @@ fn encode_resource(
             return Ok(provider_artifact_resource(kind, artifact_id));
         }
     }
+    let mut value = encode_resource_payload(source, kind, context)?;
+    // Raw audio is only decodable with its sampling format, which travels with
+    // a stored object when the Provider that produced it stated one.
+    if kind == "audio" {
+        if let Ok(resource) = context.materialized_resource(source) {
+            if let Some(sample_rate) = resource.audio_sample_rate {
+                value["sample_rate"] = json!(sample_rate);
+            }
+            if let Some(channels) = resource.audio_channels {
+                value["channels"] = json!(channels);
+            }
+        }
+    }
+    Ok(value)
+}
+
+fn encode_resource_payload(
+    source: &ResourceRef,
+    kind: &str,
+    context: &CodecContext,
+) -> ProtocolResultValue<Value> {
     // Materialization may have handed this resource over as a URL because the
     // protocol takes one (`ResourceInputForm`). The object's own MIME is used
     // as the label, since the request carries no payload to sniff.
@@ -1585,12 +1638,20 @@ fn provider_artifact_resource(kind: &str, artifact_id: &str) -> Value {
     Value::Object(resource)
 }
 
-fn resource_kind<'a>(source: &ResourceRef, fallback: &'a str) -> &'a str {
+/// The Interactions content type for a resource, by its MIME: a Named Object
+/// (or a URL without a hint) is labelled with the MIME materialization found.
+fn resource_kind<'a>(source: &ResourceRef, fallback: &'a str, context: &CodecContext) -> &'a str {
     let mime = match source {
         ResourceRef::Url { mime_hint, .. } => mime_hint.as_deref(),
         ResourceRef::Base64 { mime, .. } => Some(mime.as_str()),
         ResourceRef::NamedObject { .. } => None,
-    };
+    }
+    .or_else(|| {
+        context
+            .materialized_resource(source)
+            .ok()
+            .map(|resource| resource.mime.as_str())
+    });
     match mime.and_then(|mime| mime.split('/').next()) {
         Some("image") => "image",
         Some("audio") => "audio",
@@ -1599,20 +1660,20 @@ fn resource_kind<'a>(source: &ResourceRef, fallback: &'a str) -> &'a str {
     }
 }
 
-fn finite_number(name: &str, value: f64) -> ProtocolResultValue<Value> {
+pub(super) fn finite_number(name: &str, value: f64) -> ProtocolResultValue<Value> {
     serde_json::Number::from_f64(value)
         .map(Value::Number)
         .ok_or_else(|| ProtocolError::invalid_request(format!("{name} must be finite")))
 }
 
 #[derive(Clone)]
-struct GeminiEmbeddingCodec {
+pub(super) struct GeminiEmbeddingCodec {
     descriptor: OperationDescriptor,
     api_type: ApiType,
 }
 
 impl GeminiEmbeddingCodec {
-    fn new(descriptor: OperationDescriptor, api_type: ApiType) -> Self {
+    pub(super) fn new(descriptor: OperationDescriptor, api_type: ApiType) -> Self {
         Self {
             descriptor,
             api_type,
@@ -1762,7 +1823,7 @@ fn encode_text_embedding_item(
 ) -> ProtocolResultValue<Value> {
     match item {
         EmbeddingTextItem::Text { text, .. } => Ok(json!({"text":text})),
-        EmbeddingTextItem::Resource { resource, .. } => embedding_resource_part(resource, context),
+        EmbeddingTextItem::Resource { resource, .. } => resource_part(resource, context),
     }
 }
 
@@ -1787,12 +1848,12 @@ fn encode_multimodal_embedding(
         parts.push(json!({"text":text}));
     }
     if let Some(image) = &item.image {
-        parts.push(embedding_resource_part(image, context)?);
+        parts.push(resource_part(image, context)?);
     }
     Ok(json!({"parts":parts}))
 }
 
-fn embedding_resource_part(
+pub(super) fn resource_part(
     resource: &ResourceRef,
     context: &CodecContext,
 ) -> ProtocolResultValue<Value> {
@@ -1809,7 +1870,7 @@ fn embedding_resource_part(
         }
         ResourceRef::Base64 { mime, data_base64 } => {
             STANDARD.decode(data_base64).map_err(|_| {
-                ProtocolError::invalid_request("embedding resource contains invalid base64")
+                ProtocolError::invalid_request("Gemini resource contains invalid base64")
             })?;
             Ok(json!({"inlineData":{"mimeType":mime,"data":data_base64}}))
         }
@@ -1840,6 +1901,18 @@ fn apply_embedding_parameters(
     Ok(())
 }
 
+/// `EmbeddingUsageMetadata.promptTokenDetails` entries of one modality.
+fn embedding_modality_tokens(usage: &Value, modality: &str) -> Option<u64> {
+    usage
+        .get("promptTokenDetails")?
+        .as_array()?
+        .iter()
+        .filter(|entry| entry.get("modality").and_then(Value::as_str) == Some(modality))
+        .try_fold(0u64, |total, entry| {
+            total.checked_add(entry.get("tokenCount")?.as_u64()?)
+        })
+}
+
 fn decode_embedding_usage(value: &Value) -> ProtocolResultValue<Option<AiUsage>> {
     let Some(usage) = value.get("usageMetadata") else {
         return Ok(None);
@@ -1866,8 +1939,12 @@ fn decode_embedding_usage(value: &Value) -> ProtocolResultValue<Option<AiUsage>>
         reference_images: None,
         request_units: None,
         characters: None,
-        audio_input_tokens: None,
-        image_input_tokens: None,
+        video_input_tokens: embedding_modality_tokens(usage, "VIDEO"),
+        video_output_tokens: None,
+        compute_seconds: None,
+        megapixels: None,
+        audio_input_tokens: embedding_modality_tokens(usage, "AUDIO"),
+        image_input_tokens: embedding_modality_tokens(usage, "IMAGE"),
         audio_output_tokens: None,
         image_output_tokens: None,
         reported_cost: None,
@@ -1885,15 +1962,27 @@ fn normalize_interaction(value: &Value, api_type: ApiType) -> ProtocolResultValu
         .ok_or_else(|| {
             ProtocolError::invalid_response("Gemini interaction response is missing status")
         })?;
-    if matches!(status, "failed" | "cancelled" | "canceled" | "incomplete") {
-        return Err(interaction_failure(value));
+    // A text turn cut short by `max_output_tokens` (`incomplete`) or by the
+    // single-request output cap (`requires_continuation`) keeps what the model
+    // produced and was billed for; the status is its finish reason.
+    let truncated =
+        api_type == ApiType::Llm && matches!(status, "incomplete" | "requires_continuation");
+    if !truncated {
+        if matches!(status, "failed" | "cancelled" | "canceled" | "incomplete") {
+            return Err(interaction_failure(value));
+        }
+        if !matches!(status, "completed" | "requires_action") {
+            return Err(ProtocolError::invalid_response(
+                "Gemini immediate interaction has not reached a terminal status",
+            ));
+        }
     }
-    if !matches!(status, "completed" | "requires_action") {
-        return Err(ProtocolError::invalid_response(
-            "Gemini immediate interaction has not reached a terminal status",
-        ));
-    }
-    let outputs = interaction_outputs(value)?;
+    // A finished transcription of a recording with no speech in it has no
+    // outputs: that is an empty transcript, not a failure.
+    let outputs = match interaction_outputs(value) {
+        Err(_) if truncated || api_type == ApiType::AudioSpeechRecognition => Vec::new(),
+        outputs => outputs?,
+    };
     let usage = decode_usage(value.get("usage"))?;
     match api_type {
         ApiType::Llm => normalize_llm(value, &outputs, usage),
@@ -2165,11 +2254,22 @@ fn normalize_media(
             .get("mime_type")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let mut metadata = provider_artifact_metadata(output);
+        if kind == "audio" {
+            let format = audio_format_metadata(output);
+            if !format.is_empty() {
+                metadata
+                    .get_or_insert_with(|| Value::Object(Map::new()))
+                    .as_object_mut()
+                    .expect("artifact metadata is an object")
+                    .extend(format);
+            }
+        }
         artifacts.push(AiArtifact {
             name: format!("{kind}-{index}"),
             resource: resource.clone(),
             mime,
-            metadata: provider_artifact_metadata(output),
+            metadata,
         });
         resources.push(resource);
     }
@@ -2178,6 +2278,13 @@ fn normalize_media(
             "Gemini response has no {kind} output"
         )));
     }
+    let usage = if kind == "image" {
+        let mut usage = usage.unwrap_or_default();
+        usage.image_units = Some(resources.len() as u64);
+        Some(usage)
+    } else {
+        usage
+    };
     let value = if field == "images" {
         json!({"images":resources,"provider_states":[]})
     } else {
@@ -2406,7 +2513,7 @@ fn decode_resource(value: &Value) -> ProtocolResultValue<ResourceRef> {
     decode_resource_with_default(value, "application/octet-stream")
 }
 
-fn decode_resource_with_default(
+pub(super) fn decode_resource_with_default(
     value: &Value,
     default_mime: &str,
 ) -> ProtocolResultValue<ResourceRef> {
@@ -2414,8 +2521,17 @@ fn decode_resource_with_default(
         .get("mime_type")
         .or_else(|| value.get("mimeType"))
         .and_then(Value::as_str)
-        .unwrap_or(default_mime)
-        .to_string();
+        .unwrap_or(default_mime);
+    // Gemini names MP3 `audio/mp3` (`audio_response_format` asks for it so),
+    // with parameters (`audio/mp3; rate=44100; channels=1`); everything after
+    // the adapter knows it as `audio/mpeg`. Rate and channels stay in the
+    // artifact's audio metadata.
+    let essence = mime.split(';').next().unwrap_or_default().trim();
+    let mime = if essence.eq_ignore_ascii_case("audio/mp3") {
+        "audio/mpeg".to_string()
+    } else {
+        mime.to_string()
+    };
     if let Some(data) = value
         .get("data")
         .or_else(|| value.get("videoBytes"))
@@ -2500,6 +2616,8 @@ fn decode_usage(value: Option<&Value>) -> ProtocolResultValue<Option<AiUsage>> {
         image_input_tokens: modality_tokens(object, "input_tokens_by_modality", "image"),
         audio_output_tokens: modality_tokens(object, "output_tokens_by_modality", "audio"),
         image_output_tokens: modality_tokens(object, "output_tokens_by_modality", "image"),
+        video_input_tokens: modality_tokens(object, "input_tokens_by_modality", "video"),
+        video_output_tokens: modality_tokens(object, "output_tokens_by_modality", "video"),
         reasoning_tokens: reasoning,
         request_units: None,
         ..AiUsage::default()
@@ -2519,6 +2637,24 @@ fn provider_artifact_metadata(output: &Value) -> Option<Value> {
         );
     }
     Some(Value::Object(metadata))
+}
+
+/// The sampling format an audio content block states (`sample_rate`,
+/// `channels`), kept so a stored raw-audio result can be sent back as input.
+fn audio_format_metadata(output: &Value) -> Map<String, Value> {
+    [
+        crate::resource::AUDIO_SAMPLE_RATE_ATTRIBUTE,
+        crate::resource::AUDIO_CHANNELS_ATTRIBUTE,
+    ]
+    .into_iter()
+    .filter_map(|field| {
+        output
+            .get(field)
+            .and_then(Value::as_u64)
+            .filter(|value| *value > 0 && u32::try_from(*value).is_ok())
+            .map(|value| (field.to_string(), json!(value)))
+    })
+    .collect()
 }
 
 fn provider_artifact_ref(output: &Value) -> Option<ProviderArtifactRef> {
@@ -2685,13 +2821,13 @@ fn decode_interaction_frame(
 }
 
 #[derive(Clone)]
-struct GeminiVideoCodec {
+pub(super) struct GeminiVideoCodec {
     descriptor: OperationDescriptor,
     api_type: ApiType,
 }
 
 impl GeminiVideoCodec {
-    fn new(descriptor: OperationDescriptor, api_type: ApiType) -> Self {
+    pub(super) fn new(descriptor: OperationDescriptor, api_type: ApiType) -> Self {
         Self {
             descriptor,
             api_type,
@@ -3110,7 +3246,9 @@ fn find_media_value<'a>(value: &'a Value, kind: &str) -> Option<&'a Value> {
     }
 }
 
-fn provider_model_id(parameters: &BTreeMap<String, Value>) -> ProtocolResultValue<String> {
+pub(super) fn provider_model_id(
+    parameters: &BTreeMap<String, Value>,
+) -> ProtocolResultValue<String> {
     parameters
         .get("provider_model_id")
         .and_then(Value::as_str)
@@ -3119,7 +3257,7 @@ fn provider_model_id(parameters: &BTreeMap<String, Value>) -> ProtocolResultValu
         .ok_or_else(|| ProtocolError::invalid_request("missing resolved `provider_model_id`"))
 }
 
-fn api_endpoint(base_url: &str, path: &str) -> ProtocolResultValue<String> {
+pub(super) fn api_endpoint(base_url: &str, path: &str) -> ProtocolResultValue<String> {
     let mut url = Url::parse(base_url)
         .map_err(|_| ProtocolError::invalid_configuration("Gemini base URL is invalid"))?;
     let base_path = url.path().trim_end_matches('/');
@@ -3129,13 +3267,6 @@ fn api_endpoint(base_url: &str, path: &str) -> ProtocolResultValue<String> {
         base_path
     };
     url.set_path(&format!("{prefix}/{}", path.trim_start_matches('/')));
-    Ok(url.to_string())
-}
-
-fn upload_endpoint(base_url: &str) -> ProtocolResultValue<String> {
-    let mut url = Url::parse(base_url)
-        .map_err(|_| ProtocolError::invalid_configuration("Gemini base URL is invalid"))?;
-    url.set_path("/upload/v1beta/files");
     Ok(url.to_string())
 }
 
@@ -3153,7 +3284,7 @@ fn json_request(
     finish_request(&mut request, context)
 }
 
-fn finish_request(
+pub(super) fn finish_request(
     request: &mut HttpRequest,
     context: &CodecContext,
 ) -> ProtocolResultValue<HttpRequest> {
@@ -3165,7 +3296,7 @@ fn finish_request(
     )
 }
 
-fn ensure_success(response: &HttpResponse) -> ProtocolResultValue<()> {
+pub(super) fn ensure_success(response: &HttpResponse) -> ProtocolResultValue<()> {
     if response.status.is_success() {
         return Ok(());
     }
@@ -3190,7 +3321,11 @@ fn ensure_stream_success(response: &StreamingHttpResponse) -> ProtocolResultValu
     .with_retry_after(response.retry_after))
 }
 
-fn gemini_http_error(
+/// Both Gemini error envelopes: the Google RPC one of `generateContent`,
+/// `embedContent` and `predictLongRunning` (`code` is the HTTP status,
+/// `status` the gRPC name) and the Interactions one (`code` is a snake_case
+/// name, no `status`).
+pub(super) fn gemini_http_error(
     status: StatusCode,
     body: &[u8],
     request_id: &str,
@@ -3199,7 +3334,11 @@ fn gemini_http_error(
     let value: Option<Value> = serde_json::from_slice(body).ok();
     let code = value
         .as_ref()
-        .and_then(|value| value.pointer("/error/status"))
+        .and_then(|value| {
+            value
+                .pointer("/error/status")
+                .or_else(|| value.pointer("/error/code"))
+        })
         .and_then(Value::as_str)
         .unwrap_or("http_error");
     let message = value
@@ -3217,1582 +3356,12 @@ fn gemini_http_error(
     .with_retry_after(retry_after)
 }
 
-fn is_sse(value: Option<&HeaderValue>) -> bool {
+pub(super) fn is_sse(value: Option<&HeaderValue>) -> bool {
     value
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/event-stream"))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct GeminiFile {
-    pub name: String,
-    #[serde(default)]
-    pub display_name: Option<String>,
-    #[serde(default)]
-    pub mime_type: Option<String>,
-    #[serde(default)]
-    pub size_bytes: Option<String>,
-    #[serde(default)]
-    pub uri: Option<String>,
-    #[serde(default)]
-    pub download_uri: Option<String>,
-    #[serde(default)]
-    pub state: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GeminiUploadSession {
-    pub upload_url: String,
-    pub content_length: usize,
-    pub mime_type: String,
-}
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct GeminiFilesCodec;
-
-impl GeminiFilesCodec {
-    pub(crate) fn start_upload(
-        &self,
-        context: &CodecContext,
-        display_name: &str,
-        mime_type: &str,
-        content_length: usize,
-    ) -> ProtocolResultValue<HttpRequest> {
-        if display_name.is_empty()
-            || display_name.len() > 512
-            || mime_type.trim().is_empty()
-            || content_length == 0
-            || content_length > context.limits.max_request_bytes
-        {
-            return Err(ProtocolError::invalid_request(
-                "Gemini file upload metadata is invalid",
-            ));
-        }
-        let mut request = HttpRequest::new(Method::POST, upload_endpoint(&context.base_url)?);
-        request.body = HttpBody::Json(json!({"file":{"display_name":display_name}}));
-        request.headers.insert(
-            HeaderName::from_static("x-goog-upload-protocol"),
-            HeaderValue::from_static("resumable"),
-        );
-        request.headers.insert(
-            HeaderName::from_static("x-goog-upload-command"),
-            HeaderValue::from_static("start"),
-        );
-        request.headers.insert(
-            HeaderName::from_static("x-goog-upload-header-content-length"),
-            HeaderValue::from_str(&content_length.to_string()).map_err(|_| {
-                ProtocolError::invalid_request("Gemini upload content length is invalid")
-            })?,
-        );
-        request.headers.insert(
-            HeaderName::from_static("x-goog-upload-header-content-type"),
-            HeaderValue::from_str(mime_type).map_err(|_| {
-                ProtocolError::invalid_request("Gemini upload MIME type is invalid")
-            })?,
-        );
-        finish_request(&mut request, context)
-    }
-
-    pub(crate) fn decode_start_upload(
-        &self,
-        response: HttpResponse,
-        content_length: usize,
-        mime_type: &str,
-    ) -> ProtocolResultValue<GeminiUploadSession> {
-        ensure_success(&response)?;
-        let upload_url = response
-            .headers
-            .get("x-goog-upload-url")
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                ProtocolError::invalid_response(
-                    "Gemini upload start response is missing x-goog-upload-url",
-                )
-            })?
-            .to_string();
-        let parsed = Url::parse(&upload_url)
-            .map_err(|_| ProtocolError::invalid_response("Gemini upload URL is invalid"))?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(ProtocolError::invalid_response(
-                "Gemini upload URL must use HTTP or HTTPS",
-            ));
-        }
-        Ok(GeminiUploadSession {
-            upload_url,
-            content_length,
-            mime_type: mime_type.to_string(),
-        })
-    }
-
-    pub(crate) fn upload(
-        &self,
-        context: &CodecContext,
-        session: &GeminiUploadSession,
-        bytes: Bytes,
-    ) -> ProtocolResultValue<HttpRequest> {
-        if bytes.len() != session.content_length {
-            return Err(ProtocolError::invalid_request(
-                "Gemini upload bytes do not match declared content length",
-            ));
-        }
-        let mut request = HttpRequest::new(Method::POST, session.upload_url.clone());
-        request.body = HttpBody::Bytes {
-            bytes,
-            content_type: Some(HeaderValue::from_str(&session.mime_type).map_err(|_| {
-                ProtocolError::invalid_request("Gemini upload MIME type is invalid")
-            })?),
-        };
-        request.headers.insert(
-            HeaderName::from_static("x-goog-upload-offset"),
-            HeaderValue::from_static("0"),
-        );
-        request.headers.insert(
-            HeaderName::from_static("x-goog-upload-command"),
-            HeaderValue::from_static("upload, finalize"),
-        );
-        finish_request(&mut request, context)
-    }
-
-    #[expect(dead_code, reason = "shared decoder for upload and lookup responses")]
-    pub(crate) fn decode_file(&self, response: HttpResponse) -> ProtocolResultValue<GeminiFile> {
-        ensure_success(&response)?;
-        let value: Value = response.json(DEFAULT_MAX_RESPONSE_BYTES)?;
-        let file = value.get("file").unwrap_or(&value);
-        let file: GeminiFile = serde_json::from_value(file.clone()).map_err(|error| {
-            ProtocolError::invalid_response(format!("Gemini file response is invalid: {error}"))
-        })?;
-        validate_file_name(&file.name)?;
-        Ok(file)
-    }
-
-    pub(crate) fn get(
-        &self,
-        context: &CodecContext,
-        name: &str,
-    ) -> ProtocolResultValue<HttpRequest> {
-        json_request(
-            context,
-            Method::GET,
-            &validate_file_name(name)?,
-            Value::Null,
-        )
-    }
-
-    pub(crate) fn delete(
-        &self,
-        context: &CodecContext,
-        name: &str,
-    ) -> ProtocolResultValue<HttpRequest> {
-        json_request(
-            context,
-            Method::DELETE,
-            &validate_file_name(name)?,
-            Value::Null,
-        )
-    }
-}
-
-fn validate_file_name(value: &str) -> ProtocolResultValue<String> {
-    if !value.starts_with("files/")
-        || value.len() > 128
-        || !value.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'/' | b'-')
-        })
-    {
-        return Err(ProtocolError::invalid_request(
-            "Gemini file name is invalid",
-        ));
-    }
-    Ok(value.to_string())
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::protocol::{CodecInput, CodecLimits, ProtocolContractHarness};
-    use crate::video::test_support::{channel_contract, model_contract, plan_parameters};
-    use crate::video::VideoMaterialFacts;
-    use buckyos_api::{
-        AiMessage, EmbeddingMultimodalItem, VideoCondition, VideoGenerateRequest, VideoOutputSpec,
-        VideoSize,
-    };
-    use futures_util::{stream, StreamExt};
-    use reqwest::header::HeaderMap;
-
-    fn context() -> CodecContext {
-        CodecContext {
-            base_url: "https://generativelanguage.googleapis.com".to_string(),
-            state_coordinate: buckyos_api::ProviderStateCoordinate {
-                provider_profile_id: "gemini".into(),
-                adapter_type: "gemini-interactions".into(),
-                origin_provider: "gemini".into(),
-                origin_model: "test-model".into(),
-            },
-            credential: Some(gemini_api_key("secret://gemini", "top-secret").unwrap()),
-            resources: BTreeMap::new(),
-            limits: CodecLimits {
-                request_timeout: Duration::from_secs(30),
-                max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
-                max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-            },
-        }
-    }
-
-    fn response(status: StatusCode, content_type: &str, value: Value) -> HttpResponse {
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_str(content_type).unwrap());
-        HttpResponse {
-            status,
-            headers,
-            body: Bytes::from(serde_json::to_vec(&value).unwrap()),
-            request_id: "request-1".to_string(),
-            retry_after: None,
-        }
-    }
-
-    fn completed_text() -> Value {
-        json!({
-            "id":"interaction-1",
-            "object":"interaction",
-            "status":"completed",
-            "model":"gemini-test",
-            "outputs":[{"type":"text","text":"hello"}],
-            "usage":{"total_input_tokens":4,"total_output_tokens":3,"total_tokens":7}
-        })
-    }
-
-    #[test]
-    fn descriptor_registers_frozen_operations_without_generate_content() {
-        let (descriptor, registration) = gemini_interactions_adapter();
-        assert_eq!(descriptor.protocol_adapter_id, GEMINI_ADAPTER_ID);
-        assert_eq!(descriptor.operations.len(), 4);
-        assert!(descriptor
-            .operations
-            .contains_key(GEMINI_INTERACTIONS_OPERATION_ID));
-        assert!(descriptor
-            .operations
-            .contains_key(GEMINI_BACKGROUND_INTERACTIONS_OPERATION_ID));
-        assert!(descriptor
-            .operations
-            .contains_key(GEMINI_EMBED_CONTENT_OPERATION_ID));
-        assert!(descriptor
-            .operations
-            .contains_key(GEMINI_PREDICT_LONG_RUNNING_OPERATION_ID));
-        assert!(!format!("{descriptor:?}").contains("generateContent"));
-        let mut registry = super::super::CodecRegistry::default();
-        registry.register_codecs(descriptor, registration).unwrap();
-        registry
-            .operation_descriptor(
-                GEMINI_ADAPTER_ID,
-                GEMINI_INTERACTIONS_OPERATION_ID,
-                ApiType::AudioMusic,
-            )
-            .unwrap();
-        registry
-            .operation_descriptor(
-                GEMINI_ADAPTER_ID,
-                GEMINI_PREDICT_LONG_RUNNING_OPERATION_ID,
-                ApiType::VideoExtend,
-            )
-            .unwrap();
-        registry
-            .operation_descriptor(
-                GEMINI_ADAPTER_ID,
-                GEMINI_INTERACTIONS_OPERATION_ID,
-                ApiType::VideoEdit,
-            )
-            .unwrap();
-        assert!(registry
-            .operation_descriptor(
-                GEMINI_ADAPTER_ID,
-                GEMINI_PREDICT_LONG_RUNNING_OPERATION_ID,
-                ApiType::VideoEdit,
-            )
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn background_interaction_maps_submit_status_result_and_cancel() {
-        let descriptor = gemini_interactions_adapter().0.operations
-            [GEMINI_BACKGROUND_INTERACTIONS_OPERATION_ID]
-            .clone();
-        let codec = GeminiBackgroundInteractionCodec::new(descriptor, ApiType::Llm);
-        let request = CodecInput {
-            canonical_request: AiccCall::ChatCompletionsCreate(LlmChatInvokeRequest::new(
-                "gemini-test@google",
-                vec![AiMessage::text(AiRole::User, "hello")],
-            )),
-            resolved_parameters: BTreeMap::from([(
-                "provider_model_id".to_string(),
-                json!("gemini-4-argon"),
-            )]),
-        };
-        let empty = BTreeMap::new();
-        let ctx = context();
-        let submit = NativeTaskInput {
-            operation: NativeTaskOperation::Submit,
-            remote_task_id: None,
-            codec_input: Some(&request),
-            resolved_parameters: &empty,
-            context: &ctx,
-        };
-        let wire = codec.encode_native(&submit).unwrap();
-        assert!(wire.url.ends_with("/v1beta/interactions"));
-        let HttpBody::Json(body) = wire.body else {
-            panic!("expected JSON body")
-        };
-        assert_eq!(body["background"], true);
-        assert_eq!(body["store"], true);
-        assert!(body.get("stream").is_none());
-        assert_eq!(codec.max_poll_duration(), Duration::from_secs(24 * 60 * 60));
-
-        let NativeTaskOutput::Submitted(handle) = codec
-            .decode_native(
-                NativeTaskOperation::Submit,
-                response(
-                    StatusCode::OK,
-                    "application/json",
-                    json!({"id":"interaction-1","status":"queued"}),
-                ),
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("expected handle")
-        };
-        assert_eq!(handle.remote_task_id, "interaction-1");
-        assert!(handle.cancel_supported);
-
-        let lifecycle = NativeTaskInput {
-            operation: NativeTaskOperation::Status,
-            remote_task_id: Some("interaction-1"),
-            codec_input: None,
-            resolved_parameters: &empty,
-            context: &ctx,
-        };
-        assert!(codec
-            .encode_native(&lifecycle)
-            .unwrap()
-            .url
-            .ends_with("/v1beta/interactions/interaction-1"));
-        let NativeTaskOutput::Status { state, .. } = codec
-            .decode_native(
-                NativeTaskOperation::Status,
-                response(
-                    StatusCode::OK,
-                    "application/json",
-                    json!({"id":"interaction-1","status":"completed","usage":{"total_tokens":7}}),
-                ),
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("expected status")
-        };
-        assert_eq!(state, NativeTaskState::Succeeded);
-
-        let NativeTaskOutput::Result(output) = codec
-            .decode_native(
-                NativeTaskOperation::Result,
-                response(StatusCode::OK, "application/json", completed_text()),
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("expected result")
-        };
-        assert_eq!(output.value["message"]["content"][0]["text"], "hello");
-
-        let cancel = NativeTaskInput {
-            operation: NativeTaskOperation::Cancel,
-            ..lifecycle
-        };
-        assert!(codec
-            .encode_native(&cancel)
-            .unwrap()
-            .url
-            .ends_with("/v1beta/interactions/interaction-1/cancel"));
-    }
-
-    #[test]
-    fn interaction_request_maps_messages_tools_and_redacts_auth() {
-        let (descriptor, registration) = gemini_interactions_adapter();
-        let mut registry = super::super::CodecRegistry::default();
-        registry.register_codecs(descriptor, registration).unwrap();
-        let mut request = LlmChatInvokeRequest::new(
-            "gemini-test@google",
-            vec![
-                AiMessage::text(AiRole::System, "be concise"),
-                AiMessage::text(AiRole::User, "hello"),
-                AiMessage::new(
-                    AiRole::Assistant,
-                    vec![
-                        AiContent::Text {
-                            text: "checking".to_string(),
-                        },
-                        AiContent::ToolUse {
-                            call_id: "call-1".to_string(),
-                            name: "weather".to_string(),
-                            args: std::collections::HashMap::from([(
-                                "city".to_string(),
-                                json!("Paris"),
-                            )]),
-                        },
-                    ],
-                ),
-                AiMessage::new(
-                    AiRole::Tool,
-                    vec![AiContent::ToolResult {
-                        call_id: "call-1".to_string(),
-                        content: vec![AiToolResultContent::text("sunny")],
-                        is_error: false,
-                    }],
-                ),
-            ],
-        );
-        request.max_output_tokens = Some(64);
-        request.execution_mode = AiccExecutionMode::Stream;
-        let input = CodecInput {
-            canonical_request: AiccCall::ChatCompletionsCreate(request),
-            resolved_parameters: BTreeMap::from([(
-                "provider_model_id".to_string(),
-                json!("gemini-test"),
-            )]),
-        };
-        let wire = registry
-            .encode(
-                GEMINI_ADAPTER_ID,
-                GEMINI_INTERACTIONS_OPERATION_ID,
-                ApiType::Llm,
-                &input,
-                &context(),
-            )
-            .unwrap();
-        assert_eq!(
-            wire.url,
-            "https://generativelanguage.googleapis.com/v1beta/interactions"
-        );
-        let HttpBody::Json(body) = &wire.body else {
-            panic!("expected JSON body")
-        };
-        assert_eq!(body["model"], "gemini-test");
-        assert_eq!(body["system_instruction"], "be concise");
-        assert_eq!(body["generation_config"]["max_output_tokens"], 64);
-        assert_eq!(body["stream"], true);
-        assert_eq!(body["input"][1]["type"], "model_output");
-        assert_eq!(body["input"][2]["type"], "function_call");
-        assert_eq!(body["input"][3]["call_id"], "call-1");
-        assert_eq!(body["input"][3]["name"], "weather");
-        assert!(body["input"][3].get("id").is_none());
-        assert!(body.get("execution_mode").is_none());
-        let golden = ProtocolContractHarness::default()
-            .redact_header(HeaderName::from_static("x-goog-api-key"))
-            .request(&wire)
-            .unwrap();
-        assert_eq!(golden.headers["x-goog-api-key"], "[REDACTED]");
-        assert!(!format!("{wire:?}").contains("top-secret"));
-    }
-
-    #[test]
-    fn interaction_uses_official_structured_output_and_image_fields() {
-        let mut request = LlmChatInvokeRequest::new(
-            "ignored@google",
-            vec![AiMessage::text(AiRole::User, "return JSON")],
-        );
-        request.response_format = Some(buckyos_api::LlmResponseFormat::json_schema(
-            Some("answer".to_string()),
-            json!({"type":"object"}),
-            Some(true),
-        ));
-        let input = CodecInput {
-            canonical_request: AiccCall::ChatCompletionsCreate(request),
-            resolved_parameters: BTreeMap::from([(
-                "provider_model_id".to_string(),
-                json!("gemini-test"),
-            )]),
-        };
-        let value = encode_interaction(
-            &CodecCall {
-                api_type: ApiType::Llm,
-                input: &input,
-                context: &context(),
-            },
-            ApiType::Llm,
-        )
-        .unwrap();
-        assert_eq!(value["response_format"]["type"], "text");
-        assert_eq!(value["response_format"]["mime_type"], "application/json");
-        assert_eq!(value["response_format"]["schema"]["type"], "object");
-
-        let mut image = TextToImageInvokeRequest::new("ignored@google", "draw a square");
-        image.aspect_ratio = Some("1:1".to_string());
-        image.seed = Some(7);
-        let input = CodecInput {
-            canonical_request: AiccCall::ImagesGenerate(image),
-            resolved_parameters: BTreeMap::from([
-                (
-                    "provider_model_id".to_string(),
-                    json!("gemini-3.1-flash-image"),
-                ),
-                ("web_search".to_string(), json!(true)),
-                (
-                    "generation_config".to_string(),
-                    json!({"seed": 7, "thinking_level": "high"}),
-                ),
-            ]),
-        };
-        let value = encode_interaction(
-            &CodecCall {
-                api_type: ApiType::ImageTextToImage,
-                input: &input,
-                context: &context(),
-            },
-            ApiType::ImageTextToImage,
-        )
-        .unwrap();
-        assert_eq!(value["response_format"]["aspect_ratio"], "1:1");
-        assert_eq!(value["generation_config"]["seed"], 7);
-        assert_eq!(value["generation_config"]["thinking_level"], "high");
-        assert_eq!(value["tools"][0]["type"], "google_search");
-        assert!(value["generation_config"].get("aspect_ratio").is_none());
-    }
-
-    #[test]
-    fn vision_detection_uses_official_schema_and_normalizes_boxes() {
-        let request = VisionDetectRequest::new(
-            "gemini-test@google",
-            ResourceRef::base64("image/png".to_string(), STANDARD.encode(b"image")),
-        );
-        let input = CodecInput {
-            canonical_request: AiccCall::VisionDetect(request),
-            resolved_parameters: BTreeMap::from([(
-                "provider_model_id".to_string(),
-                json!("gemini-test"),
-            )]),
-        };
-        let body = encode_interaction(
-            &CodecCall {
-                api_type: ApiType::VisionDetect,
-                input: &input,
-                context: &context(),
-            },
-            ApiType::VisionDetect,
-        )
-        .unwrap();
-        assert_eq!(body["response_format"]["schema"]["required"][0], "boxes");
-        assert_eq!(
-            body["response_format"]["schema"]["properties"]["boxes"]["items"]["properties"]
-                ["box_2d"]["items"]["type"],
-            "integer"
-        );
-        let item = &body["response_format"]["schema"]["properties"]["boxes"]["items"];
-        assert!(item["properties"].get("mask").is_none());
-        assert_eq!(item["required"], json!(["box_2d", "label"]));
-
-        let interaction = json!({
-            "status": "completed",
-            "steps": [{
-                "type": "model_output",
-                "content": [{"type": "text", "text": r#"{"boxes":[{"box_2d":[100,200,800,900],"mask":[[200,100],[900,100],[900,800]],"label":"marker"}]}"#}]
-            }]
-        });
-        let output = normalize_interaction(&interaction, ApiType::VisionDetect).unwrap();
-        assert_eq!(output.value["detections"][0]["label"], "marker");
-        assert_eq!(output.value["detections"][0]["bbox"]["x"], 0.2);
-        assert_eq!(output.value["detections"][0]["bbox"]["y"], 0.1);
-        assert!(
-            (output.value["detections"][0]["bbox"]["width"]
-                .as_f64()
-                .unwrap()
-                - 0.7)
-                .abs()
-                < f64::EPSILON
-        );
-        assert!(
-            (output.value["detections"][0]["bbox"]["height"]
-                .as_f64()
-                .unwrap()
-                - 0.7)
-                .abs()
-                < f64::EPSILON
-        );
-    }
-
-    #[test]
-    fn vision_segmentation_normalizes_official_polygon() {
-        let request = VisionSegmentRequest::new(
-            "gemini-test@google",
-            ResourceRef::base64("image/png".to_string(), STANDARD.encode(b"image")),
-            buckyos_api::SegmentationPrompt::Text {
-                text: "marker".to_string(),
-            },
-        );
-        let input = CodecInput {
-            canonical_request: AiccCall::VisionSegment(request),
-            resolved_parameters: BTreeMap::from([(
-                "provider_model_id".to_string(),
-                json!("gemini-test"),
-            )]),
-        };
-        let body = encode_interaction(
-            &CodecCall {
-                api_type: ApiType::VisionSegment,
-                input: &input,
-                context: &context(),
-            },
-            ApiType::VisionSegment,
-        )
-        .unwrap();
-        let item = &body["response_format"]["schema"]["properties"]["boxes"]["items"];
-        assert!(item["properties"].get("mask").is_some());
-        assert_eq!(item["required"], json!(["box_2d", "mask", "label"]));
-
-        let interaction = json!({
-            "status": "completed",
-            "steps": [{
-                "type": "model_output",
-                "content": [{"type": "text", "text": r#"{"boxes":[{"box_2d":[100,200,800,900],"mask":[[200,100],[900,100],[900,800]],"label":"marker"}]}"#}]
-            }]
-        });
-        let output = normalize_interaction(&interaction, ApiType::VisionSegment).unwrap();
-        assert_eq!(output.value["masks"][0]["id"], "gemini-mask-1");
-        assert_eq!(output.value["masks"][0]["mask"]["format"], "polygon");
-        assert_eq!(output.value["masks"][0]["mask"]["points"][0][0], 0.2);
-        assert_eq!(output.value["masks"][0]["mask"]["points"][0][1], 0.1);
-    }
-
-    #[test]
-    fn vision_normalization_accepts_legacy_fenced_and_unwrapped_json() {
-        let detection = json!({
-            "status": "completed",
-            "steps": [{
-                "type": "model_output",
-                "content": [{"type": "text", "text": "```json\n{\"boxes\":[{\"box_2d\":[100,200,800,900],\"mask\":[],\"label\":\"marker\"}]}\n```"}]
-            }]
-        });
-        let output = normalize_interaction(&detection, ApiType::VisionDetect).unwrap();
-        assert_eq!(output.value["detections"][0]["label"], "marker");
-
-        let segmentation = json!({
-            "status": "completed",
-            "steps": [{
-                "type": "model_output",
-                "content": [{"type": "text", "text": r#"{"box_2d":[100,200,800,900],"mask":[[200,100,900,100,900,800]]}"#}]
-            }]
-        });
-        let output = normalize_interaction(&segmentation, ApiType::VisionSegment).unwrap();
-        assert_eq!(output.value["masks"][0]["mask"]["points"][2][1], 0.8);
-    }
-
-    #[test]
-    fn interaction_ignores_sampling_fields_missing_from_v1beta_schema() {
-        let mut request = LlmChatInvokeRequest::new(
-            "ignored@google",
-            vec![AiMessage::text(AiRole::User, "hello")],
-        );
-        request.temperature = Some(0.7);
-        request.top_p = Some(0.9);
-        let input = CodecInput {
-            canonical_request: AiccCall::ChatCompletionsCreate(request),
-            resolved_parameters: BTreeMap::from([(
-                "provider_model_id".to_string(),
-                json!("gemini-test"),
-            )]),
-        };
-        let value = encode_interaction(
-            &CodecCall {
-                api_type: ApiType::Llm,
-                input: &input,
-                context: &context(),
-            },
-            ApiType::Llm,
-        )
-        .unwrap();
-        assert!(!value.to_string().contains("temperature"));
-        assert!(!value.to_string().contains("top_p"));
-    }
-
-    #[test]
-    fn interaction_accepts_native_thinking_level() {
-        let request = LlmChatInvokeRequest::new(
-            "ignored@google",
-            vec![AiMessage::text(AiRole::User, "think")],
-        );
-        let input = CodecInput {
-            canonical_request: AiccCall::ChatCompletionsCreate(request),
-            resolved_parameters: BTreeMap::from([
-                (
-                    "provider_model_id".to_string(),
-                    json!("gemini-2.5-flash-lite"),
-                ),
-                (
-                    "generation_config".to_string(),
-                    json!({"thinking_level": "high"}),
-                ),
-            ]),
-        };
-        let value = encode_interaction(
-            &CodecCall {
-                api_type: ApiType::Llm,
-                input: &input,
-                context: &context(),
-            },
-            ApiType::Llm,
-        )
-        .unwrap();
-        assert_eq!(value["generation_config"]["thinking_level"], "high");
-    }
-
-    #[test]
-    fn interaction_media_provider_state_uses_resource_refs_and_replays_bytes() {
-        let interaction = json!({
-            "status": "completed",
-            "steps": [{
-                "type": "model_output",
-                "content": [{
-                    "type": "image",
-                    "mime_type": "image/png",
-                    "data": STANDARD.encode(b"image")
-                }]
-            }]
-        });
-        let mut output = normalize_interaction(&interaction, ApiType::Llm).unwrap();
-        crate::protocol::bind_provider_state_source(&mut output.value, &context().state_coordinate);
-        let message: AiMessage = serde_json::from_value(output.value["message"].clone()).unwrap();
-        let provider_state = message
-            .content
-            .iter()
-            .find_map(|content| match content {
-                AiContent::ProviderState { value, .. } => Some(value),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(provider_state["content"][0]["data"]["kind"], "base64");
-        assert!(!provider_state["content"][0]["data"].is_string());
-
-        let request = LlmChatInvokeRequest::new("ignored@google", vec![message]);
-        let input = CodecInput {
-            canonical_request: AiccCall::ChatCompletionsCreate(request),
-            resolved_parameters: BTreeMap::from([(
-                "provider_model_id".to_string(),
-                json!("gemini-test"),
-            )]),
-        };
-        let body = encode_interaction(
-            &CodecCall {
-                api_type: ApiType::Llm,
-                input: &input,
-                context: &context(),
-            },
-            ApiType::Llm,
-        )
-        .unwrap();
-        assert_eq!(
-            body["input"][0]["content"][0]["data"],
-            STANDARD.encode(b"image")
-        );
-    }
-
-    #[test]
-    fn interaction_rejects_thinking_budget_provider_options() {
-        let request = LlmChatInvokeRequest::new(
-            "ignored@google",
-            vec![AiMessage::text(AiRole::User, "think")],
-        );
-        let input = CodecInput {
-            canonical_request: AiccCall::ChatCompletionsCreate(request),
-            resolved_parameters: BTreeMap::from([
-                ("provider_model_id".to_string(), json!("gemini-3.8-flash")),
-                (
-                    "generation_config".to_string(),
-                    json!({"thinking_budget": 400}),
-                ),
-            ]),
-        };
-        let error = encode_interaction(
-            &CodecCall {
-                api_type: ApiType::Llm,
-                input: &input,
-                context: &context(),
-            },
-            ApiType::Llm,
-        )
-        .unwrap_err();
-        assert_eq!(error.kind, ProtocolErrorKind::InvalidRequest);
-    }
-
-    #[test]
-    fn tts_stream_mode_is_lowered_without_internal_field() {
-        let (descriptor, registration) = gemini_interactions_adapter();
-        let mut registry = super::super::CodecRegistry::default();
-        registry.register_codecs(descriptor, registration).unwrap();
-        let mut request = AudioTextToSpeechRequest::new(
-            "gemini-tts@google",
-            "hello".to_string(),
-            buckyos_api::VoiceSpec::default(),
-        );
-        request.execution_mode = AiccExecutionMode::Stream;
-        let input = CodecInput {
-            canonical_request: AiccCall::AudioTextToSpeech(request),
-            resolved_parameters: BTreeMap::from([
-                ("provider_model_id".to_string(), json!("gemini-tts")),
-                (
-                    "generation_config".to_string(),
-                    json!({"speech_config": [{"voice": "Sulafat", "language": "zh-CN"}]}),
-                ),
-            ]),
-        };
-        let wire = registry
-            .encode(
-                GEMINI_ADAPTER_ID,
-                GEMINI_INTERACTIONS_OPERATION_ID,
-                ApiType::AudioTextToSpeech,
-                &input,
-                &context(),
-            )
-            .unwrap();
-        let HttpBody::Json(body) = wire.body else {
-            panic!("expected JSON body")
-        };
-        assert_eq!(body["stream"], true);
-        assert_eq!(
-            body["generation_config"]["speech_config"][0]["voice"],
-            "Sulafat"
-        );
-        assert_eq!(body["input"], "hello");
-        assert!(body.get("execution_mode").is_none());
-    }
-
-    #[tokio::test]
-    async fn immediate_interaction_normalizes_text_tool_and_usage() {
-        let descriptor =
-            gemini_interactions_adapter().0.operations[GEMINI_INTERACTIONS_OPERATION_ID].clone();
-        let codec = GeminiInteractionCodec::new(descriptor, ApiType::Llm);
-        let value = json!({
-            "id":"interaction-1","status":"requires_action",
-            "steps":[
-                {"type":"thought","signature":"thought-sig","summary":[{"type":"text","text":"considering"}]},
-                {"type":"model_output","content":[{"type":"text","text":"checking"}]},
-                {"type":"function_call","id":"call-1","name":"weather","arguments":{"city":"Paris"}}
-            ],
-            "usage":{"total_input_tokens":4,"total_output_tokens":3,"total_tokens":7}
-        });
-        let ProtocolExecution::Immediate(mut output) = codec
-            .decode(response(StatusCode::OK, "application/json", value.clone()))
-            .await
-            .unwrap()
-        else {
-            panic!("expected immediate")
-        };
-        crate::protocol::bind_provider_state_source(&mut output.value, &context().state_coordinate);
-        assert_eq!(output.usage.unwrap().total_tokens, Some(7));
-        assert_eq!(
-            output.value["message"]["content"][0]["summary"],
-            "considering"
-        );
-        assert_eq!(
-            output.value["message"]["content"][0]["provider_metadata"]["signature"],
-            "thought-sig"
-        );
-        assert!(output.value["message"]["content"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|block| block["text"] == "checking"));
-        assert_eq!(output.value["tool_calls"][0]["call_id"], "call-1");
-
-        let assistant: AiMessage = serde_json::from_value(output.value["message"].clone()).unwrap();
-        let request = LlmChatInvokeRequest::new(
-            "ignored@google",
-            vec![
-                AiMessage::text(AiRole::User, "weather?"),
-                assistant,
-                AiMessage::new(
-                    AiRole::Tool,
-                    vec![AiContent::ToolResult {
-                        call_id: "call-1".to_string(),
-                        content: vec![AiToolResultContent::text("sunny")],
-                        is_error: false,
-                    }],
-                ),
-            ],
-        );
-        let input = CodecInput {
-            canonical_request: AiccCall::ChatCompletionsCreate(request),
-            resolved_parameters: BTreeMap::from([(
-                "provider_model_id".to_string(),
-                json!("gemini-test"),
-            )]),
-        };
-        let wire = codec
-            .encode(&CodecCall {
-                api_type: ApiType::Llm,
-                input: &input,
-                context: &context(),
-            })
-            .unwrap();
-        let HttpBody::Json(body) = wire.body else {
-            panic!("expected JSON")
-        };
-        assert_eq!(body["input"][1], value["steps"][0]);
-        assert_eq!(body["input"][2], value["steps"][1]);
-        assert_eq!(body["input"][3], value["steps"][2]);
-        assert_eq!(body["input"][4]["name"], "weather");
-        assert_eq!(body["input"][4]["call_id"], "call-1");
-    }
-
-    #[tokio::test]
-    async fn interaction_sse_is_incremental_and_requires_completed_event() {
-        let descriptor =
-            gemini_interactions_adapter().0.operations[GEMINI_INTERACTIONS_OPERATION_ID].clone();
-        let codec = GeminiInteractionCodec::new(descriptor, ApiType::Llm);
-        let completed =
-            json!({"event_type":"interaction.completed","interaction":completed_text()});
-        let chunks = vec![
-            Ok(Bytes::from_static(b"event: step.delta\ndata: {\"event_type\":\"step.delta\",\"delta\":{\"type\":\"text\",\"text\":\"hel\"}}\n\n")),
-            Ok(Bytes::from(format!("event: interaction.completed\ndata: {completed}\n\ndata: [DONE]\n\n"))),
-        ];
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-        let wire = StreamingHttpResponse {
-            status: StatusCode::OK,
-            headers,
-            body: Box::pin(stream::iter(chunks)),
-            request_id: "stream-1".to_string(),
-            retry_after: None,
-        };
-        let mut events = codec.decode_stream(wire).await.unwrap().events;
-        assert!(matches!(
-            events.next().await.unwrap().unwrap(),
-            ProtocolEvent::Delta(_)
-        ));
-        assert!(matches!(
-            events.next().await.unwrap().unwrap(),
-            ProtocolEvent::Final(_)
-        ));
-        assert!(events.next().await.is_none());
-    }
-
-    #[test]
-    fn embeddings_encode_text_and_multimodal_content() {
-        let descriptor =
-            gemini_interactions_adapter().0.operations[GEMINI_EMBED_CONTENT_OPERATION_ID].clone();
-        let text_codec = GeminiEmbeddingCodec::new(descriptor.clone(), ApiType::EmbeddingText);
-        let text = CodecInput {
-            canonical_request: AiccCall::EmbeddingText(EmbeddingTextRequest::new(
-                "embedding@google",
-                vec![EmbeddingTextItem::Text {
-                    text: "hello".to_string(),
-                    id: Some("a".to_string()),
-                }],
-            )),
-            resolved_parameters: BTreeMap::from([(
-                "provider_model_id".to_string(),
-                json!("gemini-embedding-001"),
-            )]),
-        };
-        let wire = text_codec
-            .encode(&CodecCall {
-                api_type: ApiType::EmbeddingText,
-                input: &text,
-                context: &context(),
-            })
-            .unwrap();
-        assert!(wire
-            .url
-            .ends_with("/v1beta/models/gemini-embedding-001:batchEmbedContents"));
-        let HttpBody::Json(body) = wire.body else {
-            panic!("expected JSON")
-        };
-        assert_eq!(body["requests"][0]["content"]["parts"][0]["text"], "hello");
-
-        let batch = CodecInput {
-            canonical_request: AiccCall::EmbeddingText(EmbeddingTextRequest::new(
-                "embedding@google",
-                vec![
-                    EmbeddingTextItem::Text {
-                        text: "first".to_string(),
-                        id: Some("a".to_string()),
-                    },
-                    EmbeddingTextItem::Text {
-                        text: "second".to_string(),
-                        id: Some("b".to_string()),
-                    },
-                ],
-            )),
-            resolved_parameters: BTreeMap::from([(
-                "provider_model_id".to_string(),
-                json!("gemini-embedding-001"),
-            )]),
-        };
-        let batch_wire = text_codec
-            .encode(&CodecCall {
-                api_type: ApiType::EmbeddingText,
-                input: &batch,
-                context: &context(),
-            })
-            .unwrap();
-        assert!(batch_wire
-            .url
-            .ends_with("/v1beta/models/gemini-embedding-001:batchEmbedContents"));
-        let HttpBody::Json(batch_body) = batch_wire.body else {
-            panic!("expected JSON")
-        };
-        assert_eq!(batch_body["requests"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            batch_body["requests"][0]["model"],
-            "models/gemini-embedding-001"
-        );
-
-        let multimodal_codec = GeminiEmbeddingCodec::new(descriptor, ApiType::EmbeddingMultimodal);
-        let multimodal = CodecInput {
-            canonical_request: AiccCall::EmbeddingMultimodal(EmbeddingMultimodalRequest::new(
-                "embedding@google",
-                vec![EmbeddingMultimodalItem {
-                    id: "m".to_string(),
-                    text: Some("caption".to_string()),
-                    image: Some(ResourceRef::base64(
-                        "image/png".to_string(),
-                        STANDARD.encode(b"png"),
-                    )),
-                }],
-            )),
-            resolved_parameters: BTreeMap::from([(
-                "provider_model_id".to_string(),
-                json!("gemini-embedding-2"),
-            )]),
-        };
-        let wire = multimodal_codec
-            .encode(&CodecCall {
-                api_type: ApiType::EmbeddingMultimodal,
-                input: &multimodal,
-                context: &context(),
-            })
-            .unwrap();
-        let HttpBody::Json(body) = wire.body else {
-            panic!("expected JSON")
-        };
-        assert_eq!(body["content"]["parts"].as_array().unwrap().len(), 2);
-    }
-
-    #[tokio::test]
-    async fn embedding_response_and_http_error_are_mapped() {
-        let descriptor =
-            gemini_interactions_adapter().0.operations[GEMINI_EMBED_CONTENT_OPERATION_ID].clone();
-        let codec = GeminiEmbeddingCodec::new(descriptor, ApiType::EmbeddingText);
-        let ProtocolExecution::Immediate(output) = codec.decode(response(StatusCode::OK, "application/json", json!({"embedding":{"values":[0.1,0.2]},"usageMetadata":{"promptTokenCount":2,"totalTokenCount":2}}))).await.unwrap() else { panic!("expected immediate") };
-        assert_eq!(
-            output.value["data"][0]["embedding"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
-        let ProtocolExecution::Immediate(batch_output) = codec
-            .decode(response(
-                StatusCode::OK,
-                "application/json",
-                json!({"embeddings":[{"values":[0.1,0.2]},{"values":[0.3,0.4]}]}),
-            ))
-            .await
-            .unwrap()
-        else {
-            panic!("expected immediate")
-        };
-        assert_eq!(batch_output.value["data"].as_array().unwrap().len(), 2);
-        let error = codec
-            .decode(response(
-                StatusCode::UNAUTHORIZED,
-                "application/json",
-                json!({"error":{"status":"UNAUTHENTICATED","message":"bad key"}}),
-            ))
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind, ProtocolErrorKind::Authentication);
-        assert!(!format!("{error:?}").contains("top-secret"));
-    }
-
-    #[tokio::test]
-    async fn interaction_video_edit_encodes_and_normalizes_video_output() {
-        let descriptor =
-            gemini_interactions_adapter().0.operations[GEMINI_INTERACTIONS_OPERATION_ID].clone();
-        let codec = GeminiInteractionCodec::new(descriptor, ApiType::VideoEdit);
-        let input = CodecInput {
-            canonical_request: AiccCall::VideoEdit(VideoEditRequest::new(
-                "omni@google",
-                ResourceRef::base64("video/mp4".to_string(), STANDARD.encode(b"video")),
-                "make the character blue".to_string(),
-            )),
-            resolved_parameters: BTreeMap::from([(
-                "provider_model_id".to_string(),
-                json!("gemini-omni-1.1-flash"),
-            )]),
-        };
-        let wire = codec
-            .encode(&CodecCall {
-                api_type: ApiType::VideoEdit,
-                input: &input,
-                context: &context(),
-            })
-            .unwrap();
-        assert!(wire.url.ends_with("/v1beta/interactions"));
-        let HttpBody::Json(body) = wire.body else {
-            panic!("expected JSON")
-        };
-        assert_eq!(body["model"], "gemini-omni-1.1-flash");
-        assert_eq!(body["input"][0]["type"], "video");
-        assert_eq!(body["input"][1]["text"], "make the character blue");
-        assert_eq!(body["response_format"]["type"], "video");
-
-        let ProtocolExecution::Immediate(output) = codec
-            .decode(response(
-                StatusCode::OK,
-                "application/json",
-                json!({
-                    "id":"interaction-video",
-                    "status":"completed",
-                    "outputs":[{"type":"video","id":"gemini-video-1","expires_at":1712697600,"data":STANDARD.encode(b"out"),"mime_type":"video/mp4"}],
-                    "usage":{"total_input_tokens":4,"total_output_tokens":3,"total_tokens":7}
-                }),
-            ))
-            .await
-            .unwrap()
-        else {
-            panic!("expected immediate")
-        };
-        assert_eq!(output.value["videos"][0]["resource"]["kind"], "base64");
-        assert_eq!(output.artifacts[0].mime.as_deref(), Some("video/mp4"));
-        assert_eq!(
-            output.artifacts[0]
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("aicc_provider_artifact_id"))
-                .and_then(Value::as_str),
-            Some("gemini-video-1")
-        );
-        assert_eq!(
-            output.artifacts[0]
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("aicc_provider_artifact_expires_at_ms"))
-                .and_then(Value::as_i64),
-            Some(1_712_697_600_000)
-        );
-    }
-
-    #[test]
-    fn interaction_video_duration_uses_official_string_format() {
-        let format = video_response_format(Some(7.0), None, None).unwrap();
-        assert_eq!(format["duration"], "7s");
-    }
-
-    #[test]
-    fn interaction_video_input_reuses_provider_artifact_id() {
-        let descriptor =
-            gemini_interactions_adapter().0.operations[GEMINI_INTERACTIONS_OPERATION_ID].clone();
-        let codec = GeminiInteractionCodec::new(descriptor, ApiType::VideoEdit);
-        let source = ResourceRef::named_object(ndn_lib::ObjId::new("chunk:123456").unwrap());
-        let mut context = context();
-        context.resources.insert(
-            crate::resource::ResourceKey::from_ref(&source).into_string(),
-            crate::protocol::MaterializedResource::new(b"video".as_slice(), "video/mp4", None)
-                .unwrap()
-                .with_provider_artifact_id(Some("gemini-video-1".to_string())),
-        );
-        let input = CodecInput {
-            canonical_request: AiccCall::VideoEdit(VideoEditRequest::new(
-                "omni@google",
-                source,
-                "continue".to_string(),
-            )),
-            resolved_parameters: BTreeMap::from([(
-                "provider_model_id".to_string(),
-                json!("gemini-omni-1.1-flash"),
-            )]),
-        };
-        let wire = codec
-            .encode(&CodecCall {
-                api_type: ApiType::VideoEdit,
-                input: &input,
-                context: &context,
-            })
-            .unwrap();
-        let HttpBody::Json(body) = wire.body else {
-            panic!("expected JSON")
-        };
-        assert_eq!(body["input"][0]["id"], "gemini-video-1");
-        assert!(body["input"][0].get("data").is_none());
-    }
-
-    #[test]
-    fn provider_artifact_id_takes_priority_over_materialized_url() {
-        let source = ResourceRef::named_object(ndn_lib::ObjId::new("chunk:123456").unwrap());
-        let mut context = context();
-        context.resources.insert(
-            crate::resource::ResourceKey::from_ref(&source).into_string(),
-            crate::protocol::MaterializedResource::from_url(
-                "http://test.buckyos.io/ndn/chunk:123456",
-                "image/png",
-                None,
-            )
-            .unwrap()
-            .with_provider_artifact_id(Some("gemini-image-1".to_string())),
-        );
-        assert_eq!(
-            encode_resource(&source, "image", &context).unwrap(),
-            json!({"type":"image","id":"gemini-image-1"})
-        );
-        assert_eq!(
-            video_resource(&source, &context).unwrap(),
-            json!({"id":"gemini-image-1"})
-        );
-    }
-
-    #[tokio::test]
-    async fn video_native_task_maps_submit_status_and_result() {
-        let descriptor = gemini_interactions_adapter().0.operations
-            [GEMINI_PREDICT_LONG_RUNNING_OPERATION_ID]
-            .clone();
-        let codec = GeminiVideoCodec::new(descriptor, ApiType::VideoGenerate);
-        let generate = VideoGenerateRequest::new("veo@google", Some("ocean".to_string()));
-        let request = CodecInput {
-            resolved_parameters: plan_parameters(
-                &channel_contract(Some(3)),
-                &generate,
-                &VideoMaterialFacts::new(),
-                "veo-test",
-            ),
-            canonical_request: AiccCall::VideoGenerate(generate),
-        };
-        let empty = BTreeMap::new();
-        let ctx = context();
-        let submit = NativeTaskInput {
-            operation: NativeTaskOperation::Submit,
-            remote_task_id: None,
-            codec_input: Some(&request),
-            resolved_parameters: &empty,
-            context: &ctx,
-        };
-        let wire = codec.encode_native(&submit).unwrap();
-        assert_eq!(codec.output_video_seconds(&wire), Some(8));
-        let mut explicit = wire.clone();
-        if let HttpBody::Json(body) = &mut explicit.body {
-            body["parameters"]["durationSeconds"] = json!(6);
-        }
-        assert_eq!(codec.output_video_seconds(&explicit), Some(6));
-        if let HttpBody::Json(body) = &mut explicit.body {
-            body["parameters"]["durationSeconds"] = json!(6.5);
-        }
-        assert_eq!(codec.output_video_seconds(&explicit), None);
-        let extension = GeminiVideoCodec::new(codec.descriptor.clone(), ApiType::VideoExtend);
-        let mut implicit = wire.clone();
-        if let HttpBody::Json(body) = &mut implicit.body {
-            body["parameters"]
-                .as_object_mut()
-                .unwrap()
-                .remove("durationSeconds");
-        }
-        assert_eq!(extension.output_video_seconds(&implicit), Some(7));
-        assert!(wire
-            .url
-            .ends_with("/v1beta/models/veo-test:predictLongRunning"));
-        let NativeTaskOutput::Submitted(handle) = codec
-            .decode_native(
-                NativeTaskOperation::Submit,
-                response(
-                    StatusCode::OK,
-                    "application/json",
-                    json!({"name":"operations/video-1","done":false,"expires_at_ms":1712697600000_i64}),
-                ),
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("expected handle")
-        };
-        assert_eq!(handle.remote_task_id, "operations/video-1");
-        assert_eq!(
-            handle
-                .result_artifacts
-                .get("video")
-                .map(|artifact| artifact.id.as_str()),
-            Some("operations/video-1")
-        );
-        assert_eq!(
-            handle.result_artifacts["video"].expires_at_ms,
-            Some(1_712_697_600_000)
-        );
-        let lifecycle = NativeTaskInput {
-            operation: NativeTaskOperation::Status,
-            remote_task_id: Some("operations/video-1"),
-            codec_input: None,
-            resolved_parameters: &empty,
-            context: &ctx,
-        };
-        assert!(codec
-            .encode_native(&lifecycle)
-            .unwrap()
-            .url
-            .ends_with("/v1beta/operations/video-1"));
-        let scoped_lifecycle = NativeTaskInput {
-            operation: NativeTaskOperation::Status,
-            remote_task_id: Some("models/veo-test/operations/video-1"),
-            codec_input: None,
-            resolved_parameters: &empty,
-            context: &ctx,
-        };
-        assert!(codec
-            .encode_native(&scoped_lifecycle)
-            .unwrap()
-            .url
-            .ends_with("/v1beta/models/veo-test/operations/video-1"));
-        let NativeTaskOutput::Status {
-            result_artifacts, ..
-        } = codec
-            .decode_native(
-                NativeTaskOperation::Status,
-                response(
-                    StatusCode::OK,
-                    "application/json",
-                    json!({"name":"operations/video-1","done":true,"expires_at":1712697700}),
-                ),
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("expected status")
-        };
-        assert_eq!(
-            result_artifacts["video"],
-            ProviderArtifactRef::new("operations/video-1", Some(1_712_697_700_000))
-        );
-        let NativeTaskOutput::Result(output) = codec.decode_native(NativeTaskOperation::Result, response(StatusCode::OK, "application/json", json!({"done":true,"response":{"outputs":[{"type":"video","mime_type":"video/mp4","data":STANDARD.encode(b"mp4")}]}}))).await.unwrap() else { panic!("expected result") };
-        assert_eq!(output.artifacts.len(), 1);
-        let NativeTaskOutput::Result(output) = codec.decode_native(NativeTaskOperation::Result, response(StatusCode::OK, "application/json", json!({"done":true,"response":{"generateVideoResponse":{"generatedSamples":[{"video":{"uri":"https://example.com/video"}}]}}}))).await.unwrap() else { panic!("expected result") };
-        assert_eq!(output.artifacts[0].mime.as_deref(), Some("video/mp4"));
-        assert!(matches!(
-            &output.artifacts[0].resource,
-            ResourceRef::Url { mime_hint: Some(mime), .. } if mime == "video/mp4"
-        ));
-        assert!(output.artifacts[0].metadata.is_none());
-        assert_eq!(
-            output.value["videos"][0]["resource"]["url"],
-            "https://example.com/video"
-        );
-    }
-
-    fn veo_body(
-        contract: &crate::video::VideoGenerationContract,
-        request: VideoGenerateRequest,
-    ) -> ProtocolResultValue<Value> {
-        let descriptor = gemini_interactions_adapter().0.operations
-            [GEMINI_PREDICT_LONG_RUNNING_OPERATION_ID]
-            .clone();
-        let codec = GeminiVideoCodec::new(descriptor, ApiType::VideoGenerate);
-        let plan = crate::video::plan_video(contract, &request, &VideoMaterialFacts::new())
-            .map_err(|error| {
-                ProtocolError::new(ProtocolErrorKind::UnsupportedOperation, error.message)
-            })?;
-        let parameters = BTreeMap::from([
-            ("provider_model_id".to_string(), json!("veo-test")),
-            (
-                crate::video::VIDEO_PLAN_PARAMETER.to_string(),
-                serde_json::to_value(plan).unwrap(),
-            ),
-        ]);
-        let input = CodecInput {
-            canonical_request: AiccCall::VideoGenerate(request),
-            resolved_parameters: parameters.clone(),
-        };
-        let ctx = context();
-        let wire = codec.encode_native(&NativeTaskInput {
-            operation: NativeTaskOperation::Submit,
-            remote_task_id: None,
-            codec_input: Some(&input),
-            resolved_parameters: &parameters,
-            context: &ctx,
-        })?;
-        let HttpBody::Json(body) = wire.body else {
-            panic!("expected JSON")
-        };
-        Ok(body)
-    }
-
-    #[test]
-    fn veo_maps_frames_references_and_combination_limits() {
-        let image = |name: &str| {
-            ResourceRef::url(
-                format!("https://media.example/{name}"),
-                Some("image/png".into()),
-            )
-        };
-        let mut frames =
-            VideoGenerateRequest::new("veo@google", Some("bloom from @{a} to @{b}".into()));
-        frames.conditions = vec![
-            VideoCondition::Keyframe {
-                id: "a".into(),
-                resource: image("a.png"),
-                position: KeyframePosition::Start,
-            },
-            VideoCondition::Keyframe {
-                id: "b".into(),
-                resource: image("b.png"),
-                position: KeyframePosition::End,
-            },
-        ];
-        frames.negative_prompt = Some("blur".into());
-        let body = veo_body(&channel_contract(Some(3)), frames).unwrap();
-        let instance = &body["instances"][0];
-        assert_eq!(
-            instance["prompt"],
-            "bloom from the first frame to the last frame"
-        );
-        assert_eq!(instance["image"]["uri"], "https://media.example/a.png");
-        assert_eq!(instance["lastFrame"]["uri"], "https://media.example/b.png");
-        assert_eq!(body["parameters"]["negativePrompt"], "blur");
-        assert_eq!(body["parameters"]["personGeneration"], "allow_adult");
-        assert_eq!(body["parameters"]["durationSeconds"], 8);
-
-        let mut references = VideoGenerateRequest::new("veo@google", Some("@{a} walks".into()));
-        references.conditions = vec![VideoCondition::ReferenceImage {
-            id: "a".into(),
-            resource: image("a.png"),
-        }];
-        references.output = Some(VideoOutputSpec {
-            duration_seconds: Some(4.0),
-            ..Default::default()
-        });
-        assert!(veo_body(&channel_contract(Some(3)), references.clone()).is_err());
-        references.output = None;
-        let body = veo_body(&channel_contract(Some(3)), references.clone()).unwrap();
-        assert_eq!(
-            body["instances"][0]["referenceImages"][0]["referenceType"],
-            "asset"
-        );
-        assert!(veo_body(&channel_contract(None), references).is_err());
-
-        let mut four_k = VideoGenerateRequest::new("veo@google", Some("ocean".into()));
-        four_k.output = Some(VideoOutputSpec {
-            size: Some(VideoSize::short_edge(2160)),
-            duration_seconds: Some(6.0),
-            ..Default::default()
-        });
-        assert!(veo_body(&channel_contract(Some(3)), four_k).is_err());
-
-        let mut end_only = VideoGenerateRequest::new("veo@google", Some("ocean".into()));
-        end_only.conditions = vec![VideoCondition::Keyframe {
-            id: "b".into(),
-            resource: image("b.png"),
-            position: KeyframePosition::End,
-        }];
-        assert!(veo_body(&channel_contract(Some(3)), end_only).is_err());
-    }
-
-    #[test]
-    fn omni_generation_takes_reference_images_only() {
-        let descriptor =
-            gemini_interactions_adapter().0.operations[GEMINI_INTERACTIONS_OPERATION_ID].clone();
-        let codec = GeminiInteractionCodec::new(descriptor, ApiType::VideoGenerate);
-        let mut request = VideoGenerateRequest::new("omni@google", Some("@{cat} dances".into()));
-        request.conditions = vec![VideoCondition::ReferenceImage {
-            id: "cat".into(),
-            resource: ResourceRef::url(
-                "https://media.example/cat.png".into(),
-                Some("image/png".into()),
-            ),
-        }];
-        let parameters = plan_parameters(
-            &model_contract("gemini", "gemini-omni-1.1-flash"),
-            &request,
-            &VideoMaterialFacts::new(),
-            "gemini-omni-1.1-flash",
-        );
-        let input = CodecInput {
-            canonical_request: AiccCall::VideoGenerate(request),
-            resolved_parameters: parameters,
-        };
-        let wire = codec
-            .encode(&CodecCall {
-                api_type: ApiType::VideoGenerate,
-                input: &input,
-                context: &context(),
-            })
-            .unwrap();
-        let HttpBody::Json(body) = wire.body else {
-            panic!("expected JSON")
-        };
-        assert_eq!(body["input"][0]["type"], "image");
-        assert_eq!(body["input"][1]["text"], "image 1 dances");
-        assert_eq!(body["response_format"]["type"], "video");
-    }
-
-    #[test]
-    fn files_support_resumable_upload_get_and_delete() {
-        let files = GeminiFilesCodec;
-        let ctx = context();
-        let start = files
-            .start_upload(&ctx, "clip.mp3", "audio/mpeg", 3)
-            .unwrap();
-        assert_eq!(
-            start.url,
-            "https://generativelanguage.googleapis.com/upload/v1beta/files"
-        );
-        assert_eq!(start.headers["x-goog-upload-command"], "start");
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-goog-upload-url",
-            HeaderValue::from_static("https://upload.example/session-1"),
-        );
-        let session = files
-            .decode_start_upload(
-                HttpResponse {
-                    status: StatusCode::OK,
-                    headers,
-                    body: Bytes::new(),
-                    request_id: "request-1".to_string(),
-                    retry_after: None,
-                },
-                3,
-                "audio/mpeg",
-            )
-            .unwrap();
-        let upload = files
-            .upload(&ctx, &session, Bytes::from_static(b"mp3"))
-            .unwrap();
-        assert_eq!(upload.headers["x-goog-upload-command"], "upload, finalize");
-        assert!(files
-            .get(&ctx, "files/abc-123")
-            .unwrap()
-            .url
-            .ends_with("/v1beta/files/abc-123"));
-        assert_eq!(
-            files.delete(&ctx, "files/abc-123").unwrap().method,
-            Method::DELETE
-        );
-    }
-}
-
-#[cfg(test)]
-mod billing_usage_tests {
-    use super::*;
-    use serde_json::json;
-    #[test]
-    fn normalized_usage_settles_with_cache_and_thinking_dimensions() {
-        let wire = json!({"total_input_tokens":150,"total_output_tokens":30,"total_thought_tokens":10,"total_cached_tokens":20,"total_tokens":190});
-        let usage = decode_usage(Some(&wire)).unwrap().unwrap();
-        assert_eq!(usage.input_tokens, Some(150));
-        assert_eq!(usage.output_tokens, Some(40));
-        assert_eq!(usage.total_tokens, Some(190));
-        let price = serde_json::from_value(json!({"currency":"USD","input_token":1e-6,"cache_input_token":0.1e-6,"cache_write_input_token":1.25e-6,"cache_write_1h_input_token":2e-6,"output_token":5e-6})).unwrap();
-        let pinned = crate::execution::PinnedPricingSnapshot::from_pricing(
-            &price,
-            None,
-            std::time::SystemTime::now(),
-        )
-        .unwrap()
-        .unwrap();
-        assert!((pinned.completion_cost(&usage).unwrap().amount - 0.000332).abs() < 1e-12);
-    }
-}
+#[path = "gemini_tests.rs"]
+mod tests;

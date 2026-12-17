@@ -3,7 +3,13 @@
  * (`deno run -A tools/build_catalog.ts`; catalog_test.ts checks it is current): the wish prompts carry it as
  * `catalog/controls.json`, the `aiws controls list / describe` verbs print it. */
 
+import { COMPOSITE_CONTROL } from './composite.ts'
+import { MAP_CONTROL } from './map.ts'
 import { MINDMAP } from './mindmap.ts'
+import { PDF_FRAME_CONTROL } from './pdfframe.ts'
+import { PARAMS_CONTROL } from './params.ts'
+import { WALL_CONTROL } from './stickyNoteWall.ts'
+import { CALENDAR_CONTROL, TODO_CONTROL } from './schedule.ts'
 
 export interface ControlDescriptor {
   /** The control id: the container's `kind`. */
@@ -19,7 +25,7 @@ export interface ControlDescriptor {
   agent: string
 }
 
-export const CONTROLS: readonly ControlDescriptor[] = [MINDMAP]
+export const CONTROLS: readonly ControlDescriptor[] = [MINDMAP, COMPOSITE_CONTROL, TODO_CONTROL, CALENDAR_CONTROL, MAP_CONTROL, PDF_FRAME_CONTROL, PARAMS_CONTROL, WALL_CONTROL]
 
 export function controlDescriptor(kind: string): ControlDescriptor | undefined {
   return CONTROLS.find((c) => c.kind === kind)

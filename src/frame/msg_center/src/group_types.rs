@@ -1,7 +1,7 @@
 use buckyos_api::MailboxAddress;
 use kRPC::RPCErrors;
 use name_lib::DID;
-use ndn_lib::{MsgObjKind, MsgRelType, ObjId};
+use ndn_lib::{MsgContentFormat, MsgObjKind, MsgObject, MsgRelType, ObjId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,6 +19,96 @@ pub fn missing() -> RPCErrors {
 pub fn revision() -> String {
     uuid::Uuid::new_v4().to_string()
 }
+pub const GROUP_NOTICE_INTENT: &str = "buckyos.group_invitation";
+
+/// `membership.join_policy` of a group anyone who knows its passphrase may join.
+pub const PASSPHRASE_JOIN_POLICY: &str = "passphrase";
+pub const MAX_JOIN_PASSPHRASE_CHARS: usize = 128;
+
+/// The join passphrase of a group: only its salted digest is kept, in the
+/// host's own group record (never in the configuration, its change events or
+/// the public document).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinPassphrase {
+    pub salt: String,
+    pub digest: String,
+    /// Absent: valid until replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+}
+impl JoinPassphrase {
+    fn digest_of(salt: &str, passphrase: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"buckyos.group_join_passphrase\0");
+        h.update(salt.as_bytes());
+        h.update(b"\0");
+        h.update(passphrase.as_bytes());
+        hex::encode(h.finalize())
+    }
+    /// A new passphrase; an empty one, one that is too long or one already
+    /// expired at `now_ms` is refused.
+    pub fn new(passphrase: &str, expires_at_ms: Option<u64>, now_ms: u64) -> Result<Self> {
+        if passphrase.trim().is_empty() {
+            return Err(invalid("passphrase-required"));
+        }
+        if passphrase.chars().count() > MAX_JOIN_PASSPHRASE_CHARS {
+            return Err(invalid("passphrase-too-long"));
+        }
+        if expires_at_ms.is_some_and(|t| t <= now_ms) {
+            return Err(invalid("passphrase-already-expired"));
+        }
+        let salt = buckyos_api::random_secret(16);
+        Ok(Self {
+            digest: Self::digest_of(&salt, passphrase),
+            salt,
+            expires_at_ms,
+        })
+    }
+    /// Checks a joiner's passphrase: missing, expired and wrong are told apart.
+    pub fn check(&self, passphrase: Option<&str>, now_ms: u64) -> Result<()> {
+        let given = passphrase.filter(|p| !p.trim().is_empty());
+        let Some(given) = given else {
+            return Err(denied("passphrase-required"));
+        };
+        if self.expires_at_ms.is_some_and(|t| t <= now_ms) {
+            return Err(denied("passphrase-expired"));
+        }
+        let computed = Self::digest_of(&self.salt, given);
+        let same = computed.len() == self.digest.len()
+            && computed
+                .bytes()
+                .zip(self.digest.bytes())
+                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                == 0;
+        if same {
+            Ok(())
+        } else {
+            Err(denied("passphrase-mismatch"))
+        }
+    }
+}
+
+pub const GROUP_RECORD_SCHEMA_VERSION: u32 = 1;
+
+/// The `schema_version` of a stored group record; any other version is refused.
+pub fn group_record_schema<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<u32, D::Error> {
+    let version = u32::deserialize(deserializer)?;
+    match version {
+        GROUP_RECORD_SCHEMA_VERSION => Ok(version),
+        newer if newer > GROUP_RECORD_SCHEMA_VERSION => Err(serde::de::Error::custom(format!(
+            "group record schema_version {newer}; this build reads {GROUP_RECORD_SCHEMA_VERSION}"
+        ))),
+        older => Err(serde::de::Error::custom(buckyos_api::completed_install::pre_release_data(
+            "group record",
+            format!("schema_version {older}"),
+            GROUP_RECORD_SCHEMA_VERSION,
+        ))),
+    }
+}
+
 pub fn session_key(group: &DID, session: Option<&str>) -> Result<String> {
     MailboxAddress::new(group.clone(), session.map(str::to_owned))
         .map(|m| m.to_string())
@@ -183,12 +273,6 @@ pub struct DisplayFile {
     pub obj_id: ObjId,
 }
 impl DisplayConfig {
-    pub fn is_empty(&self) -> bool {
-        self.announcement.is_none()
-            && self.links.is_empty()
-            && self.files.is_empty()
-            && self.featured_members.is_empty()
-    }
     pub fn validate(&self) -> Result<()> {
         if self
             .announcement
@@ -337,12 +421,19 @@ pub fn validate_panels(panels: &[PanelDecl], host: &DID, max: usize) -> Result<(
     }
     Ok(())
 }
+/// Messages before joining that a new participant sees by default.
+pub const DEFAULT_HISTORY_BEFORE_JOIN: u32 = 32;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionRules {
     pub post: PostRule,
     pub react: PostRule,
     pub history: String,
+    /// With `from_join`, how many of the latest messages posted before a
+    /// participant starts seeing the Session stay readable to them; 0 means
+    /// strictly from that point. Counted when the participant starts seeing
+    /// it, so later settings changes leave existing participants alone.
+    pub history_before_join: u32,
     pub allow_guests: bool,
     pub edit: EditRule,
     pub receipts: String,
@@ -359,6 +450,7 @@ impl Default for SessionRules {
             post: PostRule::default(),
             react: PostRule::default(),
             history: "from_join".into(),
+            history_before_join: DEFAULT_HISTORY_BEFORE_JOIN,
             allow_guests: false,
             edit: EditRule::default(),
             receipts: "hidden".into(),
@@ -417,6 +509,7 @@ pub struct GuestEntry {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuestEntryMethods {
+    pub oauth: bool,
     pub password: bool,
     pub self_register: bool,
     pub did_login: bool,
@@ -425,6 +518,7 @@ impl From<GuestEntryMethods> for buckyos_api::EntryMethods {
     fn from(m: GuestEntryMethods) -> Self {
         Self {
             guest: false,
+            oauth: m.oauth,
             password: m.password,
             self_register: m.self_register,
             did_login: m.did_login,
@@ -557,7 +651,7 @@ impl GroupConfiguration {
                 return Err(invalid(format!("unsupported-required-feature:{f}")));
             }
         }
-        if !["invite_only", "request_and_approve", "open"]
+        if !["invite_only", "request_and_approve", "open", PASSPHRASE_JOIN_POLICY]
             .contains(&self.membership.join_policy.as_str())
             || !["members", "admins_only", "public"]
                 .contains(&self.membership.member_list_visibility.as_str())
@@ -698,6 +792,15 @@ pub struct GroupInviteLink {
     pub revoked: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GroupResourceShare {
+    pub creator: DID,
+    pub request: Value,
+    pub secret: String,
+    pub url: Option<String>,
+    #[serde(default)]
+    pub admitted: BTreeSet<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MessageMeta {
     pub obj_id: ObjId,
     pub session_id: Option<String>,
@@ -708,6 +811,26 @@ pub struct MessageMeta {
     pub kind: MsgObjKind,
     pub relation: Option<(MsgRelType, ObjId, Option<String>)>,
     pub redacted: bool,
+    /// [`is_standard_text`], the only messages that count toward
+    /// `history_before_join`.
+    pub standard_text: bool,
+}
+/// A standard text message: a participant's post or reply whose content is
+/// plain or Markdown text, without attachments, a card or a voice note.
+pub fn is_standard_text(msg: &MsgObject) -> bool {
+    matches!(msg.kind, MsgObjKind::GroupMsg | MsgObjKind::Chat)
+        && msg
+            .relates_to
+            .as_ref()
+            .is_none_or(|r| r.rel == MsgRelType::Thread)
+        && matches!(
+            msg.content.format,
+            None | Some(MsgContentFormat::TextPlain | MsgContentFormat::TextMarkdown)
+        )
+        && !msg.content.content.trim().is_empty()
+        && msg.content.machine.is_none()
+        && msg.content.refs.is_empty()
+        && !msg.meta.contains_key("voice")
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Change {
@@ -718,6 +841,16 @@ pub struct Change {
     pub data: Value,
     pub audience: BTreeSet<String>,
 }
+impl Change {
+    pub(crate) fn action(&self) -> Option<&str> {
+        // Older hosted groups also stored the ordinary message text in this
+        // field. Only management changes carry actions on the visible stream.
+        match self.kind.as_str() {
+            "session" | "member" => self.data["action"].as_str(),
+            _ => None,
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedOperation {
     pub request: Value,
@@ -725,6 +858,7 @@ pub struct SavedOperation {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GroupState {
+    #[serde(deserialize_with = "group_record_schema")]
     pub schema_version: u32,
     pub group_did: DID,
     pub controller: DID,
@@ -744,6 +878,8 @@ pub struct GroupState {
     #[serde(default)]
     pub pending_owner_transfer: Option<OwnerTransfer>,
     pub invite_links: BTreeMap<String, GroupInviteLink>,
+    #[serde(default)]
+    pub resource_shares: BTreeMap<String, GroupResourceShare>,
     pub group_seq: u64,
     pub session_seqs: BTreeMap<String, u64>,
     pub accepted_at_ms: u64,
@@ -758,6 +894,9 @@ pub struct GroupState {
     /// DIDs of former participants who may still read the deletion notice.
     #[serde(default)]
     pub tombstone_readers: BTreeSet<String>,
+    /// The passphrase of the `passphrase` join policy (its digest only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_passphrase: Option<JoinPassphrase>,
 }
 impl GroupState {
     pub fn public_doc(&self) -> Result<Value> {
@@ -943,25 +1082,61 @@ impl GroupState {
                 })
             })
     }
+    /// Where a participant who starts seeing Session `s` at `seq` begins: the
+    /// `history_before_join`-th latest standard text message before it that
+    /// was not retracted. Everything else (the group's own events, files,
+    /// images, voice notes, cards, reactions, edits…) is shown when it falls
+    /// inside that range but does not take a slot.
+    fn history_start(&self, s: Option<&str>, seq: u64) -> u64 {
+        let keep = self.rules(s).map_or(0, |r| r.history_before_join) as usize;
+        if keep == 0 {
+            return seq;
+        }
+        let mut earlier: Vec<u64> = self
+            .messages
+            .values()
+            .filter(|m| {
+                m.session_id.as_deref() == s
+                    && m.group_seq < seq
+                    && m.standard_text
+                    && !m.redacted
+            })
+            .map(|m| m.group_seq)
+            .collect();
+        if earlier.len() <= keep {
+            return 0;
+        }
+        earlier.sort_unstable();
+        earlier[earlier.len() - keep]
+    }
     pub fn refresh_intervals(&mut self, seq: u64) {
         let sessions: Vec<_> = std::iter::once(String::new())
             .chain(self.sessions.keys().cloned())
             .collect();
         let candidates = self.candidates();
         for s in sessions {
+            let sid = if s.is_empty() { None } else { Some(s.as_str()) };
+            let mut start = None;
             for d in &candidates {
-                let effective = DID::from_str(d)
-                    .is_ok_and(|d| self.effective(if s.is_empty() { None } else { Some(&s) }, &d));
+                let effective = DID::from_str(d).is_ok_and(|d| self.effective(sid, &d));
+                let open = self
+                    .intervals
+                    .get(&s)
+                    .and_then(|v| v.get(d))
+                    .and_then(|v| v.last())
+                    .is_some_and(|i| i.to_group_seq.is_none());
+                if effective && !open && start.is_none() {
+                    start = Some(self.history_start(sid, seq));
+                }
                 let intervals = self
                     .intervals
                     .entry(s.clone())
                     .or_default()
                     .entry(d.clone())
                     .or_default();
-                let open = intervals.last().is_some_and(|i| i.to_group_seq.is_none());
                 if effective && !open {
                     intervals.push(VisibleInterval {
-                        from_group_seq: seq,
+                        from_group_seq: start.unwrap_or(seq),
                         to_group_seq: None,
                     });
                 } else if !effective && open {

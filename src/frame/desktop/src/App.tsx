@@ -1,5 +1,7 @@
-import { lazy, Suspense } from 'react'
+import { lazy, Suspense, useSyncExternalStore } from 'react'
 import { Navigate, RouterProvider, createBrowserRouter } from 'react-router-dom'
+import { SWRConfig, type SWRConfiguration } from 'swr'
+import { onZoneRecovered } from './api/zone_link'
 import { DesktopBackground } from './desktop/DesktopBackground'
 import {
   DesktopBackgroundProvider,
@@ -9,10 +11,10 @@ import { I18nProvider } from './i18n/provider'
 import { PrototypeThemeProvider } from './theme/provider'
 import { DesktopRoute } from './desktop/DesktopRoute'
 import { isPortalRoot } from './app/homestation/links'
+import { standaloneFrame } from './app/standalone/frame'
 import { useDocumentBrand } from './presentation/documentHead'
 import { useZonePresentation } from './presentation/zone'
-import { getBootIdentity } from './sso/identity'
-import type { CurrentIdentity } from 'buckyos'
+import { getBootIdentity, usesRestrictedShell } from './sso/identity'
 
 // Standalone routes are code-split like the app panels: a visitor of `/`
 // should not download MessageHub / HomeStation / TaskCenter / the installer
@@ -36,24 +38,28 @@ const MessageHubRoute = lazy(() =>
 const MessageHubGuestRoute = lazy(() =>
   import('./app/messagehub/guest/GuestRoute').then((m) => ({ default: m.MessageHubGuestRoute })),
 )
+// AI Workspace pages load with the current language's text (its table is a chunk of its own; app/aiworkspace/i18n.ts)
+const aiwsText = () => import('./app/aiworkspace/i18n').then((m) => m.loadAiwsLocale())
 const AIWorkspaceRoute = lazy(() =>
-  import('./app/aiworkspace/AIWorkspaceRoute').then((m) => ({ default: m.AIWorkspaceRoute })),
+  Promise.all([import('./app/aiworkspace/AIWorkspaceRoute'), aiwsText()]).then(([m]) => ({ default: m.AIWorkspaceRoute })),
 )
 const PrompterRoute = lazy(() =>
-  import('./app/aiworkspace/presentation/PrompterRoute').then((m) => ({ default: m.PrompterRoute })),
+  Promise.all([import('./app/aiworkspace/presentation/PrompterRoute'), aiwsText()]).then(([m]) => ({ default: m.PrompterRoute })),
 )
 const TaskCenterRoute = lazy(() =>
   import('./app/task-center/TaskCenterRoute').then((m) => ({ default: m.TaskCenterRoute })),
 )
+const StandaloneAppRoute = lazy(() =>
+  import('./app/standalone/StandaloneAppRoute').then((m) => ({ default: m.StandaloneAppRoute })),
+)
 const UserProfileRoute = lazy(() =>
   import('./userprofile').then((m) => ({ default: m.UserProfileRoute })),
 )
-const AppInstallerRoute = lazy(() =>
-  import('./sysdlg').then((m) => ({ default: m.AppInstallerRoute })),
-)
+const IntentRoute = lazy(() => import('./sysdlg/IntentRoute'))
 const RestrictedHome = lazy(() =>
   import('./sso/RestrictedHome').then((m) => ({ default: m.RestrictedHome })),
 )
+const SsoSharePage = lazy(() => import('./sso/SharePage'))
 const SsoEntryPage = lazy(() =>
   import('./sso/EntryPage').then((m) => ({ default: m.EntryPage })),
 )
@@ -67,17 +73,6 @@ const UserInvitePage = lazy(() =>
   import('./sso/UserInvitePage').then((m) => ({ default: m.UserInvitePage })),
 )
 
-/**
- * The restricted shell at `/` is for External DIDs (no account here) and for sessions an exclusive
- * invite link opened. A Limited account signed in with its password keeps the Desktop: its own
- * settings, profile, address book and allowed Apps stay reachable, and what its session may not
- * use answers with a `session_kind_not_allowed` denial.
- */
-function usesRestrictedShell(identity: CurrentIdentity): boolean {
-  return identity.kind === 'external'
-    || (identity.kind === 'account' && identity.restricted && identity.auth_method === 'exclusive_invite')
-}
-
 function RootRoute() {
   return usesRestrictedShell(getBootIdentity()) ? (
     <Suspense fallback={null}>
@@ -85,6 +80,15 @@ function RootRoute() {
     </Suspense>
   ) : (
     <DesktopRoute />
+  )
+}
+
+/** A system app in a page of its own; a session that does not get the desktop gets its restricted shell here as well. */
+function AppRoute() {
+  return (
+    <Suspense fallback={null}>
+      {usesRestrictedShell(getBootIdentity()) ? <RestrictedHome /> : <StandaloneAppRoute />}
+    </Suspense>
   )
 }
 
@@ -156,6 +160,7 @@ const router = createBrowserRouter([
       </Suspense>
     ),
   },
+  { path: '/app/:appId/*', element: <AppRoute /> },
   {
     path: '/userprofile',
     element: (
@@ -164,6 +169,7 @@ const router = createBrowserRouter([
       </Suspense>
     ),
   },
+  { path: '/sso/share/:inviteId', element: <Suspense fallback={null}><SsoSharePage /></Suspense> },
   {
     path: '/sso/entry',
     element: (
@@ -197,10 +203,18 @@ const router = createBrowserRouter([
     ),
   },
   {
+    path: '/sysdlg/saveas',
+    element: (
+      <Suspense fallback={null}>
+        <IntentRoute action="file.saveas" />
+      </Suspense>
+    ),
+  },
+  {
     path: '/sysdlg/app_installer',
     element: (
       <Suspense fallback={null}>
-        <AppInstallerRoute />
+        <IntentRoute action="app.install" />
       </Suspense>
     ),
   },
@@ -232,12 +246,27 @@ function AppShell() {
   )
 }
 
+const SWR_RETRY_MAX_MS = 30_000
+
+const swrConfig: SWRConfiguration = {
+  provider: () => new Map(),
+  isOnline: () => true,
+  initReconnect: onZoneRecovered,
+  onErrorRetry: (_error, _key, config, revalidate, options) => {
+    const delay = Math.min(config.errorRetryInterval * 2 ** (options.retryCount - 1), SWR_RETRY_MAX_MS)
+    setTimeout(() => void revalidate(options), delay)
+  },
+}
+
 function App() {
+  const appearance = useSyncExternalStore(standaloneFrame.subscribe, standaloneFrame.getAppearance)
   return (
-    <PrototypeThemeProvider>
-      <I18nProvider>
+    <PrototypeThemeProvider mode={appearance?.theme}>
+      <I18nProvider locale={appearance?.locale}>
         <DesktopBackgroundProvider>
-          <AppShell />
+          <SWRConfig value={swrConfig}>
+            <AppShell />
+          </SWRConfig>
         </DesktopBackgroundProvider>
       </I18nProvider>
     </PrototypeThemeProvider>

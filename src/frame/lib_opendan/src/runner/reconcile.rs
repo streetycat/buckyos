@@ -15,14 +15,13 @@ use crate::error::{OpenDanError, Result};
 use crate::protocol::*;
 use crate::session::runs::RunHandle;
 
-use super::live::remove_if_safe;
+use super::live::{ended_call_result, remove_if_safe, unwind_calls};
 use super::outcome::{
     apply_ui_reply, call_site_of, classify_done, finish_run, freeze_target, hand_over, has_report,
     hold_for_children, is_ui_reply, CallSite, FinishKind, Next,
 };
 use super::receipts::{apply_receipt, receipts_after, snapshot_host_meta, validate_receipts};
 use super::shared::Shared;
-use super::tools::pending_sub_call;
 
 pub(super) enum Reconciled {
     None,
@@ -33,6 +32,28 @@ pub(super) async fn reconcile_runs(sh: &Arc<Shared>) -> Result<Reconciled> {
     let (keep, live_id) = {
         let mut s = sh.session.lock().await;
         s.truncate_uncommitted(&sh.lease)?;
+        // A Turn that closed with a sub context still called (left so by a
+        // stop before #828): nothing will return to the callers, and while
+        // they wait the session takes no input. Their calls end now; the
+        // inputs that waited open the next Turn.
+        if !s.state.is_finished()
+            && s.state.open_turn.is_none()
+            && s.state.live_run.is_none()
+            && s.state.child_call().is_some()
+        {
+            let ended = unwind_calls(&mut s.state);
+            // The call left without a result gets one.
+            if let Some(body) = ended_call_result(&ended, s.state.current_turn()) {
+                s.append_worklog(&sh.lease, vec![body])?;
+            }
+            s.state.run_state = RunState::Waiting;
+            s.commit_state(&sh.lease)?;
+            log::warn!(
+                "session {}: ended {} sub context call(s) left behind by a closed Turn",
+                sh.dir.sid(),
+                ended.len()
+            );
+        }
         (
             s.state.referenced_runs(),
             s.state.live_run.as_ref().map(|l| l.run_id.clone()),
@@ -104,14 +125,25 @@ pub(super) async fn reconcile_runs(sh: &Arc<Shared>) -> Result<Reconciled> {
     if redo_transfer(sh, &run, &record, &snapshot).await? {
         return Ok(Reconciled::None);
     }
+    // Kept for its work before a crash, and state did not take that over.
+    if let Some(next) = run
+        .kept()
+        .and_then(|k| serde_json::from_value::<Next>(k).ok())
+    {
+        if sh.session.lock().await.state.run_state != RunState::Waiting {
+            let behavior = record.config.loop_model == LoopModel::Behavior;
+            super::outcome::commit_kept(sh, &run, &snapshot, behavior, &next).await?;
+        }
+    }
     Ok(Reconciled::Resume(run, snapshot))
 }
 
 /// The live run stopped at a transfer that state has not committed yet: a
 /// `next_behavior` hand-over recorded in run.json (ours before a crash, or
-/// xllm's, which never commits one), or a `call_behavior` suspension. The
-/// transfer is committed here, exactly once: after the commit the run is no
-/// longer the live run. `true` = the run was set aside or ended.
+/// xllm's, which never commits one) — to the sub context a call of the run
+/// asked for when there is one. The transfer is committed here, exactly
+/// once: after the commit the run is no longer the live run. `true` = the
+/// run was set aside or ended.
 async fn redo_transfer(
     sh: &Arc<Shared>,
     run: &RunHandle,
@@ -119,18 +151,14 @@ async fn redo_transfer(
     snapshot: &LLMContextSnapshot,
 ) -> Result<bool> {
     let behavior = record.config.loop_model == LoopModel::Behavior;
-    let (cfg, completed, returned, committed) = {
+    let (completed, returned, committed) = {
         let s = sh.session.lock().await;
         (
-            s.config.clone(),
             s.state.turns_completed,
-            s.state.tool_return_pending(),
+            s.state.process_result.is_some(),
             s.state.live_run.as_ref().map(|l| l.handover_at_ms).unwrap_or(0),
         )
     };
-    let assembler = sh.deps.assembler.clone();
-    let entry_cfg = cfg.clone();
-    let entry = move |b: &str| assembler.behavior_entry(&entry_cfg, b);
     // A record this state already committed (the run was suspended by it
     // and is live again) is history, not a transfer left to do.
     if let Some(h) = record.handover.as_ref().filter(|h| h.at_ms != committed) {
@@ -151,8 +179,7 @@ async fn redo_transfer(
             .last_report
             .clone()
             .or_else(|| last_step.and_then(|s| s.self_report.clone()));
-        let replied =
-            has_report(snapshot) || last_step.is_some_and(|s| !s.messages_sent.is_empty());
+        let replied = has_report(snapshot);
         let mut next = classify_done(
             &cfg,
             behavior,
@@ -161,11 +188,21 @@ async fn redo_transfer(
             replied,
             &site,
             completed,
-            false,
+            None,
         );
         next.usage = record.usage.main.clone();
-        super::todos::settle(sh, &mut next, &site, false, &record.run_id, snapshot).await?;
         hold_for_children(sh, &mut next).await?;
+        // A hand-over to the sub context a call of this run asked for.
+        if let Some(call) = run.sub_call().filter(|c| c.behavior == h.next_behavior) {
+            let usage = next.usage.take();
+            next = Next {
+                kind: FinishKind::Switch,
+                next_behavior: Some(call.behavior.clone()),
+                call: Some(call),
+                usage,
+                ..Default::default()
+            };
+        }
         if next.kind == FinishKind::Switch {
             hand_over(sh, run, behavior, snapshot, &mut next).await?;
         } else {
@@ -173,18 +210,9 @@ async fn redo_transfer(
         }
         return Ok(true);
     }
-    if !returned {
-        let behaviors = cfg.behaviors().map_err(OpenDanError::InvalidArgument)?;
-        if let Some(call) = pending_sub_call(snapshot, &behaviors, &entry)? {
-            let mut next = Next {
-                kind: FinishKind::Switch,
-                next_behavior: Some(call.behavior.clone()),
-                call: Some(call),
-                ..Default::default()
-            };
-            hand_over(sh, run, behavior, snapshot, &mut next).await?;
-            return Ok(true);
-        }
+    // Back from the sub context it called: that call is done.
+    if returned && run.sub_call().is_some() {
+        run.set_sub_call(None)?;
     }
     Ok(false)
 }
@@ -230,8 +258,7 @@ async fn derive_next(
         RunStatus::Completed => {
             let st = &snapshot.state;
             let last_step = st.last_step.as_ref().or(st.steps.last());
-            let replied =
-                has_report(snapshot) || last_step.is_some_and(|s| !s.messages_sent.is_empty());
+            let replied = has_report(snapshot);
             let (nb, answer) = if behavior {
                 (
                     last_step.and_then(|s| s.next_behavior.clone()),
@@ -269,28 +296,36 @@ async fn derive_next(
                 .and_then(|h| h.extra.get("reports"))
                 .and_then(|v| serde_json::from_value::<Vec<ReportSubmission>>(v.clone()).ok())
                 .and_then(|r| r.into_iter().find(|r| r.is_end));
-            let explicit_end = final_report.is_some();
-            let output = if is_ui_reply(&cfg, snapshot, child) && !explicit_end {
+            // A branch's result gets what the host hands over beside it.
+            let asks = match child {
+                true => super::reports::asks_of(sh, run).await,
+                false => None,
+            };
+            let output = if is_ui_reply(&cfg, snapshot, child) && final_report.is_none() {
                 let content = answer.as_deref().unwrap_or_default();
+                let validator = super::reports::ReplyValidator {
+                    sh: sh.clone(),
+                    run: run.clone(),
+                };
+                let plain = validator.accepts_text().await;
                 let checked = async {
-                    let value = llm_context::json_check::parse_reply(content)
+                    let mut value = llm_context::json_check::parse_reply(content)
                         .map_err(|e| format!("the reply is not one JSON value ({e})"))?;
                     if let llm_context::OutputSpec::Json { schema: Some(schema), .. } =
                         &snapshot.request.output
                     {
+                        llm_context::json_check::fill_absent_nulls(schema, &mut value);
                         llm_context::json_check::validate(schema, &value)?;
                     }
-                    super::reports::ReplyValidator {
-                        sh: sh.clone(),
-                        run: run.clone(),
-                    }
-                    .validate(&value)
-                    .await?;
+                    validator.validate(&value).await?;
                     Ok::<_, String>(value)
                 }
                 .await;
                 Some(match checked {
                     Ok(content) => ContextOutput::Json { content },
+                    Err(_) if plain => ContextOutput::Text {
+                        content: content.to_string(),
+                    },
                     Err(error) => ContextOutput::Invalid {
                         content: content.to_string(),
                         error,
@@ -299,10 +334,6 @@ async fn derive_next(
             } else {
                 None
             };
-            let answer = final_report
-                .as_ref()
-                .map(ReportSubmission::delivery_text)
-                .or(answer);
             let mut next = classify_done(
                 &cfg,
                 behavior,
@@ -311,10 +342,10 @@ async fn derive_next(
                 replied,
                 &site,
                 completed,
-                explicit_end,
+                final_report,
             );
-            next.report = final_report;
             next.usage = record.usage.main.clone();
+            next.asks = asks;
             if let Some(output) = output {
                 apply_ui_reply(sh, run, &cfg, &mut next, &output).await;
             }

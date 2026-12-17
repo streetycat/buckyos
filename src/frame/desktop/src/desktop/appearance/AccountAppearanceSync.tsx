@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
 import { globalSettingsStore } from '../../app/settings/data/store'
 import { useI18n } from '../../i18n/provider'
 import { useDesktopUIStore } from '../../models/DesktopUIDataModel'
-import type { SupportedLocale } from '../../models/ui'
 import { useThemeMode } from '../../theme/provider'
 import { useWallpaperSnapshot, wallpaperStore } from '../wallpaper/store'
 import type { AccountAppearance } from './model'
@@ -14,7 +13,7 @@ import { AppearanceSync, desktopStateIo } from './sync'
  */
 export function AccountAppearanceSync({ userId }: { userId: string }) {
   const { themeMode, setThemeMode } = useThemeMode()
-  const { locale, setLocale } = useI18n()
+  const { preferredLocale, setLocale } = useI18n()
   const desktopStore = useDesktopUIStore()
   const windowAppearance = useSyncExternalStore(
     desktopStore.subscribe,
@@ -24,11 +23,13 @@ export function AccountAppearanceSync({ userId }: { userId: string }) {
     globalSettingsStore.subscribe,
     () => globalSettingsStore.getSnapshot().desktopIconSize,
   )
+  const accent = useSyncExternalStore(globalSettingsStore.subscribe, () => globalSettingsStore.getSnapshot().accent)
+  const mobileFeed = useSyncExternalStore(globalSettingsStore.subscribe, () => globalSettingsStore.getSnapshot().mobileFeed)
   const wallpaper = useWallpaperSnapshot().account
 
   const local = useMemo<AccountAppearance>(
-    () => ({ theme: themeMode, locale: locale as SupportedLocale, iconSize, window: windowAppearance, wallpaper }),
-    [themeMode, locale, iconSize, windowAppearance, wallpaper],
+    () => ({ theme: themeMode, locale: preferredLocale, iconSize, window: windowAppearance, wallpaper, accent, mobileFeed }),
+    [themeMode, preferredLocale, iconSize, windowAppearance, wallpaper, accent, mobileFeed],
   )
 
   const localRef = useRef(local)
@@ -51,6 +52,8 @@ export function AccountAppearanceSync({ userId }: { userId: string }) {
       if (patch.iconSize) globalSettingsStore.setDesktopIconSize(patch.iconSize)
       if (patch.window) desktopStore.setWindowAppearance(patch.window)
       if (patch.wallpaper) wallpaperStore.applyAccount(patch.wallpaper)
+      if (patch.accent !== undefined) globalSettingsStore.setAccent(patch.accent)
+      if (patch.mobileFeed) globalSettingsStore.setMobileFeed(patch.mobileFeed)
     })
     engine.current = sync
     void sync.refresh(true)

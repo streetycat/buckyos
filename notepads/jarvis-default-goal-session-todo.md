@@ -2,7 +2,7 @@
 
 日期：2026-10-23
 
-状态：**P0 已实施（2026-10-23，未提交 git，DV 未验收）**，实施记录见 §11；P1、P2 待做。§0–§10 保留为方案与验收标准，与代码不一致处以 §11 为准。
+状态：**P0 已实施（2026-10-23）并已提交；宿主侧 DV 见 §11.6，容器形态未验**，实施记录见 §11；P1、P2 待做，排期见 [Goal Session 继续推进 TODO](opendan-goal-session-next-todo.md) 的 E1、E2。§0–§10 保留为方案与验收标准，与代码不一致处以 §11 为准。
 
 读者：后续 codeagent。路径相对 `buckyos/`，实施前重新核对源码；不要把旧 TODO 的实施记录当作当前接口。
 
@@ -10,7 +10,7 @@
 
 - [OpenDAN Agent Session 架构设计](<../doc/opendan/OpenDAN Agent Session架构设计.md>)，重点 §7、§8.1、§9.2、§11、§12。
 - [Agent Memory 认知管理需求](<../doc/opendan/Agent Memory 认知管理需求.md>)，重点 M-15—M-17、M-20、M-30—M-34、§5.6—§5.9、附录 A/B。
-- [Goal Session TODO](opendan-goal-session-todo.md) §9.2、[Memory 多 Session 模拟 TODO](agent-memory-multi-session-simulation-todo.md)。本文细化默认整理 Goal，并补充潜在 Goal、计划任务发现和可选 decision 预检；生产 workflow 接入仍是独立依赖。
+- [Goal Session TODO](done/opendan-goal-session-todo.md) §9.2、[Memory 多 Session 模拟 TODO](done/agent-memory-multi-session-simulation-todo.md)。本文细化默认整理 Goal，并补充潜在 Goal、计划任务发现和可选 decision 预检；生产 workflow 接入仍是独立依赖。
 
 ## 0. 本次设计结论
 
@@ -161,7 +161,7 @@ fade = min(age_days / days_per_point[stability], max_penalty)
 - receipt 含 epoch/Activation/来源版本，但候选及业务动作的逻辑去重身份跨 epoch 保持。当前 `prepare_epoch` 仅迁移已发布 GoalState，不能假定它会自动带走旧 Session 的 receipt：新 epoch 在 begin/cleanup 前必须沿旧 epoch Session 引用恢复未完成 receipt，或读取事先可靠发布的恢复指针。覆盖 Memory 成功但候选/GoalState 未发布即 restart 的窗口；旧 epoch 不得继续写。
 - `cleanup()` 会扫描所有终局处置材料，启动恢复、独立清理重试和 sweep 也必须遵守候选发布屏障；有未完成 receipt 时先恢复，不能由另一个机械清理入口提前删正文。
 - `report` 请求结束时校验已打开批次的处理情况：有材料却无有效提交，应明确 `failed/needs_info` 或记录未完成原因，不能虚报 acted。已 commit 后报告失败也不得撤销处置或重复产生认知。
-- 防回声覆盖写入和读取两端：整理 Goal 不写自动 `run_digest/task_outcome` 或模型自述感知；按 builtin goal 身份跨 epoch 过滤旧自身材料。当前只排除 `SelfImprove` kind 的逻辑必须替换。其他 Goal 的真实独立观察仍允许进入感知。
+- 防回声覆盖写入和读取两端：整理 Goal 不写模型自述感知（自动 `run_digest/task_outcome` 已于 2026-11-08 对所有 Session 删除，见 agent-memory-capture-retain-weight-todo §6 TR）；按 builtin goal 身份跨 epoch 过滤旧自身材料。当前只排除 `SelfImprove` kind 的逻辑必须替换。其他 Goal 的真实独立观察仍允许进入感知。
 
 **落点决定（工具注册、lease 时机、批次持久化）**
 
@@ -323,7 +323,7 @@ T01–T07 合在一起等于 Memory S 阶段加 Goal 发现加 workflow 加 deci
 ### T02 — 接通可信感知与认知模型
 
 - [x] 将 Runner/CLI 的感知入口接入 Memory facade，补来源、主体、scope、anchors、cites 和幂等；自动 run 摘要仍按 Runtime 证据处理（`runner/consolidation.rs::perceive` + `xagent ctl perceive`；§11.1）。`Caller.default_subjects` 按 T01 已确认的规则由宿主绑定（UI：对话 peer；Work：Origin 创建者；Goal：Goal owner），并在有 Workspace 绑定时附上工作区 id；grants 为同一主体集合加 Agent 自身。模型不能自行扩大主体集合。
-- [ ] （移出本文，见 §8.0）真实 Session 的 recall/read 和推理前 Memory 装配接 `Memory::query_topic/query/read` 与 `ObservationState` 观察路径，绑定可信 Caller grants/base scope，观察状态随 Session 持久化。只有模型输入可靠提交后才接受新 snapshot/read_set，失败显露 unavailable、不推进水位。由 Memory S 阶段 TODO 实施，不能只验证库级读取；本文 P0 不依赖它。
+- [x] （移出本文，见 §8.0；2026-11-09 由[召回接线 TODO](agent-memory-recall-wiring-todo.md) 实施，未提交，V03 的跨会话部分见该文 §8 回放，本机 Zone Agent 的 DV 未做）真实 Session 的 recall/read 和推理前 Memory 装配接 `Memory::query_topic/query/read` 与 `ObservationState` 观察路径，绑定可信 Caller grants/base scope，观察状态随 Session 持久化。只有模型输入可靠提交后才接受新 snapshot/read_set，失败显露 unavailable、不推进水位。由 Memory S 阶段 TODO 实施，不能只验证库级读取；本文 P0 不依赖它。
 - [x] 在 `agent_memory/model.rs`、`state.rs`、`recall.rs` 及 `lib_opendan/memory` 中完成创建时间投影、稳定度、独立证据时间、到期复核与读取展示（schema 4.0）。
 - [x] 收口普通 Session 的 `agent-memory` 写能力：Session shell（StableEnv）内写动词一律 `ReadOnly` 拒绝；管理写入只在非 Session 环境；整理写入只经 `Consolidator` 与当前 lease。
 
@@ -332,14 +332,14 @@ T01–T07 合在一起等于 Memory S 阶段加 Goal 发现加 workflow 加 deci
 - [x] 按 §4 增加宿主工具、批次上下文上限、receipt、提交/候选发布/清理恢复；游标已删除，report 不再推进任何整理状态。
 - [x] 整理 lease 按业务能力绑定，补跨 epoch 排除、自身感知禁写及丢锁拒绝（`StaleLease` → receipt `failed` + `last_error`，不自动修锁）。
 - [x] 在默认 Goal 完整接通后删除对应 `create_self_improve_session/perception_window/旧 cursor` 写链、SelfImprove 模板及 Jarvis 两个旧 behavior；同步协议/CLI/WebUI 中的引用。保留有效测试场景并迁到 Goal，不以兼容分支维持双写。**本次删除的明确清单**：`SessionKind::SelfImprove` 与 `si-` 前缀、`api.rs::create_self_improve_session`、`drive.rs` 的 `self_improve` kind lease 分支（改为 §4.1 的能力判定）、`outcome.rs` 的 `perception_window` 与游标提交、`state/cognition.rs::commit_consolidation`、`state/perception.rs` 的 `.cursor.json/backlog/commit_cursor` 与 kRPC `perception.cursor/perception.backlog`、`[loader.self_improve]`（opendan `config.rs` 的 deny_unknown_fields 结构与 Jarvis `agent.toml` 同时删）、`tests/self_improve.rs`（幂等/防回声/锁场景迁入 `goal_session.rs` 或 `memory_sessions.rs`）、Jarvis `self_improve_signals.toml` / `self_improve_set_memory.toml`、WebUI `SessionKind` 中的 `self_improve`、`CONSOLIDATION_LEASE` 改名。
-- [ ] **本次不删**：`SessionKind::SelfCheck`、`self_check.toml`、`[loader.self_check]`、`_self_check_timer`、Notebook（`cognition.notebook_append`、`agent_notebook.rs`、`agent-notebook` CLI）、`agent_attention_signal.rs`。它们属于 Goal TODO §9.3 与 Memory TD-09/TD-20 的退役项，目前没有独立 TODO；本文新增代码不得依赖它们，退役时再另立 TODO。
+- [ ] **本次不删**：`SessionKind::SelfCheck`、`self_check.toml`、`[loader.self_check]`、`_self_check_timer`、Notebook（`cognition.notebook_append`、`agent_notebook.rs`、`agent-notebook` CLI）、~~`agent_attention_signal.rs`~~（2026-11-01 已按 `notepads/done/attention-signal-retirement-todo.md` 退役，TD-20）。它们属于 Goal TODO §9.3 与 Memory TD-09 的退役项，目前没有独立 TODO；本文新增代码不得依赖它们，退役时再另立 TODO。
 
 ### T04 — 默认播种与自适应检查
 
 - [x] 修改 `opendan` 配置/Loader、GoalHost 和 Jarvis 源模板，接稳定内置目标、独立 behavior、30m机会/2h基线、廉价摘要与恢复状态（`host/maintenance.rs`，`[session.goal.maintenance]`，`behaviors/memory_maintenance.toml`）。
 - [x] pause/archive/disable、重启、多 Agent 隔离、升级（`policy_version` 只 revise 标记）、通用 Goal 不受影响：`tests/memory_maintenance.rs`、`tests/goal_session.rs` 全部通过。
 - [x] status 摘要：`schedule.json.gate` 与 `GoalState.maintenance`，经 `goals.schedule/goals.state` 读出；Goal 头另有 `<memory_maintenance …>` 块。
-- [ ] 按 §2.1 实现 WebUI：Home 的 Goals 区域、`#/goal/<goal_id>` 详情页、activate 操作（实施中，结果见 §11.4）。owner 的 pause/resume/reopen/restart 不需要新入口：`goals.set_status/reopen/restart` 经 Agent State 门面以 `GoalCaller{session: None}` = owner 侧放行，服务端 `authorize_agent_method` 的既有单测 `read_only_agent_writes_only_its_own_state` 已覆盖这三个方法。
+- [x] 按 §2.1 实现 WebUI：Home 的 Goals 区域、`#/goal/<goal_id>` 详情页、activate 与状态操作（已实施，结果见 §11.4；经 zone 网关登录的真实 Zone 未验）。owner 的 pause/resume/reopen/restart 不需要新入口：`goals.set_status/reopen/restart` 经 Agent State 门面以 `GoalCaller{session: None}` = owner 侧放行，服务端 `authorize_agent_method` 的既有单测 `read_only_agent_writes_only_its_own_state` 已覆盖这三个方法。
 
 ### T05 — 发现、确认与正式对象落地
 
@@ -349,6 +349,8 @@ T01–T07 合在一起等于 Memory S 阶段加 Goal 发现加 workflow 加 deci
 - [ ] UI 显式计划请求复用该流程，不能把必须执行的指令仅写成感知后等待默认整理。
 
 ### T06 — 可选 decision 优化
+
+> 2026-11-10 已取消（owner 裁决，见 [Goal Session 继续推进 TODO](opendan-goal-session-next-todo.md) §8 第 12 条）：改用不花 token 的检查脚本，§7 的 decision 预检和验收 V14、V15 不再做，`decision` 配置项随那份 TODO 的 H6 删除。同一次裁决还定了：内置整理 Goal 的检查改成脚本，包里的脚本只是初始状态，Goal 可以自己演化，硬保障对它打开，所以 V01 的“无材料不调用模型”要改成“无材料时只有硬保障那一次”。
 
 - [ ] T02—T05 在无 decision 模型时已能工作，再增加 §7 的异步预检、能力探测、阈值、持久缓存、退避、独立计账与硬预算边界，以及 §7 末尾的 `resume_gate` 回投入口。默认配置保持 `off`。
 - [ ] 启用/禁用 decision 不改变整理语义、授权语义和最大拖延窗口，只改变成本与运行次数。
@@ -429,7 +431,7 @@ Mock/虚拟时钟用于确定性和崩溃测试；集成验收另外验证真实
 | 默认预算 | activation 120000 tokens / 4 runs；period 86400 s / 1200000 tokens / 48 activations / `max_works = 0`（§2 建议的 32000 / 200000 在 DV 实测中不够：一轮重发整个上下文约 9k tokens，begin → commit → report 至少三轮，首次 DV 四轮 41k 即耗尽；见 §11.6）；`min_interval_secs = 60`；Activation 的 token 上限取 `min(activation 上限, 周期剩余)`（`runner/goal.rs::opening`）。 |
 | lease | `CONSOLIDATION_LEASE = "memory_consolidation"`（`.locks/memory_consolidation.lease`），`drive_inner` 按 `GoalCaps.consolidation` 持有（`runner/consolidation.rs::load_caps`），Busy 不开 Activation。 |
 | 工具 | `memory_consolidation_begin {limit?}` / `memory_consolidation_commit {operation_id, summary, operations[], dispositions[], tags?, abandon?, reason?}`：`SessionToolManager::call_tool` 按名字拦截（`tools.rs`），stub spec 只在有能力时进 `x.host_tools` 与 `tools.tools`（`live.rs`）。`report` 的 `acted/created_work` 在有未提交批次时被拒（`reports.rs` → `consolidation::check_final_report`）。 |
-| 感知入口 | `ControlCommand::Perceive{kind, summary, tags, objects, subjects, cites, source, occurred_at, suggested_kind, memory_intent, mentions}`；`xagent ctl perceive <text> [--kind] [--tag]... [--object]... [--subject]... [--cite]... [--source <input key>] [--occurred-at] [--suggest] [--intent \| --explicit] [--mention]...`；驱动者经 `Memory::record_perception`（`runner/consolidation.rs::perceive`）：seq 由 `state.perception_seq` 分配，幂等键 = 控制输入 key，主体 UI=`channels.outbound.to`、Work=`session.owner`、Goal=Goal owner（都没有时 Agent DID），Workspace 绑定附 `workspace:<id>`，grants 另含 Agent；来源 = `--source` 的输入 key 或该控制输入 id（`actor_kind = agent`）；`records_perception = false` 的 Goal Session 拒绝（`input_rejected`），其 `run_digest/task_outcome` 也不写。 |
+| 感知入口 | `ControlCommand::Perceive{kind, summary, tags, objects, subjects, cites, source, occurred_at, suggested_kind, memory_intent, mentions}`；`xagent ctl perceive <text> [--kind] [--tag]... [--object]... [--subject]... [--cite]... [--source <input key>] [--occurred-at] [--suggest] [--intent \| --explicit] [--mention]...`；驱动者经 `Memory::record_perception`（`runner/consolidation.rs::perceive`）：seq 由 `state.perception_seq` 分配，幂等键 = 控制输入 key，主体 UI=`channels.outbound.to`、Work=`session.owner`、Goal=Goal owner（都没有时 Agent DID），Workspace 绑定附 `workspace:<id>`，grants 另含 Agent；来源 = `--source` 的输入 key 或该控制输入 id（`actor_kind = agent`）；`records_perception = false` 的 Goal Session 拒绝（`input_rejected`）。Runtime 自动 `run_digest/task_outcome/task_discarded` 已于 2026-11-08 对所有 Session 删除。 |
 | 删除 | `SessionKind::SelfImprove`、`si-` 前缀、`api::create_self_improve_session`、`drive.rs` 的 self_improve lease 分支、`outcome.rs` 的 `perception_window*` 与游标提交、`state/cognition.rs::commit_consolidation` 与 `ConsolidationBatch`、`state/perception.rs` 的 `.cursor.json/Backlog/BacklogItem/cursor/backlog/read/commit_cursor`、kRPC `perception.cursor/backlog/read`、`PerceptionCursor` 协议类型与 schema、`[loader.self_improve]`、`tests/self_improve.rs`（场景迁入 `tests/memory_maintenance.rs`）、Jarvis `self_improve_signals.toml` / `self_improve_set_memory.toml`、assembler 的 `<perceptions>` 块。未删（按 T03）：`SelfCheck`、Notebook、attention signal。 |
 
 ### 11.2 与 §0–§7 不同或补充的决定
@@ -461,7 +463,7 @@ Mock/虚拟时钟用于确定性和崩溃测试；集成验收另外验证真实
 
 - 真实可运行（单元 / 集成测试 + §11.6 的宿主侧 DV）：默认 Goal 的播种、gate、Activation 内的 `begin/commit`、receipt 恢复、`ctl perceive` 写入、`agent-memory` 写门、schema 4.0 字段与淡出、WebUI Goals 页。
 - **未验证**：容器形态（`./build_aios --local-test` 后的 aios 镜像里的 opendan / WebUI）——本次 DV 用 `debug_jarvis.sh` 宿主进程验证，容器仍是改动前镜像；WebUI 经 zone 网关登录后的 `goals.set_status/reopen/restart` 权限；`goals.activate` 以外的真实 30 分钟定时 Activation 只观察到 gate 决策（见 §11.6 步骤 4），未等到一次由定时 fire 触发的真实整理。
-- 仍 blocked / 未做：P1（候选发现、确认、`questions` 候选关联的运行逻辑；类型已冻结）、P2（workflow 幂等合同与落地、`opendan.command`、decision 预检 `auto`、`resume_gate`）；T02 第二条（recall/observe 接线）另立 TODO；TD-16 `backfilled`；Memory TODO §8.5 的 Notebook / attention signal 退役。
+- 仍 blocked / 未做：P1（候选发现、确认、`questions` 候选关联的运行逻辑；类型已冻结）、P2（workflow 幂等合同与落地、`opendan.command`、decision 预检 `auto`、`resume_gate`）；T02 第二条（recall/observe 接线）另立 TODO；TD-16 `backfilled`；Memory TODO §8.5 的 Notebook 退役（attention signal 已于 2026-11-01 退役，见 `notepads/done/attention-signal-retirement-todo.md`）。
 ### 11.6 DV 记录（2026-10-23，`xiaobai.test.buckyos.io`，`./debug_jarvis.sh devtest --agent xiaobai.test.buckyos.io`，kRPC `http://127.0.0.1:10048/kapi/opendan`）
 
 证据：`notepads/evidence/jarvis-default-goal-session/2026-10-23/`（schedule.json、goal_state.json、activations.jsonl、memory_occasions.jsonl、perception_ui_after_cleanup.jsonl、agent_memory_load.txt、goal_session_tool_calls.txt、webui_home.png、webui_goal.png）。
@@ -477,3 +479,17 @@ Mock/虚拟时钟用于确定性和崩溃测试；集成验收另外验证真实
 5. **WebUI**：Playwright 打开 `http://127.0.0.1:10048/`（`data: krpc`）：Home 的 Goals 区域有内置徽标、`Memory maintenance`、最近 decision `acted`；详情页 `#/goal/g-…` 按 epoch 分组、4 个 Session 链接、Maintenance 块（gate + receipts）、Archive 禁用、`Next opportunity 19:30:00 (gate no_work)`（截图在证据目录）。控制台一条 `405`：页面某个 POST 打到静态目录处理器（`dir_server.rs:693 Method not allowed: POST`），是 debug 形态无登录时 SDK 的请求，与本次改动无关。
 
 - 已知风险：`StaleLease`（锁文件被删重建）只记 `failed` 与 `last_error`，需人工处理；`pending_work` 仍全量 replay（TD-22）；`related_view` 只按 scope 重叠选已知认知，上限 24 条；行为提示词未经真实模型调优。
+
+### 11.7 整理语义、捕获指引与注入显露（2026-11-08）
+
+按[捕获／保留／权重 TODO](agent-memory-capture-retain-weight-todo.md) §6 的 T0–T5 实施，记录、夹具与回放结果在该文 §6 各任务的实施记录里。与本节相关的变化：
+
+- `memory_maintenance.toml` 改为以“整理后应持有的认知列表”为目标：六问准入、按“聚合 → 还原证据关系 → 最小结论 → 对照已知 → 处置 → 复查列表”的顺序、`explicit`／`weight`／`stability` 的取值依据和一组虚构例子；`begin` 的 `rules` 同步给出精简版。
+- §11.2 的 `related_view` 与上面“只按 scope 重叠选已知认知”的风险已改：引用必带、Agent 自身认知总是候选、按与本批材料的词重合排序后截断 24 条。
+- 表达审阅（建议，不是规则）、`explicit` 不能配 `inference`、提交结果带 `pending`／`next`，见需求文档 A.4.1。
+- 行为提示词已用真实模型回放：`cargo test -p libopendan --test memory_replay -- --ignored --nocapture`（夹具 `src/frame/lib_opendan/tests/fixtures/memory_consolidation/`，报告 `src/target/memory-replay/`）。
+
+### 11.8 检查脚本取代宿主 gate（2026-11-11）
+
+[Goal Session 继续推进 TODO](./opendan-goal-session-next-todo.md) 的 H6 实施（记录在该单 §10）：§6.1 的确定性 gate 从宿主（`host/maintenance.rs::decide`）搬进检查脚本 `goal_checks/memory_maintenance.ts`，随 Jarvis 包分发，播种时成为这个 Goal 的脚本；Goal 可以改写它，包升级不覆盖改过的。脚本经宿主的只读调用 `memory.status` 取 Memory 的版本向量和完整检查（完整检查仍在 Rust 里）。`schedule.json.gate` 删除，检查结果记在 `schedule.json` 的 `last_check / stats / check_state`。清理重试、未完成回执由宿主在每个检查槽 drive 一次 Session 完成。`[session.goal.maintenance] decision` 删除（T06 取消）。V01 的“无材料不调用模型”改为“无材料时只有硬保障那一次”（缺省 72 小时，用例 `without_material_only_the_hard_guarantee_infers`）。
+

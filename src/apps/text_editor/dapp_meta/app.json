@@ -20,6 +20,9 @@
       "exp": null
     }
   ],
+  "window": {
+    "mobile_header": "standard"
+  },
   "selector_type": "static",
   "service_config_tips": {
     "buckets": {
@@ -79,6 +82,44 @@
       }
     },
     {
+      "handler_id": "share-text",
+      "version": 1,
+      "selectors": [
+        {
+          "mime": "text/plain",
+          "maxSize": 16777216
+        },
+        {
+          "objType": "cyfile",
+          "mime": [
+            "text/*",
+            "application/json",
+            "application/ld+json",
+            "application/xml",
+            "application/javascript",
+            "application/typescript",
+            "application/yaml",
+            "application/x-yaml",
+            "application/toml",
+            "application/x-sh",
+            "application/sql"
+          ],
+          "maxSize": 16777216
+        }
+      ],
+      "intents": {
+        "share": {
+          "entry": {
+            "type": "web",
+            "path": "/"
+          },
+          "window": "reuse",
+          "multiSource": true,
+          "priority": 60
+        }
+      }
+    },
+    {
       "handler_id": "any-as-text",
       "version": 1,
       "selectors": [
@@ -104,5 +145,24 @@
         }
       }
     }
-  ]
+  ],
+  "presentation": {
+    "title": {
+      "fr": "Éditeur de texte",
+      "de": "Texteditor",
+      "es": "Editor de texto",
+      "ru": "Текстовый редактор",
+      "ja": "テキストエディター",
+      "ko": "텍스트 편집기",
+      "ar": "محرر النصوص",
+      "zh-TW": "文字編輯器",
+      "zh-CN": "文本编辑器",
+      "en": "Text Editor"
+    },
+    "summary": {},
+    "description": {},
+    "icons": {},
+    "links": {},
+    "license": "AGPL-3.0-only"
+  }
 }

@@ -13,7 +13,7 @@
  * │  5. 小部件布局配置 (widgetLayout)                          │
  * ├─────────────────────────────────────────────────────────┤
  * │  本地运行时瞬态 (runtime) — 不持久化、不同步                  │
- * │  windows / snackbar / contextMenu / grid spec / ...     │
+ * │  windows / failure / contextMenu / grid spec / ...      │
  * └─────────────────────────────────────────────────────────┘
  *
  * Initialisation:
@@ -23,6 +23,8 @@
  *   - 正式环境                                              → initByReal
  */
 import { createContext, useContext, useSyncExternalStore } from 'react'
+import { getRuntimeEnvironment } from 'buckyos'
+import { appWindowId, resolveOpenApp } from 'buckyos/open-app'
 import { fetchCurrentAccount } from '../api/account'
 import { userTypeCanCreateAgents } from '../api/user_type'
 import { fetchAppList } from '../api/app_mgr'
@@ -38,6 +40,7 @@ import {
   buildAuthorizedAppDefinitions,
   withAccountBuiltins,
 } from '../app/backend-apps'
+import { windowDeclarationOf } from '../app/windowDeclaration'
 import type { DesktopAppItem } from '../app/types'
 import {
   getDesktopWindowPositionBounds,
@@ -49,7 +52,7 @@ import {
   resolveDesktopWindowSizing,
 } from '../desktop/windows/model'
 import { desktopAvatarRowHeight, desktopWorkspaceInsets } from '../desktop/shell'
-import { defaultDeadZone } from '../mock/data'
+import { buildDesktopPayload, defaultDeadZone } from '../mock/data'
 import {
   buildDesktopLayout,
   desktopEntryTarget,
@@ -57,16 +60,22 @@ import {
   fileNameStem,
   isDesktopObject,
   parseDesktopEntry,
+  resolveShortcutApp,
   sameDesktopEntries,
   SHORTCUT_EXTENSION,
   shortcutRefForApp,
   shortcutText,
   uniqueFileName,
+  WIDGET_EXTENSION,
   widgetText,
   type DesktopEntry,
 } from './desktopFolder'
+import { clampWidgetSize, defaultWidgetSize, widgetDefinition } from '../desktop/widgets/catalog'
 import { fetchDesktopPayload } from '../mock/provider'
 import { isMockRuntime } from '../runtime'
+import { WorkspaceDirectory } from './workspaceDirectory'
+import { isWorkspaceTargetQuery, workspaceAppId, workspaceTarget } from '../shared/workspaceApps'
+import { workspaceLinkForLocale, workspaceOriginOn, workspacePageUrl } from '../app/aiworkspace/links'
 import { isLauncherApp } from './ui'
 import type {
   AppDefinition,
@@ -74,6 +83,7 @@ import type {
   AppIconItem,
   AppItemLayoutSettings,
   DeadZone,
+  LayoutItem,
   DesktopPayload,
   DesktopSyncData,
   FormFactor,
@@ -95,13 +105,15 @@ import type {
 import {
   applyDragCollision,
   clamp,
+  coordToSlot,
+  findNearestFittingRect,
   invalidatePositions,
   layoutStorageKey,
   readJson,
   readWindowAppearancePreferences,
   refreshSlotIndexes,
   resolveLayout,
-  runtimeStorageKey,
+  debugRuntimeContainerKey,
   sameWindowGeometry,
   sanitizeWindowGeometryMap,
   windowAppearanceStorageKey,
@@ -109,6 +121,7 @@ import {
   desktopTaskbarPinnedStorageKey,
   windowGeometryStorageKey,
   writeJson,
+  type GridRect,
   type ScanOrder,
   type WindowGeometryMap,
 } from './layout'
@@ -125,8 +138,8 @@ export interface DesktopRuntimeState {
   windows: WindowRecord[]
   /** 活动日志 */
   activityLog: string[]
-  /** Snackbar 提示信息 */
-  snackbar: string | null
+  /** 没有就地位置可显示的失败（Desktop 文件夹写入、应用链接），由 ShellFailureDialog 弹出 */
+  failure: string | null
   /** 系统侧边栏是否展开（桌面端即左侧 taskbar 是否划出） */
   isSystemSidebarOpen: boolean
   /** 桌面端 taskbar 是否锁定常驻（持久化到 localStorage） */
@@ -141,6 +154,8 @@ export interface DesktopRuntimeState {
   viewportProgress: number
   /** 右键菜单状态 */
   contextMenu: ContextMenuState | null
+  /** 正在调整大小的小部件（显示锚点），失去焦点后清空 */
+  resizingItemId: string | null
   /** 当前网格列数（由容器宽度计算） */
   gridCols: number
   /** 当前网格行数（由容器高度计算） */
@@ -192,6 +207,12 @@ export interface ContextMenuState {
   itemId: string
   mouseX: number
   mouseY: number
+}
+
+/** Where an item added from the desktop's menu goes: the page the menu was opened on, and the cell under the pointer. */
+export interface DesktopPlacement {
+  pageIndex: number
+  cell?: { x: number; y: number }
 }
 
 /**
@@ -290,6 +311,13 @@ export function mergeToLayoutState(
   }
 }
 
+let windowActivity = 0
+/** `zIndex` is renumbered as windows are raised; this only grows. */
+function nextWindowActivity(): number {
+  windowActivity += 1
+  return windowActivity
+}
+
 /**
  * Bring `targetId` to `targetZIndex` and renumber the rest as `10 + index`
  * (the shell's long-standing stacking rule). Records whose values are
@@ -312,13 +340,37 @@ function raiseWindow(
       )
       if (same) return w
       changed = true
-      return patched
+      return { ...patched, lastActive: nextWindowActivity() }
     }
     if (w.zIndex === 10 + i) return w
     changed = true
     return { ...w, zIndex: 10 + i }
   })
   return changed ? next : windows
+}
+
+export interface OpenWindowRequest {
+  viewportBounds?: ReturnType<typeof getDesktopWindowWorkspaceBounds>
+  launch?: WindowLaunch
+  path?: string
+  title?: string
+  windowPath?: string
+  mode?: 'reuse' | 'new'
+  /** Several windows for this request, whatever the app declares. */
+  multi?: boolean
+  windowId?: string
+  fallback?: () => void
+}
+
+/** A page that shows one app alone (app/standalone): the page is that app's only window here. */
+export interface StandalonePage {
+  appId: string
+  launch?: WindowLaunch
+  /** Opens another window, outside this page. */
+  openWindow: (app: DesktopAppItem, request: OpenWindowRequest) => string | null
+  /** Shows another page of the app here; without it the window record carries the launch. */
+  navigate?: (app: DesktopAppItem, request: OpenWindowRequest) => void
+  close: () => void
 }
 
 // ---------------------------------------------------------------------------
@@ -333,6 +385,10 @@ export class DesktopUIStore {
   // ---- internal mutable refs ----------------------------------------------
   private nextMinimizedOrder = 1
   private windowGeometryByApp: WindowGeometryMap = {}
+  private readonly workspaces = new WorkspaceDirectory(identityChanged => {
+    if (identityChanged && !this.standalone) void this.init(this.snapshot.formFactor, this.snapshot.scenario, true)
+    else this.publishApps()
+  })
   private defaultPayload: DesktopPayload | null = null
   private agentGuideAllowed = false
   private agentGuidePresentation: AgentGuidePresentation = {}
@@ -347,6 +403,10 @@ export class DesktopUIStore {
   private lastDesktopFolderRefresh = 0
   /** Folder writes in flight: a listing taken meanwhile could miss them, so refreshes wait. */
   private desktopFolderWrites = 0
+  /** The last queued folder write; writes run one at a time, in the order they were made. */
+  private desktopFolderWriteQueue: Promise<void> = Promise.resolve()
+  /** A queued write failed: the folder is read again once every queued write has ended. */
+  private desktopFolderWriteFailed = false
   private static readonly DESKTOP_FOLDER_REFRESH_INTERVAL = 4000
 
   /**
@@ -358,6 +418,11 @@ export class DesktopUIStore {
   private static readonly RESIZE_REFLOW_DELAY = 200
   /** Last workspace bounds the view reported — lets non-React callers open windows. */
   private lastViewportBounds: ReturnType<typeof getDesktopWindowWorkspaceBounds> | null = null
+
+  private standalone: StandalonePage | null = null
+  /** Opens a new window somewhere else: the BuckyOS phone client's own view, when the desktop is a page of it; a
+   * browser tab of its own for an installed App on a phone. */
+  private windowOpener: { open: StandalonePage['openWindow']; only?: (app: DesktopAppItem) => boolean } | null = null
 
   /**
    * Window geometry is updated on every pointermove while dragging/resizing.
@@ -373,6 +438,8 @@ export class DesktopUIStore {
    * most recent call is allowed to commit its result.
    */
   private initSeq = 0
+  private accountVersion = 0
+  private accountZone = ''
   private inflightInit: { key: string; promise: Promise<void> } | null = null
 
   /** Windows hidden by the last "show desktop", bottom-to-top. */
@@ -396,7 +463,7 @@ export class DesktopUIStore {
 
   constructor() {
     const runtimeContainer =
-      (window.localStorage.getItem(runtimeStorageKey) as RuntimeContainer | null) ?? 'browser'
+      (window.localStorage.getItem(debugRuntimeContainerKey) as RuntimeContainer | null) ?? getRuntimeEnvironment().container
     const windowAppearance = readWindowAppearancePreferences()
 
     const appearance: AppearanceSettings = {
@@ -431,7 +498,7 @@ export class DesktopUIStore {
       runtime: {
         windows: [],
         activityLog: [],
-        snackbar: null,
+        failure: null,
         isSystemSidebarOpen: false,
         isTaskbarPinned: readJson<boolean>(desktopTaskbarPinnedStorageKey) === true,
         taskbarAppIds: readTaskbarAppIds(),
@@ -439,6 +506,7 @@ export class DesktopUIStore {
         selectedItemId: null,
         viewportProgress: 0,
         contextMenu: null,
+        resizingItemId: null,
         gridCols: 10,
         gridRows: 8,
         gridRowHeight: 78,
@@ -574,14 +642,25 @@ export class DesktopUIStore {
    * - MockRuntime (`pnpm run dev`)  → 走 mock 数据
    * - 正式环境                       → 走真实 API（当前 stub）
    */
-  async init(formFactor: FormFactor, scenario: MockScenario = 'normal') {
+  async init(formFactor: FormFactor, scenario: MockScenario = 'normal', accountChanged = false) {
+    this.standalone = null
+    const zone = currentZoneHost()
+    if (accountChanged || this.accountZone !== zone) {
+      this.accountZone = zone
+      this.accountVersion++
+      this.desktopFolderWriteFailed = false
+      this.desktopEntries = []
+      this.desktopFolderPath = ''
+      this.desktopFolderAvailable = false
+    }
     // Coalesce identical concurrent calls (StrictMode runs the mount effect
     // twice) so we neither double-fetch nor let a stale result win.
-    const key = `${formFactor}:${scenario}`
+    const key = `${this.accountVersion}:${formFactor}:${scenario}`
     if (this.inflightInit?.key === key) {
       await this.inflightInit.promise
       return
     }
+    this.workspaces.clear()
     const seq = ++this.initSeq
     const promise = isMockRuntime()
       ? this.initByMock(formFactor, scenario, seq)
@@ -589,6 +668,7 @@ export class DesktopUIStore {
     this.inflightInit = { key, promise }
     try {
       await promise
+      if (!this.isStaleInit(seq) && this.snapshot.status === 'success') void this.refreshWorkspaces()
     } finally {
       if (this.inflightInit?.promise === promise) this.inflightInit = null
     }
@@ -613,6 +693,7 @@ export class DesktopUIStore {
   private async initByMock(formFactor: FormFactor, scenario: MockScenario, seq: number) {
     this.update({
       status: 'loading',
+      apps: [],
       error: null,
       formFactor,
       scenario,
@@ -669,6 +750,7 @@ export class DesktopUIStore {
   private async initByReal(formFactor: FormFactor, seq: number) {
     this.update({
       status: 'loading',
+      apps: [],
       error: null,
       formFactor,
       scenario: 'normal',
@@ -696,7 +778,7 @@ export class DesktopUIStore {
         buildAuthorizedAppDefinitions(payload.apps, appsResult.data.apps, this.backendAppMapperOptions()),
         { agentGuide: agentGuideAllowed },
       )
-      this.defaultPayload = { ...payload, apps: authorizedDefinitions }
+      this.defaultPayload = payload
       const apps = this.resolveApps(authorizedDefinitions, formFactor)
       this.acceptFolder(folder)
       const stored = readJson<LayoutState>(layoutStorageKey(formFactor))
@@ -721,6 +803,49 @@ export class DesktopUIStore {
         error: err instanceof Error ? err.message : String(err),
       })
     }
+  }
+
+  /**
+   * A page that shows one app alone: the catalog at once and the installed Apps when they are known, no desktop, and
+   * one window, which is the page. Returns that window's id.
+   */
+  startStandalone(page: StandalonePage, formFactor: FormFactor): string {
+    this.workspaces.clear()
+    this.standalone = page
+    this.initSeq += 1
+    const id = appWindowId(currentZoneHost(), page.appId)
+    const payload = buildDesktopPayload(formFactor)
+    const definitions = isMockRuntime() ? payload.apps : buildAuthorizedAppDefinitions(payload.apps, [])
+    this.defaultPayload = payload
+    const apps = this.resolveApps(definitions, formFactor)
+    const app = findDesktopAppById(apps, page.appId)
+    // The desktop's own layout, so that saving a preference here writes it back as it was.
+    const layoutState = readJson<LayoutState>(layoutStorageKey(formFactor)) ?? payload.layout
+    this.update({
+      status: 'success',
+      error: null,
+      formFactor,
+      scenario: 'normal',
+      apps,
+      appItemApps: definitions,
+      layoutState,
+      appearance: { wallpaper: payload.wallpaper, deadZone: layoutState.deadZone },
+      runtime: {
+        windows: app ? [{ ...createWindowRecord(app, { id, windowPath: '' }, 0), lastActive: nextWindowActivity(), launch: page.launch }] : [],
+      },
+    })
+    if (!isMockRuntime()) {
+      void agentGuideAllowedForAccount().then((allowed) => {
+        this.agentGuideAllowed = allowed
+        return this.refreshApps()
+      }).catch((error: unknown) => console.warn('standalone: installed apps are unavailable', error))
+    }
+    return id
+  }
+
+  /** Whether this page shows one app alone, without the desktop. */
+  isStandalone() {
+    return this.standalone !== null
   }
 
   // ========================================================================
@@ -820,20 +945,34 @@ export class DesktopUIStore {
     return this.snapshot.status === 'success' && this.snapshot.scenario === 'normal' && this.desktopFolderAvailable
   }
 
-  /** Runs a folder write; a failure is shown and the folder read again, so the desktop matches it. */
+  /**
+   * Runs a folder write after the ones already queued, so a write never races an earlier one on the same
+   * file (adding a card back while its removal is still saving). A failure is shown, and once no write is
+   * left the folder is read again, so the desktop matches it.
+   */
   private async writeFolder(write: () => Promise<void>): Promise<void> {
+    const account = this.accountVersion
     this.desktopFolderWrites += 1
-    let failed = false
+    const run = this.desktopFolderWriteQueue.then(async () => {
+      if (account !== this.accountVersion) return
+      try {
+        await write()
+      } catch (error) {
+        if (account !== this.accountVersion) return
+        this.desktopFolderWriteFailed = true
+        console.warn('desktop: Desktop folder write failed', error)
+        this.update({ runtime: { failure: translateNow('desktop.folder.saveFailed', 'The Desktop folder could not be changed.') } })
+      }
+    })
+    this.desktopFolderWriteQueue = run
     try {
-      await write()
-    } catch (error) {
-      failed = true
-      console.warn('desktop: Desktop folder write failed', error)
-      this.update({ runtime: { snackbar: translateNow('desktop.folder.saveFailed', 'The Desktop folder could not be changed.') } })
+      await run
     } finally {
       this.desktopFolderWrites -= 1
     }
-    if (failed) await this.refreshDesktopFolder({ force: true })
+    if (account !== this.accountVersion || this.desktopFolderWrites > 0 || !this.desktopFolderWriteFailed) return
+    this.desktopFolderWriteFailed = false
+    await this.refreshDesktopFolder({ force: true })
   }
 
   /** Whether a shortcut on the desktop opens this app. */
@@ -848,16 +987,80 @@ export class DesktopUIStore {
     return this.desktopEntries.find((entry) => entry.name === itemId)
   }
 
-  /** Puts a shortcut to the app on the desktop: `{label}.lnk` in the Desktop folder, where there is room. */
-  async addAppToDesktop(appId: string, label: string): Promise<void> {
+  /** Whether the Desktop folder holds a widget of this type. */
+  isWidgetOnDesktop(widgetType: string): boolean {
+    return this.desktopEntries.some((entry) => entry.kind === 'widget' && entry.widget === widgetType)
+  }
+
+  /** A known widget, and one more of it is allowed: a type that can be added any number of times, or one not there yet. */
+  canAddWidget(widgetType: string): boolean {
+    const definition = widgetDefinition(widgetType)
+    return Boolean(definition && this.canEditDesktop() && (definition.multiple || !this.isWidgetOnDesktop(widgetType)))
+  }
+
+  /**
+   * The layout as shown, with `item` on the page it is added on: in the free spot nearest the cell asked for, else
+   * after the page's items (on a later page when this one is full).
+   */
+  private positionsWithNewItem(item: LayoutItem, placement: DesktopPlacement | undefined): LayoutState | undefined {
+    const shown = this.snapshot.resolvedLayout ?? this.snapshot.layoutState
+    if (!placement || !shown || shown.pages.length === 0) return undefined
+    const pageIndex = clamp(placement.pageIndex, 0, shown.pages.length - 1)
+    const { gridCols: cols, gridRows: rows } = this.snapshot.runtime
+    const order: ScanOrder = this.snapshot.formFactor === 'mobile' ? 'row-major' : 'col-major'
+    const blocked = shown.pages[pageIndex].items.flatMap((other) =>
+      other.x === undefined || other.y === undefined ? [] : [{ x: other.x, y: other.y, w: other.w, h: other.h }],
+    )
+    const spot = placement.cell && item.w <= cols && item.h <= rows
+      ? findNearestFittingRect(
+        { x: clamp(placement.cell.x, 0, cols - item.w), y: clamp(placement.cell.y, 0, rows - item.h) },
+        item,
+        blocked,
+        cols,
+        rows,
+        order,
+      )
+      : null
+    const placed: LayoutItem = spot
+      ? { ...item, x: spot.x, y: spot.y, slotIndex: coordToSlot(spot.x, spot.y, cols, rows, order), preferredPage: pageIndex, placementType: 'manual' }
+      : { ...item, x: undefined, y: undefined, slotIndex: undefined, preferredPage: pageIndex, placementType: 'auto' }
+    return {
+      ...shown,
+      pages: shown.pages.map((page, index) => (index === pageIndex ? { ...page, items: [...page.items, placed] } : page)),
+    }
+  }
+
+  /**
+   * Puts a shortcut to the app on the desktop: `{label}.lnk` in the Desktop folder, at `placement` or where there is
+   * room. Returns the new item's id (its file name), or null when nothing was added.
+   */
+  addAppToDesktop(appId: string, label: string, placement?: DesktopPlacement): string | null {
     const app = this.snapshot.apps.find((entry) => entry.id === appId)
-    if (!app || !this.canEditDesktop() || this.isAppOnDesktop(appId)) return
+    if (!app || !isLauncherApp(app) || !this.canEditDesktop() || this.isAppOnDesktop(appId)) return null
+    if (!resolveShortcutApp(shortcutRefForApp(app), this.snapshot.apps)) return null
     const taken = new Set(this.desktopEntries.map((entry) => entry.name))
     const name = uniqueFileName(fileNameStem(label, appId), SHORTCUT_EXTENSION, taken)
     const ref = shortcutRefForApp(app)
     this.desktopEntries = [...this.desktopEntries, { name, kind: 'app', app: ref, raw: { app: ref } }]
-    this.relayoutFromFolder()
-    await this.writeFolder(() => writeDesktopItem(name, shortcutText(ref), { create: true }))
+    this.relayoutFromFolder(this.positionsWithNewItem({ id: name, type: 'app', appId, w: 1, h: 1 }, placement))
+    void this.writeFolder(() => writeDesktopItem(name, shortcutText(ref), { create: true }))
+    return name
+  }
+
+  /** Puts a widget on the desktop: `{name}.widget` in the Desktop folder. Returns its item id, or null when it was not added. */
+  addWidgetToDesktop(widgetType: string, placement?: DesktopPlacement): string | null {
+    const definition = widgetDefinition(widgetType)
+    if (!definition || !this.canAddWidget(widgetType)) return null
+    const label = translateNow(definition.labelKey, definition.label)
+    const taken = new Set(this.desktopEntries.map((entry) => entry.name))
+    const name = uniqueFileName(fileNameStem(label, definition.label), WIDGET_EXTENSION, taken)
+    const raw = { widget: widgetType }
+    this.desktopEntries = [...this.desktopEntries, { name, kind: 'widget', widget: widgetType, raw }]
+    this.relayoutFromFolder(
+      this.positionsWithNewItem({ id: name, type: 'widget', widgetType, config: {}, ...defaultWidgetSize(widgetType) }, placement),
+    )
+    void this.writeFolder(() => writeDesktopItem(name, widgetText(raw), { create: true }))
+    return name
   }
 
   /** Removes a shortcut or widget from the desktop (deletes its file). Documents and folders stay. */
@@ -865,7 +1068,7 @@ export class DesktopUIStore {
     const entry = this.getDesktopEntry(itemId)
     if (!entry || !isDesktopObject(entry) || !this.canEditDesktop()) return
     this.desktopEntries = this.desktopEntries.filter((other) => other !== entry)
-    this.update({ runtime: { contextMenu: null, selectedItemId: null } })
+    this.update({ runtime: { contextMenu: null, selectedItemId: null, resizingItemId: null } })
     this.relayoutFromFolder()
     await this.writeFolder(() => deleteDesktopItem(entry.name))
   }
@@ -933,11 +1136,10 @@ export class DesktopUIStore {
   // Window actions (操作运行时窗口 — 不属于同步数据)
   // ========================================================================
 
+  /** An icon or a taskbar button: the app's window, or a new one. */
   openApp(
     appId: string,
     opts: {
-      isMobile: boolean
-      navigate?: (path: string) => void
       logActivity?: (msg: string) => void
       viewportBounds: ReturnType<typeof getDesktopWindowWorkspaceBounds>
     },
@@ -946,42 +1148,17 @@ export class DesktopUIStore {
     if (!app) return
     this.lastViewportBounds = opts.viewportBounds
 
-    if (opts.isMobile && app.manifest.mobileRedirectPath) {
-      opts.navigate?.(app.manifest.mobileRedirectPath)
-      return
-    }
-
+    // An app without a web page of its own: its details in App Service, as the installer's "Open" does.
     if (app.manifest.placement === 'new-container' || app.tier === 'external') {
-      opts.logActivity?.(`Requested new-container launch for ${appId}`)
-      this.update({ runtime: { snackbar: `External app: ${appId}` } })
+      this.openAppWindow('app-service', {
+        viewportBounds: opts.viewportBounds,
+        launch: { requestId: crypto.randomUUID(), payload: { page: 'detail', serviceId: app.id } },
+      })
+      opts.logActivity?.(`Opened the details of ${appId}`)
       return
     }
 
-    const { windows } = this.snapshot.runtime
-    const { scenario } = this.snapshot
-    const existing = windows.find((w) => w.appId === appId)
-
-    if (existing) {
-      const nextWindows = raiseWindow(windows, existing.id, windows.length + 10, {
-        state: restoredWindowState(app, existing),
-        minimizedOrder: null,
-      })
-      this.update({ runtime: { windows: nextWindows } })
-    } else {
-      // Group 2: 用保存的窗口布局设置作为参考
-      const preferredGeometry =
-        scenario === 'normal' ? this.windowGeometryByApp[app.id] : undefined
-      const geometry = this.normalizeWindowGeometry(
-        app,
-        preferredGeometry,
-        windows.length,
-        opts.viewportBounds,
-      )
-      // A new window always lands on top of the currently focused one.
-      const topZIndex = windows.reduce((top, w) => Math.max(top, w.zIndex), 10 + windows.length)
-      const record = { ...createWindowRecord(app, windows.length, geometry), zIndex: topZIndex + 1 }
-      this.update({ runtime: { windows: [...windows, record] } })
-    }
+    this.openAppWindow(appId, { viewportBounds: opts.viewportBounds })
     opts.logActivity?.(`Opened ${appId}`)
   }
 
@@ -995,48 +1172,79 @@ export class DesktopUIStore {
     })
   }
 
+  /** Windows belong to this Zone; the Shell shows no other. */
+  private openWindowDecision(app: DesktopAppItem, opts: { path?: string; windowPath?: string; mode?: 'reuse' | 'new'; multi?: boolean }) {
+    const zone = currentZoneHost()
+    const declaration = windowDeclarationOf(app.manifest)
+    return resolveOpenApp(
+      { zone, app: app.id, path: opts.path, window: opts.windowPath, mode: opts.mode },
+      app.id,
+      opts.multi ? { ...declaration, instance: 'multi' } : declaration,
+      this.snapshot.runtime.windows.map((w) => ({
+        id: w.id, zone, appInstance: w.appId, windowPath: w.windowPath, path: w.path, lastActive: w.lastActive,
+      })),
+    )
+  }
+
   /**
-   * Opens — or re-targets — a window that carries a launch request.
-   *
-   * Unlike `openApp` (one window per app), callers can ask for a fresh
-   * instance (`newInstance`) or address an existing window by id. Multi-window
-   * apps such as Preview schedule their own windows on top of this primitive
-   * and only exchange launch metadata with the shell, never content.
+   * Opens — or re-targets — a window that carries a launch request. Which window it is follows `resolveOpenApp`
+   * (the app's declaration, `windowPath`, `mode`), unless `windowId` names one: multi-window apps such as Preview
+   * schedule their own windows on top of this primitive and only exchange launch metadata with the shell, never
+   * content. With `path`, the launch is that page: a window already showing it is only brought to the front.
    * Returns the window id, or null when the app is unknown.
    */
-  openAppWindow(
-    appId: string,
-    opts: {
-      viewportBounds?: ReturnType<typeof getDesktopWindowWorkspaceBounds>
-      launch?: WindowLaunch
-      title?: string
-      newInstance?: boolean
-      windowId?: string
-      instanceKey?: string
-    } = {},
-  ): string | null {
+  /** Hands every new window — or only those of the apps `only` picks — to `opener` (null: the desktop's own windows again). */
+  setWindowOpener(opener: StandalonePage['openWindow'] | null, only?: (app: DesktopAppItem) => boolean) {
+    this.windowOpener = opener && { open: opener, only }
+  }
+
+  openAppWindow(appId: string, opts: OpenWindowRequest = {}): string | null {
     const app = findDesktopAppById(this.snapshot.apps, appId)
-    if (!app) return null
+    if (!app || (app.workspaceRevoked && !opts.windowId)) return null
     const { windows } = this.snapshot.runtime
-    const target = opts.windowId
-      ? windows.find((w) => w.id === opts.windowId)
-      : opts.newInstance
-        ? undefined
-        : windows.find((w) => w.appId === appId && (opts.instanceKey ? w.instanceKey === opts.instanceKey : true))
+    if (opts.windowId && !windows.some(w => w.id === opts.windowId && w.appId === app.id)) return null
+    const decision = opts.windowId ? null : this.openWindowDecision(app, opts)
+    const target = decision?.action === 'create'
+      ? undefined
+      : windows.find((w) => w.id === (decision ? decision.windowId : opts.windowId))
 
     if (target) {
+      const stays = opts.path !== undefined && decision?.action === 'focus' && decision.navigate === undefined
+      if (this.standalone?.navigate) {
+        if (!stays && (opts.path !== undefined || opts.launch)) this.standalone.navigate(app, opts)
+        return target.id
+      }
       const top = windows.reduce((max, w) => Math.max(max, w.zIndex), windows.length + 10) + 1
       this.update({
         runtime: {
           windows: raiseWindow(windows, target.id, top, {
             state: restoredWindowState(app, target),
             minimizedOrder: null,
-            launch: opts.launch ?? target.launch,
-            title: opts.title ?? target.title,
+            // The app says where it is once it got there (app/pathContext.ts).
+            ...(opts.launch && !stays ? { launch: opts.launch, title: opts.title ?? target.title, path: undefined } : {}),
           }),
         },
       })
       return target.id
+    }
+    if (decision?.action !== 'create') return null
+
+    if (this.standalone) return this.standalone.openWindow(app, opts)
+    if (this.windowOpener && (this.windowOpener.only?.(app) ?? true)) return this.windowOpener.open(app, opts)
+
+    if (app.workspace?.zoneHost) {
+      const { zoneHost, workspaceId } = app.workspace
+      const address = workspacePageUrl(workspaceOriginOn(zoneHost, workspaceId), app.workspace.title ?? '')
+      if (!address) return null
+      const url = new URL(address)
+      const payload = opts.launch?.payload as { action?: string; search?: string } | undefined
+      if (payload?.action === 'workspace_target' && typeof payload.search === 'string') {
+        const params = new URLSearchParams(payload.search)
+        if (!isWorkspaceTargetQuery(params)) return null
+        url.search = params.toString()
+      }
+      window.open(workspaceLinkForLocale(url.href, document.documentElement.lang || 'en'), '_blank', 'noopener,noreferrer')
+      return app.id
     }
 
     const bounds = opts.viewportBounds ?? this.lastViewportBounds ?? this.fallbackViewportBounds()
@@ -1048,13 +1256,14 @@ export class DesktopUIStore {
     const cascade = siblings * 28
     const topZIndex = windows.reduce((top, w) => Math.max(top, w.zIndex), 10 + windows.length)
     const record: WindowRecord = {
-      ...createWindowRecord(app, windows.length, geometry),
-      id: `${app.id}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      ...createWindowRecord(app, { id: decision.windowId, windowPath: decision.windowPath }, windows.length, geometry),
       // A new window always lands on top of the currently focused one.
       zIndex: topZIndex + 1,
-      x: clamp(geometry.x + cascade, bounds.minX, Math.max(bounds.minX, bounds.maxRight - geometry.width)),
-      y: clamp(geometry.y + cascade, bounds.minY, Math.max(bounds.minY, bounds.maxBottom - geometry.height)),
-      instanceKey: opts.instanceKey,
+      lastActive: nextWindowActivity(),
+      ...(siblings > 0 ? {
+        x: clamp(geometry.x + cascade, bounds.minX, Math.max(bounds.minX, bounds.maxRight - geometry.width)),
+        y: clamp(geometry.y + cascade, bounds.minY, Math.max(bounds.minY, bounds.maxBottom - geometry.height)),
+      } : {}),
       launch: opts.launch,
       title: opts.title,
     }
@@ -1063,7 +1272,7 @@ export class DesktopUIStore {
   }
 
   /** Update the shell-visible metadata of a window (title, launch request). */
-  updateWindow(windowId: string, patch: Partial<Pick<WindowRecord, 'title' | 'launch' | 'instanceKey'>>) {
+  updateWindow(windowId: string, patch: Partial<Pick<WindowRecord, 'title' | 'launch' | 'path'>>) {
     const { windows } = this.snapshot.runtime
     const current = windows.find((w) => w.id === windowId)
     if (!current || (Object.keys(patch) as Array<keyof typeof patch>).every((key) => current[key] === patch[key])) return
@@ -1074,16 +1283,56 @@ export class DesktopUIStore {
     })
   }
 
+  refreshWorkspaces(force = false): Promise<void> {
+    if (this.snapshot.status !== 'success' || this.snapshot.scenario !== 'normal') return Promise.resolve()
+    return this.workspaces.refresh(currentZoneHost(), force).catch(() => {})
+  }
+
+  async ensureWorkspaceApp(id: string): Promise<DesktopAppItem | undefined> {
+    const target = workspaceTarget(id)
+    if (!target) return undefined
+    const seq = this.initSeq
+    const lookup = () => this.snapshot.apps.find(app => app.id === id && !app.workspaceRevoked &&
+      app.workspace?.workspaceId === target.workspaceId && app.workspace.zoneHost === target.zoneHost)
+    const known = lookup()
+    if (known) return known
+    await this.refreshWorkspaces()
+    await this.workspaces.ready(!!target.zoneHost)
+    if (seq === this.initSeq) return lookup()
+  }
+
+  async openWorkspace(workspaceId: string, payload?: unknown): Promise<string | null> {
+    const id = workspaceAppId(workspaceId)
+    if (!id || !await this.ensureWorkspaceApp(id)) return null
+    return this.openAppWindow(id, payload === undefined ? {} : { launch: { requestId: crypto.randomUUID(), payload } })
+  }
+
+  private publishApps(definitions = this.snapshot.syncData.appItemConfig.apps) {
+    const { formFactor, apps: previous, runtime } = this.snapshot
+    const workspaces = this.workspaces.definitions(definitions)
+    const ids = new Set(workspaces.map(app => app.id))
+    const running = new Set(runtime.windows.map(w => w.appId))
+    const revoked = previous.filter(app => app.workspace && running.has(app.id) && !ids.has(app.id))
+    const base = revoked.length ? definitions.filter(app => !revoked.some(old => old.id === app.id)) : definitions
+    const apps = this.resolveApps([...base, ...workspaces], formFactor)
+    for (const app of revoked) {
+      apps.push({ ...app, workspace: { workspaceId: app.workspace!.workspaceId, zoneHost: app.workspace!.zoneHost }, text: undefined, iconUrl: undefined, workspaceRevoked: true, manifest: { ...app.manifest, showInLauncher: false } })
+    }
+    this.update({ apps, appItemApps: definitions })
+    if (!this.standalone) this.relayoutFromFolder()
+  }
+
   async refreshApps() {
+    const seq = this.initSeq
     const result = await fetchAppList()
+    if (seq !== this.initSeq) return
     if (!result.data) throw result.error ?? new Error('apps.list unavailable')
     const definitions = withAccountBuiltins(
       buildAuthorizedAppDefinitions(this.defaultPayload?.apps ?? [], result.data.apps, this.backendAppMapperOptions()),
       { agentGuide: this.agentGuideAllowed },
     )
-    this.update({ apps: this.resolveApps(definitions, this.snapshot.formFactor) })
-    // A shortcut to an app installed (or removed) since shows (or hides) now.
-    this.relayoutFromFolder()
+    this.publishApps(definitions)
+    if (!this.standalone) void this.refreshWorkspaces()
   }
 
   /** Updates the Jarvis guide item's label, image and status mark (see app/agent-setup/guide.ts). */
@@ -1122,7 +1371,12 @@ export class DesktopUIStore {
   }
 
   async prepareLogout(): Promise<boolean> {
-    for (const guard of this.closeGuards.values()) if (!await guard('logout')) return false
+    return this.mayCloseAll('logout')
+  }
+
+  /** Asks every window whether it may be closed. */
+  async mayCloseAll(reason: 'user' | 'logout' | 'shell'): Promise<boolean> {
+    for (const guard of this.closeGuards.values()) if (!await guard(reason)) return false
     return true
   }
 
@@ -1133,6 +1387,10 @@ export class DesktopUIStore {
       this.closingWindows.add(windowId)
       void guard().then(allow => { if (allow) this.closeWindow(windowId, true) })
         .finally(() => this.closingWindows.delete(windowId))
+      return
+    }
+    if (this.standalone) {
+      this.standalone.close()
       return
     }
     this.closeGuards.delete(windowId)
@@ -1151,6 +1409,7 @@ export class DesktopUIStore {
         windows: this.snapshot.runtime.windows.filter((w) => w.id !== windowId),
       },
     })
+    if (closing && this.snapshot.apps.some(app => app.id === closing.appId && app.workspaceRevoked)) this.publishApps()
   }
 
   minimizeWindow(windowId: string) {
@@ -1283,7 +1542,7 @@ export class DesktopUIStore {
     if (own.length === 0) return false
     const front = this.getWindowLayerModel().topWindow
     if (front?.appId === appId) {
-      this.minimizeWindow(front.id)
+      if (front.app.manifest.allowMinimize) this.minimizeWindow(front.id)
       return true
     }
     const visible = own.filter((w) => w.state !== 'minimized')
@@ -1462,18 +1721,35 @@ export class DesktopUIStore {
 
     this.update({
       layoutState: { ...layoutState, pages: nextPages },
-      runtime: { contextMenu: null },
+      runtime: { contextMenu: null, resizingItemId: null },
     })
     this.persistLayout()
   }
 
-  /** Saves a note widget's text into its `.widget` file. */
-  updateWidgetNote(itemId: string, content: string) {
+  /**
+   * Gives a widget the cells its resize handles were let go on, kept within its size limits and the grid. Items in
+   * the way make room as they do for a drop; when they cannot, the widget keeps its size. Returns its cells after.
+   */
+  resizeWidget(itemId: string, next: GridRect): GridRect | null {
+    const page = this.snapshot.resolvedLayout?.pages.find((entry) => entry.items.some((item) => item.id === itemId))
+    const item = page?.items.find((entry) => entry.id === itemId)
+    if (!page || item?.type !== 'widget' || item.x === undefined || item.y === undefined) return null
+    const { gridCols: cols, gridRows: rows } = this.snapshot.runtime
+    const size = clampWidgetSize(item.widgetType, next, { cols, rows })
+    const target = { i: itemId, x: clamp(next.x, 0, cols - size.w), y: clamp(next.y, 0, rows - size.h), ...size }
+    this.handleGridDragStop(page.id, { i: itemId, x: item.x, y: item.y, w: item.w, h: item.h }, target)
+    const placed = this.snapshot.resolvedLayout?.pages.find((entry) => entry.id === page.id)?.items.find((entry) => entry.id === itemId)
+    if (!placed || placed.x === undefined || placed.y === undefined) return null
+    return { x: placed.x, y: placed.y, w: placed.w, h: placed.h }
+  }
+
+  /** Saves part of a widget's own settings (a note's text, a player's folder) into its `.widget` file. */
+  updateWidgetConfig(itemId: string, patch: Record<string, unknown>) {
     const { layoutState } = this.snapshot
     const entry = this.getDesktopEntry(itemId)
     if (!layoutState || entry?.kind !== 'widget') return
 
-    const raw = { ...entry.raw, text: content }
+    const raw = { ...entry.raw, ...patch, widget: entry.widget }
     this.desktopEntries = this.desktopEntries.map((other) => (other === entry ? { ...entry, raw } : other))
     this.update({
       layoutState: {
@@ -1482,7 +1758,7 @@ export class DesktopUIStore {
           ...page,
           items: page.items.map((item) =>
             item.id === itemId && item.type === 'widget'
-              ? { ...item, config: { ...item.config, text: content } }
+              ? { ...item, config: { ...item.config, ...patch } }
               : item,
           ),
         })),
@@ -1493,17 +1769,14 @@ export class DesktopUIStore {
   }
 
   /**
-   * Puts this device's desktop back to the default arrangement and closes its windows. The default items the
-   * Desktop folder no longer has (by what they open, not by name) are written back first.
+   * Puts this device's desktop items back in the default arrangement (Settings → Appearance, or the empty desktop).
+   * The default items the Desktop folder no longer has (by what they open, not by name) are written back first;
+   * other items stay and follow them. Open windows are left alone.
    */
   async restoreDefaults() {
     if (!this.defaultPayload) return
     const { formFactor } = this.snapshot
     window.localStorage.removeItem(layoutStorageKey(formFactor))
-    this.cancelGeometryWrite()
-    window.localStorage.removeItem(windowGeometryStorageKey)
-    this.windowGeometryByApp = {}
-    this.update({ runtime: { windows: [] } })
 
     const missing: DesktopSeedItem[] = []
     if (this.canEditDesktop()) {
@@ -1553,7 +1826,6 @@ export class DesktopUIStore {
     callbacks.setLocale(values.locale)
     callbacks.setThemeMode(values.theme as ThemeMode)
 
-    window.localStorage.setItem(runtimeStorageKey, values.runtimeContainer)
     writeJson(windowAppearanceStorageKey, nextWindowAppearance)
 
     const { layoutState } = this.snapshot
@@ -1562,11 +1834,9 @@ export class DesktopUIStore {
         ? { ...layoutState, deadZone: nextDeadZone }
         : layoutState,
       appearance: {
-        runtimeContainer: values.runtimeContainer as RuntimeContainer,
         windowAppearance: nextWindowAppearance,
         deadZone: nextDeadZone,
       },
-      runtime: { snackbar: 'Settings saved' },
     })
 
     if (this.snapshot.formFactor === 'desktop') {
@@ -1592,8 +1862,8 @@ export class DesktopUIStore {
   // Simple setters for transient UI state (runtime)
   // ========================================================================
 
-  setSnackbar(msg: string | null) {
-    this.update({ runtime: { snackbar: msg } })
+  setFailure(message: string | null) {
+    this.update({ runtime: { failure: message } })
   }
 
   setSelectedItemId(id: string | null) {
@@ -1602,6 +1872,11 @@ export class DesktopUIStore {
 
   setContextMenu(menu: ContextMenuState | null) {
     this.update({ runtime: { contextMenu: menu } })
+  }
+
+  setResizingItemId(id: string | null) {
+    if (id === this.snapshot.runtime.resizingItemId) return
+    this.update({ runtime: { resizingItemId: id } })
   }
 
   setViewportProgress(progress: number) {
@@ -1779,12 +2054,6 @@ export class DesktopUIStore {
     writeJson(windowGeometryStorageKey, this.windowGeometryByApp)
   }
 
-  private cancelGeometryWrite() {
-    if (this.geometryWriteTimer === null) return
-    window.clearTimeout(this.geometryWriteTimer)
-    this.geometryWriteTimer = null
-  }
-
   /** 持久化合并后的 Layout（包含 Group 1 deadZone + Group 4 + Group 5） */
   private persistLayout() {
     const { layoutState, formFactor, scenario, status } = this.snapshot
@@ -1801,13 +2070,14 @@ export class DesktopUIStore {
     const sizing = resolveDesktopWindowSizing(app)
     const minWidth = Math.min(sizing.minWidth, viewportBounds.maxWidth)
     const minHeight = Math.min(sizing.minHeight, viewportBounds.maxHeight)
+    const fixed = app.manifest.resizable === false
     const width = clamp(
-      geometry?.width ?? sizing.width,
+      (fixed ? undefined : geometry?.width) ?? sizing.width,
       minWidth,
       viewportBounds.maxWidth,
     )
     const height = clamp(
-      geometry?.height ?? sizing.height,
+      (fixed ? undefined : geometry?.height) ?? sizing.height,
       minHeight,
       viewportBounds.maxHeight,
     )
@@ -1896,6 +2166,12 @@ export function useDesktopLayout() {
     layoutState: snap.layoutState,
     resolvedLayout: snap.resolvedLayout,
   }
+}
+
+/** Phone or desktop as the shell decided it (`max-width: 768px`): an app follows this, not a breakpoint of its own. */
+export function useFormFactor(): FormFactor {
+  const store = useDesktopUIStore()
+  return useSyncExternalStore(store.subscribe, () => store.getSnapshot().formFactor)
 }
 
 /** 运行时瞬态 */

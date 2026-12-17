@@ -13,17 +13,23 @@ export interface HeaderMenuItem {
   icon: ReactNode
   onSelect: () => void
   disabled?: boolean
+  /** A destructive entry, shown in the danger colour. */
+  danger?: boolean
   testId?: string
+  /** The icon's name in the phone's title row menu (`src/desktop/headerIcons.tsx`). */
+  menuIcon?: string
 }
 
 /** Whose messages the list shows: the viewer, or the observed owner. */
 export interface HubIdentity {
+  did?: string
   name: string
   avatar?: string
   type: EntityType
 }
 
-function HeaderMenu({ label, icon, items, testId }: { label: string; icon: ReactNode; items: HeaderMenuItem[]; testId: string }) {
+/** An icon button that opens a menu below it; `buttonClassName` replaces the list title bar's bare icon size. */
+export function HeaderMenu({ label, icon, items, testId, buttonClassName = headerButtonClass }: { label: string; icon: ReactNode; items: HeaderMenuItem[]; testId: string; buttonClassName?: string }) {
   const [open, setOpen] = useState(false)
   const root = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
@@ -60,7 +66,7 @@ function HeaderMenu({ label, icon, items, testId }: { label: string; icon: React
         aria-label={label}
         title={label}
         onClick={() => setOpen(value => !value)}
-        className={headerButtonClass}
+        className={buttonClassName}
         data-testid={testId}
       >
         {icon}
@@ -80,9 +86,10 @@ function HeaderMenu({ label, icon, items, testId }: { label: string; icon: React
               disabled={item.disabled}
               data-testid={item.testId}
               className="flex min-h-11 w-full items-center gap-2.5 whitespace-nowrap px-3 text-left text-[13px] hover:bg-[color:color-mix(in_srgb,var(--cp-text)_6%,transparent)] disabled:opacity-40 md:min-h-9"
+              style={item.danger ? { color: 'var(--cp-danger)' } : undefined}
               onClick={() => { setOpen(false); trigger.current?.focus(); item.onSelect() }}
             >
-              <span className="flex w-4 shrink-0 justify-center" style={{ color: 'var(--cp-muted)' }} aria-hidden>{item.icon}</span>
+              <span className="flex w-4 shrink-0 justify-center" style={{ color: item.danger ? 'var(--cp-danger)' : 'var(--cp-muted)' }} aria-hidden>{item.icon}</span>
               {item.label}
             </button>
           ))}
@@ -93,7 +100,7 @@ function HeaderMenu({ label, icon, items, testId }: { label: string; icon: React
 }
 
 /**
- * The list's title bar: edit on the left; the identity with its unread total in the middle,
+ * The list's title bar on the desktop layout (a phone shows the host's title row instead): edit on the left; the identity with its unread total in the middle,
  * replaced by the sync status while that is not online; new entries (+) and everything else (⋮) on the right.
  */
 export function EntityListHeader({
@@ -139,9 +146,9 @@ export function EntityListHeader({
         </button>
       </div>
       <div className="flex min-w-0 items-center justify-center gap-2" data-testid="hub-identity">
-        <HubAvatar type={identity.type} name={identity.name} avatar={identity.avatar} size={28} />
+        <HubAvatar type={identity.type} name={identity.name} did={identity.did} avatar={identity.avatar} size={28} />
         {editing ? (
-          <span className="min-w-0 truncate text-[15px] font-semibold" style={{ color: 'var(--cp-text)' }} aria-live="polite">
+          <span className="min-w-0 truncate text-[15px] font-medium" style={{ color: 'var(--cp-text)' }} aria-live="polite">
             {selectedCount > 0 ? t('messagehub.header.selected', undefined, { count: selectedCount }) : t('messagehub.header.selectChats')}
           </span>
         ) : status ? (
@@ -151,7 +158,7 @@ export function EntityListHeader({
           </span>
         ) : (
           <>
-            <span className="min-w-0 truncate text-[15px] font-semibold" style={{ color: 'var(--cp-text)' }} title={identity.name} data-testid="hub-identity-name">{identity.name}</span>
+            <span className="min-w-0 truncate text-[15px] font-medium" style={{ color: 'var(--cp-text)' }} title={identity.name} data-testid="hub-identity-name">{identity.name}</span>
             {unreadTotal > 0 ? (
               <span
                 className="flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full px-1.5 text-[11px] font-semibold tabular-nums"

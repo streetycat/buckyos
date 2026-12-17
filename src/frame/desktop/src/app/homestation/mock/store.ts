@@ -8,6 +8,8 @@ import type {
   CommentSourcePath,
   CommentView,
   ContactGroup,
+  DraftInput,
+  DraftView,
   EffectiveTag,
   EmbeddedView,
   EntryState,
@@ -16,6 +18,8 @@ import type {
   HomeInfo,
   IdentityView,
   InteractionStats,
+  MentionItem,
+  MentionPage,
   MuteRule,
   PersonalState,
   ProfileView,
@@ -23,31 +27,48 @@ import type {
   PublishedKindFilter,
   PublishedPage,
   PublishTask,
+  QuoteShareInput,
   ReaderIdentity,
   ReadingEntry,
   ReadingPage,
   ReadingQuery,
   ResourceState,
+  RuleDraft,
   SavedItem,
+  ShareTarget,
   SourceResolution,
+  SourceItemsPage,
   SourceView,
   StatsViewKey,
   StreamChange,
   SyncStatus,
+  TermsAcceptance,
+  ThreadFollow,
   TopicView,
+  VersionInfo,
   WrappedBody,
 } from '../datamodel/types'
 import { EMPTY_PERSONAL } from '../datamodel/types'
-import type { AttachmentInput, PublishInput } from '../datamodel/inputs'
-import { commentTarget, type CommentType, type Did, type EntryUrl, type FeedContent, type FeedObject, type ObjId } from '../protocol/feed'
-import type { CommentList, CommentTypeFilter, EntryDebugView, HomeStationStore, StoreDomain, TagOverride } from '../store/types'
-import { feedEntry, oid, OWNER_DID, reactionEntry, seedDatabase, userOf, zoneOf, type MockDb, type StoredEntry } from './data'
+import type { AttachmentInput, EditInput, PublishInput } from '../datamodel/inputs'
+import { ndn } from 'buckyos'
+import { composeCategory, type Did, type EntryUrl, type ObjId } from '../protocol/feed'
+import type { CommentList, CommentTypeFilter, EntryDebugView, HomeStationStore, LinkPreviewResult, StoreDomain, TagOverride } from '../store/types'
+import { feedEntry, fid, oid, OWNER_DID, reactionEntry, seedDatabase, userOf, zoneOf, type StoredEntry } from './data'
+import { createThreadMock } from './threads'
 import { registerNetworkMockHost } from '../../../components/network/mock/hosts'
 
 export interface StoreScenario {
   empty: boolean
   error: boolean
   publishFail: boolean
+  /** The user hasn't accepted the publishing agreement yet (L2). */
+  termsPending?: boolean
+  /** No AI Thread yet: Spider objects just arrived (the wizard starts from recommended topics). */
+  noThreads?: boolean
+  /** The user has no Agent: Threads match keywords only (K8 `keyword_only`). */
+  keywordOnly?: boolean
+  /** The seeded Thread is already handed to the Agent and has an issue (pictorial C3). */
+  followed?: boolean
 }
 
 const PAGE_SIZE = 8
@@ -68,14 +89,15 @@ function sleep(ms: number) {
 
 export function parseScenario(search: string): StoreScenario {
   const values = new URLSearchParams(search).getAll('scenario').flatMap(value => value.split(','))
-  return { empty: values.includes('empty'), error: values.includes('error'), publishFail: values.includes('publish-fail') }
+  return { empty: values.includes('empty'), error: values.includes('error'), publishFail: values.includes('publish-fail'), termsPending: values.includes('terms'), noThreads: values.includes('no-threads'), keywordOnly: values.includes('keyword-only'), followed: values.includes('followed') }
 }
 
 let storeCounter = 0
 
 export function createHomeStationStore(scenario: StoreScenario = { empty: false, error: false, publishFail: false }): HomeStationStore {
   const startedAt = Date.now()
-  const db: MockDb = seedDatabase(startedAt, { empty: scenario.empty })
+  const db = seedDatabase(startedAt, { empty: scenario.empty })
+  const threadMock = createThreadMock(db, { keywordOnly: !!scenario.keywordOnly, seedThread: !scenario.empty && !scenario.noThreads, followed: !!scenario.followed })
   const id = `hs-${++storeCounter}`
   registerNetworkMockHost({
     people: () => [...db.identities.values()]
@@ -88,13 +110,19 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
   const listeners = new Set<() => void>()
   const domainListeners = new Set<{ domains: StoreDomain[]; listener: () => void }>()
   const failedOnce = new Set<string>()
-  const taskInputs = new Map<string, { input: PublishInput; shareOf?: ObjId }>()
+  const taskInputs = new Map<string, { input: PublishInput; shareOf?: ObjId; full?: boolean; scheduledAt?: number }>()
   const captureShares = new Map<ObjId, ObjId>()
   // Entries the owner listed in the zone feed (§4.6).
   const zoneListed = new Set<EntryUrl>()
   let version = 0
   let runtimeCounter = 0
   let publishFailed = false
+  let terms: TermsAcceptance | null = scenario.termsPending ? null : { version: 1, acceptedAt: startedAt - 30 * 86_400_000 }
+  const drafts = new Map<string, DraftView>()
+  // Versions an edit stopped providing to others (E4).
+  const hiddenVersions = new Set<ObjId>()
+  const articleImages = db.articleImages
+  const mentions: MentionItem[] = []
 
   const delay = () => sleep(300 + Math.random() * 500)
   const now = () => Date.now()
@@ -201,7 +229,7 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
       ? (object.comment_type === 'like' || object.comment_type === 'bookmark' ? 'reaction' : 'comment')
       : content?.type ?? 'text'
     let embedded: EmbeddedView | undefined
-    const target = object.kind === 'comment' ? commentTarget(object) : object.wraps && db.objects.has(object.wraps) ? object.wraps : undefined
+    const target = object.kind === 'comment' ? ndn.feedCommentTarget(object) : object.wraps && db.objects.has(object.wraps) ? object.wraps : undefined
     if (target) {
       const relation: EmbeddedView['relation'] = object.comment_type === 'repost' ? 'repost' : object.comment_type === 'quote' ? 'quote' : object.kind === 'comment' ? 'comment_on' : 'wraps'
       if (!db.objects.has(target)) embedded = { relation, visibility: 'missing' }
@@ -232,7 +260,7 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
     }
   }
 
-  function authorTags(object: FeedObject): EffectiveTag[] {
+  function authorTags(object: ndn.FeedObject): EffectiveTag[] {
     return (object.tags ?? []).map(tag => ({ tag, label: tag, source: 'author', status: 'declared', scope: 'whole_content' }))
   }
 
@@ -272,9 +300,27 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
     return db.topics.filter(topic => topic.tags.some(tag => tags.some(effective => effective.tag === tag))).map(topic => topic.id)
   }
 
+  /** The owner's own active posts, reposts and quotes, as they join the reading feed (F1), newest first. */
+  function ownReading(): { objId: ObjId; at: number }[] {
+    const rows: { objId: ObjId; at: number }[] = []
+    for (const entry of db.entries.values()) {
+      if (entry.publisher !== db.owner || !['post', 'repost', 'quote'].includes(entry.kind)) continue
+      const head = latestHead(entry)
+      if (head.state !== 'active' || !head.current) continue
+      rows.push({ objId: head.current, at: entry.publishedAt })
+    }
+    return rows.sort((left, right) => right.at - left.at)
+  }
+
   function readingEntry(objId: ObjId): ReadingEntry | undefined {
     const stored = db.reading.find(entry => entry.objId === objId)
     const object = db.objects.get(objId)?.object
+    if (!stored && object?.publisher === db.owner) {
+      const own = ownReading().find(row => row.objId === objId)
+      if (!own) return undefined
+      const effectiveTags = authorTags(object)
+      return { objId, admittedAt: own.at, reason: { code: 'own', text: 'You posted this', refs: [] }, effectiveTags, resources: 'local', filteredBy: [], topics: topicsFor(effectiveTags) }
+    }
     if (!stored || !object) return undefined
     const effectiveTags = applyOverrides(objId, [...authorTags(object), ...stored.modelTags])
     return {
@@ -311,7 +357,7 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
     for (const record of db.records.values()) {
       if (record.withdrawn) continue
       const object = db.objects.get(record.objId)?.object
-      if (!object || commentTarget(object) !== objId || !object.comment_type) continue
+      if (!object || ndn.feedCommentTarget(object) !== objId || !object.comment_type || object.comment_type === 'dislike') continue
       if (view === 'author' && !record.seen.author) continue
       if (view.startsWith('collector:') && !record.seen.collector) continue
       if (object.comment_type === 'like' || object.comment_type === 'repost' || object.comment_type === 'bookmark') {
@@ -390,10 +436,16 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
     const visible: ObjId[] = []
     let hiddenByRules = 0
     let hiddenByMute = 0
-    for (const stored of db.reading) {
+    const rows = [...db.reading.map(stored => ({ objId: stored.objId, at: stored.admittedAt, own: false })), ...ownReading().map(row => ({ ...row, own: true }))]
+      .sort((left, right) => right.at - left.at)
+    for (const stored of rows) {
       const item = buildItem(stored.objId, { kind: 'owner' })
       const reading = readingEntry(stored.objId)
       if (!item || !reading || !matchesQuery(item, reading, query)) continue
+      if (stored.own) {
+        visible.push(stored.objId)
+        continue
+      }
       if (isMuted(item.object.publisher)) {
         hiddenByMute += 1
         continue
@@ -448,7 +500,7 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
     appendChange(entry)
   }
 
-  function createEntry(entryUrl: EntryUrl, object: FeedObject, audience: AudienceSpec, kind: StoredEntry['kind']): { objId: ObjId; entry: StoredEntry } {
+  function createEntry(entryUrl: EntryUrl, object: ndn.FeedObject, audience: AudienceSpec, kind: StoredEntry['kind']): { objId: ObjId; entry: StoredEntry } {
     runtimeCounter += 1
     const objId = oid(`runtime-${id}-${runtimeCounter}-${entryUrl}`)
     db.objects.set(objId, { objId, object: { ...object, entry: entryUrl }, verification: 'verified' })
@@ -458,7 +510,7 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
     return { objId, entry }
   }
 
-  function newObjectVersion(entry: StoredEntry, object: FeedObject): ObjId {
+  function newObjectVersion(entry: StoredEntry, object: ndn.FeedObject): ObjId {
     runtimeCounter += 1
     const objId = oid(`runtime-${id}-${runtimeCounter}-${entry.entry}`)
     db.objects.set(objId, { objId, object: { ...object, entry: entry.entry, iat: Math.floor(now() / 1000) }, verification: 'verified' })
@@ -502,7 +554,7 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
     db.records.set(objId, { objId, seen: { author: true, collector: !restricted, push: false }, withdrawn })
   }
 
-  function reactionToggle(target: ObjId, type: Extract<CommentType, 'like' | 'bookmark' | 'repost'>, on: boolean) {
+  function reactionToggle(target: ObjId, type: Extract<ndn.FeedCommentType, 'like' | 'bookmark' | 'repost'>, on: boolean) {
     const targetEntry = entryOfObject(target)
     const restricted = (targetEntry?.audience.kind ?? 'public') !== 'public'
     const audience: AudienceSpec = restricted && targetEntry ? { kind: 'dids', dids: [targetEntry.publisher] } : { kind: 'public' }
@@ -511,7 +563,7 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
     let objectId: ObjId | undefined
     if (!entry) {
       if (!on) return { entryUrl, seq: 0, restricted, audience }
-      const object: FeedObject = {
+      const object: ndn.FeedObject = {
         kind: 'comment',
         comment_type: type,
         publisher: db.owner,
@@ -534,21 +586,47 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
     if (current.delivery === 'delivering') setPersonal(objId, { [key]: { ...current, delivery: 'delivered' } })
   }
 
-  function contentFromInput(input: PublishInput): Pick<FeedObject, 'content' | 'wraps' | 'link'> {
+  function bodyContent(input: EditInput): Pick<ndn.FeedObject, 'content' | 'wraps' | 'link'> {
     const text = input.text || undefined
     if (input.attachments.some(item => item.kind === 'file' || item.kind === 'dir')) return { content: { type: 'files', text, media: input.attachments.map(item => ({ object: item.object!, alt: item.name })) } }
+    if (input.article) {
+      runtimeCounter += 1
+      const dir = `cydir:${fid(`article-${id}-${runtimeCounter}`).slice('cyfile:'.length)}`
+      db.files.set(dir, { name: 'index.md', mime: 'text/markdown', size: input.article.markdown.length })
+      db.bodies.set(dir, { state: 'ready', pendingReads: 0, markdown: input.article.markdown })
+      articleImages.set(dir, Object.fromEntries(input.article.images.map(image => [`images/${image.name}`, { object: image.object, file: db.files.get(image.object) }])))
+      return { content: { type: 'article', title: input.article.title, summary: input.article.summary || undefined, text }, wraps: dir }
+    }
     if (input.link) {
-      return { content: { type: 'link', title: input.link.title, summary: input.link.summary || undefined, text }, link: input.link.url }
+      const type = input.category === 'product' ? 'product' : 'link'
+      return { content: { type, title: input.link.title, summary: input.link.summary || undefined, text, ...(input.link.cover ? { cover: input.link.cover } : {}) }, link: input.link.url }
     }
     const video = input.attachments.find(attachment => attachment.kind === 'video')
     if (video?.object) {
-      return { content: { type: 'video', title: text?.slice(0, 80), text }, wraps: video.object }
+      const image = input.attachments.find(attachment => attachment.kind === 'image')
+      return { content: { type: 'video', title: text?.slice(0, 80), text, ...(image?.object ? { cover: image.object } : {}) }, wraps: video.object }
     }
     const audio = input.attachments.filter(attachment => attachment.kind === 'audio')
     if (audio.length > 0) return { content: { type: 'audio', text, media: audio.map(attachment => ({ object: attachment.object! })) } }
     const images = input.attachments.filter(attachment => attachment.kind === 'image')
     if (images.length > 0) return { content: { type: 'image', text, media: images.map(attachment => ({ object: attachment.object!, alt: attachment.name })) } }
     return { content: { type: 'text', text: text ?? '' } }
+  }
+
+  /** What a publish or edit input fixes into the object besides the entry (mirrors `publish_input` in publish.rs). */
+  function contentFromInput(input: EditInput): Pick<ndn.FeedObject, 'content' | 'wraps' | 'link' | 'tags' | 'mentions' | 'publication_category'> {
+    const body = bodyContent(input)
+    const content = body.content ? { ...body.content } : undefined
+    if (content && input.cover) content.cover = input.cover
+    const status = input.userStatus && (input.userStatus.preset || input.userStatus.text?.trim()) ? { ...(input.userStatus.preset ? { preset: input.userStatus.preset } : {}), ...(input.userStatus.text?.trim() ? { text: input.userStatus.text.trim() } : {}) } : undefined
+    if (content && status) content.user_status = status
+    return {
+      ...body,
+      content,
+      ...(input.tags?.length ? { tags: input.tags } : {}),
+      ...(input.mentions?.length ? { mentions: { dids: [...new Set(input.mentions)] } } : {}),
+      ...(input.category ? { publication_category: input.category } : {}),
+    }
   }
 
   async function runPublish(key: string): Promise<PublishTask> {
@@ -566,15 +644,23 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
       return { ...task }
     }
     const input = stored.input
-    let object: FeedObject
+    let object: ndn.FeedObject
     if (stored.shareOf) {
+      // A quote-share (K11): the user's words and a card of the capture; its full text only when asked for.
       const capture = db.objects.get(stored.shareOf)!.object
-      object = { kind: 'post', publisher: db.owner, iat: Math.floor(now() / 1000), content: capture.content, ...(capture.wraps ? { wraps: capture.wraps } : {}), ...(capture.link ? { link: capture.link } : {}), source: capture.source, tags: capture.tags }
+      const full = !!stored.full && !!capture.wraps
+      const summary = capture.content?.summary && capture.content.summary.length > 200 ? `${capture.content.summary.slice(0, 199)}…` : capture.content?.summary
+      const content: ndn.FeedContent = { type: full && capture.content?.type === 'article' ? 'article' : 'link', text: input.text, title: capture.content?.title, ...(summary ? { summary } : {}), ...(capture.content?.cover ? { cover: capture.content.cover } : {}) }
+      object = { kind: 'post', publisher: db.owner, iat: Math.floor(now() / 1000), content, ...(full ? { wraps: capture.wraps } : {}), link: capture.link ?? capture.source?.original_url, source: capture.source, ...(capture.tags ? { tags: capture.tags } : {}) }
     } else {
       object = { kind: 'post', publisher: db.owner, iat: Math.floor(now() / 1000), ...contentFromInput(input) }
     }
     const { objId, entry } = createEntry(feedEntry(db.owner, nextKey(stored.shareOf ? 'clip' : 'post')), object, input.audience, 'post')
     if (stored.shareOf) captureShares.set(stored.shareOf, objId)
+    if (stored.scheduledAt) {
+      task.scheduledAt = stored.scheduledAt
+      if (now() - stored.scheduledAt > 60_000) task.delayed = true
+    }
     if (input.zoneFeed) zoneListed.add(entry.entry)
     task.stage = 'published'
     task.entry = entry.entry
@@ -586,10 +672,10 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
     return { ...task }
   }
 
-  function startTask(key: string, input: PublishInput, shareOf?: ObjId): Promise<PublishTask> {
+  function startTask(key: string, input: PublishInput, shareOf?: ObjId, scheduledAt?: number, full?: boolean): Promise<PublishTask> {
     const existing = db.tasks.get(key)
     if (existing && existing.stage !== 'failed') return Promise.resolve({ ...existing })
-    taskInputs.set(key, { input, shareOf })
+    taskInputs.set(key, { input, shareOf, full, scheduledAt })
     if (!existing) db.tasks.set(key, { key, stage: 'uploading', createdAt: now() })
     return runPublish(key)
   }
@@ -633,6 +719,41 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
     return publishedEntries(owner, reader, 'all').filter(row => row.head.state !== 'withdrawn').filter(row => (row.kind === 'post' && !(row.objId && db.objects.get(row.objId)?.object.publication_category)) || row.kind === 'comment' || row.kind === 'repost' || row.kind === 'quote')
   }
 
+  async function publishDraftNow(draftId: string): Promise<PublishTask> {
+    const draft = drafts.get(draftId)
+    if (!draft) throw new Error('unknown_draft')
+    const task = await startTask(draft.publishKey, draft.input, undefined, draft.scheduleAt)
+    if (task.stage === 'failed') {
+      drafts.set(draftId, { ...draft, state: 'failed', error: task.error ?? 'publish_failed', updatedAt: now() })
+    } else {
+      drafts.delete(draftId)
+    }
+    emit('drafts', 'published', 'profile', 'reading')
+    return task
+  }
+
+  // Scheduled drafts publish when due (the service's own timer in the real backend).
+  window.setInterval(() => {
+    for (const draft of drafts.values()) {
+      if (draft.state === 'scheduled' && draft.scheduleAt && draft.scheduleAt <= now()) void publishDraftNow(draft.id)
+    }
+  }, 1000)
+
+  // A draft and a scheduled draft (P4/P5).
+  if (!scenario.empty) {
+    drafts.set('draft-seed-1', { id: 'draft-seed-1', mode: 'post', input: { text: 'Packing list for the ridge hike: poles, two litres of water, the small stove.', attachments: [], link: null, audience: { kind: 'friends' } }, createdAt: startedAt - 26 * 3600_000, updatedAt: startedAt - 25 * 3600_000, state: 'draft', publishKey: 'publish-draft-seed-1' })
+    drafts.set('draft-seed-2', { id: 'draft-seed-2', mode: 'post', input: { text: 'Monday reminder: the community server meetup moved to 7 pm.', attachments: [], link: null, audience: { kind: 'public' } }, createdAt: startedAt - 3 * 3600_000, updatedAt: startedAt - 3 * 3600_000, scheduleAt: startedAt + 20 * 3600_000, state: 'scheduled', publishKey: 'publish-draft-seed-2' })
+  }
+
+  // Someone mentioned the owner (P10): one post of a friend in the seed data.
+  {
+    const mentioning = db.reading.map(entry => db.objects.get(entry.objId)).find(stored => stored && stored.object.kind === 'post' && stored.object.publisher !== db.owner && stored.object.content?.type === 'text')
+    if (mentioning) {
+      mentioning.object = { ...mentioning.object, mentions: { dids: [db.owner] } }
+      mentions.push({ objId: mentioning.objId, at: mentioning.object.iat * 1000, from: mentioning.object.publisher })
+    }
+  }
+
   for (const entry of [...db.entries.values()].filter(entry => entry.publisher === db.owner).sort((left, right) => left.publishedAt - right.publishedAt)) appendChange(entry)
   // The owner's newest public post starts out listed in the zone feed.
   const firstListed = [...db.entries.values()].filter(entry => entry.publisher === db.owner && entry.kind === 'post' && entry.audience.kind === 'public').sort((left, right) => right.publishedAt - left.publishedAt)[0]
@@ -656,6 +777,7 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
       }
     },
     connect: () => () => {},
+    refresh: () => Promise.resolve(),
     watchCard: () => () => {},
     peekStatus: () => 'ready' as const,
     peekCollector: () => db.collector,
@@ -666,6 +788,14 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
 
     peekCard: card,
     peekIdentity: identityView,
+    peekTerms: () => terms,
+    peekPeople(): IdentityView[] {
+      const friends = db.friends.get(db.owner) ?? new Set<Did>()
+      return [...db.identities.values()]
+        .filter(identity => identity.did !== db.owner && (identity.kind === 'person' || identity.kind === 'agent'))
+        .sort((left, right) => Number(friends.has(right.did)) - Number(friends.has(left.did)))
+        .map(identity => identityView(identity.did))
+    },
     peekPersonal: personal,
     peekSettings: () => ({ ...db.settings }),
     peekGroups: (): ContactGroup[] => db.groups,
@@ -693,6 +823,7 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
         lastFetchAt: db.lastFetchAt,
         sources: db.sources.length,
         failingSources: db.sources.filter(source => source.lastError && !source.paused).length,
+        spider: db.inbox.length,
       }
     },
     peekHiddenSummary() {
@@ -784,7 +915,8 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
       }
       if (body.state === 'unavailable') return { state: 'unavailable', reason: 'no_known_source' }
       body.state = 'ready'
-      return { state: 'ready', markdown: body.markdown, file }
+      const images = wraps ? articleImages.get(wraps) : undefined
+      return { state: 'ready', markdown: body.markdown, file, ...(images ? { images } : {}) }
     },
 
     async retryResources(objId: ObjId): Promise<ResourceState> {
@@ -813,7 +945,7 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
           .sort((left, right) => right.object!.iat - left.object!.iat)
         for (const { record, object } of records) {
           if (!object || record.withdrawn || object.comment_type !== options.type) continue
-          const target = commentTarget(object)
+          const target = ndn.feedCommentTarget(object)
           if (!target || !related.has(target)) continue
           if (options.view === 'author' && !record.seen.author) continue
           if (options.view.startsWith('collector:') && !record.seen.collector) continue
@@ -856,6 +988,74 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
         rows.push({ objId, savedAt: at, visibility: kind === 'bookmark' ? state.bookmark.visibility : 'private', targetState: entry?.state === 'withdrawn' ? 'withdrawn' : entry && !entry.isLatest ? 'updated' : 'active' })
       }
       return rows.sort((left, right) => right.savedAt - left.savedAt)
+    },
+
+    async listVersions(objId: ObjId): Promise<VersionInfo[]> {
+      await delay()
+      const entry = entryOfObject(objId)
+      if (!entry) return db.objects.has(objId) ? [{ objId, version: 1, iat: db.objects.get(objId)!.object.iat * 1000, held: true, current: true }] : []
+      const current = latestHead(entry).current
+      return versionsOf(entry).map((version, index) => ({
+        objId: version,
+        version: index + 1,
+        iat: (db.objects.get(version)?.object.iat ?? 0) * 1000,
+        held: true,
+        current: version === current,
+        ...(hiddenVersions.has(version) ? { hidden: true } : {}),
+      }))
+    },
+
+    async listMentions(cursor?: string | null): Promise<MentionPage> {
+      await delay()
+      const rows = [...mentions].filter(mention => canRead(mention.objId, { kind: 'owner' })).sort((left, right) => right.at - left.at)
+      const { slice, nextCursor } = pageAfter(rows, cursor, mention => mention.objId, PAGE_SIZE)
+      return { items: slice, nextCursor }
+    },
+
+    async listDrafts(): Promise<DraftView[]> {
+      await delay()
+      return [...drafts.values()].sort((left, right) => right.updatedAt - left.updatedAt)
+    },
+
+    async getDraft(draftId: string): Promise<DraftView | null> {
+      await delay()
+      return drafts.get(draftId) ?? null
+    },
+
+    async saveDraft(draft: DraftInput, draftId?: string): Promise<DraftView> {
+      await delay()
+      const existing = draftId ? drafts.get(draftId) : undefined
+      runtimeCounter += 1
+      const view: DraftView = {
+        id: existing?.id ?? draftId ?? `draft-${runtimeCounter.toString(36)}`,
+        mode: draft.mode,
+        input: draft.input,
+        createdAt: existing?.createdAt ?? now(),
+        updatedAt: now(),
+        ...(draft.scheduleAt ? { scheduleAt: draft.scheduleAt } : {}),
+        state: draft.scheduleAt ? 'scheduled' : 'draft',
+        publishKey: existing?.publishKey ?? `publish-draft-${crypto.randomUUID()}`,
+      }
+      drafts.set(view.id, view)
+      emit('drafts')
+      return view
+    },
+
+    async deleteDraft(draftId: string): Promise<void> {
+      await delay()
+      drafts.delete(draftId)
+      emit('drafts')
+    },
+
+    async publishDraft(draftId: string): Promise<PublishTask> {
+      await delay()
+      return publishDraftNow(draftId)
+    },
+
+    async acceptTerms(termsVersion: number): Promise<void> {
+      await delay()
+      terms = { version: termsVersion, acceptedAt: now() }
+      emit('prefs')
     },
 
     async getProfile(did: Did, reader: ReaderIdentity): Promise<ProfileView | null> {
@@ -938,11 +1138,11 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
       return personal(objId)
     },
 
-    async quote(objId: ObjId, text: string, audience: AudienceSpec): Promise<PublishTask> {
+    async quote(objId: ObjId, text: string, audience: AudienceSpec, mentioned?: Did[]): Promise<PublishTask> {
       const view = card(objId)
       if (!view?.canRepost) throw new Error(`repost_blocked:${view?.repostBlockedReason}`)
       await delay()
-      const object: FeedObject = { kind: 'comment', comment_type: 'quote', publisher: db.owner, iat: Math.floor(now() / 1000), wraps: objId, content: { type: 'text', text } }
+      const object: ndn.FeedObject = { kind: 'comment', comment_type: 'quote', publisher: db.owner, iat: Math.floor(now() / 1000), wraps: objId, content: { type: 'text', text }, ...(mentioned?.length ? { mentions: { dids: mentioned } } : {}) }
       const { objId: created, entry } = createEntry(feedEntry(db.owner, nextKey('q')), object, audience, 'quote')
       interactionRecord(created, audience)
       const task: PublishTask = { key: `quote-${created}`, stage: 'published', entry: entry.entry, objId: created, delivery: { state: 'delivering', delivered: 0, total: deliveryTotal(audience) }, createdAt: now() }
@@ -953,12 +1153,12 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
       return task
     },
 
-    async comment(objId: ObjId, text: string): Promise<{ task: PublishTask; audience: AudienceSpec }> {
+    async comment(objId: ObjId, text: string, mentioned?: Did[]): Promise<{ task: PublishTask; audience: AudienceSpec }> {
       const target = entryOfObject(objId)
       const restricted = !!target && target.audience.kind !== 'public'
       const audience: AudienceSpec = restricted ? { kind: 'dids', dids: [target!.publisher] } : db.settings.defaultAudience
       await delay()
-      const object: FeedObject = { kind: 'comment', comment_type: 'text', publisher: db.owner, iat: Math.floor(now() / 1000), content: { type: 'text', text }, references: [{ relation: 'comment_on', object_id: objId }] }
+      const object: ndn.FeedObject = { kind: 'comment', comment_type: 'text', publisher: db.owner, iat: Math.floor(now() / 1000), content: { type: 'text', text }, references: [{ relation: 'comment_on', object_id: objId }], ...(mentioned?.length ? { mentions: { dids: mentioned } } : {}) }
       const { objId: created, entry } = createEntry(feedEntry(db.owner, nextKey('c')), object, audience, 'comment')
       db.records.set(created, { objId: created, seen: { author: false, collector: !restricted && audience.kind === 'public', push: false }, withdrawn: false })
       const task: PublishTask = { key: `comment-${created}`, stage: 'published', entry: entry.entry, objId: created, delivery: { state: 'delivering', delivered: 0, total: restricted ? 1 : deliveryTotal(audience) }, createdAt: now() }
@@ -983,7 +1183,7 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
         const record = db.records.get(objId)
         if (record) record.withdrawn = true
         const object = db.objects.get(objId)?.object
-        const target = object ? commentTarget(object) : undefined
+        const target = object ? ndn.feedCommentTarget(object) : undefined
         if (target && object?.comment_type && object.comment_type !== 'text' && object.comment_type !== 'quote') {
           const key = object.comment_type as 'like' | 'bookmark' | 'repost'
           const state = personal(target)[key]
@@ -1001,7 +1201,7 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
     retryPublish(key: string): Promise<PublishTask> {
       const stored = taskInputs.get(key)
       if (!stored) return Promise.reject(new Error('unknown_task'))
-      return startTask(key, stored.input, stored.shareOf)
+      return startTask(key, stored.input, stored.shareOf, undefined, stored.full)
     },
 
     async retryDelivery(entryUrl: EntryUrl): Promise<void> {
@@ -1021,8 +1221,24 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
       const current = latestHead(entry).current
       const previous = current ? db.objects.get(current)?.object : undefined
       if (!previous || !current) return null
-      const content: FeedContent | undefined = previous.content ? { ...previous.content, text } : { type: 'text', text }
+      const content: ndn.FeedContent | undefined = previous.content ? { ...previous.content, text } : { type: 'text', text }
       const objId = newObjectVersion(entry, { ...previous, content, base_on: current })
+      emit('published', 'profile', 'comments', 'reading')
+      return objId
+    },
+
+    async editEntry(entryUrl: EntryUrl, input: EditInput, options: { publicHistory: boolean }): Promise<ObjId | null> {
+      await delay()
+      const entry = db.entries.get(entryUrl)
+      if (!entry || entry.publisher !== db.owner || entry.kind !== 'post' || latestHead(entry).state === 'withdrawn') return null
+      const current = latestHead(entry).current
+      const previous = current ? db.objects.get(current)?.object : undefined
+      if (!previous || !current) return null
+      const { kind, comment_type, publisher, entry: entryField, references, source, publication_category } = previous
+      const next: ndn.FeedObject = { kind, comment_type, publisher, entry: entryField, references, source, publication_category, ...contentFromInput({ ...input, category: input.category ?? composeCategory(publication_category) }), ...(options.publicHistory ? { base_on: current } : {}), iat: 0 }
+      for (const key of Object.keys(next) as (keyof ndn.FeedObject)[]) if (next[key] === undefined) delete next[key]
+      if (!options.publicHistory) hiddenVersions.add(current)
+      const objId = newObjectVersion(entry, next)
       emit('published', 'profile', 'comments', 'reading')
       return objId
     },
@@ -1043,8 +1259,17 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
       emit('published', 'profile')
     },
 
-    shareCapture(objId: ObjId): Promise<PublishTask> {
-      return startTask(`share-${objId}`, { text: '', attachments: [], link: null, audience: db.settings.defaultAudience }, objId)
+    async shareTarget(captureId: ObjId): Promise<ShareTarget> {
+      await delay()
+      const capture = db.objects.get(captureId)?.object
+      if (!capture?.wraps) return { full_allowed: false, full_bytes: 0 }
+      const media = [capture.content?.cover, ...(capture.content?.media ?? []).map(part => part.object)].filter((objId): objId is ObjId => !!objId)
+      return { full_allowed: true, full_bytes: [capture.wraps, ...media].reduce((sum, objId) => sum + (db.files.get(objId)?.size ?? 0), 0) }
+    },
+
+    shareCapture(captureId: ObjId, { text, full, audience }: QuoteShareInput): Promise<PublishTask> {
+      if (!text.trim()) return Promise.reject(new Error('homestation.validation.commentEmpty'))
+      return startTask(`share-${captureId}`, { text: text.trim(), attachments: [], link: null, audience }, captureId, undefined, full)
     },
 
     async uploadAttachment(selected: File | readonly File[], kind: AttachmentInput['kind'], options?: UploadOptions): Promise<ObjId> {
@@ -1055,19 +1280,21 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
       const total = Array.isArray(selected) ? selected.reduce((sum, item) => sum + item.size, 0) : file.size
       options?.onProgress?.(total, total)
       const objId = registerMockAttachment(selected, kind === 'dir')
-      db.files.set(objId, { kind: 'file', name: file.name, meta: { mime: kind === 'dir' ? 'application/x-directory' : file.type || (kind === 'image' ? 'image/png' : kind === 'video' ? 'video/mp4' : kind === 'audio' ? 'audio/mp4' : 'application/octet-stream'), size: file.size, ...(kind === 'image' ? { width: 1600, height: 1200 } : { duration_ms: 42_000 }) } })
+      db.files.set(objId, { name: file.name, mime: kind === 'dir' ? 'application/x-directory' : file.type || (kind === 'image' ? 'image/png' : kind === 'video' ? 'video/mp4' : kind === 'audio' ? 'audio/mp4' : 'application/octet-stream'), size: file.size, ...(kind === 'image' ? { width: 1600, height: 1200 } : { duration_ms: 42_000 }) })
       return objId
     },
 
-    async fetchLinkPreview(url: string): Promise<{ title: string; summary: string }> {
+    async fetchLinkPreview(url: string): Promise<LinkPreviewResult> {
       await delay()
       const host = hostOf(url)
       const path = url.split('/').filter(Boolean).pop() ?? host
       const words = path.replace(/[-_]+/g, ' ').replace(/\.[a-z]+$/i, '').trim()
-      return { title: words ? words.charAt(0).toUpperCase() + words.slice(1) : host, summary: host }
+      const cover = fid(`og-image/${url}`)
+      db.files.set(cover, { name: `${host}.jpg`, mime: 'image/jpeg', size: 64_000, width: 1200, height: 630 })
+      return { title: words ? words.charAt(0).toUpperCase() + words.slice(1) : host, summary: host, cover }
     },
 
-    async resolveSourceInput(kind: 'follow' | 'url' | 'natural', text: string): Promise<SourceResolution> {
+    async resolveSourceInput(kind: SourceResolution['inputKind'], text: string): Promise<SourceResolution> {
       await delay()
       const query = text.trim()
       if (kind === 'follow') {
@@ -1088,29 +1315,12 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
           : { id: `src-${host}`, name: host, kind: isFeed ? 'rss' : 'website', url: query, basis: [], notify: 'unsupported', paused: false, credibility: known ? 'known_site' : 'unknown', updateMode: isFeed ? 'RSS poll every 30 min' : 'Spider crawl every hour' }
         return { inputKind: kind, input: query, candidates: [existingSource(candidate.did ?? '') ?? candidate], notifyHint: candidate.notify }
       }
-      const words = query.toLowerCase()
-      const mapped: SourceView[] = words.includes('second') || words.includes('二手') || words.includes('used')
-        ? [
-            { id: `src-nl-${runtimeCounter}-craigslist`, name: 'Craigslist SF · for sale', kind: 'website', url: 'https://sfbay.craigslist.org/search/sss', basis: [], notify: 'unsupported', paused: false, credibility: 'known_site', updateMode: 'Agent-maintained crawl' },
-            { id: `src-nl-${runtimeCounter}-nextdoor`, name: 'Nextdoor · Free & for sale', kind: 'channel', url: 'https://nextdoor.com', basis: [], notify: 'unsupported', paused: false, credibility: 'unknown', updateMode: 'Agent-maintained crawl' },
-          ]
-        : [
-            { id: `src-nl-${runtimeCounter}-news`, name: `News search · ${query.slice(0, 32)}`, kind: 'rss', url: `https://news.example/search?q=${encodeURIComponent(query)}`, basis: [], notify: 'unsupported', paused: false, credibility: 'unknown', updateMode: 'Agent-maintained search' },
-            { id: `src-nl-${runtimeCounter}-social`, name: `Public posts · ${query.slice(0, 32)}`, kind: 'channel', basis: [], notify: 'unsupported', paused: false, credibility: 'unknown', updateMode: 'Agent-maintained crawl' },
-            { id: `src-nl-${runtimeCounter}-hs`, name: 'HomeStation collectors · Open Index', kind: 'website', url: 'https://open-index.example', basis: [], notify: 'unsupported', paused: false, credibility: 'known_site', updateMode: 'Collector query' },
-          ]
-      runtimeCounter += 1
-      return { inputKind: kind, input: query, candidates: mapped, notifyHint: 'unsupported', intentText: query }
+      throw new Error('homestation.validation.sourceEmpty')
     },
 
     async follow(resolution: SourceResolution): Promise<SourceView[]> {
       await delay()
       const added: SourceView[] = []
-      let intentId: string | undefined
-      if (resolution.inputKind === 'natural') {
-        intentId = `intent-${db.intents.length + 1}-${runtimeCounter}`
-        db.intents.push({ id: intentId, text: resolution.intentText ?? resolution.input, sourceIds: resolution.candidates.map(candidate => candidate.id), status: 'mapping', updatedAt: now() })
-      }
       for (const candidate of resolution.candidates) {
         const existing = db.sources.find(source => source.id === candidate.id || (!!candidate.did && source.did === candidate.did))
         if (existing) {
@@ -1118,7 +1328,7 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
           added.push(existing)
           continue
         }
-        const source: SourceView = { ...candidate, basis: ['active'], notify: candidate.kind === 'person' ? 'pending' : 'unsupported', intentId }
+        const source: SourceView = { ...candidate, basis: ['active'], notify: candidate.kind === 'person' ? 'pending' : 'unsupported' }
         db.sources.push(source)
         added.push(source)
       }
@@ -1126,8 +1336,6 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
       window.setTimeout(() => {
         for (const source of added) if (source.notify === 'pending') source.notify = 'acknowledged'
         for (const source of added) if (!source.lastSuccessAt) source.lastSuccessAt = Date.now()
-        const intent = intentId ? db.intents.find(entry => entry.id === intentId) : undefined
-        if (intent) intent.status = 'collecting'
         emit('sources')
       }, 1200)
       return added
@@ -1143,8 +1351,6 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
         return 'friend_basis'
       }
       db.sources = db.sources.filter(entry => entry.id !== sourceId)
-      for (const intent of db.intents) intent.sourceIds = intent.sourceIds.filter(id => id !== sourceId)
-      db.intents = db.intents.filter(intent => intent.sourceIds.length > 0)
       emit('sources', 'candidates')
       return 'removed'
     },
@@ -1156,10 +1362,79 @@ export function createHomeStationStore(scenario: StoreScenario = { empty: false,
       emit('sources')
     },
 
-    async listSources(): Promise<{ sources: SourceView[]; intents: MockDb['intents'] }> {
+    async listSources(): Promise<{ sources: SourceView[] }> {
       await delay()
-      return { sources: db.sources.map(source => ({ ...source })), intents: db.intents.map(intent => ({ ...intent })) }
+      return { sources: db.sources.map(source => ({ ...source })) }
     },
+    async listSourceItems(source: { kind: 'spider' | 'homestation'; id: string }, cursor?: string | null): Promise<SourceItemsPage> {
+      return guarded('source-items', () => {
+        // Spider objects carry their source id; HomeStation's own sources are named in why an item is in the feed.
+        const spider = source.kind === 'spider' ? db.inbox.filter(item => item.source.id === source.id) : []
+        const ids = source.kind === 'spider'
+          ? spider.map(item => item.objId)
+          : db.reading.filter(entry => entry.reason.refs.some(ref => ref.kind === 'source' && ref.id === source.id)).map(entry => entry.objId)
+        const rows = ids
+          .filter(objId => !db.replaced.has(objId))
+          .map(objId => ({
+            objId,
+            at: db.objects.get(objId)!.object.iat * 1000,
+            lists: [...(db.reading.some(entry => entry.objId === objId) ? [{ id: 'feed' }] : []), ...threadMock.threadsOf(objId)],
+          }))
+          .sort((left, right) => right.at - left.at)
+        const { slice, nextCursor } = pageAfter(rows, cursor, row => row.objId, PAGE_SIZE)
+        const title = source.kind === 'spider' ? spider[0]?.source.title ?? null : db.sources.find(entry => entry.id === source.id)?.name ?? null
+        return { title, total: rows.length, items: slice, nextCursor }
+      })
+    },
+
+    listThreads: () => guarded('threads', () => threadMock.listThreads()),
+    getThread: (threadId: string) => guarded('thread', () => threadMock.getThread(threadId)),
+    async listThread(threadId: string, cursor?: string | null) {
+      return guarded('thread-items', () => threadMock.listThread(threadId, cursor))
+    },
+    recommendedTopics: () => guarded('recommended', () => threadMock.recommendedTopics()),
+    async draftThread(input: ({ query: string } | { topic: string }) & { lang?: string }) {
+      await delay()
+      return threadMock.draftThread(input)
+    },
+    async testRule(rule: RuleDraft) {
+      await sleep(150)
+      return threadMock.testRule(rule)
+    },
+    async createThread(input: { query: string; name?: string; rule: RuleDraft }) {
+      await delay()
+      const result = await threadMock.createThread(input)
+      emit('threads')
+      return result
+    },
+    async updateThread(threadId: string, patch: { name?: string; query?: string }) {
+      await delay()
+      await threadMock.updateThread(threadId, patch)
+      emit('threads')
+    },
+    async putRule(rule: RuleDraft & { list: string }) {
+      await delay()
+      const result = await threadMock.putRule(rule)
+      emit('threads')
+      return result
+    },
+    async deleteThread(threadId: string) {
+      await delay()
+      await threadMock.deleteThread(threadId)
+      emit('threads')
+    },
+    async removeThreadItem(threadId: string, objId: ObjId) {
+      await threadMock.removeThreadItem(threadId, objId)
+      emit('threads')
+      await delay()
+    },
+    async setThreadFollow(threadId: string, follow: Omit<ThreadFollow, 'since'> | null) {
+      await delay()
+      const thread = threadMock.setFollow(threadId, follow)
+      emit('threads')
+      return thread
+    },
+    async markOpened() {},
 
     async setMuteRule(rule: MuteRule, on: boolean): Promise<void> {
       const same = (candidate: MuteRule) => candidate.kind === rule.kind && (candidate.kind === 'person' ? candidate.did === (rule as Extract<MuteRule, { kind: 'person' }>).did : candidate.groupId === (rule as Extract<MuteRule, { kind: 'group' }>).groupId)

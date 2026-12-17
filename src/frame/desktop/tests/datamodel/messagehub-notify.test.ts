@@ -1,6 +1,8 @@
-import { isStatusMessageObject, messageNotify, notifySessionCategory, NOTIFY_INTENT, type MessageObject, type NotifyMessageData } from '../../src/app/messagehub/protocol/msgobj.ts'
-import { creationReason, isMessageActivity, selectDefaultSession, sessionAccess, sortSessions, defaultPreferences } from '../../src/app/messagehub/sessionModel.ts'
-import { conversationInputState } from '../../src/app/messagehub/conversation/input/inputState.ts'
+import { NOTIFY_INTENT, notifyCategoryFromSessionId, type NotifyMessageData } from 'buckyos'
+import { isStatusMessageObject, messageNotify, type MessageObject } from '../../src/components/conversation/model/msgobj.ts'
+import { creationReason, selectDefaultSession, sessionAccess, sortSessions, defaultPreferences } from '../../src/app/messagehub/sessionModel.ts'
+import { isMessageActivity } from '../../src/components/conversation/model/activity'
+import { conversationInputState } from '../../src/components/conversation/input/inputState.ts'
 import { projectOwner, summarizeMessage, type ProjectionLabels } from '../../src/app/messagehub/api/projection.ts'
 import type { SessionSummary } from '../../src/app/messagehub/datamodel/sessionApi.ts'
 import { committedApp, notifyFilterMatches, notifyTaskResult, resultOption, validateNotifyAnswer, type NotifyView } from '../../src/app/messagehub/notify/model.ts'
@@ -25,6 +27,17 @@ function notifyMsg(id: string, home: boolean, at = now, extra: Partial<MessageOb
   return { from: home ? ZONE : AGENT, to: [ME], kind: 'notify', created_at_ms: at, ui_message_id: `${id}-${home ? 'home' : 'copy'}`, ui_record: { msgId: `obj-${id}-${home}`, recordId: `${id}-${home}` }, content: { title: 'Which branch?', format: 'text/plain', content: 'Which branch?\nPick one\n处理：https://zone.test/messagehub?notify=' + id, machine: { intent: NOTIFY_INTENT, data: data(id, home) as never } }, ...extra }
 }
 
+Deno.test('a private question is actionable only as the matching Agent and an interruption stays a status line', () => {
+  const message = notifyMsg('question', false, now, { kind: 'chat' })
+  message.content.machine = { intent: 'buckyos.agent.question', data: data('question', false, { source: { agent_did: AGENT, event_type: 'agent.question' } }) as never }
+  equal(messageNotify(message)?.task_id, 'task-question')
+  equal(isStatusMessageObject(message), false)
+  equal(messageNotify({ ...message, from: ZONE }), undefined)
+  message.content.machine = { intent: 'opendan.turn.interrupted', data: {} as never }
+  equal(isStatusMessageObject(message), true)
+  equal(messageNotify(message), undefined)
+})
+
 Deno.test('a buckyos.notify message is a card: parsed, counted as activity, never a status pill', () => {
   const home = notifyMsg('nt-1', true)
   const parsed = messageNotify(home)
@@ -43,7 +56,7 @@ Deno.test('a buckyos.notify message is a card: parsed, counted as activity, neve
   // Unknown controls and malformed options are dropped; an unknown level reads as normal.
   const odd = messageNotify({ ...home, content: { ...home.content, machine: { intent: NOTIFY_INTENT, data: { ...data('x', true), level: 'loud', prompt: { title: 'T', controls: [{ kind: 'slider', id: 'v' }, { kind: 'choice', id: 'option', options: [{ value: 'a' }, { value: 'b', label: 'B' }] }] } } as never } } })
   equal([odd?.level, odd?.prompt.controls], ['normal', [{ kind: 'choice', id: 'option', options: [{ value: 'b', label: 'B' }], multiple: false, required: false }]])
-  equal([notifySessionCategory('sysnotify:todo'), notifySessionCategory('sysnotify:spam'), notifySessionCategory('dm:x')], ['todo', undefined, undefined])
+  equal([notifyCategoryFromSessionId('sysnotify:todo'), notifyCategoryFromSessionId('sysnotify:spam'), notifyCategoryFromSessionId('dm:x')], ['todo', null, null])
   equal(summarizeMessage(home, { previewUnavailable: '?' } as ProjectionLabels), 'Which branch?')
 })
 
@@ -61,7 +74,7 @@ function notifySummary(category: string, at: number | null, unread = 0, title = 
 Deno.test('the notification sessions project into one System notifications entity, ordered by category, empty ones hidden', () => {
   const summaries = [notifySummary('app', now - 10, 2), notifySummary('agent', now - 50, 1, 'Agent'), notifySummary('todo', null, 0, '待办')]
   // The zone's username would hide a did:web account; the notification sender never is.
-  const projected = projectOwner({ ownerDid: ME, summaries, contacts: [], agentDids: [AGENT], personalTitles: {}, groups: {}, groupSessionTitles: {}, policies: {}, labels, hiddenAccounts: { dids: [ME], usernames: ['zone'] } })
+  const projected = projectOwner({ ownerDid: ME, summaries, contacts: [], agentDids: [AGENT], personalTitles: {}, groups: {}, groupSessionTitles: {}, labels, hiddenAccounts: { dids: [ME], usernames: ['zone'] } })
   const entity = projected.entities.find(item => item.id === ZONE)
   equal([entity?.systemNotify, entity?.type, entity?.name, entity?.domain, entity?.unreadCount, entity?.sessionCount], [true, 'service', 'System notifications', 'managed', 3, 2])
   const sessions = projected.sessionsByEntity.get(ZONE) ?? []
@@ -72,7 +85,7 @@ Deno.test('the notification sessions project into one System notifications entit
   equal(selectDefaultSession(entity!, sessions)?.id, 'sysnotify:agent')
   // Nothing can be sent or created there.
   equal([sessionAccess(OWN, sessions[0], false).mode, sessionAccess(OWN, sessions[0], false).readOnlyReason, sessionAccess(OWN, sessions[0], false).canEditSharedState], ['read_only', 'system_notify', false])
-  equal(creationReason(OWN, entity!, 'allow', { kind: 'native', targetDid: ZONE }), 'system_notify')
+  equal(creationReason(OWN, entity!, { kind: 'native', targetDid: ZONE }), 'system_notify')
   equal(sessionAccess({ viewerDid: ME, ownerDid: AGENT, mode: 'observe' }, { ...sessions[0], ownerDid: AGENT }, false).readOnlyReason, 'agent_observer')
 })
 
@@ -125,6 +138,19 @@ class FakeBackend implements NotifyBackend {
   async submitter() { return 'alice' }
   now() { return now }
 }
+
+Deno.test('reconnecting clears stale even when the notification did not change', async () => {
+  const backend = new FakeBackend()
+  const watch = new NotifyWatch(backend)
+  const original = backend.get.bind(backend)
+  equal((await watch.load('nt-1')).stale, false)
+  backend.get = async () => { throw Error('offline') }
+  const cached = await watch.load('nt-1')
+  equal([cached.stale, cached.view?.status], [true, 'open'])
+  backend.get = original
+  const fresh = await watch.load('nt-1')
+  equal([fresh.stale, fresh.view?.status], [false, 'open'])
+})
 
 Deno.test('every card of one notification reads one entry; a hint brings the final state to all of them', async () => {
   const backend = new FakeBackend()

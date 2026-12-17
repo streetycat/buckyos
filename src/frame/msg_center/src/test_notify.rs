@@ -1,6 +1,7 @@
 use crate::msg_box_db::MsgBoxDbMgr;
 use crate::msg_center::MessageCenter;
 use crate::notify::NotifyTasks;
+use crate::notify_apps::InstalledApp;
 use crate::owner_session::{serve_with_request_identity, SessionTokenVerifier, ZoneAgentInfo};
 use async_trait::async_trait;
 use buckyos_api::*;
@@ -71,6 +72,33 @@ impl SessionTokenVerifier for Verifier {
             allow_group: false,
         }))
     }
+
+    async fn installed_app(&self, id: &AppInstanceId) -> Result<Option<InstalledApp>, RPCErrors> {
+        Ok((id.app_id().as_str() != "gone.example.com").then(|| installed(id)))
+    }
+
+    async fn installed_apps(&self, user_id: &str) -> Result<Vec<InstalledApp>, RPCErrors> {
+        Ok(match user_id {
+            "alice" => ["notes", "silent", "unapproved"]
+                .iter()
+                .map(|app| installed(&format!("{app}@alice").parse().unwrap()))
+                .collect(),
+            _ => Vec::new(),
+        })
+    }
+}
+
+/// `silent…` does not declare notifications, `unapproved…` was installed
+/// without them.
+fn installed(id: &AppInstanceId) -> InstalledApp {
+    let app = id.app_id().as_str();
+    InstalledApp {
+        app_instance_id: id.clone(),
+        show_name: app.to_string(),
+        app_icon_url: None,
+        declared: !app.starts_with("silent"),
+        approved: !app.starts_with("silent") && !app.starts_with("unapproved"),
+    }
 }
 
 fn token(sub: &str, kind: TokenPrincipalKind, target: AuthTarget) -> RPCContext {
@@ -118,6 +146,15 @@ fn app_ctx(app: &str, user: &str) -> RPCContext {
 
 fn agent_ctx() -> RPCContext {
     app_ctx("jarvis.test.buckyos.io", "alice")
+}
+
+/// A user in the pages of an App.
+fn user_in_app(app: &str, owner: &str, user: &str) -> RPCContext {
+    token(
+        user,
+        TokenPrincipalKind::User,
+        AuthTarget::app(format!("{app}@{owner}").parse().unwrap()),
+    )
 }
 
 fn user_ctx(user: &str) -> RPCContext {
@@ -490,11 +527,18 @@ async fn categories_and_permissions_follow_the_caller() {
 async fn levels_decide_copies_and_where_unread_lands() {
     let env = env().await;
     let c = &env.center;
-    // No conversation yet: only the home record, unread.
+    // No conversation yet: it starts the default one.
     let lonely = send(c, work_question("q0", NotifyLevel::Normal), agent_ctx()).await.unwrap();
-    assert!(lonely.deliveries.is_empty());
+    assert_eq!(lonely.deliveries.len(), 1);
+    assert!(lonely.deliveries[0].ok);
+    let default = lonely.deliveries[0].session_id.clone();
+    assert!(session_records(c, &jarvis(), &default).await.iter().any(|r| r.msg_kind == MsgObjKind::Event));
     let home = lonely.home.unwrap();
-    assert_eq!(record(c, &alice(), &home.record_id).await.state, RecipientState::Unread);
+    assert_eq!(
+        record(c, &alice(), &home.record_id).await.state,
+        RecipientState::Read,
+        "unread lands on the copy"
+    );
 
     user_says(c, &alice(), "chat-a", next_ms()).await;
     user_says(c, &alice(), "chat-b", next_ms()).await;
@@ -526,11 +570,14 @@ async fn levels_decide_copies_and_where_unread_lands() {
 
     let timely = send(c, work_question("q3", NotifyLevel::Timely), agent_ctx()).await.unwrap();
     let sessions: Vec<&str> = timely.deliveries.iter().map(|d| d.session_id.as_str()).collect();
-    assert_eq!(sessions, vec!["chat-a", "tg:jarvis-bot:777"]);
-    assert_eq!(timely.deliveries[1].platform, "telegram");
+    assert_eq!(sessions, vec!["chat-a", default.as_str()], "not the most recent conversation");
 
     let urgent = send(c, work_question("q4", NotifyLevel::Urgent), agent_ctx()).await.unwrap();
-    assert_eq!(urgent.deliveries.len(), 3);
+    let mut sessions: Vec<&str> = urgent.deliveries.iter().map(|d| d.session_id.as_str()).collect();
+    sessions.sort();
+    let mut all = vec!["chat-a", "chat-b", "tg:jarvis-bot:777", default.as_str()];
+    all.sort();
+    assert_eq!(sessions, all, "every conversation and the default");
     assert_eq!(
         record(c, &alice(), &urgent.home.unwrap().record_id).await.state,
         RecipientState::Unread
@@ -569,7 +616,535 @@ async fn levels_decide_copies_and_where_unread_lands() {
     assert_eq!(delivered[0].reply_route.to_session.as_deref(), Some("chat-a"));
     assert_eq!(delivered[0].options.len(), 2);
     let tg_obs = session_records(c, &jarvis(), "tg:jarvis-bot:777").await;
-    assert_eq!(tg_obs.iter().filter(|r| r.msg_kind == MsgObjKind::Event).count(), 2);
+    assert_eq!(tg_obs.iter().filter(|r| r.msg_kind == MsgObjKind::Event).count(), 1, "urgent");
+}
+
+#[tokio::test]
+async fn notifications_follow_the_default_session() {
+    let env = env().await;
+    let c = &env.center;
+    let tg = DID::new("msgtunnel", "777.user.tg-main");
+    c.register_tunnel("tg-main".into(), DID::new("bns", "tg-box"), "telegram".into())
+        .unwrap();
+    user_says(c, &alice(), "chat-a", next_ms()).await;
+    user_says(c, &tg, "tg:jarvis-bot:777", next_ms()).await;
+    user_says(c, &alice(), "chat-b", next_ms()).await;
+    let goal = |key: &str, level: NotifyLevel| {
+        let mut req = work_question(key, level);
+        req.source = Some(NotifySource { goal_id: Some("goal-1".into()), ..Default::default() });
+        req
+    };
+    let copies = |view: &NotifyView| -> Vec<String> {
+        assert!(view.deliveries.iter().all(|d| d.ok));
+        view.deliveries.iter().map(|d| d.session_id.clone()).collect()
+    };
+    let list = |ctx: RPCContext| {
+        c.handle_list_conversations(
+            MsgCenterListConversationsReq { owner: alice(), peer_did: jarvis() },
+            ctx,
+        )
+    };
+    let set = |to: String, to_session: Option<&str>, ctx: RPCContext| {
+        c.handle_set_default_session(
+            MsgCenterSetDefaultSessionReq {
+                owner: alice(),
+                peer_did: jarvis(),
+                to,
+                to_session: to_session.map(str::to_string),
+            },
+            ctx,
+        )
+    };
+
+    // Never set: the service picks one, and they follow it.
+    let known = list(user_ctx("alice")).await.unwrap();
+    assert_eq!(known.default, None);
+    assert_eq!(
+        known.conversations.iter().map(|x| x.session_id.as_str()).collect::<Vec<_>>(),
+        ["chat-b", "tg:jarvis-bot:777", "chat-a"]
+    );
+    let v = send(c, goal("d0", NotifyLevel::Normal), agent_ctx()).await.unwrap();
+    let picked = list(user_ctx("alice")).await.unwrap().default.unwrap().session_id;
+    assert_eq!(copies(&v), [picked.clone()]);
+    // A Goal does not speak for the chat it was created in.
+    let of_chat = |key: &str| {
+        let mut req = work_question(key, NotifyLevel::Normal);
+        req.source.as_mut().unwrap().goal_id = Some("goal-2".into());
+        req
+    };
+    let v = send(c, of_chat("d0-chat"), agent_ctx()).await.unwrap();
+    assert_eq!(copies(&v), [picked.clone()]);
+    let v = send(c, goal("d1", NotifyLevel::Timely), agent_ctx()).await.unwrap();
+    assert_eq!(copies(&v), [picked.clone()]);
+
+    // Only the owner sets it, and only to a conversation there is.
+    assert!(set(tg.to_string(), Some("tg:jarvis-bot:777"), user_ctx("bob")).await.is_err());
+    assert!(set(tg.to_string(), Some("tg:jarvis-bot:778"), user_ctx("alice")).await.is_err());
+    assert!(set(alice().to_string(), Some("nowhere"), user_ctx("alice")).await.is_err());
+    assert!(list(user_ctx("bob")).await.is_err());
+    let default = set(tg.to_string(), Some("tg:jarvis-bot:777"), user_ctx("alice")).await.unwrap();
+    assert_eq!((default.session_id.as_str(), default.platform.as_str()), ("tg:jarvis-bot:777", "telegram"));
+    assert_eq!(list(user_ctx("alice")).await.unwrap().default, Some(default));
+
+    let v = send(c, goal("d2", NotifyLevel::Normal), agent_ctx()).await.unwrap();
+    assert_eq!(copies(&v), ["tg:jarvis-bot:777"]);
+    let v = send(c, of_chat("d2-chat"), agent_ctx()).await.unwrap();
+    assert_eq!(copies(&v), ["tg:jarvis-bot:777"]);
+    assert_eq!(
+        record(c, &alice(), &v.home.unwrap().record_id).await.state,
+        RecipientState::Read,
+        "unread lands on the copy"
+    );
+    let v = send(c, goal("d3", NotifyLevel::Timely), agent_ctx()).await.unwrap();
+    assert_eq!(copies(&v), ["tg:jarvis-bot:777"]);
+    let v = send(c, work_question("d4", NotifyLevel::Normal), agent_ctx()).await.unwrap();
+    assert_eq!(copies(&v), ["chat-a"], "a source conversation keeps it");
+    let v = send(c, work_question("d5", NotifyLevel::Timely), agent_ctx()).await.unwrap();
+    assert_eq!(copies(&v), ["chat-a", "tg:jarvis-bot:777"]);
+    let mut question = work_question("ask:run:tunnel", NotifyLevel::Timely);
+    question.source.as_mut().unwrap().event_type = Some("agent.question".into());
+    let view = send(c, question, agent_ctx()).await.unwrap();
+    assert!(view.home.is_none());
+    assert_eq!(copies(&view), ["chat-a", "tg:jarvis-bot:777"]);
+    let anchor = view.question.unwrap();
+    let delivery = &view.deliveries[1];
+    let copy = c.get_message_internal(ObjIdOf(delivery.msg_id.as_ref().unwrap())).await.unwrap().unwrap();
+    assert_eq!(copy.kind, MsgObjKind::Chat);
+    let query = notify_query(&[("entityId", &anchor.from), ("sessionId", &anchor.session_id), ("messageId", &anchor.msg_id)]);
+    assert!(copy.content.content.contains(&format!("https://test.buckyos.io/messagehub?{query}")));
+    let v = send(c, goal("d6", NotifyLevel::Quiet), agent_ctx()).await.unwrap();
+    assert!(copies(&v).is_empty());
+    let v = send(c, goal("d7", NotifyLevel::Urgent), agent_ctx()).await.unwrap();
+    assert_eq!(v.deliveries.len(), 3, "the default is one of them");
+    let v = send(c, NotifySendReq::notice("alice", "Backup", "", "d8"), app_ctx("notes", "alice"))
+        .await
+        .unwrap();
+    assert!(copies(&v).is_empty(), "no Agent's notification");
+
+    // Notifications in it do not push the conversation out of the list.
+    for n in 0..40 {
+        send(c, goal(&format!("flood-{n}"), NotifyLevel::Normal), agent_ctx()).await.unwrap();
+    }
+    assert_eq!(list(user_ctx("alice")).await.unwrap().conversations.len(), 3);
+
+    // A new chat made the default: it gets them before a word was said in it.
+    let created = c
+        .handle_create_session(
+            MsgCenterCreateSessionReq {
+                owner: alice(),
+                peer_did: jarvis(),
+                session_id: None,
+                title: Some("Fresh".into()),
+                binding: None,
+                origin: None,
+                set_default: true,
+                memory_mode: SessionMemoryMode::NoWrite,
+            },
+            user_ctx("alice"),
+        )
+        .await
+        .unwrap();
+    let default = list(user_ctx("alice")).await.unwrap().default.unwrap();
+    assert_eq!((&default.session_id, default.platform.as_str()), (&created.session_id, "native"));
+    // The Agent reads how the owner created it; another one's Agent does not.
+    let state = c
+        .handle_get_session_state(alice(), created.session_id.clone(), agent_ctx())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.memory_mode, SessionMemoryMode::NoWrite);
+    assert!(c
+        .handle_get_session_state(bob(), created.session_id.clone(), agent_ctx())
+        .await
+        .is_err());
+    let v = send(c, goal("d9", NotifyLevel::Normal), agent_ctx()).await.unwrap();
+    assert_eq!(copies(&v), [created.session_id.clone()]);
+    assert_eq!((v.deliveries[0].to.as_str(), v.deliveries[0].platform.as_str()), (alice().to_string().as_str(), "native"));
+    assert_eq!(v.deliveries[0].to_session.as_deref(), Some(created.session_id.as_str()));
+    let seen = session_records(c, &jarvis(), &created.session_id).await;
+    assert_eq!(seen.iter().filter(|r| r.msg_kind == MsgObjKind::Event).count(), 1);
+
+    // Archiving keeps it. Deleted, the next one is created by whoever asks
+    // for it first: here a notification.
+    c.handle_archive_session(alice(), created.session_id.clone(), user_ctx("alice")).await.unwrap();
+    assert!(list(user_ctx("alice")).await.unwrap().default.is_some());
+    c.handle_delete_session(alice(), created.session_id.clone(), user_ctx("alice")).await.unwrap();
+    assert_eq!(list(user_ctx("alice")).await.unwrap().default, None);
+    let v = send(c, goal("d9-deleted", NotifyLevel::Normal), agent_ctx()).await.unwrap();
+    let replaced = list(user_ctx("alice")).await.unwrap().default.unwrap();
+    assert_ne!(replaced.session_id, created.session_id);
+    assert_eq!(copies(&v), [replaced.session_id.clone()]);
+    let own = c
+        .handle_get_session_state(alice(), replaced.session_id.clone(), user_ctx("alice"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(own.registered && own.peer_did == Some(jarvis()) && own.origin.as_deref() == Some("manual"));
+
+    // A default whose tunnel is gone does not swallow anything: the main
+    // native chat stands in.
+    set(tg.to_string(), Some("tg:jarvis-bot:777"), user_ctx("alice")).await.unwrap();
+    c.clear_tunnel_registry();
+    let v = send(c, goal("d10", NotifyLevel::Normal), agent_ctx()).await.unwrap();
+    assert_eq!(copies(&v), [picked]);
+    assert_eq!(list(user_ctx("alice")).await.unwrap().default.unwrap().session_id, "tg:jarvis-bot:777");
+}
+
+#[tokio::test]
+async fn there_always_is_a_default_session() {
+    let env = env().await;
+    let c = &env.center;
+    let get_as = |native: bool, ctx: RPCContext| {
+        c.handle_get_default_session(
+            MsgCenterGetDefaultSessionReq { owner: alice(), peer_did: jarvis(), native },
+            ctx,
+        )
+    };
+    let get = || async { get_as(false, user_ctx("alice")).await.unwrap() };
+    let create = |title: &str| {
+        c.handle_create_session(
+            MsgCenterCreateSessionReq {
+                owner: alice(),
+                peer_did: jarvis(),
+                session_id: None,
+                title: Some(title.into()),
+                binding: None,
+                origin: None,
+                set_default: false,
+                memory_mode: SessionMemoryMode::Normal,
+            },
+            user_ctx("alice"),
+        )
+    };
+    let delete = |sid: &str| c.handle_delete_session(alice(), sid.to_string(), user_ctx("alice"));
+    let goal = |key: &str| {
+        let mut req = work_question(key, NotifyLevel::Normal);
+        req.source = Some(NotifySource { goal_id: Some("goal-1".into()), ..Default::default() });
+        req
+    };
+    assert!(get_as(false, user_ctx("bob")).await.is_err());
+    assert!(get_as(false, agent_ctx()).await.is_err(), "an Agent creates no session of its owner");
+
+    // The earliest chat the user started, not an App's.
+    let app = create("in an App").await.unwrap();
+    c.handle_update_owner_ui_session_state(
+        alice(),
+        app.session_id.clone(),
+        "ui.source".into(),
+        json!("aiworkspace"),
+        user_ctx("alice"),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+    let first = create("first").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+    let second = create("second").await.unwrap();
+    let default = get().await;
+    assert_eq!(default.session_id, first.session_id);
+    assert_eq!(get().await, default, "asking again changes nothing");
+    let v = send(c, goal("g1"), agent_ctx()).await.unwrap();
+    assert_eq!(v.deliveries[0].session_id, first.session_id);
+
+    // Deleted: a new chat, not one of the others; as often as it happens.
+    let mut seen = vec![first.session_id.clone(), second.session_id.clone(), app.session_id.clone()];
+    let mut current = default;
+    for _ in 0..2 {
+        delete(&current.session_id).await.unwrap();
+        current = get().await;
+        assert!(!seen.contains(&current.session_id), "{}", current.session_id);
+        seen.push(current.session_id.clone());
+    }
+    // Deleting another chat does not touch it.
+    delete(&second.session_id).await.unwrap();
+    assert_eq!(get().await, current);
+
+    // Also where the process ended before the deletion reached the default.
+    let key = format!("default:{}", jarvis().to_string());
+    let row = c
+        .msg_box_db
+        .get_owner_ui_session_state(&alice(), &key, "default_session")
+        .await
+        .unwrap()
+        .unwrap();
+    delete(&current.session_id).await.unwrap();
+    c.msg_box_db
+        .upsert_owner_ui_session_state(&alice(), &key, "default_session", &row.value, next_ms())
+        .await
+        .unwrap();
+    let before = current.session_id.clone();
+    current = get().await;
+    assert_ne!(current.session_id, before);
+
+    // Calls at the same time agree.
+    delete(&current.session_id).await.unwrap();
+    let (a, b) = tokio::join!(get(), get());
+    assert_eq!(a, b);
+
+    // A tunnel conversation as the default: a writable chat is another call,
+    // which leaves the default alone.
+    let tg = DID::new("msgtunnel", "777.user.tg-main");
+    c.register_tunnel("tg-main".into(), DID::new("bns", "tg-box"), "telegram".into())
+        .unwrap();
+    user_says(c, &tg, "tg:jarvis-bot:777", next_ms()).await;
+    c.handle_set_default_session(
+        MsgCenterSetDefaultSessionReq {
+            owner: alice(),
+            peer_did: jarvis(),
+            to: tg.to_string(),
+            to_session: Some("tg:jarvis-bot:777".into()),
+        },
+        user_ctx("alice"),
+    )
+    .await
+    .unwrap();
+    let default = get().await;
+    assert_eq!(default.session_id, "tg:jarvis-bot:777");
+    let writable = get_as(true, user_ctx("alice")).await.unwrap();
+    assert_eq!((&writable.session_id, writable.platform.as_str()), (&a.session_id, "native"));
+    assert_eq!(get().await, default);
+
+    // Without any chat with the peer one is created.
+    let other = c
+        .handle_get_default_session(
+            MsgCenterGetDefaultSessionReq { owner: alice(), peer_did: bob(), native: false },
+            user_ctx("alice"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(other.platform, "native");
+}
+
+fn code_of<T: std::fmt::Debug>(result: Result<T, RPCErrors>) -> String {
+    match result {
+        Err(RPCErrors::Detailed(detail)) => detail.code,
+        other => panic!("expected a detailed error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_app_notifies_when_it_declares_it_and_the_user_has_not_turned_it_off() {
+    let env = env().await;
+    let c = &env.center;
+    let notice = |key: &str| NotifySendReq::notice("alice", "Hello", "", key);
+    let set = |ctx: RPCContext, app: &str, enabled: bool| {
+        let params = json!({ "app_instance_id": app, "enabled": enabled });
+        async move { call::<NotifyApp>(c, METHOD_NOTIFY_SET_APP, params, ctx).await }
+    };
+
+    send(c, notice("1"), app_ctx("notes", "alice")).await.unwrap();
+    send(c, notice("2"), user_in_app("notes", "alice", "alice")).await.unwrap();
+    for ctx in [app_ctx("silent", "alice"), user_in_app("silent", "alice", "alice")] {
+        assert_eq!(code_of(send(c, notice("3"), ctx).await), NOTIFY_ERR_NOT_DECLARED);
+    }
+    assert_eq!(
+        code_of(send(c, notice("3"), app_ctx("gone.example.com", "alice")).await),
+        NOTIFY_ERR_NOT_DECLARED
+    );
+    assert_eq!(
+        code_of(send(c, notice("3"), app_ctx("unapproved", "alice")).await),
+        NOTIFY_ERR_DISABLED
+    );
+    // System services, the pages of the system, an Agent and its own page are not checked.
+    for (key, ctx) in [
+        ("s1", system_ctx()),
+        ("s2", user_ctx("alice")),
+        ("s3", agent_ctx()),
+        ("s4", user_in_app("jarvis.test.buckyos.io", "alice", "alice")),
+    ] {
+        send(c, notice(key), ctx).await.unwrap();
+    }
+
+    let off = set(user_ctx("alice"), "notes@alice", false).await.unwrap();
+    assert!(off.declared && !off.enabled && off.last_sent_at_ms.is_some());
+    assert_eq!(
+        code_of(send(c, notice("4"), app_ctx("notes", "alice")).await),
+        NOTIFY_ERR_DISABLED
+    );
+    // Another user's choice is their own; what was sent stays readable and withdrawable.
+    let to_bob = send(
+        c,
+        NotifySendReq::notice("bob", "Hello", "", "b"),
+        user_in_app("notes", "alice", "bob"),
+    )
+    .await
+    .unwrap();
+    let listed: NotifyListResult =
+        call(c, METHOD_NOTIFY_LIST, json!({ "app_id": "notes" }), app_ctx("notes", "alice"))
+            .await
+            .unwrap();
+    assert_eq!(listed.items.len(), 2);
+    let withdrawn: NotifyView = call(
+        c,
+        METHOD_NOTIFY_CANCEL,
+        json!({ "notify_id": listed.items[0].notify_id }),
+        user_in_app("notes", "alice", "alice"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(withdrawn.status, NotifyStatus::Canceled);
+    assert_eq!(to_bob.to_user, "bob");
+
+    assert!(set(user_ctx("alice"), "notes@alice", true).await.unwrap().enabled);
+    send(c, notice("4"), app_ctx("notes", "alice")).await.unwrap();
+    assert!(set(user_ctx("alice"), "unapproved@alice", true).await.unwrap().enabled);
+    send(c, notice("5"), app_ctx("unapproved", "alice")).await.unwrap();
+    assert_eq!(
+        code_of(set(user_ctx("alice"), "silent@alice", true).await),
+        NOTIFY_ERR_NOT_DECLARED
+    );
+    // Only the user's own system pages (and system services by name) change the settings.
+    for ctx in [
+        app_ctx("notes", "alice"),
+        user_in_app("notes", "alice", "alice"),
+        agent_ctx(),
+        system_ctx(),
+    ] {
+        assert!(set(ctx, "notes@alice", false).await.is_err());
+    }
+    let by_system: NotifyApp = call(
+        c,
+        METHOD_NOTIFY_SET_APP,
+        json!({ "app_instance_id": "notes@alice", "enabled": false, "to_user": "alice" }),
+        system_ctx(),
+    )
+    .await
+    .unwrap();
+    assert!(!by_system.enabled);
+
+    let apps: NotifyListAppsResult =
+        call(c, METHOD_NOTIFY_LIST_APPS, json!({}), user_ctx("alice")).await.unwrap();
+    let rows: Vec<_> = apps
+        .apps
+        .iter()
+        .map(|a| (a.app_id.as_str(), a.installed, a.declared, a.enabled))
+        .collect();
+    assert_eq!(rows, [("notes", true, true, false), ("unapproved", true, true, true)]);
+    let of_bob: NotifyListAppsResult =
+        call(c, METHOD_NOTIFY_LIST_APPS, json!({}), user_ctx("bob")).await.unwrap();
+    assert_eq!(of_bob.apps.len(), 1, "an App of another user that notified bob");
+    assert!(of_bob.apps[0].enabled && of_bob.apps[0].last_sent_at_ms.is_some());
+    assert!(call::<NotifyListAppsResult>(
+        c,
+        METHOD_NOTIFY_LIST_APPS,
+        json!({ "to_user": "alice" }),
+        user_ctx("bob")
+    )
+    .await
+    .is_err());
+}
+
+#[tokio::test]
+async fn the_summary_counts_open_notifications_and_unread_messages() {
+    let env = env().await;
+    let c = &env.center;
+    let summary = |ctx: RPCContext, params: Value| async move {
+        call::<NotifySummary>(c, METHOD_NOTIFY_SUMMARY, params, ctx).await
+    };
+    let open_of = |ctx: RPCContext| async move {
+        call::<NotifyListResult>(c, METHOD_NOTIFY_LIST, json!({ "status": ["open"] }), ctx)
+            .await
+            .unwrap()
+            .items
+            .len() as u64
+    };
+    assert_eq!(summary(user_ctx("alice"), json!({})).await.unwrap(), NotifySummary::default());
+
+    let mut todo = NotifySendReq::notice("alice", "Review", "", "t1");
+    todo.category = Some(NotifyCategory::Todo);
+    let todo = send(c, todo, system_ctx()).await.unwrap();
+    let mut quiet = NotifySendReq::notice("alice", "Quiet", "", "q1");
+    quiet.level = Some(NotifyLevel::Quiet);
+    send(c, quiet, app_ctx("notes", "alice")).await.unwrap();
+    let ask = send(c, work_question("ask", NotifyLevel::Normal), app_ctx("notes", "alice"))
+        .await
+        .unwrap();
+    let read = send(c, NotifySendReq::notice("alice", "News", "", "n1"), app_ctx("notes", "alice"))
+        .await
+        .unwrap();
+    send(c, NotifySendReq::notice("alice", "From jarvis", "", "a1"), agent_ctx()).await.unwrap();
+    send(c, NotifySendReq::notice("bob", "Hi bob", "", "b1"), system_ctx()).await.unwrap();
+
+    let counts = summary(user_ctx("alice"), json!({})).await.unwrap().notify;
+    assert_eq!((counts.open, counts.todo, counts.agent, counts.app), (5, 1, 1, 3));
+    assert_eq!(counts.open, open_of(user_ctx("alice")).await);
+
+    let home = read.home.clone().unwrap();
+    let rec = record(c, &alice(), &home.record_id).await;
+    c.update_record_state_internal(rec, RecipientState::Read).await.unwrap();
+    env.tasks.answer(ask.task_id.as_ref().unwrap(), NotifyAnswer::option("pg"));
+    call::<NotifyView>(
+        c,
+        METHOD_NOTIFY_DISMISS,
+        json!({ "notify_id": todo.notify_id }),
+        user_ctx("alice"),
+    )
+    .await
+    .unwrap();
+    let counts = summary(user_ctx("alice"), json!({})).await.unwrap().notify;
+    assert_eq!((counts.open, counts.todo, counts.agent, counts.app), (2, 0, 1, 1));
+    assert_eq!(counts.open, open_of(user_ctx("alice")).await);
+
+    // Messages: not the notifications, not what is muted.
+    assert_eq!(summary(user_ctx("alice"), json!({})).await.unwrap().messages.unread, 0);
+    c.handle_grant_temporary_access(vec![bob(), zone()], "chat".into(), 3600, Some(alice()), in_process())
+        .await
+        .unwrap();
+    for (from, session) in [
+        (bob(), "work"),
+        (bob(), "work"),
+        (bob(), "noise"),
+        (zone(), "from-the-notify-sender"),
+    ] {
+        c.handle_dispatch(
+            MsgObject {
+                from,
+                to: vec![alice()],
+                to_session: Some(session.into()),
+                kind: MsgObjKind::Chat,
+                created_at_ms: next_ms(),
+                content: MsgContent {
+                    format: Some(MsgContentFormat::TextPlain),
+                    content: "hi".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+            None,
+            in_process(),
+        )
+        .await
+        .unwrap();
+    }
+    let unread = |ctx: RPCContext| async move {
+        call::<NotifySummary>(c, METHOD_NOTIFY_SUMMARY, json!({}), ctx).await.unwrap().messages.unread
+    };
+    let total = unread(user_ctx("alice")).await;
+    assert!(total >= 3, "{total}");
+    let mute = |muted: bool| async move {
+        c.update_owner_ui_session_state_internal(alice(), "noise".into(), "ui.muted".into(), json!(muted))
+            .await
+            .unwrap();
+    };
+    mute(true).await;
+    assert_eq!(unread(user_ctx("alice")).await, total - 1);
+    mute(false).await;
+    assert_eq!(unread(user_ctx("alice")).await, total);
+
+    assert_eq!(
+        summary(system_ctx(), json!({ "to_user": "alice" })).await.unwrap().notify.open,
+        2
+    );
+    for (ctx, params) in [
+        (system_ctx(), json!({})),
+        (user_ctx("bob"), json!({ "to_user": "alice" })),
+        (app_ctx("notes", "alice"), json!({})),
+        (user_in_app("notes", "alice", "alice"), json!({})),
+        (agent_ctx(), json!({})),
+    ] {
+        assert!(summary(ctx, params).await.is_err());
+    }
 }
 
 #[tokio::test]
@@ -895,4 +1470,551 @@ async fn ui_state_without_owner_is_the_callers_own() {
     assert_eq!(bob.iter().map(|e| e.value.clone()).collect::<Vec<_>>(), vec![json!("bob draft")]);
     c.handle_update_ui_session_state("s-1".into(), "cursor".into(), json!(7), in_process()).await.unwrap();
     assert!(c.handle_get_ui_session_state("s-1".into(), "cursor".into(), user_ctx("alice")).await.unwrap().is_none(), "the shared namespace is not the user's");
+}
+
+async fn owner_notification_gateway(env: &Env) -> (String, tokio::task::JoinHandle<()>) {
+    use axum::body::{to_bytes, Body};
+    use axum::extract::{ConnectInfo, Request};
+    use buckyos_http_server::{HttpServer, StreamInfo};
+    use std::net::SocketAddr;
+
+    let sync = Arc::new(crate::ZoneSync::new(
+        env.center.clone(),
+        Arc::new(crate::msg_tunnel::DeliveryExecutorMgr::new()),
+    ));
+    let server = Arc::new(crate::MsgCenterHttpServer::new(env.center.clone(), sync));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", socket.local_addr().unwrap());
+    let app = axum::Router::new()
+        .route(
+            "/kapi/control-panel",
+            axum::routing::post(|axum::Json(rpc): axum::Json<Value>| async move {
+                assert_eq!(rpc["method"], "owner.context");
+                assert_eq!(rpc["params"]["alias"], "owner");
+                axum::Json(json!({"result": {
+                    "owner_user_id": "alice", "owner_did": alice(), "caller_did": jarvis(),
+                    "zone_did": zone(), "read_only": false
+                }}))
+            }),
+        )
+        .fallback(
+            move |ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request| async move {
+                let (parts, body) = req.into_parts();
+                let bytes = to_bytes(body, 1 << 20).await.unwrap();
+                server
+                    .serve_request(
+                        buffered_request(parts, bytes),
+                        StreamInfo::new(peer.to_string()),
+                    )
+                    .await
+                    .unwrap()
+                    .map(Body::new)
+            },
+        );
+    let task = tokio::spawn(async move {
+        axum::serve(
+            socket,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    (origin, task)
+}
+
+#[tokio::test]
+async fn owner_notification_keys_and_answers_cross_the_message_center_http_boundary() {
+    let env = env().await;
+    let (origin, task) = owner_notification_gateway(&env).await;
+    let endpoint = format!("{origin}/kapi/msg-center");
+    let agent = MsgCenterClient::new(kRPC::kRPC::new(&endpoint, agent_ctx().token));
+    let alice_client = MsgCenterClient::new(kRPC::kRPC::new(&endpoint, user_ctx("alice").token));
+    let bob_client = MsgCenterClient::new(kRPC::kRPC::new(&endpoint, user_ctx("bob").token));
+
+    let key = "xcall:owner:notify:review";
+    let notice = NotifySendReq::notice("alice", "Ready", "The review is ready", key);
+    let (first, second) =
+        tokio::join!(agent.notify_send(notice.clone()), agent.notify_send(notice));
+    let first = first.unwrap();
+    let second = second.unwrap();
+    assert_eq!(first.notify_id, second.notify_id);
+    assert_eq!(
+        first.home.as_ref().unwrap().record_id,
+        second.home.as_ref().unwrap().record_id
+    );
+    assert_eq!(
+        first.source.agent_did.as_deref(),
+        Some(jarvis().to_string().as_str())
+    );
+    let home = &first.home.as_ref().unwrap().session_id;
+    assert_eq!(session_records(&env.center, &alice(), home).await.len(), 1);
+    let changed = NotifySendReq::notice("alice", "Ready", "The review moved", key);
+    let error = agent.notify_send(changed).await.unwrap_err();
+    assert!(matches!(error, RPCErrors::Detailed(detail) if detail.code == "IDEMPOTENCY_CONFLICT"));
+    assert_eq!(session_records(&env.center, &alice(), home).await.len(), 1);
+    assert_eq!(
+        alice_client
+            .notify_get(&first.notify_id)
+            .await
+            .unwrap()
+            .status,
+        NotifyStatus::Open
+    );
+    assert!(bob_client.notify_get(&first.notify_id).await.is_err());
+    assert!(agent
+        .notify_send(NotifySendReq::notice(
+            "bob",
+            "Ready",
+            "The review is ready",
+            key
+        ))
+        .await
+        .is_err());
+
+    let question = NotifySendReq::input(
+        "alice",
+        "Proceed?",
+        "Proceed?",
+        vec![],
+        true,
+        "xcall:owner:ask:review",
+    );
+    let pending = agent.notify_send(question.clone()).await.unwrap();
+    let replay = agent.notify_send(question).await.unwrap();
+    assert_eq!(pending.notify_id, replay.notify_id);
+    assert_eq!(pending.task_id, replay.task_id);
+    assert_eq!(env.tasks.count(), 1);
+    assert_eq!(
+        agent.notify_get(&pending.notify_id).await.unwrap().status,
+        NotifyStatus::Open
+    );
+    env.tasks.answer(
+        pending.task_id.as_ref().unwrap(),
+        NotifyAnswer::text("Proceed"),
+    );
+    let answered = agent.notify_get(&pending.notify_id).await.unwrap();
+    assert_eq!(answered.status, NotifyStatus::Answered);
+    assert_eq!(answered.result.unwrap().text(), Some("Proceed"));
+    assert_eq!(session_records(&env.center, &alice(), home).await.len(), 2);
+    eprintln!(
+        "MessageCenter fixture notify_id={} ask_ref={} task_id={}",
+        first.notify_id,
+        answered.notify_id,
+        pending.task_id.unwrap()
+    );
+    task.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires faketime, built agent_tool and rootfs with packaged owner extensions and Deno"]
+async fn owner_notify_without_a_key_delivers_one_card_per_two_hour_window() {
+    let env = env().await;
+    let (origin, task) = owner_notification_gateway(&env).await;
+    let root = std::env::var_os("BUCKYOS_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rootfs"));
+    let binary = std::env::current_exe().unwrap();
+    let agent_tool = binary
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("agent_tool");
+    let agent_token = agent_ctx().token.unwrap();
+
+    let mut ids = Vec::new();
+    for (time, expected_cards) in [("00:59:59", 1), ("01:59:59", 1), ("02:00:00", 2)] {
+        let output = tokio::process::Command::new("faketime")
+            .args(["--exclude-monotonic", "-f", &format!("2026-11-20 {time}")])
+            .arg(&agent_tool)
+            .args(["xcall", "owner", "notify", "text=Review ready"])
+            .env("TZ", "UTC")
+            .env("BUCKYOS_ROOT", &root)
+            .env("BUCKYOS_TOOL_ENDPOINT", &origin)
+            .env("BUCKYOS_APPCLIENT_SESSION_TOKEN", &agent_token)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let notice: NotifyView =
+            serde_json::from_value(receipt["detail"]["result"].clone()).unwrap();
+        assert_eq!(notice.source.agent_did, Some(jarvis().to_string()));
+        let home = notice.home.unwrap();
+        let cards = session_records(&env.center, &alice(), &home.session_id).await;
+        assert!(cards.iter().any(|card| card.record_id == home.record_id));
+        assert_eq!(cards.len(), expected_cards, "{time} UTC");
+        ids.push(notice.notify_id);
+    }
+    assert_eq!(ids[0], ids[1]);
+    assert_ne!(ids[1], ids[2]);
+    eprintln!("owner notify time-window receipts: {ids:?}");
+    task.abort();
+}
+
+/// Identity from Zone config, read the way `RuntimeSessionTokenVerifier`
+/// reads it, from a source that records every read.
+struct ConfigVerifier {
+    key: DecodingKey,
+    source: Arc<crate::zone_agent::test_support::CountingSource>,
+}
+
+#[async_trait]
+impl SessionTokenVerifier for ConfigVerifier {
+    async fn authorize(&self, _token: &str, _resource: &str, _action: &str) -> Result<(), RPCErrors> {
+        Ok(())
+    }
+
+    async fn verify(&self, token: &str) -> Result<RPCSessionToken, RPCErrors> {
+        let mut parsed = RPCSessionToken::from_string(token)?;
+        parsed.verify_by_key(&self.key)?;
+        Ok(parsed)
+    }
+
+    /// As control-panel's `get_user_did`: a missing document is an error.
+    async fn resolve_user_did(&self, user_id: &str) -> Result<DID, RPCErrors> {
+        use crate::zone_agent::ConfigSource;
+        let key = format!("users/{user_id}/doc");
+        let doc = self
+            .source
+            .get(&key)
+            .await
+            .map_err(|error| RPCErrors::ReasonError(error.to_string()))?
+            .ok_or_else(|| RPCErrors::KeyNotExist(key.clone()))?;
+        user_did_from_doc_value(&key, &doc)
+    }
+
+    async fn zone_agent(&self, did: &DID) -> Result<Option<ZoneAgentInfo>, RPCErrors> {
+        Ok(crate::owner_session::zone_agent_spec(self.source.as_ref(), did, None)
+            .await?
+            .map(|(_, spec)| ZoneAgentInfo {
+                owner: spec.agent_doc.owner,
+                allow_group: false,
+            }))
+    }
+}
+
+struct ConfigEnv {
+    env: Env,
+    source: Arc<crate::zone_agent::test_support::CountingSource>,
+}
+
+impl ConfigEnv {
+    async fn new() -> Self {
+        use crate::zone_agent::test_support::{agent_document, put_agent, CountingSource};
+        let env = env().await;
+        let source = Arc::new(CountingSource::default());
+        {
+            let mut config = source.config.lock().unwrap();
+            put_agent(
+                &mut config,
+                "alice",
+                &agent_document(&jarvis(), &alice()),
+                true,
+                json!({}),
+                json!({}),
+            );
+            config.insert("users/bob/doc".into(), json!({"id": bob()}).to_string());
+        }
+        env.center.set_token_verifier(Arc::new(ConfigVerifier {
+            key: DecodingKey::from_ed_components(TEST_PUBLIC_X).unwrap(),
+            source: source.clone(),
+        }));
+        source.take_reads();
+        Self { env, source }
+    }
+
+    fn set(&self, key: &str, value: Option<Value>) {
+        let mut config = self.source.config.lock().unwrap();
+        match value {
+            Some(value) => config.insert(key.to_string(), value.to_string()),
+            None => config.remove(key),
+        };
+    }
+
+    /// Reads of `users/alice/doc` since the last call.
+    fn owner_doc_reads(&self) -> usize {
+        self.source
+            .take_reads()
+            .iter()
+            .filter(|read| *read == "get users/alice/doc")
+            .count()
+    }
+
+    /// One `notify.list` and one `msg.list_mailboxes` of the Agent's own
+    /// inbox, each as its own RPC like `main.rs` serves them; the reads of
+    /// the owner document per RPC.
+    async fn poll_as_agent(&self) -> (Result<NotifyListResult, RPCErrors>, Result<Vec<MailboxAddress>, RPCErrors>, [usize; 2]) {
+        let c = &self.env.center;
+        let notifies = serve_with_request_identity(call::<NotifyListResult>(
+            c,
+            METHOD_NOTIFY_LIST,
+            json!({}),
+            agent_ctx(),
+        ))
+        .await;
+        let notify_reads = self.owner_doc_reads();
+        let mailboxes = serve_with_request_identity(c.handle_list_mailboxes(
+            jarvis(),
+            MailboxKind::Inbox,
+            agent_ctx(),
+        ))
+        .await;
+        (notifies, mailboxes, [notify_reads, self.owner_doc_reads()])
+    }
+}
+
+#[tokio::test]
+async fn agent_poll_reads_the_owner_document_once_per_rpc() {
+    let e = ConfigEnv::new().await;
+    let c = &e.env.center;
+    let agent_spec_key = buckyos_api::agent_spec_key(
+        "alice",
+        &AgentId::from_agent_did(&jarvis()).unwrap(),
+    );
+
+    // The owner matches: one read per RPC (was two: the caller's account,
+    // then the Agent's owner account).
+    let (notifies, mailboxes, reads) = e.poll_as_agent().await;
+    notifies.unwrap();
+    mailboxes.unwrap();
+    assert_eq!(reads, [1, 1]);
+
+    // Without the request scope nothing is shared.
+    call::<NotifyListResult>(c, METHOD_NOTIFY_LIST, json!({}), agent_ctx())
+        .await
+        .unwrap();
+    assert_eq!(e.owner_doc_reads(), 2);
+
+    // Ownership changes between two RPCs: the spec now names bob, who is not
+    // the account it is stored under. The Agent no longer counts, so it may
+    // not read its inbox as the Agent.
+    let to_bob = crate::zone_agent::test_support::agent_spec(
+        &crate::zone_agent::test_support::agent_document(&jarvis(), &bob()),
+        "alice",
+    );
+    e.set(&agent_spec_key, Some(to_bob));
+    let (notifies, mailboxes, reads) = e.poll_as_agent().await;
+    notifies.unwrap();
+    assert!(mailboxes.is_err());
+    assert_eq!(reads, [1, 1]);
+
+    // And back.
+    e.set(
+        &agent_spec_key,
+        Some(crate::zone_agent::test_support::agent_spec(
+            &crate::zone_agent::test_support::agent_document(&jarvis(), &alice()),
+            "alice",
+        )),
+    );
+    let (notifies, mailboxes, reads) = e.poll_as_agent().await;
+    notifies.unwrap();
+    mailboxes.unwrap();
+    assert_eq!(reads, [1, 1]);
+
+    // The account document is missing: resolving the caller fails as before,
+    // and nothing else is tried.
+    let alice_doc = e.source.config.lock().unwrap().remove("users/alice/doc");
+    let (notifies, mailboxes, reads) = e.poll_as_agent().await;
+    assert!(notifies.is_err());
+    assert!(mailboxes.is_err());
+    assert_eq!(reads, [1, 1]);
+    e.source
+        .config
+        .lock()
+        .unwrap()
+        .insert("users/alice/doc".into(), alice_doc.unwrap());
+}
+
+#[tokio::test]
+async fn agent_owner_check_and_account_lookup_share_one_read() {
+    let e = ConfigEnv::new().await;
+    let verifier = e.env.center.token_verifier.get();
+
+    // Agent first: the DID it read answers the account lookup that follows.
+    serve_with_request_identity(async {
+        assert_eq!(verifier.agent_owner(&jarvis()).await.unwrap(), Some(alice()));
+        assert_eq!(verifier.resolve_user_did("alice").await.unwrap(), alice());
+    })
+    .await;
+    assert_eq!(e.owner_doc_reads(), 1);
+
+    // The spec names another owner: the Agent does not count, and the
+    // account itself still resolves, from the same read.
+    e.set(
+        &buckyos_api::agent_spec_key("alice", &AgentId::from_agent_did(&jarvis()).unwrap()),
+        Some(crate::zone_agent::test_support::agent_spec(
+            &crate::zone_agent::test_support::agent_document(&jarvis(), &bob()),
+            "alice",
+        )),
+    );
+    serve_with_request_identity(async {
+        assert_eq!(verifier.resolve_user_did("alice").await.unwrap(), alice());
+        assert_eq!(verifier.agent_owner(&jarvis()).await.unwrap(), None);
+    })
+    .await;
+    assert_eq!(e.owner_doc_reads(), 1);
+
+    // A missing document: the Agent does not count and the account lookup
+    // is still an error; a failed read is never shared, so each reads.
+    e.set(
+        &buckyos_api::agent_spec_key("alice", &AgentId::from_agent_did(&jarvis()).unwrap()),
+        Some(crate::zone_agent::test_support::agent_spec(
+            &crate::zone_agent::test_support::agent_document(&jarvis(), &alice()),
+            "alice",
+        )),
+    );
+    e.set("users/alice/doc", None);
+    serve_with_request_identity(async {
+        assert_eq!(verifier.agent_owner(&jarvis()).await.unwrap(), None);
+        assert!(verifier.resolve_user_did("alice").await.is_err());
+    })
+    .await;
+    assert_eq!(e.owner_doc_reads(), 2);
+
+    // An invalid document behaves the same.
+    e.set("users/alice/doc", Some(json!({"name": "alice"})));
+    serve_with_request_identity(async {
+        assert!(verifier.resolve_user_did("alice").await.is_err());
+        assert_eq!(verifier.agent_owner(&jarvis()).await.unwrap(), None);
+    })
+    .await;
+    assert_eq!(e.owner_doc_reads(), 2);
+}
+
+#[tokio::test]
+async fn agent_question_is_one_answerable_chat_outside_the_center() {
+    let env = env().await;
+    let c = &env.center;
+    user_says(c, &alice(), "chat-a", next_ms()).await;
+    let mut req = work_question("ask:run:call", NotifyLevel::Timely);
+    req.source.as_mut().unwrap().event_type = Some("agent.question".into());
+    assert!(send(c, req.clone(), app_ctx("notes", "alice")).await.is_err());
+    assert_eq!(env.tasks.count(), 0);
+    let mut silent = req.clone();
+    silent.level = Some(NotifyLevel::Quiet);
+    assert!(send(c, silent, agent_ctx()).await.is_err());
+    let view = send(c, req.clone(), agent_ctx()).await.unwrap();
+    assert!(get(c, &view.notify_id, app_ctx("notes", "alice")).await.is_err());
+    assert!(view.home.is_none());
+    let question = view.question.as_ref().unwrap();
+    assert_eq!(question.session_id, "chat-a");
+    let chat = record(c, &alice(), &question.record_id).await;
+    assert_eq!(chat.msg_kind, MsgObjKind::Chat);
+    assert_eq!(chat.state, RecipientState::Unread);
+    assert_eq!(chat.msg_id.to_string(), question.msg_id);
+    let replay = send(c, req, agent_ctx()).await.unwrap();
+    assert_eq!(replay.question, view.question);
+    assert_eq!(env.tasks.count(), 1);
+    let counts: NotifySummary = call(c, METHOD_NOTIFY_SUMMARY, json!({}), user_ctx("alice")).await.unwrap();
+    assert_eq!((counts.notify.open, counts.messages.unread), (0, 1));
+    let center: NotifyListResult = call(c, METHOD_NOTIFY_LIST, json!({}), user_ctx("alice")).await.unwrap();
+    assert!(center.items.is_empty());
+    let waiting: NotifyListResult = call(c, METHOD_NOTIFY_LIST, json!({"include_questions":true}), agent_ctx()).await.unwrap();
+    assert_eq!(waiting.items.len(), 1);
+    c.update_record_state_internal(chat, RecipientState::Read).await.unwrap();
+    assert_eq!(get(c, &view.notify_id, user_ctx("alice")).await.unwrap().status, NotifyStatus::Open);
+    env.tasks.answer(view.task_id.as_ref().unwrap(), NotifyAnswer::option("pg"));
+    assert_eq!(get(c, &view.notify_id, user_ctx("alice")).await.unwrap().status, NotifyStatus::Answered);
+}
+
+#[tokio::test]
+async fn failed_download_requires_the_terminal_task_and_replays_without_im() {
+    let env = env().await;
+    let c = &env.center;
+    let ctx = || token("ood1", TokenPrincipalKind::System, AuthTarget::system(SystemServiceId::parse("control-panel").unwrap()));
+    let seed = send(c, work_question("seed", NotifyLevel::Quiet), agent_ctx()).await.unwrap();
+    let mut task = env.tasks.get(&seed.task_id.unwrap()).await.unwrap();
+    task.task_id = "t-42".into();
+    task.creator = ActorRef::new("alice", "system:control-panel");
+    task.executor = TaskExecutor::App { app_id: "control-panel".into(), app_instance_id: None, target_id: None };
+    task.schema_id = DOWNLOAD_TASK_SCHEMA_ID.into();
+    task.schema_version = DOWNLOAD_TASK_SCHEMA_SERVER_VERSION;
+    task.input = json!({});
+    task.phase = TaskPhase::Terminal;
+    task.outcome = Some(TaskOutcome::Failed);
+    task.error = Some(TaskError::new("download_failed", "private URL"));
+    let req = download_notice(&task).unwrap();
+    assert!(!serde_json::to_string(&req).unwrap().contains("private URL"));
+    for field in [json!({"install_task_id":"t-2"}), json!({})] {
+        task.input = field;
+        if task.input.get("install_task_id").is_some() { assert!(download_notice(&task).is_none()); }
+    }
+    let before: NotifySummary = call(c, METHOD_NOTIFY_SUMMARY, json!({}), user_ctx("alice")).await.unwrap();
+    task.phase = TaskPhase::Running;
+    env.tasks.tasks.lock().unwrap().insert(task.task_id.clone(), task.clone());
+    assert!(send(c, req.clone(), ctx()).await.is_err());
+    task.phase = TaskPhase::Terminal;
+    env.tasks.tasks.lock().unwrap().insert(task.task_id.clone(), task.clone());
+    let mut forged = req.clone();
+    forged.to_user = "bob".into();
+    assert!(send(c, forged, ctx()).await.is_err());
+    let mut forged = req.clone();
+    forged.source.as_mut().unwrap().link = Some("/taskcenter?taskid=t-42&taskid=t-9".into());
+    assert!(send(c, forged, ctx()).await.is_err());
+    assert!(send(c, req.clone(), agent_ctx()).await.is_err());
+    let sent = send(c, req.clone(), ctx()).await.unwrap();
+    assert_eq!(sent.delivery_mode, NotifyDeliveryMode::CenterOnly);
+    assert_eq!(sent.source.link.as_deref(), Some("/taskcenter?taskid=t-42"));
+    assert!(sent.deliveries.is_empty());
+    let after: NotifySummary = call(c, METHOD_NOTIFY_SUMMARY, json!({}), user_ctx("alice")).await.unwrap();
+    assert_eq!(after.notify.open, before.notify.open + 1);
+    assert_eq!(after.messages.unread, before.messages.unread);
+    for (method, status) in [(METHOD_NOTIFY_ACK, NotifyStatus::Read), (METHOD_NOTIFY_DISMISS, NotifyStatus::Dismissed)] {
+        let updated: NotifyView = call(c, method, json!({"notify_id":sent.notify_id}), user_ctx("alice")).await.unwrap();
+        assert_eq!(updated.status, status);
+        let replay = send(c, req.clone(), ctx()).await.unwrap();
+        assert_eq!((replay.notify_id, replay.status), (sent.notify_id.clone(), status));
+    }
+    assert_eq!(env.tasks.get("t-42").await.unwrap().outcome, Some(TaskOutcome::Failed));
+    task.schema_id = "notes.export/v1".into();
+    task.creator = ActorRef::new("alice", "app:notes@alice");
+    task.executor = TaskExecutor::App { app_id: "notes".into(), app_instance_id: None, target_id: None };
+    env.tasks.tasks.lock().unwrap().insert(task.task_id.clone(), task.clone());
+    let mut app_notice = req.clone();
+    app_notice.idempotency_key = "task:failed:t-42:alice".into();
+    app_notice.source.as_mut().unwrap().link = Some("/app/notes?taskid=t-42".into());
+    assert!(send(c, app_notice.clone(), app_ctx("other", "alice")).await.is_err());
+    let own = send(c, app_notice, app_ctx("notes", "alice")).await.unwrap();
+    assert_eq!(own.source.app_id.as_deref(), Some("notes"));
+    task.schema_id = OPENDAN_AGENT_TURN_TASK_SCHEMA_ID.into();
+    task.creator = ActorRef::new("alice", "app:jarvis.test.buckyos.io@alice");
+    task.schema_version = 1;
+    task.input = json!({"agent_did":jarvis().to_string(),"session_id":"private","turn":3});
+    task.executor = TaskExecutor::App { app_id: "jarvis.test.buckyos.io".into(), app_instance_id: None, target_id: None };
+    task.error.as_mut().unwrap().detail = Some(json!({"kind":"ai_quota","refusal":"credit_insufficient"}));
+    let interruption = turn_notice(&task, "alice").unwrap();
+    assert!(send(c, interruption.clone(), agent_ctx()).await.is_err());
+    env.tasks.tasks.lock().unwrap().insert(task.task_id.clone(), task);
+    let fault = send(c, interruption, agent_ctx()).await.unwrap();
+    assert!(fault.deliveries.is_empty());
+    assert_eq!(fault.source.link.as_deref(), Some("/app/ai-center/credit"));
+}
+
+#[tokio::test]
+async fn a_friend_request_and_its_acceptance_each_notify_only_the_recipient() {
+    let env = env().await;
+    let c = &env.center;
+    c.set_zone_accounts(crate::msg_center::ZoneAccounts {
+        user_ids: [(alice().to_string(), "alice".into()), (bob().to_string(), "bob".into())].into(),
+        ..Default::default()
+    });
+    let request = c.send_friend_request(&alice(), &bob(), Some("hi".into())).await.unwrap().request.unwrap();
+    let received: NotifyListResult = call(c, METHOD_NOTIFY_LIST, json!({}), user_ctx("bob")).await.unwrap();
+    assert_eq!(received.items.len(), 1);
+    let view = &received.items[0];
+    assert_eq!(view.source.event_type.as_deref(), Some("friend.request"));
+    assert!(view.source.link.as_deref().unwrap().contains("&messageId="));
+    let counts: NotifySummary = call(c, METHOD_NOTIFY_SUMMARY, json!({}), user_ctx("bob")).await.unwrap();
+    assert_eq!((counts.notify.open, counts.messages.unread), (1, 0));
+    c.respond_friend_request(&bob(), &request.request_id, FriendRequestDecision::Accept).await.unwrap();
+    let result: NotifyListResult = call(c, METHOD_NOTIFY_LIST, json!({}), user_ctx("alice")).await.unwrap();
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.items[0].level, NotifyLevel::Quiet);
+    assert_eq!(result.items[0].source.event_type.as_deref(), Some("friend.added"));
 }

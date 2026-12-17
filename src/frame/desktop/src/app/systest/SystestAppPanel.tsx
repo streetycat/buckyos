@@ -1,3 +1,5 @@
+import { useEffect, useRef, useState } from 'react'
+import { AppFrameHost, TRANSFER_CAPABILITY } from 'buckyos/app-frame'
 import { buckyos } from 'buckyos'
 import { useI18n } from '../../i18n/provider'
 import { useAppText } from '../../presentation/appText'
@@ -6,6 +8,8 @@ import type { AppContentLoaderProps } from '../types'
 import { desktopCatalogIdForLogicalApp } from '../backend-apps'
 import { useAppLaunch } from '../web-frame/launch'
 import { AppLaunchStatus } from '../web-frame/AppLaunchStatus'
+import { frameTransfer } from '../web-frame/transfer'
+import { useZoneAccent, zoneAccent } from '../../desktop/appearance/accent'
 
 function resolveZoneHost() {
   let sdkZoneHost: string | null = null
@@ -49,11 +53,38 @@ function buildAppWebUrl(app: AppContentLoaderProps['app']) {
   return `${window.location.protocol}//${appHost}.${zoneHost}${port}/`
 }
 
-export function SystestAppPanel({ app }: AppContentLoaderProps) {
-  const { t } = useI18n()
+export function SystestAppPanel({ app, windowId, themeMode }: AppContentLoaderProps) {
+  const { locale, t } = useI18n()
   const appText = useAppText()
-  const src = buildAppWebUrl(app)
+  const isSystest = desktopCatalogIdForLogicalApp(app.logicalAppId ?? app.id) === 'systest'
+  const [nonce] = useState(() => crypto.randomUUID())
+  const [initialLocale] = useState(locale)
+  const accent = useZoneAccent()
+  const iframe = useRef<HTMLIFrameElement>(null)
+  const host = useRef<AppFrameHost | null>(null)
+  const base = buildAppWebUrl(app)
+  const src = isSystest && base ? `${base}?locale=${initialLocale}#bfp=${nonce}` : base
   const launch = useAppLaunch(app.appInstanceId ?? app.id, src ?? undefined)
+
+  useEffect(() => {
+    if (!base || !isSystest) return
+    // Content to and from other Apps through the Shell (transfer.v1), as for any framed App.
+    const transfer = windowId ? frameTransfer({ windowId, app: app.appInstanceId ?? app.id, frame: () => iframe.current }) : undefined
+    const frame = new AppFrameHost({
+      target: () => iframe.current?.contentWindow ?? null,
+      origin: new URL(base).origin,
+      init: { nonce, windowId: windowId ?? app.id, locale: initialLocale, theme: { mode: 'light', accent: zoneAccent() },
+        formFactor: matchMedia('(max-width: 900px)').matches ? 'mobile' : 'desktop', shellCapabilities: transfer ? [TRANSFER_CAPABILITY] : [] },
+      ...transfer?.callbacks,
+    })
+    transfer?.bind(frame)
+    host.current = frame
+    return () => { frame.dispose(); transfer?.dispose(); host.current = null }
+  }, [app.id, app.appInstanceId, base, initialLocale, isSystest, nonce, windowId])
+  useEffect(() => {
+    host.current?.update({ locale, theme: { mode: themeMode, accent } })
+    host.current?.send('frame.localeChanged', { locale })
+  }, [base, isSystest, locale, themeMode, accent])
 
   if (!src) {
     return (
@@ -63,13 +94,13 @@ export function SystestAppPanel({ app }: AppContentLoaderProps) {
     )
   }
 
-  const isSystest = desktopCatalogIdForLogicalApp(app.logicalAppId ?? app.id) === 'systest'
   if (launch.outcome?.kind !== 'ready') {
-    return <AppLaunchStatus outcome={launch.outcome} title={appText(app).title} onRetry={launch.retry} />
+    return <AppLaunchStatus outcome={launch.outcome} title={appText(app).title} app={app.appInstanceId ?? app.id} onRetry={launch.retry} />
   }
 
   return (
     <iframe
+      ref={iframe}
       className="block h-full w-full border-0 bg-white"
       data-testid={isSystest ? 'systest-frame' : 'web-app-frame'}
       src={launch.outcome.url}

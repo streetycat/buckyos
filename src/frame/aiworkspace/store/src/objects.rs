@@ -1,5 +1,5 @@
 //! The Workspaces' objects: bytes and NamedObjects live in the zone's named store, and what a Workspace
-//! keeps is a binding in one of the service's application object buckets (doc/workspace
+//! keeps is a binding in one of the service's application object buckets (design/workspace
 //! `BuckyOS AiWorkspace Durable Data Schema.md`). Ids and encodings are those of ndn-lib (`type:hex`).
 //!
 //! The store is synchronous like the rest of this crate: every named-store or bucket call runs on one
@@ -47,6 +47,11 @@ pub trait Buckets: Send + Sync {
     async fn delete(&self, bucket: &str, key: &str) -> WsResult<()>;
     /// A single-key read token (`bkt_…`) for the data plane, valid for `ttl_ms` from now (the bucket service's clock).
     async fn read_token(&self, bucket: &str, key: &str, ttl_ms: i64) -> WsResult<String>;
+    /// Hand these objects to a user's App session (nfs-server `bucket.grant_holdings`): it may read them through
+    /// NDM. Buckets of this process have no NDM gateway and nobody to hand anything to.
+    async fn grant_holdings(&self, _user_id: &str, _app_id: &str, _obj_ids: &[String]) -> WsResult<()> {
+        Ok(())
+    }
 }
 
 pub fn bucket_err(e: BucketError) -> WsError {
@@ -232,6 +237,12 @@ impl ObjectStore {
         self.put_text(id, text)
     }
 
+    pub(crate) fn put_footprint(&self, id: &str, text: &str) -> WsResult<()> {
+        let (oid, ndm) = (obj_id(id)?, self.ndm.clone());
+        block_on(async move { ndm.pin(&oid, "aiworkspace.footprint", named_store::PinScope::Lease, Some(std::time::Duration::from_secs(300))).await.map_err(ndn) })?;
+        self.put_verified(id, text)
+    }
+
     fn put_text(&self, id: &str, text: &str) -> WsResult<()> {
         let (oid, text, ndm) = (obj_id(id)?, text.to_string(), self.ndm.clone());
         block_on(async move { ndm.put_object(&oid, &text).await.map_err(ndn) })
@@ -302,6 +313,7 @@ impl ObjectStore {
         let (path, name, ndm) = (path.to_path_buf(), name.to_string(), self.ndm.clone());
         block_on(async move {
             let mut template = ndn_lib::FileObject::default();
+            template.apply_media_meta(&ndn_lib::probe_local_file_media_meta(&path, &name, None).await);
             template.content_obj.name = name;
             let store: &dyn ndn_toolkit::NamedObjectStore = &ndm;
             let (_, id, _) = ndn_toolkit::cacl_file_object(
@@ -337,6 +349,11 @@ impl ObjectStore {
     pub fn read_token(&self, bucket: &str, key: &str, ttl_ms: i64) -> WsResult<String> {
         let (b, bucket, key) = (self.buckets.clone(), bucket.to_string(), key.to_string());
         block_on(async move { b.read_token(&bucket, &key, ttl_ms).await })
+    }
+
+    pub fn grant_holdings(&self, user_id: &str, app_id: &str, obj_ids: &[String]) -> WsResult<()> {
+        let (b, user_id, app_id, obj_ids) = (self.buckets.clone(), user_id.to_string(), app_id.to_string(), obj_ids.to_vec());
+        block_on(async move { b.grant_holdings(&user_id, &app_id, &obj_ids).await })
     }
 
     /// Bind a retention set: one DirObject naming every member (`<hex>.<type>` → id, time fields 0), so the
@@ -378,17 +395,41 @@ impl ObjectStore {
 
     /// The retention set of one entity content object: the object, its record / document files, the
     /// DirObject of a directory and the asset it references (when stored).
+    pub(crate) fn record_members(&self, content: &serde_json::Value) -> WsResult<std::collections::BTreeSet<ObjId>> {
+        let mut ids = std::collections::BTreeSet::new();
+        let order = content["schema_id"] == aiworkspace_core::standard::ORDER_SCHEMA;
+        if order || content["schema_id"] == aiworkspace_core::standard::FOOTPRINT_SCHEMA {
+            if let Some(file) = content["content"]["records"]["file"].as_str() {
+                let bytes = self.get_file(file)?;
+                for line in std::str::from_utf8(&bytes).map_err(|e| WsError::invalid_schema(e.to_string()))?.lines() {
+                    let row = parse_strict(line)?;
+                    let values = &row["values"];
+                    if order {
+                        let text = values["object"].as_str().ok_or_else(|| WsError::invalid_schema("order object required"))?;
+                        ids.extend(aiworkspace_core::plan_table::order_files(text)?);
+                        continue;
+                    }
+                    for k in ["footprint_id", "stamp"] { ids.extend(values[k].as_str().map(str::to_string)); }
+                    ids.extend(row["meta"]["stamp"]["postcard"].as_str().map(str::to_string));
+                    ids.extend(values["attachments"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)));
+                }
+            }
+        }
+        Ok(ids)
+    }
+
     pub fn entity_members(&self, object_id: &str, type_id: &str, out: &mut BTreeMap<ObjId, u64>) -> WsResult<()> {
         if !self.add_member(object_id, out)? {
             return Ok(());
         }
         let content = parse_strict(&self.get_object(object_id)?)?;
+        for id in self.record_members(&content)? { self.add_member(&id, out)?; }
         let c = &content["content"];
         for f in [c["records"]["file"].as_str(), c["doc"]["file"].as_str(), c["dir_object"].as_str()].into_iter().flatten() {
             self.add_member(f, out)?;
         }
         if let Some(payload) = c.as_object() {
-            for a in aiworkspace_core::types::asset_object_ids(type_id, payload) {
+            for a in aiworkspace_core::materialize::materialized_assets(type_id, payload) {
                 self.add_member(a, out)?;
             }
         }

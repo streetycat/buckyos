@@ -37,9 +37,6 @@ pub struct SessionTemplate {
     pub max_process_depth: u8,
     pub max_sub_sessions: u8,
     pub max_session_depth: u8,
-    /// How long a session that asks through a notification waits for the
-    /// answer (0: it does not ask).
-    pub ask_user_timeout_secs: u64,
     /// Subscriptions the template registers (there is no "delivered without
     /// a subscription" rule).
     pub implicit_subscriptions: Vec<Subscription>,
@@ -51,8 +48,28 @@ pub struct SessionTemplate {
     pub objective: Option<String>,
     /// `agent.toml [session.<class>] default_cmd_skills`: the command
     /// manuals a session of this class takes when its creator chooses none
-    /// (`cmd_skills/<name>.md`).
+    /// (`cmd_skills/<name>/SKILL.md`).
     pub default_cmd_skills: Vec<String>,
+    /// `agent.toml [session.<class>] tick_secs`: how long after its last
+    /// reply the session's `timer:` subscriptions tick while it waits (0:
+    /// never); `tick_max_secs`: what the doubling interval grows to.
+    pub tick_secs: u64,
+    pub tick_max_secs: u64,
+    /// `agent.toml [session.<class>] waits_idle`: it may wait for something
+    /// outside while nothing it started runs.
+    pub waits_idle: bool,
+    /// `agent.toml [session.<class>] max_life_secs`: how long after its
+    /// creation a Work goes on at most (0: no limit).
+    pub max_life_secs: u64,
+    /// `agent.toml [session.<class>] runtime_view`: which runtimes the
+    /// session's prompt knows (`chat | work | all`; a UI session `chat`, a
+    /// plan `all`).
+    pub runtime_view: RuntimeView,
+    /// `agent.toml [session.<class>] history_trigger_tokens` /
+    /// `history_target_tokens`: a conversation's history ceiling (prompt
+    /// review TODO P2-3; `None`: the runner's).
+    pub history_trigger_tokens: Option<u32>,
+    pub history_target_tokens: Option<u32>,
 }
 
 /// Objective of a one-to-one UI session: what the conversation is for,
@@ -62,36 +79,49 @@ pub const UI_OBJECTIVE: &str = "The long-lived conversation of this agent with o
 /// Objective of a group UI session.
 pub const GROUP_OBJECTIVE: &str = "The long-lived presence of this agent in one group, serving its owner only. Answer what a conversation can answer; hand work that must happen outside the conversation to intent analysis and relay what it created; when a work session or goal reports back, relay the result. The conversation never ends by itself.";
 
-/// `agent.toml [session.goal.maintenance]`: the agent's default Memory
-/// consolidation Goal (Jarvis default Goal TODO §2, §6, §7).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MaintenanceDefaults {
-    /// Seed and run the built-in `memory_maintenance` Goal (off: no seeding,
-    /// no background check; an existing Goal keeps its state).
+/// `agent.toml [session.goal.self_improve]`: the agent's self improvement Goal — it consolidates Memory, keeps the
+/// manuals in step with what the work shows and makes the tools work lacks. Which of its duties it has is the owner's
+/// (`.meta/skills_state.json` `self_improve`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SelfImproveDefaults {
+    /// Seed and run the built-in `self_improve` Goal (off: no seeding; an existing Goal gets no session).
     pub enabled: bool,
-    /// `off | auto`: the optional decision pre-check (§7; `auto` is T06).
-    pub decision: String,
-    /// Behavior of its Goal Session (`None`: the class default).
-    pub behavior: Option<String>,
 }
 
-impl Default for MaintenanceDefaults {
+/// `agent.toml [session.goal.agent_budget]`: the agent's background total,
+/// shared by every Goal's inferences and the Work they create (not the
+/// conversations, not the Work a user starts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentBudget {
+    pub window_secs: u64,
+    /// `None`: no total.
+    pub max_total_tokens: Option<u64>,
+}
+
+impl Default for AgentBudget {
     fn default() -> Self {
         Self {
-            enabled: false,
-            decision: "off".to_string(),
-            behavior: Some("memory_maintenance".to_string()),
+            window_secs: 86_400,
+            max_total_tokens: Some(5_000_000),
         }
     }
 }
 
-/// `agent.toml [session.goal]` defaults of every Goal (`budget`,
-/// `min_interval_secs`, `maintenance`), over the built-in ones.
+/// `agent.toml [session.goal]` defaults of every Goal (`budget`, the gates
+/// of architecture §12.1.1, the built-in Goals), over the built-in ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalDefaults {
     pub budget: GoalBudget,
+    /// Hard interval between two inferences of a Goal.
     pub min_interval_secs: u64,
-    pub maintenance: MaintenanceDefaults,
+    /// Hard guarantee (`0`: off).
+    pub guarantee_secs: u64,
+    /// Check timetable of a Goal with a check script and no timetable.
+    pub check_every_secs: u64,
+    /// What an Activation reads of the earlier ones.
+    pub context: GoalContext,
+    pub agent_budget: AgentBudget,
+    pub self_improve: SelfImproveDefaults,
 }
 
 impl Default for GoalDefaults {
@@ -101,22 +131,75 @@ impl Default for GoalDefaults {
                 activation: ActivationBudget {
                     max_total_tokens: Some(400_000),
                     max_runs: Some(8),
+                    max_wall_secs: Some(1_800),
                 },
                 period: PeriodBudget {
                     window_secs: Some(86_400),
-                    max_total_tokens: None,
+                    max_total_tokens: Some(2_000_000),
                     max_activations: None,
                     max_works: Some(24),
                 },
             },
-            min_interval_secs: 60,
-            maintenance: MaintenanceDefaults::default(),
+            min_interval_secs: 900,
+            guarantee_secs: 259_200,
+            check_every_secs: 300,
+            context: GoalContext::default(),
+            agent_budget: AgentBudget::default(),
+            self_improve: SelfImproveDefaults::default(),
         }
     }
 }
 
+/// A conversation's own manuals (`extensions.opendan.cmd_skills`): it takes
+/// them besides those of its class (as far as [`MAX_CMD_SKILLS`] allows),
+/// when it is created and whenever its prompt is frozen again.
+pub fn own_cmd_skills(extensions: &std::collections::BTreeMap<String, serde_json::Value>) -> Vec<String> {
+    extensions
+        .get(OPENDAN_EXTENSION)
+        .and_then(|o| o.get("cmd_skills"))
+        .and_then(|v| v.as_array())
+        .map(|names| names.iter().filter_map(|n| n.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+/// Give the session of `spec` manuals of its own ([`own_cmd_skills`]).
+pub fn add_own_cmd_skills(spec: &mut SessionSpec, names: &[&str]) {
+    let mut own = own_cmd_skills(&spec.extensions);
+    for name in names {
+        if !own.iter().any(|n| n == name) {
+            own.push(name.to_string());
+        }
+        if spec.prompt.cmd_skills.len() < MAX_CMD_SKILLS && !spec.prompt.cmd_skills.iter().any(|n| n == name) {
+            spec.prompt.cmd_skills.push(name.to_string());
+        }
+    }
+    let opendan = spec.extensions.entry(OPENDAN_EXTENSION.to_string()).or_insert_with(|| json!({}));
+    if let Some(o) = opendan.as_object_mut() {
+        o.insert("cmd_skills".to_string(), json!(own));
+    }
+}
+
+/// A conversation whose Work runs one task at a time
+/// (`extensions.opendan.serial_work`): its host starts the next only after
+/// the one before it succeeded ([`crate::host::queue`]).
+pub fn serial_work(extensions: &std::collections::BTreeMap<String, serde_json::Value>) -> bool {
+    extensions
+        .get(OPENDAN_EXTENSION)
+        .and_then(|o| o.get("serial_work"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// Make the session of `spec` run its Work one task at a time ([`serial_work`]).
+pub fn set_serial_work(spec: &mut SessionSpec) {
+    let opendan = spec.extensions.entry(OPENDAN_EXTENSION.to_string()).or_insert_with(|| json!({}));
+    if let Some(o) = opendan.as_object_mut() {
+        o.insert("serial_work".to_string(), json!(true));
+    }
+}
+
 impl SessionTemplate {
-    /// The built-in templates: `work`, `ui`, `self_check`, `goal`.
+    /// The built-in templates: `work`, `ui`, `goal`.
     pub fn builtin(class: &str) -> Option<Self> {
         let policy = SessionPolicy::default();
         let base = |kind, turns, wait, input, observe, hints| SessionTemplate {
@@ -132,21 +215,45 @@ impl SessionTemplate {
             max_process_depth: policy.max_process_depth,
             max_sub_sessions: policy.max_sub_sessions,
             max_session_depth: policy.max_session_depth,
-            ask_user_timeout_secs: policy.ask_user_timeout_secs,
             implicit_subscriptions: Vec::new(),
             goal: None,
             objective: None,
             default_cmd_skills: Vec::new(),
+            tick_secs: policy.tick_secs,
+            tick_max_secs: policy.tick_max_secs,
+            waits_idle: policy.waits_idle,
+            max_life_secs: policy.max_life_secs,
+            runtime_view: if kind == SessionKind::Ui { RuntimeView::Chat } else { RuntimeView::Work },
+            history_trigger_tokens: None,
+            history_target_tokens: None,
         };
         Some(match class {
-            "work" => base(
-                SessionKind::Work,
-                Turns::One,
-                WaitPolicy::FinishFailed,
-                InputChannel::None,
-                ObserveScope::Events,
-                false,
-            ),
+            // A Work Session has many Turns: every reply closes one (the
+            // progress the caller sees), the end of a task it started or a
+            // timer tick while it waits opens the next; only an explicit
+            // final report ends it. Nobody answers it and it has no queue.
+            // Its first batch recalls Memory by its title and objective, the
+            // later ones observe what changed (recall wiring TODO R2).
+            "work" => {
+                let mut t = base(
+                    SessionKind::Work,
+                    Turns::Unbounded,
+                    WaitPolicy::FinishFailed,
+                    InputChannel::None,
+                    ObserveScope::Events,
+                    true,
+                );
+                t.completion = CompletionPolicy::ExplicitReport;
+                t.implicit_subscriptions.push(Subscription {
+                    id: TASK_WATCH_SUBSCRIPTION.into(),
+                    mode: SubscriptionMode::Active,
+                    source: SubscriptionSource::Timer {
+                        name: TASK_WATCH_TIMER.into(),
+                    },
+                    watch: Vec::new(),
+                });
+                t
+            }
             // The long-lived dialogue entry: bound to one conversation by
             // its `route_key`, replies leave through the outbound sink. It
             // observes the notifications shown in its conversation.
@@ -164,25 +271,6 @@ impl SessionTemplate {
                     mode: SubscriptionMode::Semi,
                     source: SubscriptionSource::System {
                         id: NOTIFY_SOURCE_ID.into(),
-                    },
-                    watch: Vec::new(),
-                });
-                t
-            }
-            "self_check" => {
-                let mut t = base(
-                    SessionKind::SelfCheck,
-                    Turns::Unbounded,
-                    WaitPolicy::FinishFailed,
-                    InputChannel::Queue,
-                    ObserveScope::Off,
-                    true,
-                );
-                t.implicit_subscriptions.push(Subscription {
-                    id: "_self_check_timer".into(),
-                    mode: SubscriptionMode::Active,
-                    source: SubscriptionSource::Timer {
-                        name: "self_check".into(),
                     },
                     watch: Vec::new(),
                 });
@@ -220,6 +308,17 @@ impl SessionTemplate {
     /// The template of `class`: the built-in one (`work` for an unknown
     /// class) with the overrides of `agent.toml [session.<class>]`.
     pub fn load(class: &str, agent_root: Option<&Path>) -> Result<Self> {
+        let mut t = Self::load_package(class, agent_root)?;
+        // The owner's UI set (`skills.ui_set`) takes the place of the package's for new conversations.
+        if t.kind == SessionKind::Ui {
+            if let Some(names) = agent_root.and_then(crate::skills::ui_override) {
+                t.default_cmd_skills = names;
+            }
+        }
+        Ok(t)
+    }
+
+    fn load_package(class: &str, agent_root: Option<&Path>) -> Result<Self> {
         let over = agent_root
             .map(|r| r.join("agent.toml"))
             .filter(|p| p.is_file())
@@ -252,7 +351,7 @@ impl SessionTemplate {
             }
             (None, None) => {
                 return Err(OpenDanError::InvalidArgument(format!(
-                    "unknown session class `{class}` (built-in: work, ui, self_check, goal; others need agent.toml [session.{class}])"
+                    "unknown session class `{class}` (built-in: work, ui, goal; others need agent.toml [session.{class}])"
                 )))
             }
         };
@@ -312,11 +411,31 @@ impl SessionTemplate {
                 OpenDanError::InvalidArgument(format!("agent.toml [session.{class}] default_cmd_skills: {e}"))
             })?;
         }
-        if let Some(v) = over.get("ask_user_timeout_secs") {
-            t.ask_user_timeout_secs = v
-                .as_integer()
-                .and_then(|n| u64::try_from(n).ok())
-                .ok_or_else(|| bad("ask_user_timeout_secs"))?;
+        for (key, slot) in [
+            ("tick_secs", &mut t.tick_secs),
+            ("tick_max_secs", &mut t.tick_max_secs),
+            ("max_life_secs", &mut t.max_life_secs),
+        ] {
+            if let Some(v) = over.get(key) {
+                *slot = v
+                    .as_integer()
+                    .and_then(|n| u64::try_from(n).ok())
+                    .ok_or_else(|| bad(key))?;
+            }
+        }
+        for (key, slot) in [
+            ("history_trigger_tokens", &mut t.history_trigger_tokens),
+            ("history_target_tokens", &mut t.history_target_tokens),
+        ] {
+            if let Some(v) = over.get(key) {
+                *slot = Some(v.as_integer().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| bad(key))?);
+            }
+        }
+        if let Some(v) = over.get("waits_idle") {
+            t.waits_idle = v.as_bool().ok_or_else(|| bad("waits_idle"))?;
+        }
+        if let Some(v) = parse("runtime_view")? {
+            t.runtime_view = serde_json::from_value(v).map_err(|_| bad("runtime_view (chat | work | all)"))?;
         }
         for (key, slot) in [
             ("max_process_depth", &mut t.max_process_depth),
@@ -336,35 +455,60 @@ impl SessionTemplate {
                     .map_err(|e| OpenDanError::InvalidArgument(format!("agent.toml [session.{class}] budget: {e}")))?;
                 g.budget = budget.over(&g.budget);
             }
-            if let Some(v) = over.get("min_interval_secs") {
-                g.min_interval_secs = v
-                    .as_integer()
-                    .and_then(|n| u64::try_from(n).ok())
-                    .ok_or_else(|| bad("min_interval_secs"))?;
+            for (key, slot) in [
+                ("min_interval_secs", &mut g.min_interval_secs),
+                ("guarantee_secs", &mut g.guarantee_secs),
+                ("check_every_secs", &mut g.check_every_secs),
+            ] {
+                if let Some(v) = over.get(key) {
+                    *slot = v.as_integer().and_then(|n| u64::try_from(n).ok()).ok_or_else(|| bad(key))?;
+                }
             }
-            if let Some(m) = over.get("maintenance") {
-                let m = m.as_table().ok_or_else(|| bad("maintenance"))?;
-                for key in m.keys() {
-                    if !matches!(key.as_str(), "enabled" | "decision" | "behavior") {
+            if g.check_every_secs < CHECK_MIN_EVERY_SECS {
+                return Err(bad("check_every_secs (at least 60)"));
+            }
+            if let Some(v) = over.get("context") {
+                g.context = v
+                    .as_str()
+                    .and_then(GoalContext::parse)
+                    .ok_or_else(|| bad("context (fresh | carry)"))?;
+            }
+            if g.guarantee_secs > 0 && g.guarantee_secs < GUARANTEE_MIN_SECS {
+                return Err(bad("guarantee_secs (0: off, otherwise at least 3600)"));
+            }
+            if let Some(a) = over.get("agent_budget") {
+                let a = a.as_table().ok_or_else(|| bad("agent_budget"))?;
+                for key in a.keys() {
+                    if !matches!(key.as_str(), "window_secs" | "max_total_tokens") {
                         return Err(OpenDanError::InvalidArgument(format!(
-                            "agent.toml [session.{class}.maintenance]: unknown key `{key}`"
+                            "agent.toml [session.{class}.agent_budget]: unknown key `{key}`"
                         )));
                     }
                 }
-                if let Some(v) = m.get("enabled") {
-                    g.maintenance.enabled = v.as_bool().ok_or_else(|| bad("maintenance.enabled"))?;
+                if let Some(v) = a.get("window_secs") {
+                    g.agent_budget.window_secs = v
+                        .as_integer()
+                        .and_then(|n| u64::try_from(n).ok())
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| bad("agent_budget.window_secs"))?;
                 }
-                if let Some(v) = m.get("decision") {
-                    let d = v.as_str().ok_or_else(|| bad("maintenance.decision"))?;
-                    if !matches!(d, "off" | "auto") {
-                        return Err(bad("maintenance.decision (off | auto)"));
+                if let Some(v) = a.get("max_total_tokens") {
+                    // 0: no total.
+                    let n = v.as_integer().and_then(|n| u64::try_from(n).ok()).ok_or_else(|| bad("agent_budget.max_total_tokens"))?;
+                    g.agent_budget.max_total_tokens = (n > 0).then_some(n);
+                }
+            }
+            if let Some(c) = over.get("self_improve") {
+                let c = c.as_table().ok_or_else(|| bad("self_improve"))?;
+                for key in c.keys() {
+                    if key != "enabled" {
+                        return Err(OpenDanError::InvalidArgument(format!(
+                            "agent.toml [session.{class}.self_improve]: unknown key `{key}`"
+                        )));
                     }
-                    g.maintenance.decision = d.to_string();
                 }
-                if let Some(v) = m.get("behavior") {
-                    g.maintenance.behavior =
-                        Some(v.as_str().ok_or_else(|| bad("maintenance.behavior"))?.to_string())
-                            .filter(|b| !b.trim().is_empty());
+                if let Some(v) = c.get("enabled") {
+                    g.self_improve.enabled = v.as_bool().ok_or_else(|| bad("self_improve.enabled"))?;
                 }
             }
         }
@@ -392,7 +536,13 @@ impl SessionTemplate {
             max_process_depth: self.max_process_depth,
             max_sub_sessions: self.max_sub_sessions,
             max_session_depth: self.max_session_depth,
-            ask_user_timeout_secs: self.ask_user_timeout_secs,
+            tick_secs: self.tick_secs,
+            tick_max_secs: self.tick_max_secs,
+            waits_idle: self.waits_idle,
+            max_life_secs: self.max_life_secs,
+            runtime_view: self.runtime_view,
+            reads_messages: false,
+            memory: MemoryMode::Normal,
         }
     }
 
@@ -417,18 +567,24 @@ impl SessionTemplate {
         spec.policy = self.policy();
         spec.prompt.behavior = self.default_behavior.clone();
         spec.prompt.cmd_skills = self.default_cmd_skills.clone();
+        spec.prompt.history_trigger_tokens = self.history_trigger_tokens;
+        spec.prompt.history_target_tokens = self.history_target_tokens;
         spec.subscriptions = self.implicit_subscriptions.clone();
         spec.input_channel = Some(self.input);
         self.settle_input(&mut spec);
         spec
     }
 
-    /// Decide the input channel once the subscriptions are known.
+    /// Decide the input channel once the subscriptions are known. Session
+    /// state is pulled and timers are ticked by the runner: neither needs a
+    /// queue.
     pub fn settle_input(&self, spec: &mut SessionSpec) {
-        let external = spec
-            .subscriptions
-            .iter()
-            .any(|s| !matches!(s.source, SubscriptionSource::Session { .. }));
+        let external = spec.subscriptions.iter().any(|s| {
+            !matches!(
+                s.source,
+                SubscriptionSource::Session { .. } | SubscriptionSource::Timer { .. }
+            )
+        });
         spec.input_channel = Some(
             if external || spec.input_channel == Some(InputChannel::Queue) {
                 InputChannel::Queue

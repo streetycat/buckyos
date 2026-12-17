@@ -1,4 +1,4 @@
-//! PIKG staging (doc/App 安装协议.md D5): between finalize and install a PIKG is a
+//! PIKG staging (design/App 安装协议.md D5): between finalize and install a PIKG is a
 //! FileObject in the named store, bound in control-panel's `pikg_staging` temp bucket
 //! under its opaque handle. The binding carries the staging metadata and expires with
 //! it; an install task that leases the handle keeps it. Only externally dropped files
@@ -8,9 +8,11 @@ use crate::app_install_driver::pikg_staging_root;
 use crate::buckets::{BucketKeys, ZoneBucket};
 use crate::pikg::PikgReader;
 use buckyos_api::bucket_client::{Binding, PutRequest};
+use buckyos_api::pikg_trust::PikgSourceRecord;
 use buckyos_api::{
-    get_buckyos_api_runtime, PikgStagingMetadata, PikgStagingPurpose, StagingHandle,
-    APP_INSTALL_SCHEMA_VERSION, CONTROL_PANEL_PIKG_STAGING_BUCKET,
+    get_buckyos_api_runtime, PikgStagingMetadata, PikgStagingPurpose, StagingHandle, StagingQuota,
+    SystemConfigError, APP_INSTALL_SCHEMA_VERSION, CONTROL_PANEL_PIKG_STAGING_BUCKET,
+    PIKG_STAGING_SETTINGS_KEY,
 };
 use buckyos_kit::buckyos_get_unix_timestamp;
 use kRPC::RPCErrors;
@@ -28,9 +30,11 @@ const INSTALL_TTL_SECS: u64 = 24 * 60 * 60;
 /// A lease of a running install task keeps the handle this long past its last renewal.
 const LEASED_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 const IMPORT_LEASE_SECS: u64 = 24 * 60 * 60;
-const PRINCIPAL_QUOTA_BYTES: u64 = 1024 * 1024 * 1024;
-const ZONE_QUOTA_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const METADATA_KEY: &str = "staging";
+/// Opened staged PIKGs kept so a handle is hashed once, not on every inspect / submit / stage (I8). The named
+/// store is content addressed: the FileObject id fixes the bytes, so the digest computed when it was opened stays
+/// true for that id.
+const READER_CACHE_SIZE: usize = 8;
 
 /// A live staging entry: its metadata and the FileObject it binds.
 struct Staged {
@@ -86,6 +90,8 @@ pub struct PikgStagingStore {
     index: Arc<dyn BucketKeys>,
     named_store: Option<NamedDataMgr>,
     lock: Mutex<()>,
+    quota: Option<StagingQuota>,
+    readers: std::sync::Mutex<Vec<(ObjId, Arc<PikgReader>)>>,
 }
 
 impl PikgStagingStore {
@@ -95,6 +101,8 @@ impl PikgStagingStore {
             index: Arc::new(ZoneBucket(CONTROL_PANEL_PIKG_STAGING_BUCKET)),
             named_store: None,
             lock: Mutex::new(()),
+            quota: None,
+            readers: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -109,7 +117,15 @@ impl PikgStagingStore {
             index,
             named_store: Some(named_store),
             lock: Mutex::new(()),
+            quota: Some(StagingQuota::default()),
+            readers: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_quota(mut self, quota: StagingQuota) -> Self {
+        self.quota = Some(quota);
+        self
     }
 
     fn error(message: impl Into<String>) -> RPCErrors {
@@ -132,6 +148,54 @@ impl PikgStagingStore {
         PikgReader::open_named(self.named_store().await?, obj_id, Some(digest))
             .await
             .map_err(|error| Self::error(format!("open staged pikg failed: {error}")))
+    }
+
+    /// Like [`Self::reader`], but an id opened before is not hashed again.
+    pub(crate) async fn shared_reader(
+        &self,
+        obj_id: &ObjId,
+        digest: &str,
+    ) -> Result<Arc<PikgReader>, RPCErrors> {
+        let wanted = digest.trim().trim_start_matches("sha256:").to_ascii_lowercase();
+        let cached = self
+            .readers
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(id, _)| id == obj_id)
+            .map(|(_, reader)| reader.clone());
+        if let Some(reader) = cached {
+            if reader.pikg_digest() == wanted {
+                return Ok(reader);
+            }
+            return Err(Self::error(format!(
+                "open staged pikg failed: pikg digest mismatch: expected {wanted}, got {}",
+                reader.pikg_digest()
+            )));
+        }
+        let reader = Arc::new(self.reader(obj_id, digest).await?);
+        let mut readers = self.readers.lock().unwrap();
+        readers.retain(|(id, _)| id != obj_id);
+        readers.push((obj_id.clone(), reader.clone()));
+        if readers.len() > READER_CACHE_SIZE {
+            readers.remove(0);
+        }
+        Ok(reader)
+    }
+
+    /// The staging quota: the administrator's setting, or the defaults when there is none.
+    pub(crate) async fn quota(&self) -> Result<StagingQuota, RPCErrors> {
+        if let Some(quota) = self.quota {
+            return Ok(quota);
+        }
+        let client = get_buckyos_api_runtime()?.get_system_config_client().await?;
+        match client.get(PIKG_STAGING_SETTINGS_KEY).await {
+            Ok(value) => StagingQuota::parse(&value.value).map_err(Self::error),
+            Err(SystemConfigError::KeyNotFound(_)) => Ok(StagingQuota::default()),
+            Err(error) => Err(Self::error(format!(
+                "read {PIKG_STAGING_SETTINGS_KEY} failed: {error}"
+            ))),
+        }
     }
 
     async fn load(&self, handle: &StagingHandle) -> Result<Option<Staged>, RPCErrors> {
@@ -211,7 +275,9 @@ impl PikgStagingStore {
         owner_app_id: &str,
         zone_did: &DID,
         purpose: PikgStagingPurpose,
+        source: PikgSourceRecord,
     ) -> Result<PikgStagingMetadata, RPCErrors> {
+        let quota = self.quota().await?;
         let _guard = self.lock.lock().await;
         let now = buckyos_get_unix_timestamp();
         let live = self.live_entries(now).await?;
@@ -219,6 +285,7 @@ impl PikgStagingStore {
             item.owned_by(owner_user_id, owner_app_id, zone_did)
                 && item.metadata.pikg_digest == digest
                 && item.metadata.purpose == purpose
+                && item.metadata.source == source
         }) {
             return Ok(existing.metadata.clone());
         }
@@ -245,11 +312,11 @@ impl PikgStagingStore {
                 .unwrap_or(0)
         };
         if principal_content.values().sum::<u64>() + additional(&principal_content)
-            > PRINCIPAL_QUOTA_BYTES
+            > quota.principal_quota_bytes
         {
             return Err(Self::error("principal pikg staging quota exceeded"));
         }
-        if zone_content.values().sum::<u64>() + additional(&zone_content) > ZONE_QUOTA_BYTES {
+        if zone_content.values().sum::<u64>() + additional(&zone_content) > quota.zone_quota_bytes {
             return Err(Self::error("zone pikg staging quota exceeded"));
         }
 
@@ -272,6 +339,8 @@ impl PikgStagingStore {
                         PikgStagingPurpose::Install => INSTALL_TTL_SECS,
                     },
                 leases: Vec::new(),
+                content_obj_id: Some(obj_id.clone()),
+                source,
             },
             obj_id: obj_id.clone(),
         };
@@ -291,6 +360,7 @@ impl PikgStagingStore {
         owner_app_id: &str,
         zone_did: &DID,
         purpose: PikgStagingPurpose,
+        origin: PikgSourceRecord,
     ) -> Result<PikgStagingMetadata, RPCErrors> {
         let lease = format!("control-panel:pikg-import:{}", uuid::Uuid::new_v4());
         store
@@ -312,7 +382,7 @@ impl PikgStagingStore {
             if expected_size.is_some_and(|size| size != file.size) {
                 return Err(Self::error("PIKG_SIZE_MISMATCH: FileObject size differs"));
             }
-            Self::validate_expected_content(expected_digest, file.size)?;
+            self.validate_expected_content(expected_digest, file.size).await?;
             let reader = PikgReader::open_named(store.clone(), source, expected_digest)
                 .await
                 .map_err(|error| Self::error(format!("validate staged pikg failed: {error}")))?;
@@ -320,16 +390,25 @@ impl PikgStagingStore {
                 .verify_all_contents()
                 .await
                 .map_err(|error| Self::error(format!("verify staged pikg failed: {error}")))?;
-            self.register(
-                source,
-                reader.pikg_digest().to_string(),
-                file.size,
-                owner_user_id,
-                owner_app_id,
-                zone_did,
-                purpose,
-            )
-            .await
+            let metadata = self
+                .register(
+                    source,
+                    reader.pikg_digest().to_string(),
+                    file.size,
+                    owner_user_id,
+                    owner_app_id,
+                    zone_did,
+                    purpose,
+                    origin,
+                )
+                .await?;
+            let mut readers = self.readers.lock().unwrap();
+            readers.retain(|(id, _)| id != source);
+            readers.push((source.clone(), Arc::new(reader)));
+            if readers.len() > READER_CACHE_SIZE {
+                readers.remove(0);
+            }
+            Ok(metadata)
         }
         .await;
         if let Err(error) = store.unpin(source, &lease).await {
@@ -339,7 +418,7 @@ impl PikgStagingStore {
     }
 
     /// Stores a local PIKG file in the named store as a FileObject.
-    async fn import_file(store: &NamedDataMgr, path: &Path) -> Result<ObjId, RPCErrors> {
+    pub(crate) async fn import_file(store: &NamedDataMgr, path: &Path) -> Result<ObjId, RPCErrors> {
         let (_, obj_id, _) = cacl_file_object(
             Some(store),
             path,
@@ -372,6 +451,35 @@ impl PikgStagingStore {
             owner_app_id,
             zone_did,
             PikgStagingPurpose::Install,
+            PikgSourceRecord {
+                kind: buckyos_api::pikg_trust::PikgSourceKind::System,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Stages a PIKG FileObject this service already holds (the PIKG an installed version came from), for
+    /// `apps.rollback`.
+    pub(crate) async fn stage_held_object(
+        &self,
+        source: &ObjId,
+        owner_user_id: &str,
+        owner_app_id: &str,
+        zone_did: &DID,
+        origin: PikgSourceRecord,
+    ) -> Result<PikgStagingMetadata, RPCErrors> {
+        let store = self.named_store().await?;
+        self.stage_object(
+            &store,
+            source,
+            None,
+            None,
+            owner_user_id,
+            owner_app_id,
+            zone_did,
+            PikgStagingPurpose::Install,
+            origin,
         )
         .await
     }
@@ -385,13 +493,14 @@ impl PikgStagingStore {
         owner_app_id: &str,
         zone_did: &DID,
         purpose: PikgStagingPurpose,
+        origin: PikgSourceRecord,
     ) -> Result<PikgStagingMetadata, RPCErrors> {
         if !source.is_file_object() {
             return Err(RPCErrors::ParseRequestError(
                 "staging source must be a FileObject".to_string(),
             ));
         }
-        Self::validate_expected_content(expected_digest, expected_size)?;
+        self.validate_expected_content(expected_digest, expected_size).await?;
         let store = self.named_store().await?;
         self.stage_object(
             &store,
@@ -402,8 +511,61 @@ impl PikgStagingStore {
             owner_app_id,
             zone_did,
             purpose,
+            origin,
         )
         .await
+    }
+
+    /// Stages a file of the Zone (I7): the caller's token reads it from nfs-server, so the package never passes
+    /// through the caller's device and the caller's own access rules apply. The bytes go to a work file, into the
+    /// named store, then through the same checks as every other staging source.
+    pub async fn finalize_zone_path(
+        &self,
+        zone_path: &str,
+        token: &str,
+        expected_digest: Option<&str>,
+        owner_user_id: &str,
+        owner_app_id: &str,
+        zone_did: &DID,
+        purpose: PikgStagingPurpose,
+        origin: PikgSourceRecord,
+    ) -> Result<PikgStagingMetadata, RPCErrors> {
+        if expected_digest.is_some() {
+            self.validate_expected_content(expected_digest, 4).await?;
+        }
+        let quota = self.quota().await?;
+        let work = crate::app_install_driver::work_root().join("zone_pikg");
+        tokio::fs::create_dir_all(&work)
+            .await
+            .map_err(|error| Self::error(format!("create work directory failed: {error}")))?;
+        let path = work.join(format!("{}.pikg", uuid::Uuid::new_v4().simple()));
+        let result = async {
+            let size = crate::zone_file::download_zone_file(
+                zone_path,
+                token,
+                &path,
+                quota.principal_quota_bytes,
+            )
+            .await?;
+            self.validate_expected_content(expected_digest, size).await?;
+            let store = self.named_store().await?;
+            let obj_id = Self::import_file(&store, &path).await?;
+            self.stage_object(
+                &store,
+                &obj_id,
+                expected_digest,
+                Some(size),
+                owner_user_id,
+                owner_app_id,
+                zone_did,
+                purpose,
+                origin,
+            )
+            .await
+        }
+        .await;
+        let _ = tokio::fs::remove_file(&path).await;
+        result
     }
 
     pub async fn finalize_local_file(
@@ -415,8 +577,9 @@ impl PikgStagingStore {
         owner_app_id: &str,
         zone_did: &DID,
         purpose: PikgStagingPurpose,
+        origin: PikgSourceRecord,
     ) -> Result<PikgStagingMetadata, RPCErrors> {
-        Self::validate_expected_content(Some(expected_digest), expected_size)?;
+        self.validate_expected_content(Some(expected_digest), expected_size).await?;
         if file_id.len() != 32 || !file_id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(RPCErrors::ParseRequestError(
                 "invalid local_file_id".to_string(),
@@ -464,6 +627,7 @@ impl PikgStagingStore {
                 owner_app_id,
                 zone_did,
                 purpose,
+                origin,
             )
             .await;
         if result.is_ok() {
@@ -472,7 +636,7 @@ impl PikgStagingStore {
         result
     }
 
-    fn validate_expected_content(digest: Option<&str>, size: u64) -> Result<(), RPCErrors> {
+    async fn validate_expected_content(&self, digest: Option<&str>, size: u64) -> Result<(), RPCErrors> {
         if digest.is_some_and(|digest| {
             digest.len() != 64
                 || !digest
@@ -483,7 +647,7 @@ impl PikgStagingStore {
                 "invalid pikg_digest".to_string(),
             ));
         }
-        if size < 4 || size > PRINCIPAL_QUOTA_BYTES {
+        if size < 4 || size > self.quota().await?.principal_quota_bytes {
             return Err(Self::error(
                 "pikg size exceeds staging quota or is too small",
             ));
@@ -802,6 +966,7 @@ pub(crate) mod tests {
                 "buckyos-tool",
                 &zone,
                 PikgStagingPurpose::Install,
+                PikgSourceRecord::default(),
             )
             .await
             .unwrap();
@@ -830,12 +995,65 @@ pub(crate) mod tests {
                 "buckyos-tool",
                 &zone,
                 PikgStagingPurpose::Install,
+                PikgSourceRecord::default(),
             )
             .await
             .unwrap();
         assert_eq!(remote_metadata.pikg_digest, local_metadata.pikg_digest);
         assert_ne!(remote_metadata.handle, local_metadata.handle);
+        assert_eq!(remote_metadata.content_obj_id.as_ref(), Some(&object));
         assert_eq!(index.list("").await.unwrap().len(), 2);
+        let first = staging.shared_reader(&object, &digest).await.unwrap();
+        let again = staging.shared_reader(&object, &digest).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "a staged id is hashed once");
+        assert!(staging.shared_reader(&object, &"a".repeat(64)).await.is_err());
+        drop((first, again));
+        let from_message = PikgSourceRecord {
+            kind: buckyos_api::pikg_trust::PikgSourceKind::Message,
+            referrer: Some("did:bns:carol".to_string()),
+            ..Default::default()
+        };
+        let referred = staging
+            .finalize_named_object(
+                &object,
+                None,
+                size,
+                "bob",
+                "buckyos-tool",
+                &zone,
+                PikgStagingPurpose::Install,
+                from_message.clone(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(referred.handle, remote_metadata.handle, "another source is another staging");
+        assert_eq!(referred.source, from_message);
+        let small = PikgStagingStore::with_parts(
+            root.join("small-incoming"),
+            Arc::new(MemoryBucket::new("pikg_staging")),
+            manager.clone(),
+        )
+        .with_quota(StagingQuota {
+            principal_quota_bytes: size - 1,
+            zone_quota_bytes: size - 1,
+        });
+        assert!(small
+            .finalize_named_object(
+                &object,
+                None,
+                size,
+                "bob",
+                "buckyos-tool",
+                &zone,
+                PikgStagingPurpose::Install,
+                PikgSourceRecord::default(),
+            )
+            .await
+            .is_err());
+        staging
+            .release(referred.handle.as_str(), "bob", "buckyos-tool", &zone, None)
+            .await
+            .unwrap();
         let (metadata, obj_id) = staging
             .resolve(
                 remote_metadata.handle.as_str(),
@@ -849,8 +1067,8 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(metadata.size, size);
         assert_eq!(metadata.leases, vec!["task".to_string()]);
-        let reader = staging.reader(&obj_id, &digest).await.unwrap();
-        assert_eq!(reader.pikg_digest(), digest);
+        let staged = staging.reader(&obj_id, &digest).await.unwrap();
+        assert_eq!(staged.pikg_digest(), digest);
         let (mut pikg_reader, _) = manager.open_reader(&obj_id, None).await.unwrap();
         let mut staged_bytes = Vec::new();
         pikg_reader.read_to_end(&mut staged_bytes).await.unwrap();
@@ -871,8 +1089,7 @@ pub(crate) mod tests {
             manager.query_chunk_state(&content).await.unwrap().0,
             named_store::ChunkStoreState::SameAs(_)
         ));
-        drop(reader);
-        drop(manager);
+        drop((reader, staged, pikg_reader, staging, manager));
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
@@ -889,7 +1106,8 @@ pub(crate) mod tests {
                 "alice",
                 "buckyos-tool",
                 &zone,
-                PikgStagingPurpose::Inspect
+                PikgStagingPurpose::Inspect,
+                PikgSourceRecord::default(),
             )
             .await
             .is_err());
@@ -917,7 +1135,8 @@ pub(crate) mod tests {
                     "alice",
                     "buckyos-tool",
                     &zone,
-                    PikgStagingPurpose::Inspect
+                    PikgStagingPurpose::Inspect,
+                    PikgSourceRecord::default(),
                 )
                 .await
                 .is_err());
@@ -933,7 +1152,8 @@ pub(crate) mod tests {
                 "alice",
                 "buckyos-tool",
                 &zone,
-                PikgStagingPurpose::Inspect
+                PikgStagingPurpose::Inspect,
+                PikgSourceRecord::default(),
             )
             .await
             .is_err());
@@ -943,7 +1163,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .is_empty());
-        drop(manager);
+        drop((staging, manager));
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
@@ -966,7 +1186,8 @@ pub(crate) mod tests {
                 "alice",
                 "buckyos-tool",
                 &DID::new("bns", "zone"),
-                PikgStagingPurpose::Inspect
+                PikgStagingPurpose::Inspect,
+                PikgSourceRecord::default(),
             )
             .await
             .is_err());
@@ -992,6 +1213,8 @@ pub(crate) mod tests {
                     now + 60
                 },
                 leases: Vec::new(),
+                content_obj_id: None,
+                source: PikgSourceRecord::default(),
             },
             obj_id: ObjId::new(
                 "sha256:0000000000000000000000000000000000000000000000000000000000000000",

@@ -2,10 +2,10 @@
 
 Backend of BuckyOS HomeStation. One service serves every user of the zone (like Message Center): each user has
 an own home `https://<zone>/home/<user>` (stream, inbox, reading pipeline, private state: its own rows of the
-service's one database and its own buckets), and the zone keeps a zone feed list at `/home/~zone`. Design: [架构设计](<../../../doc/homestation/BuckyOS HomeStation 架构设计.md>) v0.7;
+service's one database and its own buckets), and the zone keeps a zone feed list at `/home/~zone`. Design: [架构设计](<../../../design/homestation/BuckyOS HomeStation 架构设计.md>) v0.7;
 wire formats, endpoints, kRPC methods and implementation choices:
-[协议与实现](<../../../doc/homestation/HomeStation 协议与实现.md>); tables, buckets, keys and who binds what:
-[Durable Data Schema](<../../../doc/homestation/HomeStation Durable Data Schema.md>). The Desktop app is `src/frame/desktop/src/app/homestation`.
+[协议与实现](<../../../design/homestation/HomeStation 协议与实现.md>); tables, buckets, keys and who binds what:
+[Durable Data Schema](<../../../design/homestation/HomeStation Durable Data Schema.md>). The Desktop app is `src/frame/desktop/src/app/homestation`.
 
 ```text
 src/host.rs         the zone service: users → stations (opened on use), DID lookup, zone feed reads, portal kRPC
@@ -14,7 +14,10 @@ src/protocol.rs     Feed Object / Head / follow / proof types, homes and entry U
 src/objects.rs      local object table, JWT verification, entry namespace check, `Storage` (named store + user buckets)
 src/db.rs           the `homestation-main` database; `Db::for_owner` scopes a station to its rows
 src/sign.rs         signer, JWT decode/verify, key generation       src/directory.rs  DID → home → origin, signer authorization
-src/publish.rs      entries, serial Heads, stream changes, read grants, publish tasks
+src/publish.rs      entries, serial Heads, stream changes, read grants, publish tasks, edits and version history
+src/drafts.rs       drafts (settings `draft:<id>`, bound at `published/drafts/<id>/<n>`) and scheduled publishing
+src/mentions.rs     @-mentions received (`mention:<entry>`), `mentions.list`, recent people
+src/notify.rs       System Notify (msg-center `notify.send`) for mentions and failed scheduled posts
 src/stream.rs       display / change reads, entry Heads, objects, chunks, author comment view, profile, collector index
 src/ingress.rs      CYFS dispatch inbox, admission, idempotency, Head merge, ingest for Push and Pull
 src/delivery.rs     outbox, dispatch PUT, result layers, retries  src/pull.rs  follow sync, fetch by ObjId, cold start
@@ -22,13 +25,14 @@ src/sources.rs      follow / URL / natural-language sources, follow declarations
 src/spider.rs       RSS/Atom and web link cards (private captures), snapshots
 src/evaluation.rs   tag evaluation service (identity, ObjId, entry path, root + InnerPath), overrides, model profile
 src/selection.rs    effective tags, filter and mute rules, scoring, admission, reading list, followed candidates
-src/resources.rs    preparation by ObjId with hash checks        src/comments.rs  views, stats, discussion tracking
+src/resources.rs    preparation by ObjId with hash checks, long-read bodies, deleting copies on withdrawal
+src/comments.rs     views, stats, discussion tracking
 src/interact.rs     comments, likes, bookmarks, reposts, quotes   src/feedback.rs  behaviour events, consumption proofs
 src/projection.rs   UI card model                                 src/api.rs  a user's kRPC   src/http.rs  routes
 src/standalone.rs   standalone bootstrap (config JSON)            src/main.rs  binary (standalone / BuckyOS service)
 examples/devnet.rs  seeded multi-node network for UI work and real-backend e2e
 tests/              multi-node scenarios over real HTTP (network, interactions, reading, services, sources, zone,
-                    object_import); tests/common/nfs.rs is a zone's in-process nfs-server (also used by devnet)
+                    object_import, compose); tests/common/nfs.rs is a zone's in-process nfs-server (also used by devnet)
 ```
 
 ## Run

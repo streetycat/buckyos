@@ -3,8 +3,8 @@ import type {
   AnyEntity,
   EntityGroupEntity,
   LocalUserEntity,
+  MainAgentChoice,
   SelfEntity,
-  SocialAccount,
   UserGroupsInfo,
   UsersAgentsSnapshot,
 } from './types'
@@ -12,7 +12,9 @@ import {
   createEmptyUsersAgentsSnapshot,
   createMockUsersAgentsSnapshot,
   fetchMockUsersAgentsSnapshot,
+  fetchMainAgent,
   fetchUsersAgentsSnapshot,
+  setMainAgent,
 } from './api'
 import { toAgentEntity, toSelfEntity, toSocialAccounts } from './transforms'
 import {
@@ -32,6 +34,7 @@ import {
   updateAgent,
   updateUserGroup,
 } from '../../../api/user_mgr'
+import type { AgentPermissionMode } from '../../../api/user_mgr'
 import type { RpcCallOptions } from '../../../api/rpc'
 import type { AssignableUserType, ContactProjectionRule } from '../../../api/user_type'
 import { isMockRuntime } from '../../../runtime'
@@ -68,6 +71,7 @@ export class UsersAgentsStore {
 
   private self: SelfEntity
   private agents: AgentEntity[]
+  private mainAgents: Record<string, MainAgentChoice>
   private localUsers: LocalUserEntity[]
   private entityGroups: EntityGroupEntity[]
   private canCreateAgents: boolean
@@ -85,6 +89,7 @@ export class UsersAgentsStore {
       : createEmptyUsersAgentsSnapshot()
     this.self = initial.self
     this.agents = initial.agents
+    this.mainAgents = initial.mainAgents
     this.localUsers = initial.localUsers
     this.entityGroups = initial.entityGroups
     this.canCreateAgents = initial.canCreateAgents
@@ -118,6 +123,7 @@ export class UsersAgentsStore {
   private applySnapshot(snapshot: UsersAgentsSnapshot) {
     this.self = snapshot.self
     this.agents = snapshot.agents
+    this.mainAgents = snapshot.mainAgents
     this.localUsers = snapshot.localUsers
     this.entityGroups = snapshot.entityGroups
     this.canCreateAgents = snapshot.canCreateAgents
@@ -134,6 +140,7 @@ export class UsersAgentsStore {
     return {
       self: this.self,
       agents: this.agents,
+      mainAgents: this.mainAgents,
       localUsers: this.localUsers,
       entityGroups: this.entityGroups,
       canCreateAgents: this.canCreateAgents,
@@ -262,12 +269,44 @@ export class UsersAgentsStore {
     return null
   }
 
+  /** `agent.update` of how the Agent is set up (M10); resolves with an error, or null on success. */
+  async setAgentSetup(
+    agentId: string,
+    input: { permissionMode?: AgentPermissionMode; templateAutoUpdate?: boolean; roleSupplement?: string },
+  ): Promise<unknown> {
+    const { data, error } = await updateAgent({ agentId, ...input })
+    if (!data) return error ?? new Error('agent.update failed')
+    this.agents = this.agents.map((agent) => (agent.id === agentId ? toAgentEntity(data) : agent))
+    this.notify()
+    notifyAgentsChanged()
+    return null
+  }
+
+  /** `user.main_agent.set` for the Agent's owner; resolves with an error, or null once it shows. */
+  async setMainAgent(ownerUserId: string, agentId: string | null): Promise<unknown> {
+    const { data, error } = await setMainAgent(ownerUserId, agentId)
+    if (!data) return error ?? new Error('user.main_agent.set failed')
+    this.mainAgents = { ...this.mainAgents, [ownerUserId]: data }
+    this.notify()
+    notifyAgentsChanged()
+    return null
+  }
+
   async deleteAgent(agentId: string): Promise<unknown> {
     const { data, error } = await deleteAgent(agentId)
     if (!data) return error ?? new Error('agent.delete failed')
+    const owner = this.agents.find((agent) => agent.id === agentId)?.ownerUserId
     this.agents = this.agents.filter((agent) => agent.id !== agentId)
     this.notify()
     notifyAgentsChanged()
+    if (owner) {
+      // The main Agent may have been this one: the owner's default takes over.
+      const choice = await fetchMainAgent(owner)
+      if (choice) {
+        this.mainAgents = { ...this.mainAgents, [owner]: choice }
+        this.notify()
+      }
+    }
     return null
   }
 
@@ -289,48 +328,5 @@ export class UsersAgentsStore {
     this.notify()
     notifyOwnProfileChanged()
     return null
-  }
-
-  addSocialAccount(entityId: string, account: SocialAccount) {
-    this.updateSocialAccounts(entityId, (accounts) => [...accounts, account])
-  }
-
-  removeSocialAccount(entityId: string, accountId: string) {
-    this.updateSocialAccounts(entityId, (accounts) =>
-      accounts.filter((account) => account.id !== accountId),
-    )
-  }
-
-  toggleSocialAccountVisibility(entityId: string, accountId: string) {
-    this.updateSocialAccounts(entityId, (accounts) =>
-      accounts.map((account) =>
-        account.id === accountId
-          ? { ...account, isPublic: !account.isPublic }
-          : account,
-      ),
-    )
-  }
-
-  private updateSocialAccounts(
-    entityId: string,
-    updater: (accounts: SocialAccount[]) => SocialAccount[],
-  ) {
-    if (this.self.id === entityId) {
-      this.self = { ...this.self, socialAccounts: updater(this.self.socialAccounts) }
-      this.notify()
-      return
-    }
-
-    this.localUsers = this.localUsers.map((user) =>
-      user.id === entityId
-        ? { ...user, socialAccounts: updater(user.socialAccounts) }
-        : user,
-    )
-    this.entityGroups = this.entityGroups.map((group) =>
-      group.id === entityId
-        ? { ...group, socialAccounts: updater(group.socialAccounts) }
-        : group,
-    )
-    this.notify()
   }
 }

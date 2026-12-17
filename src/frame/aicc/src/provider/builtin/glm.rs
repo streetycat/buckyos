@@ -1,24 +1,22 @@
-use super::super::{
-    CatalogOnlyDiscovery, DiscoveredModel, ModelAvailability, ProviderDiscoverySnapshot,
-    ProviderError, ProviderHealthState, ProviderResult,
-};
 #[cfg(test)]
 use super::super::{
-    DiscoveryMode, ProviderConnectionContract, ProviderConnectionInput, ProviderProfile,
-    ResolvedProviderConnection,
+    DiscoveredModel, DiscoveryMode, ModelAvailability, ProviderConnectionContract,
+    ProviderConnectionInput, ProviderDiscoverySnapshot, ProviderHealthState, ProviderProfile,
+    ProviderResult, ResolvedProviderConnection,
 };
 #[cfg(test)]
 use crate::catalog::ProviderRulesCatalog;
 #[cfg(test)]
 use crate::catalog::{CurrentCatalogFile, ModelDriverCatalog};
 #[cfg(test)]
-use crate::protocol::CredentialKind;
-use crate::protocol::OPENAI_CHAT_COMPLETIONS_OPERATION_ID;
+use crate::protocol::{CredentialKind, OPENAI_CHAT_COMPLETIONS_OPERATION_ID};
+#[cfg(test)]
 use buckyos_api::ApiType;
+#[cfg(test)]
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
 pub(crate) const GLM_PROVIDER_PROFILE_ID: &str = "glm";
-const GLM_CHAT_ADAPTER_ID: &str = "glm-chat";
 
 #[cfg(test)]
 pub(crate) fn glm_profile() -> ProviderProfile {
@@ -67,74 +65,13 @@ pub(crate) fn glm_catalog_files() -> Vec<CurrentCatalogFile> {
     super::builtin_catalog_files(&[GLM_PROVIDER_PROFILE_ID])
 }
 
-pub(crate) fn glm_catalog_only_inventory(
-    model_ids: impl IntoIterator<Item = String>,
-) -> ProviderResult<CatalogOnlyDiscovery> {
-    let mut models = BTreeMap::new();
-    for model_id in model_ids {
-        if model_id.trim().is_empty() || model_id.contains('@') {
-            return Err(ProviderError::InvalidConfiguration(
-                "GLM catalog model ID is invalid".to_owned(),
-            ));
-        }
-        if models.contains_key(&model_id) {
-            return Err(ProviderError::InvalidConfiguration(
-                "GLM catalog contains a duplicate model ID".to_owned(),
-            ));
-        }
-        models.insert(
-            model_id.clone(),
-            DiscoveredModel {
-                provider_model_id: model_id,
-                api_types: Some(vec![ApiType::Llm]),
-                supported_features: None,
-                unsupported_features: BTreeSet::new(),
-                remote_methods: Some(BTreeSet::from([
-                    OPENAI_CHAT_COMPLETIONS_OPERATION_ID.to_owned()
-                ])),
-                availability: ModelAvailability::Available,
-                deprecated: false,
-                pricing: None,
-                video: None,
-            },
-        );
-    }
-    if models.is_empty() {
-        return Err(ProviderError::InvalidConfiguration(
-            "GLM catalog must contain at least one model".to_owned(),
-        ));
-    }
-    Ok(CatalogOnlyDiscovery::new(ProviderDiscoverySnapshot {
-        revision: None,
-        discovered_at_ms: super::super::now_ms()?,
-        health: ProviderHealthState::Healthy,
-        models: models.into_values().collect(),
-    }))
-}
-
-pub(crate) fn glm_models_discovery(
-    transport: crate::protocol::HttpTransport,
-) -> super::openai_responses_compatible::OpenAiCompatibleModelsDiscovery {
-    super::openai_compatible_models_discovery(
-        GLM_PROVIDER_PROFILE_ID,
-        GLM_CHAT_ADAPTER_ID,
-        transport,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::canonical::{CanonicalFallback, CanonicalFieldConverter};
     use crate::catalog::{CatalogBuildOptions, CatalogDocuments, CatalogSnapshot};
-    use crate::protocol::{
-        glm_chat_adapter, openai_chat_completions_adapter, CodecRegistry, ResolvedCredential,
-        GLM_CHAT_ADAPTER_ID,
-    };
-    use crate::provider::{
-        CredentialReference, DiscoveryContext, InventoryBuilder, ProviderDiscovery,
-        ProviderInstanceConfig,
-    };
+    use crate::protocol::LEGACY_OPENAI_CHAT_COMPLETIONS_ADAPTER_ID;
+    use crate::provider::{CredentialReference, InventoryBuilder, ProviderInstanceConfig};
 
     #[test]
     fn profiles_connection_rules_and_credentials_are_stable() {
@@ -164,9 +101,12 @@ mod tests {
         assert_eq!(unknown.region.as_deref(), Some("unknown"));
         assert_eq!(
             glm_known_provider().protocol_adapter_id,
-            GLM_CHAT_ADAPTER_ID
+            LEGACY_OPENAI_CHAT_COMPLETIONS_ADAPTER_ID
         );
-        assert_eq!(glm_known_provider().discovery_behavior_id, "glm-models");
+        assert_eq!(
+            glm_known_provider().discovery_behavior_id,
+            "standard-models"
+        );
         assert_eq!(glm_profile().discovery_mode, DiscoveryMode::MachineApi);
         assert_eq!(
             glm_provider_rules(5)
@@ -180,42 +120,6 @@ mod tests {
             .contains(&"glm-image".to_owned()));
     }
 
-    #[tokio::test]
-    async fn catalog_only_inventory_is_explicit_and_validated() {
-        let discovery = glm_catalog_only_inventory(vec!["glm-model".to_owned()]).unwrap();
-        let profile = glm_profile();
-        let instance = ProviderInstanceConfig {
-            provider_instance_name: "glm-main".to_owned(),
-            provider_profile_id: GLM_PROVIDER_PROFILE_ID.to_owned(),
-            protocol_adapter_id: GLM_CHAT_ADAPTER_ID.to_owned(),
-            base_url: glm_known_provider().base_url,
-            operation_base_urls: BTreeMap::new(),
-            credential: CredentialReference {
-                reference: "secret://glm".to_owned(),
-            },
-            credential_kind: None,
-            provider_rules_id: Some(GLM_PROVIDER_PROFILE_ID.to_owned()),
-            region: Some("global".to_owned()),
-            workspace: None,
-            account: None,
-            request_timeout: std::time::Duration::from_secs(120),
-            auto_sync_models: true,
-            instance_rules: None,
-        };
-        let credential = ResolvedCredential::bearer("secret://glm", "secret").unwrap();
-        let snapshot = discovery
-            .discover(&DiscoveryContext {
-                profile: &profile,
-                instance: &instance,
-                credential: &credential,
-            })
-            .await
-            .unwrap();
-        assert_eq!(snapshot.models[0].provider_model_id, "glm-model");
-        assert!(glm_catalog_only_inventory(Vec::<String>::new()).is_err());
-        assert!(glm_catalog_only_inventory(vec!["same".to_owned(), "same".to_owned()]).is_err());
-    }
-
     #[test]
     fn inventory_uses_glm_metadata_after_models_discovery() {
         let catalog = CatalogSnapshot::build(
@@ -224,31 +128,30 @@ mod tests {
                 model_drivers: vec![glm_model_driver()],
                 provider_rules: vec![glm_provider_rules(1)],
                 known_providers: Vec::new(),
+                ..Default::default()
             },
             &CatalogBuildOptions::default(),
         )
         .unwrap();
-        let mut codecs = CodecRegistry::default();
-        let (descriptor, registration) = openai_chat_completions_adapter();
-        codecs.register_codecs(descriptor, registration).unwrap();
-        let (descriptor, registration) = crate::protocol::glm_media_adapter();
-        codecs.register_codecs(descriptor, registration).unwrap();
-        let (descriptor, registration) = glm_chat_adapter();
-        codecs.register_derived(descriptor, registration).unwrap();
+        let codecs = crate::protocol::builtin_codecs_for_test();
         let discovery = ProviderDiscoverySnapshot {
             revision: Some("models-etag".to_owned()),
             discovered_at_ms: 1,
             health: ProviderHealthState::Healthy,
             models: vec![DiscoveredModel {
+                match_id: None,
                 provider_model_id: "glm-5.3".to_owned(),
                 api_types: None,
                 supported_features: None,
                 unsupported_features: BTreeSet::new(),
+                identity: None,
+                variants: None,
                 remote_methods: None,
                 availability: ModelAvailability::Available,
                 deprecated: false,
                 pricing: None,
                 video: None,
+                max_context_tokens: None,
             }],
         };
         let inventory = InventoryBuilder::build(
@@ -256,7 +159,8 @@ mod tests {
             &ProviderInstanceConfig {
                 provider_instance_name: "glm-main".to_owned(),
                 provider_profile_id: GLM_PROVIDER_PROFILE_ID.to_owned(),
-                protocol_adapter_id: GLM_CHAT_ADAPTER_ID.to_owned(),
+                protocol_adapter_id: LEGACY_OPENAI_CHAT_COMPLETIONS_ADAPTER_ID.to_owned(),
+                protocol_clients: Vec::new(),
                 base_url: glm_known_provider().base_url,
                 operation_base_urls: BTreeMap::new(),
                 credential: CredentialReference {
@@ -284,7 +188,7 @@ mod tests {
             .unwrap();
         assert_eq!(glm_53.api_types, vec![ApiType::Llm]);
         assert_eq!(
-            glm_53.operations["llm"],
+            glm_53.operation_ids()["llm"],
             OPENAI_CHAT_COMPLETIONS_OPERATION_ID
         );
         assert!(glm_53.logical_mounts.is_empty());
@@ -299,7 +203,10 @@ mod tests {
             .find(|model| model.provider_model_id == "glm-image")
             .unwrap();
         assert_eq!(glm_image.api_types, vec![ApiType::ImageTextToImage]);
-        assert_eq!(glm_image.operations["image.txt2img"], "images.generate");
+        assert_eq!(
+            glm_image.operation_ids()["image.txt2img"],
+            "images.generate"
+        );
         assert!(glm_image
             .logical_mounts
             .contains(&"image.txt2img".to_owned()));
@@ -310,7 +217,7 @@ mod tests {
             .find(|model| model.provider_model_id == "glm-tts")
             .unwrap();
         assert_eq!(glm_tts.api_types, vec![ApiType::AudioTextToSpeech]);
-        assert_eq!(glm_tts.operations["audio.tts"], "audio.speech");
+        assert_eq!(glm_tts.operation_ids()["audio.tts"], "audio.speech");
         assert!(glm_tts.logical_mounts.contains(&"audio.tts".to_owned()));
         let voice = glm_tts.canonical_fields.get("/voice").unwrap();
         assert_eq!(voice.converter, CanonicalFieldConverter::GlmTtsVoiceV1);

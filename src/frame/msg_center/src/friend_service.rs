@@ -30,7 +30,7 @@ const FRIEND_COLUMNS: &str = "request_id, peer_did, direction, state, message, m
 const DEFAULT_FRIEND_REQUEST_LIMIT: usize = 50;
 const MAX_FRIEND_REQUEST_LIMIT: usize = 200;
 /// Avatars travel in the request only when small (data URLs can be large).
-const MAX_PROFILE_HINT_AVATAR_CHARS: usize = 2048;
+const MAX_PROFILE_HINT_AVATAR_CHARS: usize = 32 * 1024;
 
 fn invalid(reason: &str) -> RPCErrors {
     RPCErrors::ParseRequestError(reason.to_string())
@@ -127,6 +127,17 @@ fn row_to_request(row: &sqlx::any::AnyRow) -> Result<FriendRequest> {
         expires_at_ms: number("expires_at_ms")?,
         updated_at_ms: number("updated_at_ms")?,
     })
+}
+
+pub(crate) fn follow_profile(contact: &mut buckyos_api::Contact, profile: &FriendProfileHint) {
+    if contact.name.trim().is_empty() || contact.name == contact.did.to_string() {
+        if let Some(name) = profile.name.clone() {
+            contact.name = name;
+        }
+    }
+    if profile.avatar.is_some() {
+        contact.avatar = profile.avatar.clone();
+    }
 }
 
 impl MessageCenter {
@@ -297,6 +308,45 @@ impl MessageCenter {
                 }
             })
             .await?;
+        self.settle_peer_requests(owner, peer).await
+    }
+
+    pub(crate) fn spawn_follow_published_profile(&self, owner: &DID, peer: &DID) {
+        if self.is_local_recipient(peer) || self.is_zone_account(peer) {
+            return;
+        }
+        let center = self.clone();
+        let (owner, peer) = (owner.clone(), peer.clone());
+        tokio::spawn(async move {
+            let Ok(profile) = center.directory.get().describe(&peer, false).await else {
+                return;
+            };
+            if profile.kind != buckyos_api::LookupKind::User {
+                return;
+            }
+            let hint = FriendProfileHint { name: profile.name, avatar: profile.avatar };
+            if let Err(error) = center
+                .contact_mgr
+                .mutate_contact(Some(&owner), &peer, None, |contact| follow_profile(contact, &hint))
+                .await
+            {
+                warn!("contact {} of {} keeps its profile: {}", peer.to_string(), owner.to_string(), error);
+            }
+        });
+    }
+
+    /// The owner answered `peer`'s request (friendship, or the contact is
+    /// dropped): what the peer left in the REQUEST_BOX, under its DID or an
+    /// alias of it, stops counting as an open request.
+    pub(crate) async fn settle_peer_requests(&self, owner: &DID, peer: &DID) -> Result<()> {
+        let mut senders = self
+            .contact_mgr
+            .list_alias_dids(peer.clone(), Some(owner.clone()))
+            .await?;
+        senders.push(peer.clone());
+        for sender in senders {
+            self.msg_box_db.settle_requests_from(owner, &sender).await?;
+        }
         Ok(())
     }
 
@@ -327,10 +377,17 @@ impl MessageCenter {
         Ok(contact.map(|c| c.friend_state).unwrap_or_default())
     }
 
+    async fn accepted(&self, owner: &DID, peer: &DID, request_id: &str) -> Outgoing {
+        let mut outgoing =
+            Outgoing::control(peer, FRIEND_ACTION_ACCEPT, request_id, "Friend request accepted");
+        outgoing.data.profile_hint = Some(self.own_profile_hint(owner).await);
+        outgoing
+    }
+
     async fn own_profile_hint(&self, owner: &DID) -> FriendProfileHint {
         let own = self
             .contact_mgr
-            .get_contact(owner.clone(), Some(owner.clone()))
+            .get_contact(owner.clone(), None)
             .await
             .ok()
             .flatten();
@@ -762,12 +819,7 @@ impl MessageCenter {
                     self.set_request_state(owner, mine, FriendRequestState::Accepted)
                         .await?;
                 }
-                outgoing.push(Outgoing::control(
-                    &peer,
-                    FRIEND_ACTION_ACCEPT,
-                    request_id,
-                    "Friend request accepted",
-                ));
+                outgoing.push(self.accepted(owner, &peer, request_id).await);
                 self.set_request_state(owner, request, FriendRequestState::Accepted)
                     .await?
             }
@@ -1006,6 +1058,31 @@ impl MessageCenter {
     }
 
     /// A `buckyos.friend` message from `msg.from` reached `recipient`.
+    pub(crate) async fn friend_notice(&self, recipient: &DID, peer: &DID, id: &str, record: Option<&buckyos_api::MailboxRecord>) {
+        let Some(user) = self.zone_account_user_id(recipient) else { return };
+        let peer = peer.to_string();
+        let (event, level, title, target) = if let Some(record) = record {
+            let Some(session) = record.session_id.as_deref() else { return };
+            let query = buckyos_api::notify_query(&[("entityId", &peer), ("sessionId", session), ("messageId", &record.msg_id.to_string())]);
+            ("friend.request", buckyos_api::NotifyLevel::Timely, "新的好友申请", format!("/messagehub?{query}"))
+        } else {
+            let query = buckyos_api::notify_query(&[("entity", &peer)]);
+            ("friend.added", buckyos_api::NotifyLevel::Quiet, "已成为好友", format!("/app/my-network?{query}"))
+        };
+        let key = buckyos_api::notify_query(&[("event", event), ("user", &user), ("peer", &peer), ("request", id)]);
+        let mut req = buckyos_api::NotifySendReq::notice(&user, title, &peer, key);
+        req.level = Some(level);
+        req.source = Some(buckyos_api::NotifySource {
+            event_type: Some(event.into()), link: Some(target), group_key: Some(peer), ..Default::default()
+        });
+        let caller = crate::notify::NotifyCaller {
+            system: true, requester: "system:msg-center".into(), app_id: Some("system:msg-center".into()), ..Default::default()
+        };
+        if let Err(error) = Box::pin(self.notify_send(&caller, req)).await {
+            warn!("friend notice failed: {error}");
+        }
+    }
+
     pub(crate) async fn accept_friend_message(
         &self,
         recipient: &DID,
@@ -1030,6 +1107,7 @@ impl MessageCenter {
         let now = Self::now_ms();
         let request_id = data.request_id.clone();
         let mut outgoing = Vec::new();
+        let mut added = None;
         let ingress = match data.action.as_str() {
             FRIEND_ACTION_REQUEST => {
                 if request_id.is_empty() {
@@ -1048,12 +1126,7 @@ impl MessageCenter {
                     .as_ref()
                     .is_some_and(|c| c.friend_state == FriendState::Friend)
                 {
-                    outgoing.push(Outgoing::control(
-                        &peer,
-                        FRIEND_ACTION_ACCEPT,
-                        &request_id,
-                        "Friend request accepted",
-                    ));
+                    outgoing.push(self.accepted(recipient, &peer, &request_id).await);
                     FriendIngress::Control
                 } else if let Some(mine) = self
                     .latest_friend_request(recipient, &peer, FriendRequestDirection::Outgoing)
@@ -1061,6 +1134,7 @@ impl MessageCenter {
                     .filter(|r| r.state == FriendRequestState::Pending && r.expires_at_ms > now)
                 {
                     // Both asked: the requests answer each other.
+                    added = Some(mine.request_id.clone());
                     self.become_friends(recipient, &peer).await?;
                     self.set_request_state(recipient, mine, FriendRequestState::Accepted)
                         .await?;
@@ -1082,12 +1156,7 @@ impl MessageCenter {
                         },
                     )
                     .await?;
-                    outgoing.push(Outgoing::control(
-                        &peer,
-                        FRIEND_ACTION_ACCEPT,
-                        &request_id,
-                        "Friend request accepted",
-                    ));
+                    outgoing.push(self.accepted(recipient, &peer, &request_id).await);
                     FriendIngress::Control
                 } else if self
                     .latest_friend_request(recipient, &peer, FriendRequestDirection::Incoming)
@@ -1109,14 +1178,7 @@ impl MessageCenter {
                                 if contact.friend_state != FriendState::Friend {
                                     contact.friend_state = FriendState::IncomingPending;
                                 }
-                                if contact.name.trim().is_empty() || contact.name == contact.did.to_string() {
-                                    if let Some(name) = hint.name.clone() {
-                                        contact.name = name;
-                                    }
-                                }
-                                if contact.avatar.is_none() {
-                                    contact.avatar = hint.avatar.clone();
-                                }
+                                follow_profile(contact, &hint);
                             },
                         )
                         .await?;
@@ -1156,8 +1218,16 @@ impl MessageCenter {
                             && matches!(r.state, FriendRequestState::Pending | FriendRequestState::Accepted)
                     })
                 {
-                    if mine.state == FriendRequestState::Pending {
+                    if mine.state == FriendRequestState::Pending && mine.expires_at_ms > now {
+                        added = Some(mine.request_id.clone());
                         self.become_friends(recipient, &peer).await?;
+                        if let Some(hint) = data.profile_hint.as_ref() {
+                            self.contact_mgr
+                                .mutate_contact(Some(recipient), &peer, None, |contact| {
+                                    follow_profile(contact, hint)
+                                })
+                                .await?;
+                        }
                         self.set_request_state(recipient, mine, FriendRequestState::Accepted)
                             .await?;
                     }
@@ -1209,6 +1279,9 @@ impl MessageCenter {
         };
         drop(guard);
         self.send_all(recipient, outgoing).await;
+        if let Some(id) = added {
+            self.friend_notice(recipient, &peer, &id, None).await;
+        }
         Ok(ingress)
     }
 }

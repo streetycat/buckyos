@@ -39,8 +39,7 @@ export const mockSelf: SelfEntity = {
     id: 'did:bns:alice',
     verificationMethod: [{ id: '#key-1', type: 'Ed25519VerificationKey2020', controller: 'did:bns:alice' }],
   },
-  twoFactorEnabled: false,
-  lastLogin: '2026-04-04T09:30:00Z',
+  canChangePassword: true,
   createdAt: '2025-06-01T00:00:00Z',
 }
 
@@ -58,6 +57,7 @@ export const mockLocalUsers: LocalUserEntity[] = [
     status: 'active',
     credentialStatus: 'passkey-ready',
     canChangePassword: true,
+    isZoneOwner: false,
     passwordChangeAllowed: true,
     passwordChangeOverride: null,
     contactEditAllowed: true,
@@ -93,6 +93,7 @@ export const mockLocalUsers: LocalUserEntity[] = [
     status: 'pending-invitation',
     credentialStatus: 'invite-pending',
     canChangePassword: false,
+    isZoneOwner: false,
     passwordChangeAllowed: true,
     passwordChangeOverride: null,
     contactEditAllowed: true,
@@ -135,6 +136,7 @@ export const mockLocalUsers: LocalUserEntity[] = [
     status: 'active',
     credentialStatus: 'password-set',
     canChangePassword: false,
+    isZoneOwner: false,
     passwordChangeAllowed: false,
     passwordChangeOverride: null,
     contactEditAllowed: false,

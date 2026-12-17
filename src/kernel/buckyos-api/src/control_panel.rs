@@ -1,9 +1,10 @@
 use crate::app_mgr::*;
 use crate::system_config::*;
 use crate::{
-    default_contact_projection_rules, user_group_config_key, validate_user_group_id, AppDoc,
-    AppInstanceId, AppType, ContactProjectionConfig, ContactProjectionRule, SelectorType,
-    UserGroup, CONTACT_PROJECTIONS_CONFIG_KEY, USER_GROUPS_CONFIG_PREFIX,
+    decode_contact_projection_config, decode_user_group, default_contact_projection_rules,
+    user_group_config_key, AppDoc, AppInstanceId, AppType, ContactProjectionConfig,
+    ContactProjectionRule, SelectorType, UserGroup, CONTACT_PROJECTIONS_CONFIG_KEY,
+    USER_GROUPS_CONFIG_PREFIX,
 };
 use ::kRPC::*;
 use log::warn;
@@ -63,7 +64,7 @@ pub fn control_panel_bucket_decls() -> HashMap<String, crate::bucket_client::Buc
         ),
         (
             CONTROL_PANEL_PIKG_STAGING_BUCKET.to_string(),
-            decl(BucketKind::Data, DataPolicy::Temp, BucketScope::Zone, Some(2048), Some(1)),
+            decl(BucketKind::Data, DataPolicy::Temp, BucketScope::Zone, Some(16 * 1024), Some(1)),
         ),
     ])
 }
@@ -288,6 +289,48 @@ impl PasswordState {
     }
 }
 
+/// control-panel kRPC: the user's main Agent (`{user_id?}` → [`MainAgentView`]).
+pub const USER_MAIN_AGENT_GET: &str = "user.main_agent.get";
+/// control-panel kRPC: `{user_id?, agent_id: <AgentId> | null}` (`null`: back to the default) → [`MainAgentView`].
+pub const USER_MAIN_AGENT_SET: &str = "user.main_agent.set";
+
+/// `users/<user_id>/main_agent`: the Agent the user chose as main (control-panel writes it).
+pub fn user_main_agent_key(user_id: &str) -> String {
+    format!("users/{user_id}/main_agent")
+}
+
+/// The user's main Agent: the one the user chose while it exists, else the earliest created
+/// read-write Agent (ties by `agent_id`); `None` when the user has none.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MainAgentView {
+    pub agent_id: Option<String>,
+    pub did: Option<String>,
+    /// The user chose it (`false`: the default).
+    pub explicit: bool,
+}
+
+/// The value of [`user_main_agent_key`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MainAgentChoice {
+    pub agent_id: String,
+}
+
+/// `services/control_panel/agent_names/<agent_id>`: the Agent names taken in the zone (control-panel writes one
+/// when it creates the Agent, removes it with the Agent).
+pub const AGENT_NAME_RESERVATIONS_KEY: &str = "services/control_panel/agent_names";
+
+pub fn agent_name_reservation_key(agent_id: &crate::AgentId) -> String {
+    format!("{AGENT_NAME_RESERVATIONS_KEY}/{agent_id}")
+}
+
+/// The value of [`agent_name_reservation_key`]: whose Agent it is.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentNameReservation {
+    pub owner_user_id: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct UserInfo {
     pub show_name: String,
@@ -402,6 +445,9 @@ pub struct NodeConfig {
     pub state: NodeState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<crate::ExecutorConfig>,
+    /// The Zone's extension packages for this node (scheduler: `system/ext_tools/desired` × the node's platform).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub ext_tools: std::collections::BTreeMap<String, crate::NodeExtTools>,
 }
 
 impl NodeConfig {
@@ -564,19 +610,16 @@ impl ControlPanelClient {
             Err(error) => return Err(system_config_read_error(USER_GROUPS_CONFIG_PREFIX, error)),
         };
         for group_id in ids {
-            if validate_user_group_id(&group_id).is_err() {
+            let key = user_group_config_key(&group_id);
+            if key == CONTACT_PROJECTIONS_CONFIG_KEY {
                 continue;
             }
-            let key = user_group_config_key(&group_id);
             let value = self
                 .system_config_client
                 .get(&key)
                 .await
                 .map_err(|error| system_config_read_error(&key, error))?;
-            let group: UserGroup = serde_json::from_str(&value.value).map_err(|error| {
-                RPCErrors::ReasonError(format!("invalid user group `{key}`: {error}"))
-            })?;
-            groups.push(group);
+            groups.push(decode_user_group(&group_id, &value.value).map_err(RPCErrors::ReasonError)?);
         }
         groups.sort_by(|left, right| left.group_id.cmp(&right.group_id));
         let projections = match self
@@ -585,11 +628,7 @@ impl ControlPanelClient {
             .await
         {
             Ok(value) => Some(
-                serde_json::from_str::<ContactProjectionConfig>(&value.value).map_err(|error| {
-                    RPCErrors::ReasonError(format!(
-                        "invalid `{CONTACT_PROJECTIONS_CONFIG_KEY}`: {error}"
-                    ))
-                })?,
+                decode_contact_projection_config(&value.value).map_err(RPCErrors::ReasonError)?,
             ),
             Err(SystemConfigError::KeyNotFound(_)) => None,
             Err(error) => {
@@ -685,13 +724,12 @@ impl ControlPanelClient {
     }
 }
 
-/// DID of a stored `users/<id>/doc` (an OwnerDocument JSON, `id` or `did`).
+/// DID of a stored `users/<id>/doc` (an OwnerDocument JSON, its `id`).
 pub fn user_did_from_doc_value(key: &str, raw: &str) -> Result<DID> {
     let value: serde_json::Value = serde_json::from_str(raw)
         .map_err(|error| RPCErrors::ReasonError(format!("invalid `{key}`: {error}")))?;
     let did = value
         .get("id")
-        .or_else(|| value.get("did"))
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| RPCErrors::ReasonError(format!("`{key}` has no id")))?;
     DID::from_str(did).map_err(|error| RPCErrors::ReasonError(format!("`{key}` id: {error}")))

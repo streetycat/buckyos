@@ -16,6 +16,51 @@ struct FakeCodec {
     descriptor: OperationDescriptor,
 }
 
+
+fn openai_family_clients() -> Vec<ProtocolClientProfile> {
+    [
+        "openai-chat-completions",
+        "openai-embeddings",
+        "openai-images",
+        "openai-audio",
+        "openai-videos",
+    ]
+    .into_iter()
+    .map(|id| ProtocolClientProfile {
+        protocol_adapter_id: id.into(),
+        credential: None,
+        base_url: None,
+    })
+    .collect()
+}
+
+fn resolve_operation(
+    adapter: &crate::protocol::AdapterDescriptor,
+    overrides: &BTreeMap<String, String>,
+    remote_methods: Option<&BTreeSet<String>>,
+    api_type: ApiType,
+    _api_type_name: &str,
+    default_operation: Option<&str>,
+) -> ProviderResult<Option<String>> {
+    let codecs = crate::provider::builtin_provider_codecs().unwrap();
+    crate::protocol::resolve_binding(
+        &codecs,
+        &crate::protocol::BindingQuery {
+            clients: &crate::protocol::ProtocolClientSet::single(
+                adapter.protocol_adapter_id.clone(),
+            ),
+            rule_adapter_id: None,
+            overrides,
+            remote_methods,
+            api_type,
+            default_operation,
+            model_protocol_family: None,
+        },
+    )
+    .map(|binding| binding.map(|binding| binding.operation_id))
+    .map_err(|error| ProviderError::Inventory(error.to_string()))
+}
+
 #[test]
 fn provider_auth_modes_are_structurally_exclusive() {
     let api_key: ProviderAuthConfig = serde_json::from_value(serde_json::json!({
@@ -304,7 +349,19 @@ fn profile() -> ProviderProfile {
         },
         default_inventory: None,
         accepts_any_adapter: false,
+        default_protocol_adapter_base_url: None,
+        extra_protocol_adapters: Vec::new(),
+        state_namespace: None,
+        credential_required: true,
     }
+}
+
+fn custom_clients(protocol_adapter_id: &str) -> Vec<ProtocolClientProfile> {
+    vec![ProtocolClientProfile {
+        protocol_adapter_id: protocol_adapter_id.into(),
+        credential: None,
+        base_url: None,
+    }]
 }
 
 fn instance(name: &str) -> ProviderInstanceConfig {
@@ -312,6 +369,7 @@ fn instance(name: &str) -> ProviderInstanceConfig {
         provider_instance_name: name.into(),
         provider_profile_id: "openai".into(),
         protocol_adapter_id: "openai-responses".into(),
+        protocol_clients: Vec::new(),
         base_url: "https://api.example.test/v1/".into(),
         operation_base_urls: BTreeMap::new(),
         credential: CredentialReference {
@@ -334,9 +392,12 @@ fn discovery(model_id: &str) -> ProviderDiscoverySnapshot {
         discovered_at_ms: 100,
         health: ProviderHealthState::Healthy,
         models: vec![DiscoveredModel {
+            match_id: None,
             provider_model_id: model_id.into(),
             api_types: Some(vec![ApiType::Llm, ApiType::EmbeddingText]),
             unsupported_features: BTreeSet::new(),
+            identity: None,
+            variants: None,
             supported_features: Some(BTreeSet::from([
                 buckyos_api::features::TOOL_CALL.into(),
                 buckyos_api::features::JSON_SCHEMA.into(),
@@ -366,8 +427,11 @@ fn discovery(model_id: &str) -> ProviderDiscoverySnapshot {
 
                 time_windows: Vec::new(),
                 addons: Vec::new(),
+                video_input_token: None,
+                video_output_token: None,
             }),
             video: None,
+            max_context_tokens: None,
         }],
     }
 }
@@ -382,7 +446,6 @@ fn catalog_with_revision(revision_seq: u64, context_tokens: u64) -> Arc<CatalogS
         "schema_version": 2,
         "schema_revision": 0,
         "model_driver_id": "openai",
-        "revision_seq": revision_seq,
         "models": [{
             "id": "gpt-test",
             "api_types": ["llm", "embedding.text"],
@@ -402,14 +465,12 @@ fn catalog_with_revision(revision_seq: u64, context_tokens: u64) -> Arc<CatalogS
         "format": "buckyos.aicc.provider-rules-catalog",
         "schema_version": 1,
         "schema_revision": 0,
-        "revision_seq": revision_seq,
         "provider_profile_id": "openai",
         "model_driver_overrides": {"ark-gpt-test-260101": "openai/gpt-test"},
         "models": [{
             "id": "gpt-test",
             "operations": {"llm": "responses.create"}
         }],
-        "model_pricing": [{"id": "gpt-test", "pricing": {"currency": "USD", "input_token": 2.0}}],
         "patterns": [],
         "variants": []
     }))
@@ -421,6 +482,7 @@ fn catalog_with_revision(revision_seq: u64, context_tokens: u64) -> Arc<CatalogS
                 model_drivers: vec![model_driver],
                 provider_rules: vec![provider_rules],
                 known_providers: vec![],
+                ..Default::default()
             },
             &CatalogBuildOptions::default(),
         )
@@ -447,7 +509,6 @@ fn catalog_with_model_ids(revision_seq: u64, model_ids: &[&str]) -> Arc<CatalogS
         "schema_version": 2,
         "schema_revision": 0,
         "model_driver_id": "vendor",
-        "revision_seq": revision_seq,
         "models": models,
         "patterns": [],
         "defaults": {},
@@ -458,7 +519,6 @@ fn catalog_with_model_ids(revision_seq: u64, model_ids: &[&str]) -> Arc<CatalogS
         "format": "buckyos.aicc.provider-rules-catalog",
         "schema_version": 1,
         "schema_revision": 1,
-        "revision_seq": revision_seq,
         "provider_profile_id": "vendor",
         "static_inventory_models": model_ids,
         "models": provider_models,
@@ -473,6 +533,7 @@ fn catalog_with_model_ids(revision_seq: u64, model_ids: &[&str]) -> Arc<CatalogS
                 model_drivers: vec![model_driver],
                 provider_rules: vec![provider_rules],
                 known_providers: vec![],
+                ..Default::default()
             },
             &CatalogBuildOptions::default(),
         )
@@ -525,54 +586,6 @@ async fn machine_discovery_failure_uses_static_fallback_as_degraded() {
     assert_eq!(snapshot.models[0].provider_model_id, "configured-model");
 }
 
-fn routed_catalog() -> Arc<CatalogSnapshot> {
-    let driver = |model_driver_id: &str| -> ModelDriverCatalog {
-        serde_json::from_value(serde_json::json!({
-            "format": "buckyos.aicc.model-driver-catalog",
-            "schema_version": 2,
-            "schema_revision": 0,
-            "model_driver_id": model_driver_id,
-            "revision_seq": 7,
-            "models": [{
-                "id": "shared-model",
-                "api_types": ["llm"],
-                "capabilities": {"tool_call": true},
-                "llm": {"spec":format!("{model_driver_id}-spec"),"family_id":format!("{model_driver_id}-shared-model"),"effort":"native","default_effort":"native","supported_efforts":["native"],"stability":"stable","weight":1.0}
-            }],
-            "patterns": [],
-            "defaults": {},
-            "specs": [{"id":format!("{model_driver_id}-spec"),"direct_only":true}]
-        }))
-        .unwrap()
-    };
-    let provider_rules: ProviderRulesCatalog = serde_json::from_value(serde_json::json!({
-        "format": "buckyos.aicc.provider-rules-catalog",
-        "schema_version": 1,
-        "schema_revision": 0,
-        "revision_seq": 7,
-        "provider_profile_id": "openrouter",
-        "models": [],
-        "patterns": [{
-            "match": "*",
-            "operations": {"llm": "responses.create"}
-        }],
-        "variants": []
-    }))
-    .unwrap();
-    Arc::new(
-        CatalogSnapshot::build(
-            7,
-            CatalogDocuments {
-                model_drivers: vec![driver("openai"), driver("claude")],
-                provider_rules: vec![provider_rules],
-                known_providers: vec![],
-            },
-            &CatalogBuildOptions::default(),
-        )
-        .unwrap(),
-    )
-}
-
 fn codecs() -> Arc<CodecRegistry> {
     let descriptor = OperationDescriptor {
         operation_id: "responses.create".into(),
@@ -597,10 +610,10 @@ fn codecs() -> Arc<CodecRegistry> {
         protocol_adapter_id: "openai-responses".into(),
         interface_generation: "responses-v1".into(),
         base_adapter_id: None,
-        component_adapter_ids: Vec::new(),
         status: AdapterStatus::Stable,
-        probe_priority: 0,
-        probe_path: Some("probe".to_owned()),
+        custom_provider_selectable: true,
+        default_base_url: crate::protocol::DEFAULT_CLIENT_BASE_URL.to_owned(),
+        probe: None,
         credential: crate::protocol::AdapterCredentialContract::bearer(),
         operations: BTreeMap::from([("responses.create".into(), descriptor.clone())]),
     };
@@ -652,7 +665,7 @@ fn draft(auth: ProviderAuthConfig) -> ProviderDraftConfig {
         instance_rules: None,
         provider_instance_name: "draft-provider".into(),
         provider_profile_id: "openai".into(),
-        protocol_adapter_id: "openai-responses".into(),
+        protocol_clients: Vec::new(),
         provider_rules_id: None,
         base_url: None,
         operation_base_urls: BTreeMap::new(),
@@ -685,35 +698,24 @@ impl DynamicLoginCredentialResolver for FakeDynamicCredentialResolver {
 
 #[test]
 fn web_search_inventory_requires_model_adapter_and_discovery_support() {
-    let catalog = crate::model::llm_tests::builtin_catalog();
-    let mut codecs = CodecRegistry::default();
-    for (descriptor, registration) in [
-        crate::protocol::openai_responses_adapter(),
-        crate::protocol::claude_messages_adapter(),
-        crate::protocol::gemini_interactions_adapter(),
-        crate::protocol::openai_chat_completions_adapter(),
-        crate::protocol::doubao_media_adapter(),
-        crate::protocol::qwen_media_adapter(),
-        crate::protocol::doubao_speech_adapter(),
-    ] {
-        codecs.register_codecs(descriptor, registration).unwrap();
+    let catalog = crate::settings::MetadataSources {
+        builtin: crate::settings::load_builtin_metadata().unwrap(),
+        ..Default::default()
     }
-    for (descriptor, registration) in
-        crate::protocol::openai_responses_compatible_adapters().unwrap()
-    {
-        codecs.register_derived(descriptor, registration).unwrap();
-    }
-    crate::protocol::register_sn_openai_adapter(&mut codecs).unwrap();
-    let (descriptor, registration) = crate::protocol::openrouter_responses_adapter();
-    codecs.register_derived(descriptor, registration).unwrap();
+    .build_snapshot(
+        crate::settings::BUILTIN_CATALOG_REVISION_SEQ,
+        &Default::default(),
+    )
+    .unwrap();
+    let codecs = crate::protocol::builtin_codecs_for_test();
 
     for (provider, adapter, model, supported) in [
         ("openai", "openai-responses", "gpt-5.4", true),
-        ("sn", "sn-openai", "gpt-5.4", true),
+        ("sn", "openai-responses", "gpt-5.4", true),
         ("openrouter", "openrouter-responses", "openai/gpt-5.4", true),
         ("gemini", "gemini-interactions", "gemini-3.6-flash", true),
         ("claude", "claude-messages", "claude-sonnet-5", true),
-        ("deepseek", "deepseek-responses", "deepseek-v4-pro", false),
+        ("deepseek", "openai-responses", "deepseek-v4-pro", false),
         ("openai", "openai-chat-completions", "gpt-5.4", false),
     ] {
         for discovery_disables in [false, true] {
@@ -723,6 +725,9 @@ fn web_search_inventory_requires_model_adapter_and_discovery_support() {
             let mut config = instance("primary");
             config.provider_profile_id = provider.into();
             config.protocol_adapter_id = adapter.into();
+            if provider == "deepseek" {
+                config.provider_rules_id = Some(provider.into());
+            }
             let mut discovered = discovery(model);
             discovered.models[0].supported_features = None;
             discovered.models[0].remote_methods = None;
@@ -768,7 +773,7 @@ fn inventory_intersects_capabilities_and_uses_dynamic_pricing() {
     assert_eq!(inventory.models.len(), 1);
     let model = &inventory.models[0];
     assert_eq!(model.api_types, vec![ApiType::Llm]);
-    assert_eq!(model.operations["llm"], "responses.create");
+    assert_eq!(model.operation_ids()["llm"], "responses.create");
     assert_eq!(model.capabilities["tool_call"], Value::Bool(true));
     assert_eq!(model.capabilities["json_schema"], Value::Bool(true));
     assert_eq!(model.capabilities["context_tokens"], Value::from(8192));
@@ -776,7 +781,7 @@ fn inventory_intersects_capabilities_and_uses_dynamic_pricing() {
         model.pricing.as_ref().unwrap().source,
         PricingSource::Discovery
     );
-    assert_eq!(model.provider_rules_revision, Some(7));
+    assert_eq!(model.provider_rules_revision, None);
     assert!(!inventory.provider_model_list_fingerprint.is_empty());
 }
 
@@ -806,18 +811,7 @@ async fn draft_validation_negotiates_without_runtime_or_storage_side_effects() {
         .await
         .unwrap();
 
-    assert_eq!(negotiated.provider_profile_id, "openai");
     assert_eq!(negotiated.protocol_adapter_id, "openai-responses");
-    assert_eq!(negotiated.auth_mode, ProviderAuthMode::ApiKey);
-    assert_eq!(
-        negotiated.connection.workspace.as_deref(),
-        Some("workspace-1")
-    );
-    assert_eq!(
-        negotiated.connection.base_url,
-        "https://workspace-1.example.test/v1/"
-    );
-    assert_eq!(negotiated.catalog_revision_seq, 7);
     assert_eq!(negotiated.inventory.models.len(), 1);
     assert_eq!(negotiated.inventory.models[0].origin_model_id, "gpt-test");
     assert_eq!(
@@ -858,7 +852,7 @@ async fn runtime_uses_explicit_credential_variant() {
 }
 
 #[tokio::test]
-async fn workspace_survives_inventory_build_and_instance_replace() {
+async fn workspace_survives_inventory_build() {
     let store = Arc::new(MemoryStore::default());
     let initial_discovery = Arc::new(WorkspaceRecordingDiscovery {
         snapshot: discovery("gpt-test"),
@@ -883,35 +877,14 @@ async fn workspace_survives_inventory_build_and_instance_replace() {
         Some("workspace-initial")
     );
 
-    let replacement_discovery = Arc::new(WorkspaceRecordingDiscovery {
-        snapshot: discovery("gpt-test"),
-        workspaces: Mutex::new(Vec::new()),
-    });
-    let mut replacement = instance("primary");
-    replacement.workspace = Some("workspace-reloaded".into());
-    manager
-        .replace(replacement, replacement_discovery.clone())
-        .await
-        .unwrap();
     manager.build_inventory_candidate("primary").await.unwrap();
 
     assert_eq!(
-        replacement_discovery.workspaces.lock().await.as_slice(),
+        initial_discovery.workspaces.lock().await.as_slice(),
         &[
-            Some("workspace-reloaded".into()),
-            Some("workspace-reloaded".into())
+            Some("workspace-initial".into()),
+            Some("workspace-initial".into())
         ]
-    );
-    assert_eq!(
-        manager
-            .registry()
-            .await
-            .get("primary")
-            .unwrap()
-            .config
-            .workspace
-            .as_deref(),
-        Some("workspace-reloaded")
     );
     manager.shutdown().await;
 }
@@ -931,9 +904,12 @@ async fn quota_view_ignores_untrusted_discovery_and_reports_provider_quota_unsup
         .await
         .unwrap();
     let unsupported = unsupported_manager
-        .quota_observation("primary")
+        .registry()
         .await
-        .unwrap();
+        .get("primary")
+        .unwrap()
+        .quota_observation()
+        .await;
     assert_eq!(
         unsupported.state,
         ProviderQuotaObservationState::Unsupported
@@ -966,7 +942,6 @@ async fn draft_validation_resolves_dynamic_login_without_exposing_token() {
         .await
         .unwrap();
 
-    assert_eq!(negotiated.auth_mode, ProviderAuthMode::DynamicLogin);
     assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
     assert_eq!(resolver.contexts.lock().await[0].user_name, "alice");
     assert!(!format!("{negotiated:?}").contains("draft-secret"));
@@ -975,6 +950,65 @@ async fn draft_validation_resolves_dynamic_login_without_exposing_token() {
         .contains("draft-secret"));
     assert_eq!(store.commits.load(Ordering::SeqCst), 0);
     assert!(manager.runtimes.lock().await.is_empty());
+}
+
+struct HeaderRecordingDiscovery {
+    snapshot: ProviderDiscoverySnapshot,
+    headers: Mutex<Vec<reqwest::header::HeaderMap>>,
+}
+
+#[async_trait]
+impl ProviderDiscovery for HeaderRecordingDiscovery {
+    async fn discover(
+        &self,
+        context: &DiscoveryContext<'_>,
+    ) -> ProviderResult<ProviderDiscoverySnapshot> {
+        let mut headers = reqwest::header::HeaderMap::new();
+        context.credential.apply(&mut headers).unwrap();
+        self.headers.lock().await.push(headers);
+        Ok(self.snapshot.clone())
+    }
+}
+
+#[tokio::test]
+async fn an_instance_without_a_credential_needs_a_provider_that_allows_it() {
+    let anonymous = || ProviderAuthConfig::ApiKey {
+        credential_ref: CredentialReference::anonymous("draft-provider").reference,
+        credential_kind: None,
+    };
+    let discovery_impl = HeaderRecordingDiscovery {
+        snapshot: discovery("gpt-test"),
+        headers: Mutex::new(Vec::new()),
+    };
+    let (manager, _) = manager(
+        Arc::new(MemoryStore::default()),
+        Arc::new(ScriptedDiscovery::new([], discovery("gpt-test"))),
+    );
+    let error = manager
+        .validate_draft(&draft(anonymous()), &connection_contract(), &discovery_impl, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.stage, ProviderDraftValidationStage::Authentication);
+    assert!(error.message.contains("requires a credential"));
+    assert!(discovery_impl.headers.lock().await.is_empty());
+
+    let mut optional = profile();
+    optional.credential_required = false;
+    let manager = ProviderRuntimeManager::new(
+        [optional],
+        resolver("test-secret"),
+        catalog(),
+        codecs(),
+        Arc::new(MemoryStore::default()),
+    )
+    .unwrap();
+    manager
+        .validate_draft(&draft(anonymous()), &connection_contract(), &discovery_impl, None)
+        .await
+        .unwrap();
+    let headers = discovery_impl.headers.lock().await;
+    assert_eq!(headers.len(), 1);
+    assert!(headers[0].is_empty());
 }
 
 #[tokio::test]
@@ -1023,7 +1057,11 @@ async fn draft_validation_classifies_connection_auth_discovery_and_adapter_failu
         credential_ref: "system-config://secrets/aicc/openai".into(),
         credential_kind: None,
     });
-    invalid_adapter.protocol_adapter_id = "missing-adapter".into();
+    invalid_adapter.protocol_clients = vec![ProtocolClientProfile {
+        protocol_adapter_id: "openai-chat-completions".into(),
+        credential: None,
+        base_url: None,
+    }];
     let error = manager
         .validate_draft(
             &invalid_adapter,
@@ -1034,8 +1072,7 @@ async fn draft_validation_classifies_connection_auth_discovery_and_adapter_failu
         .await
         .unwrap_err();
     assert_eq!(error.stage, ProviderDraftValidationStage::Protocol);
-    assert!(error.message.contains("missing-adapter"));
-    assert!(error.message.contains("requires adapter"));
+    assert!(error.message.contains("takes its protocol clients from its catalog"));
 
     let failed_discovery = ScriptedDiscovery::new(
         [Err(
@@ -1089,6 +1126,7 @@ fn openai_inventory_satisfies_canonical_tool_and_schema_requirements() {
                 model_drivers: vec![document],
                 provider_rules: vec![original.provider_rules("openai").unwrap().clone()],
                 known_providers: vec![],
+                ..Default::default()
             },
             &CatalogBuildOptions::default(),
         )
@@ -1118,9 +1156,11 @@ fn openai_inventory_satisfies_canonical_tool_and_schema_requirements() {
             default_options: BTreeMap::new(),
             mount_mode: MountMode::Manual,
             scheduler_profile: buckyos_api::AiccSchedulerProfile::Balanced,
-            fallback: None,
             route_policy: buckyos_api::AiccPolicyConfig::default(),
             user_visible_tier: None,
+            usecase: false,
+            fallback_llm: false,
+            essential: false,
         }],
         RegistryLayers { factory: Some(&serde_json::from_value(serde_json::json!({
             "logical_tree":{"llm.contract":{"items":[{"name":"model","target":"llm.openai-spec","weight":1.0}]}}
@@ -1250,7 +1290,7 @@ async fn reconciliation_uses_latest_catalog_and_atomically_publishes_registry() 
     let mut events = manager.subscribe_refresh_events();
 
     let report = manager
-        .reconcile_inventory(catalog_with_revision(8, 16_384))
+        .reconcile_inventory(catalog_with_revision(8, 16_384), None)
         .await;
 
     assert_eq!(manager.current_catalog().await.target_revision_seq(), 8);
@@ -1303,7 +1343,7 @@ async fn candidate_commit_rejects_catalog_or_build_order_staleness() {
 
     let stale_catalog = manager.build_inventory_candidate("primary").await.unwrap();
     manager
-        .reconcile_inventory(catalog_with_revision(8, 16_384))
+        .reconcile_inventory(catalog_with_revision(8, 16_384), None)
         .await;
     assert!(matches!(
         manager
@@ -1396,7 +1436,7 @@ async fn failed_refresh_preserves_lkgs_and_reports_degraded_health() {
 }
 
 #[tokio::test]
-async fn registry_publication_is_copy_on_write_and_stop_is_idempotent() {
+async fn registry_publication_is_copy_on_write() {
     let store = Arc::new(MemoryStore::default());
     let discovery = Arc::new(ScriptedDiscovery::new([], discovery("gpt-test")));
     let (manager, discovery) = manager(store, discovery);
@@ -1407,9 +1447,9 @@ async fn registry_publication_is_copy_on_write_and_stop_is_idempotent() {
     assert!(after.get("primary").is_some());
     assert_eq!(after.list().len(), 1);
 
-    manager.stop_and_remove("primary").await.unwrap();
-    manager.stop_and_remove("primary").await.unwrap();
+    manager.shutdown().await;
     assert!(manager.registry().await.get("primary").is_none());
+    assert!(after.get("primary").is_some());
 }
 
 #[tokio::test]
@@ -1434,16 +1474,76 @@ async fn disabled_auto_sync_keeps_initial_discovery_without_periodic_task() {
     manager.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_provider_that_is_not_answering_yet_is_kept_and_retried_on_backoff() {
+    let store = Arc::new(MemoryStore::default());
+    let scripted = Arc::new(ScriptedDiscovery::new(
+        [
+            Err("HTTP connect failed: Connection refused".into()),
+            Err("HTTP connect failed: Connection refused".into()),
+        ],
+        discovery("gpt-test"),
+    ));
+    let (manager, discovery) = manager(store, scripted.clone());
+    let executable = manager.start(instance("late"), discovery).await.unwrap();
+    assert!(executable.current_inventory().await.models.is_empty());
+    assert_eq!(
+        executable.current_inventory().await.health,
+        ProviderHealthState::Unavailable
+    );
+    assert_eq!(executable.health().await.consecutive_failures, 1);
+    assert!(manager.registry().await.get("late").is_some());
+
+    // The profile refreshes hourly; the retries follow its 10 ms backoff.
+    let published = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let published = manager.registry().await.get("late").unwrap();
+            if !published.current_inventory().await.models.is_empty() {
+                break published;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(scripted.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        published.current_inventory().await.health,
+        ProviderHealthState::Healthy
+    );
+    assert_eq!(published.health().await.consecutive_failures, 0);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_provider_without_inventory_or_periodic_refresh_fails_to_start() {
+    let store = Arc::new(MemoryStore::default());
+    let scripted = Arc::new(ScriptedDiscovery::new(
+        [Err("offline".into())],
+        discovery("gpt-test"),
+    ));
+    let (manager, discovery) = manager(store, scripted);
+    let mut config = instance("manual");
+    config.auto_sync_models = false;
+    assert!(matches!(
+        manager.start(config, discovery).await,
+        Err(ProviderError::Discovery(_))
+    ));
+    assert!(manager.registry().await.get("manual").is_none());
+}
+
 #[test]
 fn instance_rules_exclude_models_before_inventory_publication() {
     let mut config = instance("filtered");
     config.instance_rules = Some(buckyos_api::ProviderInstanceRules {
         catalog: None,
         server_default_routes: BTreeMap::new(),
+        auto_server_defaults: None,
         policy_region: None,
         exclude_models: BTreeSet::from(["gpt-test".to_string()]),
         model_driver_overrides: BTreeMap::new(),
         enabled_inventory_models: None,
+        settlement_currency: None,
     });
     let inventory = InventoryBuilder::build(
         &profile(),
@@ -1462,6 +1562,7 @@ fn instance_driver_override_maps_endpoint_ids_without_global_provider_rules() {
     config.instance_rules = Some(buckyos_api::ProviderInstanceRules {
         catalog: None,
         server_default_routes: BTreeMap::new(),
+        auto_server_defaults: None,
         policy_region: None,
         exclude_models: BTreeSet::new(),
         model_driver_overrides: BTreeMap::from([(
@@ -1469,6 +1570,7 @@ fn instance_driver_override_maps_endpoint_ids_without_global_provider_rules() {
             "openai/gpt-test".into(),
         )]),
         enabled_inventory_models: None,
+        settlement_currency: None,
     });
     let inventory = InventoryBuilder::build(
         &profile(),
@@ -1605,7 +1707,7 @@ async fn invalid_instance_is_rejected_before_discovery() {
 }
 
 #[tokio::test]
-async fn stop_is_idempotent_and_rejects_late_refresh_commit() {
+async fn shutdown_is_idempotent_and_rejects_late_refresh_commit() {
     let store = Arc::new(MemoryStore::default());
     let discovery = Arc::new(BlockingDiscovery {
         snapshot: discovery("gpt-test"),
@@ -1623,7 +1725,7 @@ async fn stop_is_idempotent_and_rejects_late_refresh_commit() {
     let refresh_manager = manager.clone();
     let refresh = tokio::spawn(async move { refresh_manager.refresh("primary").await });
     discovery.started.notified().await;
-    manager.stop_and_remove("primary").await.unwrap();
+    manager.shutdown().await;
     discovery.release.notify_waiters();
     assert!(matches!(
         refresh.await.unwrap(),
@@ -1680,15 +1782,19 @@ fn backoff_is_bounded_and_fingerprint_is_order_independent() {
     let first = vec![
         discovered.models.remove(0),
         DiscoveredModel {
+            match_id: None,
             provider_model_id: "gpt-other".into(),
             api_types: None,
             supported_features: None,
             unsupported_features: BTreeSet::new(),
+            identity: None,
+            variants: None,
             remote_methods: None,
             availability: ModelAvailability::Unknown,
             deprecated: false,
             pricing: None,
             video: None,
+            max_context_tokens: None,
         },
     ];
     let mut second = first.clone();
@@ -1717,13 +1823,9 @@ fn custom_channel_defaults_each_api_type_to_its_preferred_operation() {
         (
             ApiType::VideoGenerate,
             "video.generate",
-            "models.predictLongRunning",
+            "interactions.create",
         ),
-        (
-            ApiType::VideoExtend,
-            "video.extend",
-            "models.predictLongRunning",
-        ),
+        (ApiType::VideoExtend, "video.extend", "interactions.create"),
         (ApiType::VideoEdit, "video.edit", "interactions.create"),
         (
             ApiType::ImageTextToImage,
@@ -1739,11 +1841,6 @@ fn custom_channel_defaults_each_api_type_to_its_preferred_operation() {
             ApiType::AudioTextToSpeech,
             "audio.tts",
             "interactions.create",
-        ),
-        (
-            ApiType::EmbeddingText,
-            "embedding.text",
-            "models.embedContent",
         ),
     ] {
         assert_eq!(
@@ -1781,10 +1878,10 @@ fn custom_channel_defaults_each_api_type_to_its_preferred_operation() {
         Some("interactions.create".to_string())
     );
     // An explicit override always wins.
-    let overrides = BTreeMap::from([("llm".to_string(), "models.embedContent".to_string())]);
+    let overrides = BTreeMap::from([("llm".to_string(), "interactions.create".to_string())]);
     assert_eq!(
         resolve_operation(&adapter, &overrides, None, ApiType::Llm, "llm", None).unwrap(),
-        Some("models.embedContent".to_string())
+        Some("interactions.create".to_string())
     );
 }
 
@@ -1814,6 +1911,8 @@ fn custom_openai_inventory_uses_model_operations_and_discovery_limits() {
     let registry = builtin_provider_registry(&catalog).unwrap();
     let mut config = instance("custom-provider");
     config.provider_profile_id = "custom".into();
+    config.protocol_clients = custom_clients(&config.protocol_adapter_id);
+    config.protocol_clients.extend(openai_family_clients());
     config.instance_rules = Some(buckyos_api::ProviderInstanceRules {
         model_driver_overrides: BTreeMap::from([(
             "ep-custom".into(),
@@ -1895,7 +1994,7 @@ fn custom_openai_inventory_uses_model_operations_and_discovery_limits() {
         let model = &inventory.models[0];
         assert_eq!(model.provider_model_id, model_id);
         assert_eq!(
-            model.operations,
+            model.operation_ids(),
             expected
                 .into_iter()
                 .map(|(api_type, operation)| (api_type.to_owned(), operation.to_owned()))
@@ -1922,6 +2021,7 @@ fn custom_provider_explicit_efforts_populate_logical_directories() {
     let providers = builtin_provider_registry(&catalog).unwrap();
     let mut config = instance("custom-provider");
     config.provider_profile_id = "custom".into();
+    config.protocol_clients = custom_clients(&config.protocol_adapter_id);
     config.provider_rules_id = Some("openai".into());
     let binding = providers
         .resolve_instance(&config, ProviderAuthMode::ApiKey, None)
@@ -1957,7 +2057,6 @@ fn custom_provider_explicit_efforts_populate_logical_directories() {
             "{}",
             model.provider_model_id
         );
-        assert!(model.provider_rules_revision.is_some());
     }
     let registry = crate::model::llm_tests::gpt_registry(&[inventory.as_model_inventory()]);
     for (path, exact) in [
@@ -2037,6 +2136,7 @@ fn custom_provider_efforts_respect_adapter_rules_and_discovery() {
         let mut config = instance("custom-provider");
         config.provider_profile_id = "custom".into();
         config.protocol_adapter_id = adapter.into();
+        config.protocol_clients = custom_clients(&config.protocol_adapter_id);
         config.provider_rules_id = rules.map(str::to_owned);
         let binding = providers
             .resolve_instance(&config, ProviderAuthMode::ApiKey, None)
@@ -2104,7 +2204,7 @@ fn custom_provider_adapters_have_unique_defaults_for_every_api_type() {
     let catalog = crate::model::llm_tests::builtin_catalog();
     let registry = builtin_provider_registry(&catalog).unwrap();
     let codecs = registry.codecs();
-    for adapter_id in registry.custom_provider_adapter_ids() {
+    for adapter_id in &registry.custom_provider_adapter_ids() {
         let adapter = codecs.adapter(adapter_id).unwrap();
         for binding in adapter
             .operations
@@ -2127,6 +2227,68 @@ fn custom_provider_adapters_have_unique_defaults_for_every_api_type() {
 }
 
 #[test]
+fn an_ambiguous_binding_filters_only_that_api_type() {
+    let catalog = crate::model::llm_tests::builtin_catalog();
+    let registry = builtin_provider_registry(&catalog).unwrap();
+    let mut config = instance("custom-images-first");
+    config.provider_profile_id = "custom".into();
+    config.protocol_adapter_id = "openai-images".into();
+    config.protocol_clients = ["openai-images", "openai-chat-completions", "openai-responses"]
+        .into_iter()
+        .flat_map(custom_clients)
+        .collect();
+    let binding = registry
+        .resolve_instance(&config, ProviderAuthMode::ApiKey, None)
+        .unwrap();
+    let mut discovered = discovery("gpt-image-2");
+    discovered.models.extend(discovery("gpt-5.6-luna").models);
+    for model in &mut discovered.models {
+        model.api_types = None;
+        model.supported_features = None;
+        model.remote_methods = None;
+    }
+    let inventory = InventoryBuilder::build(
+        &binding.profile,
+        &config,
+        discovered,
+        &catalog,
+        &registry.codecs(),
+    )
+    .unwrap();
+    let image = inventory
+        .models
+        .iter()
+        .find(|model| model.provider_model_id == "gpt-image-2")
+        .unwrap();
+    assert!(image.api_types.contains(&ApiType::ImageTextToImage));
+    assert_eq!(
+        image.operation_ids()["image.txt2img"],
+        "images.generate"
+    );
+    let llm = inventory
+        .models
+        .iter()
+        .find(|model| model.provider_model_id == "gpt-5.6-luna")
+        .unwrap();
+    assert!(!llm.api_types.contains(&ApiType::Llm));
+    let filtered = inventory
+        .filtered_capabilities
+        .iter()
+        .find(|item| item.provider_model_id == "gpt-5.6-luna" && item.api_type == "llm")
+        .unwrap();
+    assert_eq!(filtered.reason, "ambiguous_binding");
+    assert_eq!(filtered.operation_id, None);
+    assert_eq!(
+        filtered.candidates,
+        [
+            "openai-chat-completions/chat.completions.create",
+            "openai-responses/responses.create"
+        ]
+    );
+    assert_eq!(inventory.health, ProviderHealthState::Healthy);
+}
+
+#[test]
 fn custom_openai_image_inventory_respects_discovery_and_explicit_mappings() {
     let catalog = crate::model::llm_tests::builtin_catalog();
     let registry = builtin_provider_registry(&catalog).unwrap();
@@ -2134,6 +2296,7 @@ fn custom_openai_image_inventory_respects_discovery_and_explicit_mappings() {
     let mut profile = profile();
     profile.provider_profile_id = "custom".into();
     profile.accepts_any_adapter = true;
+    profile.extra_protocol_adapters = openai_family_clients();
     let mut config = instance("custom-provider");
     config.provider_profile_id = "custom".into();
     for remote_methods in [None, Some(BTreeSet::from(["responses.create".into()]))] {
@@ -2153,7 +2316,7 @@ fn custom_openai_image_inventory_respects_discovery_and_explicit_mappings() {
             ("image.img2img", "images.edit"),
         ] {
             assert_eq!(
-                model.operations[api],
+                model.operation_ids()[api],
                 if remote_methods.is_some() {
                     "responses.create"
                 } else {
@@ -2192,21 +2355,26 @@ fn custom_openai_image_inventory_respects_discovery_and_explicit_mappings() {
 
 #[test]
 fn custom_operation_priority_ties_are_rejected() {
-    let (mut adapter, _) = crate::protocol::openai_responses_adapter();
-    for operation in adapter.operations.values_mut() {
-        for binding in &mut operation.bindings {
-            binding.default_priority = 0;
-        }
-    }
-    assert!(resolve_operation(
-        &adapter,
-        &BTreeMap::new(),
-        None,
-        ApiType::ImageImageToImage,
-        "image.img2img",
-        None
-    )
-    .is_err());
+    let codecs = builtin_provider_codecs().unwrap();
+    let clients = crate::protocol::ProtocolClientSet {
+        default: "openai-images".into(),
+        extras: vec!["openai-chat-completions".into(), "openai-responses".into()],
+    };
+    assert!(matches!(
+        crate::protocol::resolve_binding(
+            &codecs,
+            &crate::protocol::BindingQuery {
+                clients: &clients,
+                rule_adapter_id: None,
+                overrides: &BTreeMap::new(),
+                remote_methods: None,
+                api_type: ApiType::Llm,
+                default_operation: None,
+                model_protocol_family: None,
+            },
+        ),
+        Err(crate::protocol::BindingResolveError::Ambiguous { .. })
+    ));
 }
 
 #[test]
@@ -2225,6 +2393,7 @@ fn missing_protocol_bindings_filter_cells_and_preserve_supported_capabilities() 
     let mut profile = profile();
     profile.provider_profile_id = "custom".into();
     profile.accepts_any_adapter = true;
+    profile.extra_protocol_adapters = openai_family_clients();
     let mut config = instance("filtered-cells");
     config.provider_profile_id = "custom".into();
     config.provider_rules_id = Some("openrouter".into());
@@ -2234,7 +2403,11 @@ fn missing_protocol_bindings_filter_cells_and_preserve_supported_capabilities() 
     let inventory =
         InventoryBuilder::build(&profile, &config, discovered.clone(), &catalog, &codecs).unwrap();
     let model = &inventory.models[0];
-    assert!(model.api_types.contains(&ApiType::ImageTextToImage));
+    assert!(inventory
+        .filtered_capabilities
+        .iter()
+        .any(|item| item.api_type == "image.txt2img" && item.reason == "unregistered_binding"));
+    assert!(!model.api_types.contains(&ApiType::ImageTextToImage));
     assert!(!model.api_types.contains(&ApiType::ImageImageToImage));
     assert!(!model.operations.contains_key("image.img2img"));
     let filtered = inventory
@@ -2243,7 +2416,8 @@ fn missing_protocol_bindings_filter_cells_and_preserve_supported_capabilities() 
         .find(|item| item.api_type == "image.img2img")
         .unwrap();
     assert_eq!(filtered.provider_model_id, "google/gemini-2.5-flash-image");
-    assert_eq!(filtered.protocol_adapter_id, "openai-responses");
+    // The OpenRouter rules bind images to a client this custom instance lacks.
+    assert_eq!(filtered.protocol_adapter_id, "openrouter-native");
     assert_eq!(filtered.operation_id.as_deref(), Some("images.generate"));
     assert_eq!(filtered.reason, "unregistered_binding");
     let wire = serde_json::to_value(&inventory).unwrap();
@@ -2254,6 +2428,8 @@ fn missing_protocol_bindings_filter_cells_and_preserve_supported_capabilities() 
     );
 
     config.protocol_adapter_id = "openai-chat-completions".into();
+    let mut profile = profile;
+    profile.default_protocol_adapter_id = "openai-chat-completions".into();
     let inventory =
         InventoryBuilder::build(&profile, &config, discovered, &catalog, &codecs).unwrap();
     assert!(inventory.models[0].api_types.is_empty());
@@ -2279,6 +2455,7 @@ fn unsupported_adapter_capabilities_are_reported_without_an_operation() {
     let mut config = instance("unsupported-cells");
     config.provider_profile_id = "custom".into();
     config.protocol_adapter_id = "openai-chat-completions".into();
+    profile.default_protocol_adapter_id = "openai-chat-completions".into();
     let mut discovered = discovery("google/gemini-2.5-flash-image");
     discovered.models[0].api_types = None;
     discovered.models[0].remote_methods = None;
@@ -2311,8 +2488,10 @@ fn filtering_llm_binding_removes_server_default_routes() {
     });
     let mut discovered = discovery("gpt-test");
     discovered.models[0].remote_methods = None;
+    let mut profile = profile();
+    profile.default_protocol_adapter_id = "openai-chat-completions".into();
     let inventory = InventoryBuilder::build(
-        &profile(),
+        &profile,
         &config,
         discovered,
         &catalog,
@@ -2351,16 +2530,9 @@ fn custom_multi_operation_defaults_respect_every_discovered_subset() {
             ("gemini-interactions", "audio.asr"),
             "interactions.background",
         ),
-        (
-            ("gemini-interactions", "video.generate"),
-            "models.predictLongRunning",
-        ),
-        (
-            ("gemini-interactions", "video.extend"),
-            "models.predictLongRunning",
-        ),
-        (("openai-responses", "image.txt2img"), "images.generate"),
-        (("openai-responses", "image.img2img"), "images.edit"),
+        (("openai-responses", "image.txt2img"), "responses.create"),
+        (("openai-responses", "image.img2img"), "responses.create"),
+        (("openai-responses", "vision.ocr"), "responses.create"),
     ]);
     let catalog = crate::model::llm_tests::builtin_catalog();
     let registry = builtin_provider_registry(&catalog).unwrap();
@@ -2466,8 +2638,6 @@ fn custom_multi_operation_defaults_respect_every_discovered_subset() {
 fn custom_instance_catalog_updates_inventory_and_retains_disabled_discovery() {
     let base = catalog();
     let mut value = serde_json::to_value(base.provider_rules("openai").unwrap()).unwrap();
-    value["model_pricing"] =
-        serde_json::json!([{"id":"gpt-test","pricing":{"currency":"USD","input_token":0.25}}]);
     value["server_default_routes"] = serde_json::json!({"gpt-test":["llm.chat"]});
     let catalog = base.with_instance_catalog("rules-test", &value).unwrap();
     let mut config = instance("rules-test");
@@ -2482,16 +2652,11 @@ fn custom_instance_catalog_updates_inventory_and_retains_disabled_discovery() {
     let inventory =
         InventoryBuilder::build(&profile(), &config, discovered.clone(), &catalog, &codecs())
             .unwrap();
-    assert_eq!(
-        inventory.models[0]
-            .pricing
-            .as_ref()
-            .unwrap()
-            .value
-            .input_token,
-        Some(0.25)
-    );
-    assert_eq!(inventory.models[0].operations["llm"], "responses.create");
+    // Instance rules carry no price; the live price is the one that counts.
+    let pricing = inventory.models[0].pricing.as_ref().unwrap();
+    assert_eq!(pricing.source, PricingSource::Discovery);
+    assert_eq!(pricing.value.input_token, Some(9.0));
+    assert_eq!(inventory.models[0].operation_ids()["llm"], "responses.create");
     assert_eq!(inventory.models[0].server_default_routes, BTreeSet::from(["llm.chat".into()]));
     config
         .instance_rules
@@ -2522,7 +2687,8 @@ async fn changed_instance_rules_do_not_restore_stale_cached_models() {
         exclude_models: BTreeSet::from(["gpt-test".into()]),
         ..Default::default()
     });
-    assert!(second.start(config, failed).await.is_err());
+    let executable = second.start(config, failed).await.unwrap();
+    assert!(executable.current_inventory().await.models.is_empty());
     second.shutdown().await;
 }
 
@@ -2533,10 +2699,11 @@ fn custom_provider_unconfigured_efforts_are_not_published() {
         ..Default::default()
     }.build_snapshot(crate::settings::BUILTIN_CATALOG_REVISION_SEQ, &Default::default()).unwrap();
     let providers = builtin_provider_registry(&catalog).unwrap();
-    for (adapter, id) in [("openai-responses", "gpt-6.1-sol"), ("gemini-interactions", "gemini-4-argon")] {
+    for (adapter, id) in [("openai-responses", "gpt-6.1-sol"), ("gemini-generate-content", "gemini-4-argon")] {
         let mut config = instance("custom-explicit");
         config.provider_profile_id = "custom".into();
         config.protocol_adapter_id = adapter.into();
+        config.protocol_clients = custom_clients(&config.protocol_adapter_id);
         let binding = providers.resolve_instance(&config, ProviderAuthMode::ApiKey, None).unwrap();
         let mut discovered = discovery(id);
         discovered.models[0].remote_methods = None;
@@ -2557,4 +2724,191 @@ fn provider_catalog_server_default_routes_reject_non_task_paths() {
         value["server_default_routes"] = serde_json::json!({"gpt-test":[route]});
         assert_eq!(base.with_instance_catalog("route-validation", &value).is_ok(), route == "llm.chat", "{route}");
     }
+}
+
+#[tokio::test]
+async fn metadata_reconciliation_rebuilds_from_the_last_discovery() {
+    let store = Arc::new(MemoryStore::default());
+    let scripted = Arc::new(ScriptedDiscovery::new([], discovery("gpt-test")));
+    let (manager, discovery) = manager(store, scripted.clone());
+    manager.start(instance("primary"), discovery).await.unwrap();
+    assert_eq!(scripted.calls.load(Ordering::SeqCst), 1);
+
+    let report = manager
+        .reconcile_inventory(catalog_with_revision(8, 16_384), None)
+        .await;
+
+    assert!(matches!(
+        report[0].outcome,
+        ProviderRefreshOutcome::Committed {
+            metadata_applied_seq: 8,
+            ..
+        }
+    ));
+    assert_eq!(scripted.calls.load(Ordering::SeqCst), 1);
+    let inventory = manager
+        .registry()
+        .await
+        .get("primary")
+        .unwrap()
+        .current_inventory()
+        .await;
+    assert_eq!(
+        inventory.models[0].capabilities["context_tokens"],
+        Value::from(16_384)
+    );
+    manager.refresh("primary").await.unwrap();
+    assert_eq!(scripted.calls.load(Ordering::SeqCst), 2);
+    manager.shutdown().await;
+}
+
+struct RecordingAssembler {
+    inventories: Mutex<Vec<crate::model::ProviderInventory>>,
+}
+
+#[async_trait]
+impl crate::runtime::ModelRegistryAssembler for RecordingAssembler {
+    async fn build(
+        &self,
+        catalog: Arc<CatalogSnapshot>,
+        inventories: Vec<crate::model::ProviderInventory>,
+    ) -> Result<Arc<ModelRegistry>, crate::error::RuntimeError> {
+        *self.inventories.lock().await = inventories;
+        Ok(Arc::new(
+            ModelRegistry::build(&catalog, &[], Vec::new(), RegistryLayers::default()).unwrap(),
+        ))
+    }
+}
+
+async fn lkgs_only_backend(
+    next_catalog: Arc<CatalogSnapshot>,
+) -> (
+    crate::runtime::RuntimePreparedState,
+    Arc<RecordingAssembler>,
+    Arc<ScriptedDiscovery>,
+) {
+    use crate::runtime::RuntimeBackend;
+    let store = Arc::new(MemoryStore::default());
+    let first = Arc::new(ScriptedDiscovery::new([], discovery("gpt-test")));
+    let (earlier, first) = manager(store.clone(), first);
+    earlier.start(instance("primary"), first).await.unwrap();
+    earlier.shutdown().await;
+
+    let unreachable = Arc::new(ScriptedDiscovery::new(
+        [
+            Err("provider offline at startup".into()),
+            Err("provider still offline".into()),
+        ],
+        discovery("gpt-test"),
+    ));
+    let (later, offline) = manager(store, unreachable.clone());
+    later.start(instance("primary"), offline).await.unwrap();
+    let manager = later;
+    let assembler = Arc::new(RecordingAssembler {
+        inventories: Mutex::new(Vec::new()),
+    });
+    let backend = crate::runtime::ProviderRuntimeBackend::new(
+        manager,
+        assembler.clone(),
+        BTreeMap::new(),
+    );
+    let target = next_catalog.target_revision_seq();
+    let state = backend
+        .converge(
+            next_catalog,
+            target,
+            crate::runtime::ConvergenceTrigger::MetadataRefresh,
+        )
+        .await
+        .unwrap();
+    backend.shutdown().await;
+    (state, assembler, unreachable)
+}
+
+#[tokio::test]
+async fn a_provider_that_cannot_converge_keeps_routing_on_its_last_inventory() {
+    let (state, assembler, unreachable) = lkgs_only_backend(catalog_with_revision(8, 16_384)).await;
+
+    assert_eq!(unreachable.calls.load(Ordering::SeqCst), 2);
+    let primary = &state.provider_metadata["primary"];
+    assert!(primary.routable);
+    assert_eq!(primary.metadata_applied_seq, 7);
+    assert!(primary.last_error.is_some());
+    let inventories = assembler.inventories.lock().await;
+    assert_eq!(inventories.len(), 1);
+    assert_eq!(inventories[0].models[0].provider_model_id, "gpt-test");
+}
+
+#[tokio::test]
+async fn a_lagging_inventory_loses_only_models_the_new_metadata_dropped() {
+    let (state, assembler, _) = lkgs_only_backend(catalog_with_model_ids(8, &["vendor-model-a"])).await;
+
+    assert!(state.provider_metadata["primary"].routable);
+    let inventories = assembler.inventories.lock().await;
+    assert_eq!(inventories.len(), 1);
+    assert!(inventories[0].models.is_empty());
+}
+
+fn with_provenance(catalog: Arc<CatalogSnapshot>, tree_obj_id: &str) -> Arc<CatalogSnapshot> {
+    let origin = config_feed::ItemOrigin::Preinstalled;
+    let provenance = [
+        (crate::catalog::CatalogKind::ModelDriver, "openai", "cfgitem:driver"),
+        (crate::catalog::CatalogKind::ProviderRules, "openai", "cfgitem:rules"),
+        (crate::catalog::CatalogKind::LogicalTree, "default", tree_obj_id),
+    ]
+    .into_iter()
+    .map(|(kind, id, obj_id)| {
+        (
+            (kind, id.to_owned()),
+            crate::catalog::CatalogItemProvenance {
+                iat: 1,
+                obj_id: obj_id.to_owned(),
+                origin: origin.clone(),
+            },
+        )
+    })
+    .collect();
+    Arc::new(catalog.as_ref().clone().with_provenance(provenance))
+}
+
+#[tokio::test]
+async fn a_logical_tree_only_update_marks_inventories_applied_without_rebuilding() {
+    let store = Arc::new(MemoryStore::default());
+    let scripted = Arc::new(ScriptedDiscovery::new([], discovery("gpt-test")));
+    let (manager, discovery) = manager(store, scripted.clone());
+    manager.start(instance("primary"), discovery).await.unwrap();
+    manager
+        .reconcile_inventory(with_provenance(catalog_with_revision(8, 8192), "cfgitem:tree-1"), None)
+        .await;
+
+    let report = manager
+        .reconcile_inventory(
+            with_provenance(catalog_with_revision(9, 16_384), "cfgitem:tree-2"),
+            None,
+        )
+        .await;
+
+    assert!(matches!(
+        report[0].outcome,
+        ProviderRefreshOutcome::Committed {
+            metadata_applied_seq: 9,
+            ..
+        }
+    ));
+    let inventory = manager
+        .registry()
+        .await
+        .get("primary")
+        .unwrap()
+        .current_inventory()
+        .await;
+    assert_eq!(inventory.metadata_applied_seq, 9);
+    assert_eq!(
+        inventory.models[0].capabilities["context_tokens"],
+        Value::from(8192)
+    );
+    assert_eq!(inventory.models[0].provider_rules_revision, Some(1));
+    assert_eq!(inventory.models[0].model_catalog_revision, Some(1));
+    assert_eq!(scripted.calls.load(Ordering::SeqCst), 1);
+    manager.shutdown().await;
 }

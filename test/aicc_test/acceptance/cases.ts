@@ -62,17 +62,14 @@ const ROUTING_CASES: AcceptanceCase[] = [
   ["invalid_logical_path", "invalid_request"],
   ["missing_provider_instance", "provider_not_found"],
   ["disabled_model", "no_route"],
-  ["offline_model", "no_route"],
+  ["offline_model", null],
   ["unmounted_model", "no_route"],
-  ["corrupt_metadata", "baseline_mismatch"],
-  ["strict_no_fallback", "provider_runtime_failed"],
-  ["parent_fallback", null],
-  ["target_logical_fallback", null],
-  ["target_exact_fallback", null],
+  ["corrupt_metadata", "invalid_request"],
+  ["no_policy_no_switch", "provider_runtime_failed"],
+  ["next_model_switch", null],
+  ["request_no_fallback", "provider_runtime_failed"],
   ["exact_default_no_fallback", "provider_runtime_failed"],
   ["fallback_api_type_boundary", "no_route"],
-  ["fallback_loop", "invalid_config"],
-  ["fallback_max_depth", "invalid_config"],
   ["provider_allow", null],
   ["provider_deny", null],
   ["local_only", null],
@@ -82,16 +79,16 @@ const ROUTING_CASES: AcceptanceCase[] = [
   ["budget_filter", null],
   ["context_limit_filter", null],
   ["output_limit_filter", null],
-  ["locked_policy_cannot_override", "policy_denied"],
+  ["locked_policy_cannot_override", "no_route"],
   ["missing_metadata_is_conservative", null],
-  ["min_line_admission", "no_route"],
+  ["min_line_admission", "invalid_request"],
   ["disable_line_applied", null],
   ["auto_mount_admission", null],
   ["manual_mount_requires_mapping", "no_route"],
   ["global_exact_model_weight", null],
   ["logical_exact_model_weight", null],
   ["provider_instance_weight", null],
-  ["system_config_then_request_overlay", null],
+  ["system_config_then_user_layer", null],
 ] .map(([name, error]) => makeCase({
   case_id: `t1.route.${name}`,
   layer: "T1",
@@ -119,7 +116,6 @@ const CUSTOM_PROVIDER_CASES: AcceptanceCase[] = [
 }));
 
 const PROFILES = [
-  "cost_first",
   "latency_first",
   "quality_first",
   "balanced",
@@ -189,7 +185,6 @@ const HISTORY_CASES: AcceptanceCase[] = [
     "required_capability_changed",
     "disabled_capability_changed",
     "provider_denied",
-    "instance_unhealthy",
     "quota_exhausted",
     "budget_exhausted",
     "local_only_changed",
@@ -215,6 +210,19 @@ const HISTORY_CASES: AcceptanceCase[] = [
       ? "no_route"
       : null,
   })),
+  makeCase({
+    case_id: "t1.history.health_keeps_exact_model",
+    layer: "T1",
+    priority: "P0",
+    tags: ["routing", "history", "stability"],
+    method: "chat.completions.create",
+    api_type: "llm",
+    session: "history-session-a",
+    mock_scenario: "history_instance_unhealthy_ignored",
+    expected_exact_model: "gpt-4@openai-mock-a",
+    expected_provider_instance: "openai-mock-a",
+    expected_error_class: null,
+  }),
   makeCase({
     case_id: "t1.history.sessions_do_not_leak",
     layer: "T1",
@@ -261,7 +269,13 @@ const CROSS_CUTTING_CASES: AcceptanceCase[] = [
   ["config.provider_validate_rejects_duplicate", "provider_validate_rejects_duplicate", null],
   ["config.provider_delete_isolation", "provider_delete_isolation", null],
   ["config.provider_update_rollback", "provider_update_rollback", null],
-  ["config.cloud_update_dynamic_catalog", "cloud_update_dynamic_catalog", null],
+  ["config.config_feed.accept_and_route", "config_feed_accept_and_route", null],
+  ["config.config_feed.mirror_unchanged", "config_feed_mirror_unchanged", null],
+  ["config.config_feed.reject_tampered_and_replayed", "config_feed_reject_tampered_and_replayed", null],
+  ["config.config_feed.reject_untrusted_publisher", "config_feed_reject_untrusted_publisher", null],
+  ["config.config_feed.trust_order", "config_feed_trust_order", null],
+  ["config.config_feed.republish_rollback", "config_feed_republish_rollback", null],
+  ["config.config_feed.local_override_shadows", "config_feed_local_override_shadows", null],
   ["config.restart_consistency", "restart_consistency", null],
   ["observability.correlation", "correlation", null],
   ["observability.redaction", "redaction", null],
@@ -270,8 +284,10 @@ const CROSS_CUTTING_CASES: AcceptanceCase[] = [
   layer: "T1",
   priority: "P0",
   tags: [String(suffix).split(".")[0]],
-  method: String(suffix) === "config.cloud_update_dynamic_catalog"
-    ? "driver_metadata_update.set"
+  method: String(suffix) === "config.config_feed.local_override_shadows"
+    ? "service.reload_settings"
+    : String(suffix).startsWith("config.config_feed.")
+    ? "metadata_feed.check_now"
     : String(suffix).startsWith("config.")
     ? "service.reload_settings"
     : ["task.running_succeeded", "task.running_failed", "task.cancelled", "task.terminal_idempotent", "task.reload_recovery", "task.restart_recovery"].includes(String(suffix))

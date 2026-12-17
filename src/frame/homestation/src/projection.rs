@@ -106,29 +106,9 @@ pub fn without_nulls(value: Value) -> Value {
     }
 }
 
-/// The Desktop's FileObject view: `{ kind: 'file', name, meta: { mime, size, ... } }`.
-pub fn file_view(body: &Value) -> Value {
-    let mut meta = json!({
-        "mime": body.get("mime_type").or_else(|| body.get("mime")).and_then(Value::as_str).unwrap_or("application/octet-stream"),
-        "size": body.get("size").and_then(Value::as_u64).unwrap_or(0),
-    });
-    for key in ["width", "height", "duration_ms"] {
-        if let Some(v) = body.get(key) {
-            meta[key] = v.clone();
-        }
-    }
-    json!({ "kind": "file", "name": body.get("name").and_then(Value::as_str).unwrap_or(""), "meta": meta })
-}
-
+/// The stored `cyfile` as it is: the common meta is part of the object.
 fn local_file(conn: &Conn, id: &str) -> HsResult<Option<Value>> {
-    let Some(object) = get_object(conn, id)?.filter(|o| o.obj_type == OBJ_TYPE_FILE) else { return Ok(None) };
-    let mut view = file_view(&object.body);
-    if let Value::Object(metadata) = crate::objects::import_metadata(conn, id)? {
-        for key in ["mime", "width", "height", "duration_ms"] {
-            if let Some(value) = metadata.get(key) { view["meta"][key] = value.clone(); }
-        }
-    }
-    Ok(Some(view))
+    Ok(get_object(conn, id)?.filter(|o| o.obj_type == OBJ_TYPE_FILE).map(|o| o.body))
 }
 
 pub fn entry_state(conn: &Conn, obj_id: &str, feed: &FeedObject) -> HsResult<Option<Value>> {
@@ -194,19 +174,19 @@ pub fn item_view(conn: &Conn, ctx: &ViewCtx, obj_id: &str, depth: u8) -> HsResul
     let Some(stored) = get_object(conn, &obj_id)? else { return Ok(None) };
     let Ok(feed) = serde_json::from_value::<FeedObject>(stored.body.clone()) else { return Ok(None) };
     let content_type = match feed.comment_type {
-        Some(CommentType::Like) | Some(CommentType::Bookmark) | Some(CommentType::Dislike) => "reaction".to_string(),
+        Some(FeedCommentType::Like) | Some(FeedCommentType::Bookmark) | Some(FeedCommentType::Dislike) => "reaction".to_string(),
         Some(_) => "comment".to_string(),
         None => feed.content.as_ref().map_or("text", |c| c.content_type.as_str()).to_string(),
     };
     let target = match feed.comment_type {
-        Some(_) => feed.comment_target(),
+        Some(_) => feed.comment_target_key(),
         None => feed.wraps.as_deref().map(normalize_obj_id).filter(|w| obj_type_of(w).as_deref() == Some(OBJ_TYPE_FEED)),
     };
     let embedded = match &target {
         Some(target) => {
             let relation = match feed.comment_type {
-                Some(CommentType::Repost) => "repost",
-                Some(CommentType::Quote) => "quote",
+                Some(FeedCommentType::Repost) => "repost",
+                Some(FeedCommentType::Quote) => "quote",
                 Some(_) => "comment_on",
                 None => "wraps",
             };
@@ -228,13 +208,13 @@ pub fn item_view(conn: &Conn, ctx: &ViewCtx, obj_id: &str, depth: u8) -> HsResul
         }
         None => None,
     };
-    let resolve = |part: &MediaPart| -> HsResult<Value> {
+    let resolve = |part: &FeedMediaPart| -> HsResult<Value> {
         let id = normalize_obj_id(&part.object);
         Ok(json!({ "object": id, "alt": part.alt, "file": local_file(conn, &id)? }))
     };
     let media = feed.content.as_ref().map(|c| c.media.iter().map(resolve).collect::<HsResult<Vec<_>>>()).transpose()?.unwrap_or_default();
     let cover = match feed.content.as_ref().and_then(|c| c.cover.clone()) {
-        Some(cover) => Some(resolve(&MediaPart { object: cover, alt: None })?),
+        Some(cover) => Some(resolve(&FeedMediaPart { object: cover, alt: None })?),
         None => None,
     };
     let wrapped_file = match &feed.wraps {
@@ -255,6 +235,7 @@ pub fn item_view(conn: &Conn, ctx: &ViewCtx, obj_id: &str, depth: u8) -> HsResul
         "contentType": content_type,
         "publisher": identity_view(ctx, &feed.publisher),
         "originalAuthor": feed.source.as_ref().and_then(|s| s.original_author.clone()),
+        "sourceName": feed.source.as_ref().and_then(|s| s.name.clone()),
         "capturedFrom": host,
         "isCapture": feed.source.is_some(),
         "isPrivateCapture": stored.local_only && feed.entry.is_none(),

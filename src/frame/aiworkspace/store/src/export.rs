@@ -10,7 +10,7 @@ use aiworkspace_core::canonical::{self, named_object, obj_id_from_filename, obj_
 use aiworkspace_core::materialize::{self, load_ops, materialize_with, snapshot_root, ObjectSink, ObjectSource};
 use aiworkspace_core::model::*;
 use aiworkspace_core::value::format_utc_ms;
-use aiworkspace_core::{richtext, Code, WsError, WsResult};
+use aiworkspace_core::{read, richtext, Code, WsError, WsResult};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -100,14 +100,23 @@ pub fn closure(store: &ObjectStore, content_root: &str, assets: bool) -> WsResul
         for f in [content["content"]["records"]["file"].as_str(), content["content"]["doc"]["file"].as_str()].into_iter().flatten() {
             add_file(f, &mut objects, &mut chunks)?;
         }
+        for id in store.record_members(&content)? {
+            if id.starts_with("cyfoot:") && store.has_object(&id) {
+                objects.insert(id);
+            } else if !id.starts_with("cyfile:") || !assets || !add_file(&id, &mut objects, &mut chunks)? {
+                missing.push(id);
+            }
+        }
         if let Some(payload) = content["content"].as_object() {
-            for a in aiworkspace_core::types::asset_object_ids(e["type_id"].as_str().unwrap_or(""), payload) {
+            for a in aiworkspace_core::materialize::materialized_assets(e["type_id"].as_str().unwrap_or(""), payload) {
                 if !assets || !add_file(a, &mut objects, &mut chunks)? {
                     missing.push(a.to_string());
                 }
             }
         }
     }
+    missing.sort();
+    missing.dedup();
     Ok((objects, chunks, missing))
 }
 
@@ -122,7 +131,10 @@ impl Workspace {
         let now = self.now();
         let ctx = self.ctx(&now);
         let mut sink = StoreSink::new(&self.objects);
-        let visible = |e: &EntityRow| access.can_read(&ctx, e);
+        let visible = |e: &EntityRow| Ok((access.is_owner() || !aiworkspace_core::access::direct_grants_only(e))
+            && (e.schema_id.as_deref() != Some(aiworkspace_core::standard::FOOTPRINT_SCHEMA)
+                || access.can(&ctx, &e.entity_id, Cap::Export)?)
+            && access.can_read(&ctx, e)? && crate::template::can_export_art(&ctx, access, e)?);
         // (entity_id, content_rev) → object id is a pure, rebuildable cache
         let mut cached = |e: &EntityRow, fresh: Option<&ObjId>| -> Option<ObjId> {
             match fresh {
@@ -148,14 +160,14 @@ impl Workspace {
             }
         };
         let m = materialize_with(&ctx, &mut sink, &visible, &mut cached, !notes)?;
-        let forked: Option<Value> = crate::docdb::meta_get(&self.doc, "forked_from")?.and_then(|s| serde_json::from_str(&s).ok());
-        let snap = snapshot_root(&self.workspace_id, self.head_seq, &self.head_commit_id, &m.content_root, forked.as_ref());
+        let cloned: Option<Value> = crate::docdb::meta_get(&self.doc, "cloned_from")?.and_then(|s| serde_json::from_str(&s).ok());
+        let snap = snapshot_root(m.format_version, &self.workspace_id, self.head_seq, &self.head_commit_id, &m.content_root, cloned.as_ref());
         let (snapshot_id, text) = named_object(OBJ_TYPE_JSON, &snap)?;
         self.objects.put_verified(&snapshot_id, &text)?;
         // every snapshot is retained (D06) by its retention set until `ws.release_retention` / `ws.delete_checkpoint`
         let mut members = BTreeMap::new();
         self.objects.add_member(&snapshot_id, &mut members)?;
-        if let Some(source) = forked.as_ref().and_then(|f| f["snapshot"].as_str()) {
+        if let Some(source) = cloned.as_ref().and_then(|f| f["snapshot"].as_str()) {
             self.objects.add_member(source, &mut members)?;
         }
         self.objects.content_members(&m.content_root, &mut members)?;
@@ -181,22 +193,20 @@ impl Workspace {
         self.materialize_for(&access, "checkpoint", &caller.principal)
     }
 
-    /// `doc.export`: build a package into the owner's `exports` bucket and return its manifest and download.
+    /// `doc.export`: the workspace owner builds a package into their `exports` bucket.
     ///
-    /// `share`: a new content snapshot of what the caller may read — no drafts,
+    /// `share`: a new content snapshot of the workspace — no drafts,
     /// no history, no CRDT bytes, no credentials. `personal_backup`: additionally
     /// the original CRDT states and the caller's personal annotations. `notes`: whether speaker notes travel
     /// (default: in a personal backup only; third phase §6.4).
     pub fn export(&mut self, caller: &Caller, mode: &str, self_contained: bool, notes: Option<bool>) -> WsResult<Value> {
-        let access = self.require_ws(caller, Cap::Export)?;
+        let access = self.require_owner(caller)?;
         let personal = match mode {
             "share" => false,
             "personal_backup" => true,
             _ => return Err(WsError::invalid_op("mode must be share or personal_backup")),
         };
-        if personal && !access.ws_caps.has(Cap::Read) {
-            return Err(WsError::denied("a personal backup needs workspace-level read"));
-        }
+        let access = if personal { access } else { access.without_private() };
         let notes = notes.unwrap_or(personal);
         self.check_quota(0, false)?;
         let cp = self.materialize_notes(&access, "export", &caller.principal, notes)?;
@@ -248,7 +258,13 @@ impl Workspace {
             let ids: Vec<String> = st.query_map([&scope], |r| r.get(0)).map_err(db_err)?.collect::<rusqlite::Result<_>>().map_err(db_err)?;
             for id in ids {
                 if let (Some(e), Some(edge)) = (ctx.entity(&id)?, ctx.edge(&id)?) {
-                    let mut payload = e.payload.clone();
+                    if !access.can_read(&ctx, &e)? {
+                        continue;
+                    }
+                    let mut payload = e.payload;
+                    if e.type_id == TYPE_ANNOTATION && !read::annotation_target_readable(&ctx, &access, &payload)? {
+                        payload.remove("context");
+                    }
                     payload.remove("author");
                     lines.push_str(&canonical::canonical_json(&json!({ "entity_id": id, "type_id": e.type_id, "parent_id": edge.parent_id,
                         "order_key": edge.order_key, "payload": payload }))?);
@@ -271,8 +287,9 @@ impl Workspace {
             .map(|a| json!({ "id": a, "reason": if self_contained { "unavailable" } else { "external" } }))
             .collect();
         missing.extend(cp.unresolved.iter().filter(|u| u.get("to").is_some()).map(|u| json!({ "ref": u["to"], "reason": "external" })));
+        let (design, _) = self.permission_design(&|id| cp.objects.contains_key(id))?;
         let manifest = json!({
-            "format": PACKAGE_FORMAT, "format_version": FORMAT_VERSION, "export_mode": mode,
+            "format": PACKAGE_FORMAT, "format_version": parse_strict(&self.objects.get_object(&cp.content_root)?)?["format_version"], "export_mode": mode,
             // only true when everything in the declared scope really is inside the package
             "self_contained": self_contained && missing.is_empty() && external.is_empty(),
             "workspace_id": self.workspace_id, "title": self.title(), "snapshot": cp.snapshot_id, "content_root": cp.content_root,
@@ -281,7 +298,7 @@ impl Workspace {
             "editor_schemas": if has_richtext { json!([richtext::EDITOR_SCHEMA]) } else { json!([]) },
             "missing": missing, "external_sources": external, "excluded_entities": cp.excluded,
             "collab": collab, "personal_entities": personal_count, "notes_included": notes,
-            "exported_at": now, "exported_by": caller.principal,
+            "exported_at": now, "exported_by": caller.principal, "permission_design": design,
         });
         zip.start_file("manifest.json", opts).map_err(zerr)?;
         zip.write_all(serde_json::to_string_pretty(&manifest).unwrap().as_bytes()).map_err(io)?;
@@ -304,17 +321,23 @@ impl Workspace {
     /// Register uploaded bytes as an available asset (step 1 of §3.6): the
     /// content exists and is verified *before* any Commit may reference it.
     pub fn stage_asset(&mut self, caller: &Caller, data: &[u8]) -> WsResult<Value> {
-        require_update(&self.require_ws_any(caller)?)?;
+        let media_type = sniff_media_type(data);
+        require_upload(&self.require_ws_any(caller)?, media_type)?;
         self.check_quota(data.len() as u64, false)?;
         let object_id = StoreSink::new(&self.objects).put_file(data)?;
-        self.stage_bound(caller, &object_id, sniff_media_type(data), data.len() as u64)
+        self.stage_bound(caller, &object_id, media_type, data.len() as u64)
     }
 
     /// `asset.import_object`: a FileObject already in the named store becomes a staged asset without copying a
     /// byte. `binding` names where the uploader bound it (`bucket.get` proves it); without one the server binds the
     /// object itself (the caller's right to read it was checked at the NDM gateway).
     pub fn stage_object(&mut self, caller: &Caller, object_id: &str, max_bytes: u64) -> WsResult<Value> {
-        require_update(&self.require_ws_any(caller)?)?;
+        self.stage_upload(caller, object_id, max_bytes, max_bytes)
+    }
+
+    /// [`Self::stage_object`] of a user upload: audio and video may be up to `max_media_bytes`.
+    pub fn stage_upload(&mut self, caller: &Caller, object_id: &str, max_bytes: u64, max_media_bytes: u64) -> WsResult<Value> {
+        let access = self.require_ws_any(caller)?;
         if !object_id.starts_with("cyfile:") {
             return Err(WsError::invalid_op("an asset must be a FileObject; import folders as workspace containers"));
         }
@@ -322,12 +345,39 @@ impl Workspace {
             return Err(WsError::new(Code::DependencyUnavailable, "the imported object is incomplete"));
         }
         let size = self.objects.file_size(object_id)?;
+        let media_type = sniff_prefix(&self.objects.file_head(object_id, 512)?);
+        require_upload(&access, media_type)?;
+        // audio and video play by Range from the stream route (第四期规划 §7.3.2, §7.3.5; 控件机制 TODO Q16): their own limit
+        let max_bytes = if media_type.starts_with("audio/") || media_type.starts_with("video/") { max_media_bytes } else { max_bytes };
         if size > max_bytes {
             return Err(WsError::limit(format!("workspace assets are limited to {max_bytes} bytes")));
         }
         self.check_quota(size, false)?;
-        let media_type = sniff_prefix(&self.objects.file_head(object_id, 512)?);
-        self.stage_bound(caller, object_id, media_type, size)
+        let mut staged = self.stage_bound(caller, object_id, media_type, size)?;
+        // a picture's size, so a generated one can be checked and laid out without reading it
+        if media_type.starts_with("image/") {
+            if let (_, Some((w, h))) = crate::wish::results::sniff_file(&self.objects.file_head(object_id, 64 * 1024)?) {
+                staged["image"] = json!({ "width": w, "height": h });
+            }
+        }
+        Ok(staged)
+    }
+
+    /// The assets a loaded package or template names, their objects in the store: staged for the loading Commit. What
+    /// the Workspace holds already, or the store lacks (it reads back as `missing`), is left alone.
+    pub(crate) fn stage_loaded(&mut self, caller: &Caller, assets: &[ObjId]) -> WsResult<()> {
+        for a in assets {
+            let known = {
+                let now = self.now();
+                self.ctx(&now).asset(a)?.is_some()
+            };
+            if !known && self.objects.availability(a) == crate::objects::Availability::Available {
+                let size = self.objects.file_size(a)?;
+                let media_type = sniff_prefix(&self.objects.file_head(a, 512)?);
+                self.stage_bound(caller, a, media_type, size)?;
+            }
+        }
+        Ok(())
     }
 
     /// Bind a stored FileObject under `<ws>/<object_id>` in the owner's `assets` bucket and list it as staged.
@@ -404,7 +454,7 @@ impl Workspace {
     /// allow-list inside one read transaction. Never "copy the file and delete":
     /// that leaves removed rows in free pages and the WAL.
     pub fn replica_bootstrap(&mut self, caller: &Caller) -> WsResult<Value> {
-        let access = self.require_ws_any(caller)?;
+        let access = self.require_ws_any(caller)?.without_private();
         if !access.ws_caps.has(Cap::Read) {
             return Err(WsError::denied("an offline replica needs workspace-level read"));
         }
@@ -419,28 +469,38 @@ impl Workspace {
             let fresh = Connection::open(&path).map_err(db_err)?;
             fresh.execute_batch(DOC_DDL).map_err(db_err)?;
         }
-        // rich text: fold pending updates into the snapshot so the replica needs no update rows
-        let rich_ids: Vec<String> = {
-            let mut st = self.doc.prepare("SELECT entity_id FROM richtext_states").map_err(db_err)?;
-            let v: Vec<String> = st.query_map([], |r| r.get(0)).map_err(db_err)?.collect::<rusqlite::Result<_>>().map_err(db_err)?;
-            v
-        };
-        let mut merged: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        {
-            let ctx = self.ctx(&now);
-            for id in &rich_ids {
-                if let Some(rt) = ctx.richtext(id)? {
-                    merged.insert(id.clone(), richtext::export_snapshot(&rt.doc)?);
-                }
-            }
-        }
         let scope = format!("user:{}", caller.principal);
         self.doc.execute("ATTACH DATABASE ?1 AS replica", [path.to_string_lossy().as_ref()]).map_err(db_err)?;
         let result = (|| -> WsResult<()> {
             let tx = self.doc.unchecked_transaction().map_err(db_err)?;
+            let ctx = self.ctx(&now);
             debug_assert!(REPLICA_TABLES.contains(&"entities"));
             tx.execute("INSERT INTO replica.workspace_meta SELECT key, value FROM main.workspace_meta WHERE key <> 'peer_id'", []).map_err(db_err)?;
-            tx.execute("INSERT INTO replica.entities SELECT * FROM main.entities WHERE scope = 'shared' OR scope = ?1", [&scope]).map_err(db_err)?;
+            {
+                let mut ids = tx.prepare("SELECT entity_id FROM main.entities WHERE scope = 'shared' OR scope = ?1").map_err(db_err)?;
+                let mut insert = tx.prepare(
+                    "INSERT INTO replica.entities SELECT entity_id, type_id, schema_version, schema_id, scope, name, write_policy,
+                        CASE WHEN ?2 THEN json_remove(payload_json, '$.context') ELSE payload_json END,
+                        key_revs_json, derived_json, created_seq, meta_rev, content_rev, life_rev, deleted_seq, created_by
+                     FROM main.entities WHERE entity_id = ?1",
+                ).map_err(db_err)?;
+                for id in ids.query_map([scope], |row| row.get::<_, String>(0)).map_err(db_err)? {
+                    let id = id.map_err(db_err)?;
+                    let Some(entity) = ctx.entity(&id)? else { continue };
+                    if access.can_read(&ctx, &entity)? {
+                        let redact = entity.type_id == TYPE_ANNOTATION && entity.payload.contains_key("context")
+                            && !read::annotation_target_readable(&ctx, &access, &entity.payload)?;
+                        insert.execute(params![id, redact]).map_err(db_err)?;
+                    }
+                }
+            }
+            tx.execute(
+                "INSERT INTO replica.workspace_meta(key,value)
+                 SELECT 'note_commit:' || seq, json_array(principal,accepted_at) FROM main.commits WHERE seq IN (
+                    SELECT created_seq FROM replica.entities WHERE type_id='buckyos.annotation'
+                    UNION SELECT json_extract(key_revs_json,'$.resolution') FROM replica.entities WHERE type_id='buckyos.annotation'
+                 )", [],
+            ).map_err(db_err)?;
             tx.execute(
                 "INSERT INTO replica.tree_edges SELECT * FROM main.tree_edges WHERE child_id IN (SELECT entity_id FROM replica.entities) \
                  AND parent_id IN (SELECT entity_id FROM replica.entities)",
@@ -453,12 +513,13 @@ impl Workspace {
                 [],
             )
             .map_err(db_err)?;
-            tx.execute("INSERT INTO replica.table_fields SELECT * FROM main.table_fields", []).map_err(db_err)?;
+            tx.execute("INSERT INTO replica.table_fields SELECT * FROM main.table_fields WHERE source_id IN (SELECT entity_id FROM replica.entities)", [])
+                .map_err(db_err)?;
             // Residual values of deleted fields stay behind. They are filtered while
             // copying: an UPDATE afterwards would leave the old row bytes in free space.
             let mut dead: BTreeMap<String, Vec<String>> = BTreeMap::new();
             {
-                let mut st = tx.prepare("SELECT source_id, field_id FROM main.table_fields WHERE deleted_seq IS NOT NULL").map_err(db_err)?;
+                let mut st = tx.prepare("SELECT source_id, field_id FROM replica.table_fields WHERE deleted_seq IS NOT NULL").map_err(db_err)?;
                 let rows: Vec<(String, String)> =
                     st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(db_err)?.collect::<rusqlite::Result<_>>().map_err(db_err)?;
                 for (source, field) in rows {
@@ -466,8 +527,10 @@ impl Workspace {
                 }
             }
             tx.execute(
-                "INSERT INTO replica.table_records SELECT * FROM main.table_records \
-                 WHERE source_id NOT IN (SELECT source_id FROM main.table_fields WHERE deleted_seq IS NOT NULL)",
+                "INSERT INTO replica.table_records SELECT source_id, record_id, values_json, revs_json, meta_json,
+                    (SELECT entity_id FROM replica.entities WHERE entity_id = body_entity_id), created_seq, rev, deleted_seq
+                 FROM main.table_records WHERE source_id IN (SELECT entity_id FROM replica.entities)
+                   AND source_id NOT IN (SELECT source_id FROM replica.table_fields WHERE deleted_seq IS NOT NULL)",
                 [],
             )
             .map_err(db_err)?;
@@ -477,7 +540,8 @@ impl Workspace {
                 let strip = |col: &str| format!("json_remove({col}, {})", paths.join(", "));
                 tx.execute(
                     &format!(
-                        "INSERT INTO replica.table_records SELECT source_id, record_id, {}, {}, {}, body_entity_id, created_seq, rev, deleted_seq \
+                        "INSERT INTO replica.table_records SELECT source_id, record_id, {}, {}, {},
+                            (SELECT entity_id FROM replica.entities WHERE entity_id = body_entity_id), created_seq, rev, deleted_seq \
                          FROM main.table_records WHERE source_id = ?1",
                         strip("values_json"),
                         strip("revs_json"),
@@ -487,16 +551,20 @@ impl Workspace {
                 )
                 .map_err(db_err)?;
             }
-            tx.execute(
-                "INSERT INTO replica.richtext_states SELECT * FROM main.richtext_states WHERE entity_id IN (SELECT entity_id FROM replica.entities)",
-                [],
-            )
-            .map_err(db_err)?;
-            for (id, snapshot) in &merged {
-                tx.execute("UPDATE replica.richtext_states SET snapshot = ?2, snapshot_seq = ?3 WHERE entity_id = ?1", params![id, snapshot, self.head_seq])
-                    .map_err(db_err)?;
+            {
+                let mut ids = tx.prepare("SELECT entity_id FROM main.richtext_states WHERE entity_id IN (SELECT entity_id FROM replica.entities)").map_err(db_err)?;
+                let mut insert = tx.prepare(
+                    "INSERT INTO replica.richtext_states SELECT entity_id, lineage_id, engine, engine_version, encoding, ?2, ?3, ast_json, block_index_json
+                     FROM main.richtext_states WHERE entity_id = ?1",
+                ).map_err(db_err)?;
+                for id in ids.query_map([], |row| row.get::<_, String>(0)).map_err(db_err)? {
+                    let id = id.map_err(db_err)?;
+                    if let Some(rt) = ctx.richtext(&id)? {
+                        insert.execute(params![id, richtext::export_snapshot(&rt.doc)?, self.head_seq]).map_err(db_err)?;
+                    }
+                }
             }
-            tx.execute("INSERT INTO replica.assets SELECT * FROM main.assets", []).map_err(db_err)?;
+            copy_replica_assets(&tx, &ctx, &access)?;
             tx.commit().map_err(db_err)
         })();
         self.doc.execute("DETACH DATABASE replica", []).map_err(db_err)?;
@@ -517,6 +585,7 @@ impl Workspace {
 // ---------------------------------------------------------------------------
 
 pub struct OpenedPackage {
+    pub carried: BTreeSet<ObjId>,
     pub manifest: Value,
     pub collab: BTreeMap<String, Vec<u8>>,
     pub personal: Vec<Value>,
@@ -531,6 +600,7 @@ pub fn open_package(path: &Path, store: &ObjectStore) -> WsResult<OpenedPackage>
     if zip.len() > MAX_PACKAGE_ENTRIES {
         return Err(WsError::limit("package has too many entries"));
     }
+    let mut carried = BTreeSet::new();
     let (mut manifest, mut collab, mut personal, mut total) = (None, BTreeMap::new(), Vec::new(), 0u64);
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| WsError::invalid_schema(format!("package entry: {e}")))?;
@@ -557,10 +627,12 @@ pub fn open_package(path: &Path, store: &ObjectStore) -> WsResult<OpenedPackage>
                 let id = obj_id_from_filename(f).ok_or_else(|| WsError::invalid_schema(format!("bad object file name {f}")))?;
                 let text = std::str::from_utf8(&data).map_err(|_| WsError::invalid_schema("object is not UTF-8"))?;
                 store.put_verified(&id, text)?;
+                carried.insert(id);
             }
             Some(("chunks", f)) => {
                 let id = obj_id_from_filename(f).ok_or_else(|| WsError::invalid_schema(format!("bad chunk file name {f}")))?;
                 store.put_chunk_verified(&id, &data)?;
+                carried.insert(id);
             }
             Some(("collab", f)) => {
                 if let Some(id) = f.strip_suffix(".loro").filter(|id| aiworkspace_core::id::is_valid_id(id)) {
@@ -579,20 +651,21 @@ pub fn open_package(path: &Path, store: &ObjectStore) -> WsResult<OpenedPackage>
     if manifest["format"] != json!(PACKAGE_FORMAT) {
         return Err(WsError::invalid_schema("not an AI Workspace package"));
     }
-    if manifest["format_version"] != json!(FORMAT_VERSION) {
+    if !manifest["format_version"].as_str().is_some_and(aiworkspace_core::model::format_supported) {
         return Err(WsError::new(Code::UnsupportedVersion, format!("package format_version {} is not supported", manifest["format_version"])));
     }
-    Ok(OpenedPackage { manifest, collab, personal })
+    Ok(OpenedPackage { manifest, collab, personal, carried })
 }
 
 pub struct LoadSpec<'a> {
+    pub carried: Option<&'a BTreeSet<ObjId>>,
     pub workspace_id: &'a str,
     pub title: &'a str,
     pub content_root: &'a str,
     /// Original CRDT snapshots (personal backup only): `entity_id → (lineage_id, bytes)`.
     pub collab: BTreeMap<String, (String, Vec<u8>)>,
     pub personal: Vec<Value>,
-    pub forked_from: Option<Value>,
+    pub cloned_from: Option<Value>,
 }
 
 /// Build a complete Workspace folder at `dir` from a content root: one
@@ -614,21 +687,31 @@ pub fn load_workspace(
     }
     let collab = &spec.collab;
     let plan = load_ops(objects.as_ref(), spec.content_root, &|id| collab.get(id).cloned())?;
-    // assets the package brought along are available for the import commit: bound for the new Workspace now
-    for a in &plan.asset_objects {
-        if objects.availability(a) == crate::objects::Availability::Available {
-            let size = objects.file_size(a)?;
-            let media_type = sniff_prefix(&objects.file_head(a, 512)?);
-            ws.stage_bound(caller, a, media_type, size)?;
+    if let Some(carried) = spec.carried {
+        for op in plan.ops.iter().filter(|op| op["op"] == "table.import_footprint") {
+            let id = op["footprint_id"].as_str().unwrap_or_default();
+            if !carried.contains(id) {
+                return Err(WsError::invalid_schema("the package must include each footprint object"));
+            }
+            let body = &op["object"];
+            for file in body["stamp"].as_str().into_iter().chain(op["postcard"].as_str())
+                .chain(body["attachments"].as_array().into_iter().flatten().filter_map(Value::as_str)) {
+                if objects.availability(file) == crate::objects::Availability::Available
+                    && (!carried.contains(file) || !carried.contains(&objects.file_chunk(file)?)) {
+                    return Err(WsError::denied("the package cannot grant access to local footprint media"));
+                }
+            }
         }
     }
+    // assets the package brought along are available for the import commit: bound for the new Workspace now
+    ws.stage_loaded(caller, &plan.asset_objects)?;
     let commit = |ws: &mut Workspace, key: &str, ops: Vec<Value>| -> WsResult<()> {
         if ops.is_empty() {
             return Ok(());
         }
         let req = json!({ "protocol_version": PROTOCOL_VERSION, "workspace_id": ws.workspace_id, "epoch": ws.epoch,
                           "idempotency_key": key, "origin": "import", "operations": ops });
-        let r = ws.commit(&req, caller, &CommitOpts { internal: true, import: true, undoes: None, as_principal: None, maintenance: false, as_source: false });
+        let r = ws.commit(&req, caller, &CommitOpts { internal: true, import: true, undoes: None, as_principal: None, maintenance: false, as_source: false, as_build: false, as_session: false, authorize_as: None, attribution: None, commit_id: None, import_trust_needs_manage: false });
         if r["status"] != json!("accepted") {
             return Err(WsError::invalid_schema("package content was rejected").with_data(r));
         }
@@ -638,7 +721,11 @@ pub fn load_workspace(
     // a mismatch here is an implementation defect; the package must not become visible
     let check = ws.materialize_for(&Access::full(&caller.principal), "import", &caller.principal)?;
     if check.content_root != spec.content_root {
-        return Err(WsError::io(format!("import verification failed: content root {} != {}", check.content_root, spec.content_root)));
+        let now = ws.now();
+        let original = materialize::imported_content_root(&ws.ctx(&now), &mut StoreSink::new(&objects))?;
+        if original != spec.content_root {
+            return Err(WsError::io(format!("import verification failed: content root {original} != {}", spec.content_root)));
+        }
     }
     let personal: Vec<Value> = spec
         .personal
@@ -647,15 +734,41 @@ pub fn load_workspace(
                          "order_key": p["order_key"], "payload": p["payload"], "scope": "personal" }))
         .collect();
     commit(&mut ws, "import-personal", personal)?;
-    if let Some(f) = &spec.forked_from {
-        meta_set(&ws.doc, "forked_from", &f.to_string())?;
+    // personal entities travel without a name: they get the names the rule gives
+    crate::workspace::backfill_names(&ws.doc)?;
+    if let Some(f) = &spec.cloned_from {
+        meta_set(&ws.doc, "cloned_from", &f.to_string())?;
     }
     Ok(ws)
 }
 
-fn require_update(access: &Access) -> WsResult<()> {
-    if !access.ws_caps.has(Cap::Update) && !access.ws_caps.has(Cap::Structure) {
+/// Staging bytes reserves room for a later Commit, which is judged where it writes: any writer may stage — one with
+/// update or structure rights on a single canvas included (权限需求 R22, E1, E2).
+fn require_upload(access: &Access, media: &str) -> WsResult<()> {
+    if access.anywhere(Cap::Comment) && matches!(media, "image/jpeg" | "image/png" | "image/webp" | "image/gif") {
+        return Ok(());
+    }
+    if !access.anywhere(Cap::Update) && !access.anywhere(Cap::Structure) && !access.anywhere(Cap::Append) {
         return Err(WsError::denied("update or structure capability required"));
     }
+    Ok(())
+}
+
+fn copy_replica_assets(tx: &rusqlite::Transaction<'_>, ctx: &dyn ReadCtx, access: &Access) -> WsResult<()> {
+    let mut log_sources = Vec::new();
+    let mut st = tx.prepare("SELECT DISTINCT src_entity_id FROM replica.refs WHERE kind = 'log'").map_err(db_err)?;
+    for row in st.query_map([], |r| r.get::<_, String>(0)).map_err(db_err)? {
+        let source = row.map_err(db_err)?;
+        if access.can(ctx, &source, Cap::Update)? {
+            log_sources.push(source);
+        }
+    }
+    tx.execute(
+        "INSERT INTO replica.assets SELECT * FROM main.assets WHERE object_id IN (\
+         SELECT r.dst_object_id FROM replica.refs r JOIN replica.entities e ON e.entity_id = r.src_entity_id \
+         WHERE e.deleted_seq IS NULL AND (r.kind = 'asset' OR (r.kind = 'log' AND r.src_entity_id IN (SELECT value FROM json_each(?1)))))",
+        [json!(log_sources).to_string()],
+    )
+    .map_err(db_err)?;
     Ok(())
 }

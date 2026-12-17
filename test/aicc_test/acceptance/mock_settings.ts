@@ -47,7 +47,9 @@ function customDiscovery(
     if (protocol === "google-gemini") {
       if (apiType.startsWith("embedding.")) return "models.embedContent";
       if (apiType.startsWith("video.")) return "models.predictLongRunning";
-      return "interactions.create";
+      // A custom Provider may only use the Gemini clients the Provider Rules
+      // offer to custom instances (`custom_provider_adapters`: generateContent).
+      return "models.generateContent";
     }
     if (protocol === "fal") return "queue.submit";
     if (apiType === "embedding.text") return "embeddings.create";
@@ -79,8 +81,8 @@ function customDiscovery(
 }
 
 function installRoutingFixtures(settings: JsonObject, suffix: string): void {
-  const session = object(settings.session_config);
-  const logicalTree = object(session.logical_tree);
+  const routing = object(settings.routing);
+  const logicalTree = object(routing.logical_tree);
   const llm = object(logicalTree.llm);
   const llmChildren = object(llm.children);
   const acceptance = object(llmChildren.dv_acceptance);
@@ -103,13 +105,31 @@ function installRoutingFixtures(settings: JsonObject, suffix: string): void {
     }],
     source: "dv_system_routing_fixture",
   };
+  acceptanceChildren.unmounted = {
+    items: [{
+      name: "disabled",
+      target: "llm.gpt-pro",
+      weight: 0,
+    }],
+    source: "dv_system_routing_fixture",
+  };
+  acceptanceChildren.locked = {
+    items: [{
+      name: "primary",
+      target: "llm.gpt-pro",
+      weight: 1,
+    }],
+    policy: {
+      allowed_provider_instances: { value: [`dv-openai-a-${suffix}`], locked: true },
+    },
+    source: "dv_system_routing_fixture",
+  };
   acceptance.children = acceptanceChildren;
   llmChildren.dv_acceptance = acceptance;
   llm.children = llmChildren;
   logicalTree.llm = llm;
-  session.logical_tree = logicalTree;
-  session.revision = `dv-routing-${suffix}`;
-  settings.session_config = session;
+  routing.logical_tree = logicalTree;
+  settings.routing = routing;
 }
 
 function speechDiscovery(): JsonObject {
@@ -281,7 +301,7 @@ export function buildMockSettings(
     provider({
       name: `dv-custom-gemini-${suffix}`,
       profile: "custom",
-      adapter: "gemini-interactions",
+      adapter: "gemini-generate-content",
       providerRulesId: null,
       baseUrl: `${baseUrl}/instance-custom-gemini/v1beta`,
       token: `mock-custom-gemini-${suffix}`,

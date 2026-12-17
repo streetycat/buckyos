@@ -1,15 +1,15 @@
 # Canvas E2E 语义评估试验
 
-> 历史证据工具：Canvas 原型已删除。本目录仍保留对 2026-09-28 本地证据包的评估实现；它不执行浏览器，也未适配 AI Workspace。缺少历史执行包时的跳过或 `E_EVIDENCE_MISSING` 是前置缺失，不能作为当前产品通过或失败。当前测试入口见 [BuckyOS E2E](../../doc/testing/e2e.md)。
+> 历史证据工具：Canvas 原型已删除。本目录仍保留对 2026-09-28 本地证据包的评估实现；它不执行浏览器，也未适配 AI Workspace。缺少历史执行包时的跳过或 `E_EVIDENCE_MISSING` 是前置缺失，不能作为当前产品通过或失败。当前测试入口见 [BuckyOS E2E](../../design/testing/e2e.md)。
 
-本目录为 [历史 Canvas 浏览器 E2E](../../doc/ai-canvas/e2e/execution-guide.md) 保留可选的语义复核。
+本目录为 [历史 Canvas 浏览器 E2E](../../design/ai-canvas/e2e/execution-guide.md) 保留可选的语义复核。
 范围是测试工具；不改变 Canvas 代码、Agent 适配器、AICC 配置或原有通过/失败结论。
-先读 [评估约定与新增场景](../../doc/ai-canvas/e2e/semantic-evaluation.md)。
+先读 [评估约定与新增场景](../../design/ai-canvas/e2e/semantic-evaluation.md)。
 
 ## 已有能力
 
 `cases.mjs` 从本地浏览器导出与 UI 记录提取四个观察样本，并生成八个对照样本。
-输入须位于 `doc/ai-canvas/e2e/runs/2026-09-28/browser-journey/`，该目录由 Git 忽略，
+输入须位于 `test/canvas_e2e/runs/2026-09-28/browser-journey/`，该目录由 Git 忽略，
 需要执行 Agent 的本地证据包；仅检出仓库代码时不会自动生成样本，也不会调用供应商。
 加载时对照本地 manifest 检查 SHA-256 与文件大小。`reference.json` 存参考标签、名称、来源、
 构造方式与理由；`request.json` 只包含观察和判据，不包含标签、参考理由或历史 PASS/FAIL。
@@ -60,7 +60,7 @@ node test/canvas_e2e/evaluator.mjs live --provider openrouter --config /root/app
 再次运行是另一次付费尝试，应使用新输出目录并纳入运行预算。
 
 这是外部测试评估器的供应商直连，不是 AICC T2/T3 验收，也不验证 Canvas 的真实模型路径。
-后续走 AICC 时复用 [decision.evaluate](../../doc/aicc/decision_api.md)、正常 ZoneGateway
+后续走 AICC 时复用 [decision.evaluate](../../design/aicc/decision_api.md)、正常 ZoneGateway
 和 AICC 验收技能，不直接访问内部服务端口；本轮不启动服务、部署或更改设置来补齐该路径。
 现有 `acceptance/judge.ts` 面向生成式 LLM JSON 评分，因此本工具没有把 Jev 伪装成该接口。
 

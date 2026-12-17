@@ -1,22 +1,15 @@
 use crate::run_plist::{update_run_item, RunPlistItemState};
-use crate::service_pkg::*;
 use async_trait::async_trait;
 use buckyos_api::ServiceInstanceState;
-use jsonwebtoken::{DecodingKey, EncodingKey};
-use log::{debug, info, warn};
+use log::{debug, warn};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use thiserror::Error;
 #[derive(Error, Debug)]
 pub enum ControlRuntItemErrors {
-    #[error("Download {0} error!")]
-    DownloadError(String),
     #[error("Execute cmd {0} error:{1}")]
     ExecuteError(String, String),
     #[error("Config parser error: {0}")]
     ParserConfigError(String),
-    #[error("Network Error: {0}")]
-    NetworkError(String),
     #[error("Pkg not exist: {0}")]
     PkgNotExist(String),
     #[error("Not support: {0}")]
@@ -42,12 +35,6 @@ impl RunItemTargetState {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct RunItemControlOperation {
-    pub command: String,
-    pub params: Option<Vec<String>>,
-}
-
 #[async_trait]
 pub trait RunItemControl: Send + Sync {
     fn get_item_name(&self) -> Result<String>;
@@ -55,6 +42,12 @@ pub trait RunItemControl: Send + Sync {
         "run_item"
     }
     async fn deploy(&self, params: Option<&Vec<String>>) -> Result<()>;
+    /// `deploy` only starts the work and returns; `get_state` says `Deploying`
+    /// until it is done. Such an item is deployed whatever its target, and
+    /// started in a later round, never right after `deploy`.
+    fn deploys_in_background(&self) -> bool {
+        false
+    }
     //async fn remove(&self, params: Option<&RunItemParams>) -> Result<()>;
     //return new version
     //async fn update(&self, params: &Option<RunItemParams>) -> Result<String>;
@@ -86,6 +79,16 @@ pub async fn ensure_run_item_state(
                     );
                     debug!("{} is already running, do nothing!", item_name);
                     Ok(())
+                }
+                ServiceInstanceState::NotExist if item.deploys_in_background() => {
+                    deploy_run_item(
+                        item,
+                        item_name.as_str(),
+                        item_kind,
+                        &target_state,
+                        &current_state,
+                    )
+                    .await
                 }
                 ServiceInstanceState::NotExist => {
                     warn!("{} not exist,deploy and start it!", item_name);
@@ -223,6 +226,16 @@ pub async fn ensure_run_item_state(
                     )
                     .await?;
                     Ok(())
+                }
+                ServiceInstanceState::NotExist if item.deploys_in_background() => {
+                    deploy_run_item(
+                        item,
+                        item_name.as_str(),
+                        item_kind,
+                        &target_state,
+                        &current_state,
+                    )
+                    .await
                 }
                 ServiceInstanceState::NotExist => {
                     //warn!("{} not exist,deploy it!", item_name);

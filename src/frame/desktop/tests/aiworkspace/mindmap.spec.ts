@@ -1,4 +1,4 @@
-/* Mind maps (doc/workspace/脑图对象方案讨论.md; notepads/aiworkspace-mindmap-todo.md M1–M2): the M0 fixture
+/* Mind maps (design/workspace/脑图对象方案讨论.md; notepads/done/aiworkspace-mindmap-todo.md M1–M2): the M0 fixture
  * (src/frame/aiworkspace/fixtures/mindmap/commits.json) drawn by the shared layout — four directions, a pinned node,
  * a nested control, a non-text node — folding as the reader's own state, building a map with the keyboard, dragging
  * nodes (re-hang, pin, refused outside), copy and paste of branches, a map on a flow page and an unknown control kind
@@ -24,7 +24,7 @@ async function mindWorkspace(api: Api, title: string) {
     const result = await api.commit(ALICE, ws, commit.operations) as { status: string }
     expect(result.status, JSON.stringify(result)).toBe('accepted')
   }
-  await api.rpc(ALICE, 'ws.grant', { workspace_id: ws.workspace_id, subject: 'bob', capabilities: ['read', 'update', 'append', 'structure', 'delete', 'comment'] })
+  await api.rpc(ALICE, 'acl.set', { workspace_id: ws.workspace_id, changes: [{ subject: 'bob', allow: ['read', 'update', 'append', 'structure', 'delete', 'comment'] }] })
   return ws
 }
 
@@ -146,6 +146,70 @@ test('MM03 a map is built with the keyboard: insert, Tab for a child, Enter for 
   await shot(page, 'mm03-keyboard')
 })
 
+test('MM11 the node and its selection follow the text while typing, deleting and wrapping', async ({ page, api }) => {
+  const ws = await mindWorkspace(api, `mm-grow ${Date.now()}`)
+  await openCanvas(page, ALICE, ws.workspace_id)
+  await page.getByTestId('aiws-zoom-menu').click()
+  await page.getByTestId('aiws-zoom-150').click()
+  await page.keyboard.press('Escape')
+  const zoom = 1.5
+  await expect(page.getByTestId('aiws-canvas')).toHaveAttribute('data-zoom', zoom.toFixed(2))
+  await page.getByTestId('aiws-tool-insert-mindmap').click()
+  const view = await page.getByTestId('aiws-canvas').boundingBox()
+  await page.mouse.click(view!.x + view!.width - 300, view!.y + 200)
+  const edit = page.locator('[data-testid^="aiws-mindnode-edit-"]')
+  await expect(edit).toBeVisible()
+  await page.keyboard.press('Control+a')
+  await page.keyboard.type('Root')
+  await page.keyboard.press('Tab')
+  await expect(edit).toBeVisible()
+  const id = (await edit.getAttribute('data-testid'))!.slice('aiws-mindnode-edit-'.length)
+  const node = page.getByTestId(`aiws-mindnode-${id}`)
+  const selection = page.getByTestId(`aiws-selection-${id}`)
+  const edges = (el: Element) => {
+    const { left, top, right, bottom } = el.getBoundingClientRect()
+    return { left, top, right, bottom }
+  }
+  const expectSelectionToFit = async () => {
+    await expect(async () => {
+      const [frame, outline] = await Promise.all([node.evaluate(edges), selection.evaluate(edges)])
+      for (const side of ['left', 'top', 'right', 'bottom'] as const) {
+        expect(outline[side], `selection ${side} should match the node`).toBeCloseTo(frame[side], 0)
+      }
+    }).toPass({ timeout: 3000 })
+  }
+  const empty = (await node.boundingBox())!
+  const cdp = await page.context().newCDPSession(page)
+  const composing = 'jingxidegouzao'
+  await cdp.send('Input.imeSetComposition', { text: composing, selectionStart: composing.length, selectionEnd: composing.length })
+  await expectSelectionToFit()
+  await cdp.send('Input.insertText', { text: '精细的构造' })
+  await cdp.detach()
+  const chinese = (await node.boundingBox())!
+  expect(chinese.width).toBeGreaterThan(empty.width)
+  await expectSelectionToFit()
+  await page.keyboard.press('Backspace')
+  expect((await node.boundingBox())!.width).toBeLessThan(chinese.width)
+  await expectSelectionToFit()
+  // the sentence stays on one line while it fits the wrap width
+  await page.keyboard.press('Control+a')
+  await page.keyboard.type('if it is a rather long sentence')
+  const lineHeight = await edit.evaluate((el) => parseFloat(getComputedStyle(el).lineHeight))
+  const typed = (await node.boundingBox())!
+  expect((typed.width - empty.width) / zoom).toBeGreaterThan(100)
+  expect(typed.height / zoom).toBeLessThan(lineHeight * 2)
+  // past the wrap width (300px of text) it wraps instead of growing further
+  await page.keyboard.type(' that goes on and on until the node must break the line somewhere')
+  const long = (await node.boundingBox())!
+  expect(long.width / zoom).toBeLessThanOrEqual(300 + 28 + 4)
+  expect(long.height).toBeGreaterThan(typed.height)
+  await expectSelectionToFit()
+  await page.keyboard.press('Enter')
+  await expect.poll(async () => (await api.outline(ALICE, ws.workspace_id)).filter((e: Json) => (e.title as string | undefined)?.startsWith('if it is a rather')).length).toBe(1)
+  await expectSelectionToFit()
+  await shot(page, 'mm11-grow')
+})
+
 test('MM04 dragging a node: onto another node re-hangs it, onto blank space pins it, outside the map is refused', async ({ page, api }) => {
   const ws = await mindWorkspace(api, `mm-drag ${Date.now()}`)
   await openCanvas(page, ALICE, ws.workspace_id)
@@ -199,8 +263,11 @@ test('MM05 copy and paste: a branch pasted under a selected node, nodes pasted o
   const copy = outline.find((e: Json) => e.title === '三' && e.parent_id === 'left-root' && e.entity_id !== 'left-3')!
   expect(copy.placement).toEqual({ x: 'auto', y: 'auto', w: 'auto', h: 'auto' })
   expect(outline.filter((e: Json) => e.parent_id === copy.entity_id).length).toBe(3)
+  const pastedSelection = page.getByTestId(`aiws-selection-${copy.entity_id}`)
+  await expect(pastedSelection).toBeVisible()
   // on the canvas (nothing selected): a new map around the branch
   await page.keyboard.press('Escape')
+  await expect(pastedSelection).toBeHidden()
   await page.keyboard.press('Control+v')
   await expect.poll(async () => (await api.outline(ALICE, ws.workspace_id)).filter((e: Json) => e.kind === 'mindmap' && e.parent_id === 's-mind').length).toBe(7)
   await shot(page, 'mm05-paste')

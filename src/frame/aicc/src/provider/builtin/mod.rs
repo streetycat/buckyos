@@ -1,6 +1,7 @@
 mod anthropic_models;
 mod claude;
 mod fal;
+mod gateway_models;
 mod gemini;
 mod glm;
 mod kimi;
@@ -8,9 +9,10 @@ mod minimax;
 mod openai;
 mod openai_responses_compatible;
 mod openrouter;
+mod probe;
 mod registry;
 mod sn;
-mod typesafe;
+mod zone_aicc;
 
 #[cfg(test)]
 fn builtin_catalog_document<T: serde::de::DeserializeOwned>(
@@ -76,6 +78,18 @@ fn builtin_profile(
         refresh: crate::provider::RefreshPolicy::default(),
         default_inventory: None,
         accepts_any_adapter: false,
+        default_protocol_adapter_base_url: known.protocol_adapter_base_url.clone(),
+        extra_protocol_adapters: known
+            .extra_protocol_adapters
+            .iter()
+            .map(|client| crate::provider::ProtocolClientProfile {
+                protocol_adapter_id: client.id.clone(),
+                credential: client.credential.as_ref().map(credential_from_catalog),
+                base_url: client.base_url.clone(),
+            })
+            .collect(),
+        state_namespace: known.state_namespace,
+        credential_required: known.credential.required,
     }
 }
 
@@ -142,55 +156,46 @@ fn builtin_catalog_files(catalog_ids: &[&str]) -> Vec<crate::catalog::CurrentCat
 }
 
 #[cfg(test)]
-pub(crate) use crate::protocol::SN_OPENAI_ADAPTER_ID;
-use claude::CLAUDE_SPEC;
-#[allow(unused_imports)]
-pub(crate) use claude::{claude_discovery, CLAUDE_PROVIDER_PROFILE_ID};
-#[allow(unused_imports)]
 pub(crate) use fal::FAL_PROVIDER_PROFILE_ID;
-#[allow(unused_imports)]
-pub(crate) use gemini::{GeminiDiscovery, GEMINI_CREDENTIAL_HEADER, GEMINI_PROVIDER_PROFILE_ID};
+pub(crate) use gemini::GeminiDiscovery;
 #[cfg(test)]
 use glm::{
     glm_catalog_files, glm_known_provider, glm_model_driver, glm_profile, glm_provider_rules,
 };
-#[allow(unused_imports)]
-pub(crate) use glm::{glm_models_discovery, GLM_PROVIDER_PROFILE_ID};
+#[cfg(test)]
+pub(crate) use glm::GLM_PROVIDER_PROFILE_ID;
 #[cfg(test)]
 use kimi::{
     kimi_catalog_files, kimi_known_provider, kimi_model_driver, kimi_profile, kimi_provider_rules,
 };
-#[allow(unused_imports)]
-pub(crate) use kimi::{KimiDiscovery, KIMI_PROVIDER_PROFILE_ID};
-#[allow(unused_imports)]
-pub(crate) use minimax::{minimax_discovery, MINIMAX_PROVIDER_PROFILE_ID};
 #[cfg(test)]
-pub(crate) use openai::openai_catalog_files;
-#[allow(unused_imports)]
-pub(crate) use openai::{OpenAiDiscovery, OPENAI_PROVIDER_PROFILE_ID};
-#[allow(unused_imports)]
+pub(crate) use minimax::MINIMAX_PROVIDER_PROFILE_ID;
+#[cfg(test)]
+pub(crate) use openai::OPENAI_PROVIDER_PROFILE_ID;
+#[cfg(test)]
 pub(crate) use openai_responses_compatible::{
-    openai_compatible_models_discovery, DEEPSEEK_PROFILE_ID, DOUBAO_AGENT_PLAN_PROFILE_ID,
-    DOUBAO_PROFILE_ID, QWEN_PROFILE_ID,
+    DOUBAO_AGENT_PLAN_PROFILE_ID, DOUBAO_PROFILE_ID, BAILIAN_PROFILE_ID,
 };
 #[cfg(test)]
 use openrouter::{
     openrouter_catalog_files, openrouter_known_provider, openrouter_profile,
     openrouter_provider_rules,
 };
-#[allow(unused_imports)]
-pub(crate) use openrouter::{OpenRouterDiscovery, OPENROUTER_PROVIDER_PROFILE_ID};
-#[allow(unused_imports)]
+pub(crate) use openrouter::OpenRouterDiscovery;
+pub(crate) use probe::ProbeLimits;
 pub(crate) use registry::{
-    builtin_provider_codecs, builtin_provider_registry, custom_profile_for_adapter,
-    BuiltinProviderBinding, BuiltinProviderRegistry, BuiltinProviderRequest,
-    CUSTOM_PROVIDER_PROFILE_ID,
+    builtin_provider_codecs, builtin_provider_registry, custom_profile_for_clients,
+    BuiltinProviderRequest, CUSTOM_PROVIDER_PROFILE_ID,
 };
-#[allow(unused_imports)]
 pub(crate) use sn::{
     resolve_sn_provider_instance_with_config, SnCredentialBroker, SnDiscovery,
     SnDynamicLoginResolver, SnProviderInstanceInput, SN_DYNAMIC_LOGIN_PROFILE_ID,
-    SN_PROVIDER_PROFILE_ID,
+};
+#[cfg(test)]
+pub(crate) use sn::SN_PROVIDER_PROFILE_ID;
+pub(crate) use zone_aicc::{
+    install_cross_zone_login, AiccModelsDiscovery, ZoneAiccLoginResolver, ZONE_AICC_LOGIN_PROFILE,
+    ZONE_AICC_PROVIDER_PROFILE_ID,
 };
 
 #[cfg(test)]
@@ -201,8 +206,7 @@ mod wp08d_tests {
         ModelDriverCatalog,
     };
     use crate::protocol::{
-        glm_chat_adapter, kimi_chat_adapter, openai_chat_completions_adapter,
-        openrouter_responses_adapter, CodecRegistry, GLM_CHAT_ADAPTER_ID, KIMI_CHAT_ADAPTER_ID,
+        LEGACY_OPENAI_CHAT_COMPLETIONS_ADAPTER_ID,
         OPENAI_CHAT_COMPLETIONS_OPERATION_ID, OPENAI_RESPONSES_OPERATION_ID,
         OPENROUTER_RESPONSES_ADAPTER_ID,
     };
@@ -251,7 +255,6 @@ mod wp08d_tests {
             "schema_version": 2,
             "schema_revision": 0,
             "model_driver_id": id,
-            "revision_seq": 1,
             "models": models,
             "patterns": [],
             "defaults": {},
@@ -265,6 +268,7 @@ mod wp08d_tests {
             provider_instance_name: format!("{profile}-main"),
             provider_profile_id: profile.to_owned(),
             protocol_adapter_id: adapter.to_owned(),
+            protocol_clients: Vec::new(),
             base_url: "https://example.test/v1".to_owned(),
             operation_base_urls: Default::default(),
             credential: CredentialReference {
@@ -290,10 +294,13 @@ mod wp08d_tests {
             discovered_at_ms: 1,
             health: ProviderHealthState::Healthy,
             models: vec![DiscoveredModel {
+                match_id: None,
                 provider_model_id: provider_model_id.to_owned(),
                 api_types: Some(vec![ApiType::Llm]),
                 supported_features: None,
                 unsupported_features: BTreeSet::new(),
+                identity: None,
+                variants: None,
                 remote_methods: Some(BTreeSet::from([
                     OPENAI_CHAT_COMPLETIONS_OPERATION_ID.to_owned(),
                     OPENAI_RESPONSES_OPERATION_ID.to_owned(),
@@ -302,6 +309,7 @@ mod wp08d_tests {
                 deprecated: false,
                 pricing: None,
                 video: None,
+                max_context_tokens: None,
             }],
         }
     }
@@ -321,6 +329,7 @@ mod wp08d_tests {
                     glm_model_driver(),
                     // OpenRouter maps its H3 channel IDs onto the MiniMax driver.
                     super::builtin_model_driver("minimax"),
+                    super::builtin_model_driver("xai"),
                 ],
                 provider_rules: vec![
                     openrouter_provider_rules(1),
@@ -328,11 +337,9 @@ mod wp08d_tests {
                     glm_provider_rules(1),
                 ],
                 known_providers: vec![KnownProviderCatalog {
-                    exchange_rates: None,
                     format: "buckyos.aicc.known-provider-catalog".to_owned(),
                     schema_version: 1,
-                    schema_revision: 1,
-                    revision_seq: 1,
+                    schema_revision: 2,
                     catalog_id: "wp08d-builtins".to_owned(),
                     providers: vec![
                         openrouter_known_provider(),
@@ -340,24 +347,12 @@ mod wp08d_tests {
                         glm_known_provider(),
                     ],
                 }],
+                ..Default::default()
             },
             &CatalogBuildOptions::default(),
         )
         .unwrap();
-        let mut codecs = CodecRegistry::default();
-        let (base, registration) = openai_chat_completions_adapter();
-        codecs.register_codecs(base, registration).unwrap();
-        let (base, registration) = crate::protocol::openai_responses_adapter();
-        codecs.register_codecs(base, registration).unwrap();
-        let (media, registration) = crate::protocol::glm_media_adapter();
-        codecs.register_codecs(media, registration).unwrap();
-        for (descriptor, registration) in [
-            openrouter_responses_adapter(),
-            kimi_chat_adapter(),
-            glm_chat_adapter(),
-        ] {
-            codecs.register_derived(descriptor, registration).unwrap();
-        }
+        let codecs = crate::protocol::builtin_codecs_for_test();
 
         let cases = [
             (
@@ -369,14 +364,14 @@ mod wp08d_tests {
             ),
             (
                 kimi_profile(),
-                instance("kimi", KIMI_CHAT_ADAPTER_ID),
+                instance("kimi", LEGACY_OPENAI_CHAT_COMPLETIONS_ADAPTER_ID),
                 discovery("kimi-k2.6", None),
                 "kimi",
                 OPENAI_CHAT_COMPLETIONS_OPERATION_ID,
             ),
             (
                 glm_profile(),
-                instance("glm", GLM_CHAT_ADAPTER_ID),
+                instance("glm", LEGACY_OPENAI_CHAT_COMPLETIONS_ADAPTER_ID),
                 discovery("glm-5.1", None),
                 "glm",
                 OPENAI_CHAT_COMPLETIONS_OPERATION_ID,
@@ -402,7 +397,7 @@ mod wp08d_tests {
             let discovered = inventory
                 .models
                 .iter()
-                .find(|model| model.operations.get("llm") == Some(&expected_operation.to_owned()))
+                .find(|model| model.operation_ids().get("llm") == Some(&expected_operation.to_owned()))
                 .unwrap();
             assert_eq!(discovered.model_driver_id, expected_driver);
         }
@@ -415,7 +410,7 @@ mod wp08d_tests {
             .chain(kimi_catalog_files())
             .chain(glm_catalog_files())
             .chain(
-                super::builtin_catalog_files(&["minimax"])
+                super::builtin_catalog_files(&["minimax", "xai"])
                     .into_iter()
                     .filter(|file| file.kind == crate::catalog::CatalogKind::ModelDriver),
             )
@@ -460,3 +455,7 @@ mod wp08d_tests {
 
 #[cfg(test)]
 mod upgrade_tests;
+#[cfg(test)]
+mod wire_snapshot_tests;
+#[cfg(test)]
+mod inventory_snapshot_tests;

@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import type {
+  AgentPermissionMode,
   AgentRuntimeBinding,
   AgentSettings,
   AgentStatus,
@@ -27,18 +28,6 @@ export interface SocialAccount {
   lastVerifiedAt?: string
 }
 
-export const socialAccountPlatformOptions = [
-  { id: 'github', label: 'GitHub' },
-  { id: 'x', label: 'X' },
-  { id: 'telegram', label: 'Telegram' },
-  { id: 'discord', label: 'Discord' },
-  { id: 'linkedin', label: 'LinkedIn' },
-  { id: 'mastodon', label: 'Mastodon' },
-  { id: 'wechat', label: 'WeChat' },
-  { id: 'email', label: 'Email' },
-  { id: 'phone', label: 'Phone' },
-] as const
-
 export interface EntityBase {
   id: string
   kind: EntityKind
@@ -60,8 +49,7 @@ export interface SelfEntity extends EntityBase {
   info: Record<string, string>          // lightweight public profile
   settings: Record<string, string>
   didDocument?: Record<string, unknown> // serious identity data
-  twoFactorEnabled: boolean
-  lastLogin: string
+  canChangePassword: boolean
 }
 
 // ── Agent ──
@@ -79,6 +67,7 @@ export interface AgentEntity extends EntityBase {
   nickname?: string
   status: AgentLifecycle
   install: AgentStatus
+  permissionMode: AgentPermissionMode
   settings: AgentSettings
   template?: AgentTemplateBinding | null
   runtime?: AgentRuntimeBinding | null
@@ -110,6 +99,8 @@ export interface LocalUserEntity extends EntityBase {
   credentialStatus: CredentialStatus
   /** The account may change its password now (allowed and active). */
   canChangePassword: boolean
+  /** The Zone owner: only the owner changes this account's password. */
+  isZoneOwner: boolean
   /** Effective permissions and the per-account overrides behind them (null = type default). */
   passwordChangeAllowed: boolean
   passwordChangeOverride: boolean | null
@@ -169,14 +160,24 @@ export type SidebarSelection =
   | { kind: 'entity'; entityId: string }
   | { kind: 'self' }
   | { kind: 'user-groups' }
-  | { kind: 'exclusive-invites' }
+  | { kind: 'exclusive-invites'; invite?: string }
+  | { kind: 'invited-identities' }
   | { kind: 'deleted-users' }
+  | { kind: 'agent-templates' }
 
 // ── Store snapshot ──
+
+/** A user's main Agent (`user.main_agent.get`): the chosen one, else the earliest created. */
+export interface MainAgentChoice {
+  agentId: string | null
+  explicit: boolean
+}
 
 export interface UsersAgentsSnapshot {
   self: SelfEntity
   agents: AgentEntity[]
+  /** By owner user id; an owner whose answer could not be read is missing. */
+  mainAgents: Record<string, MainAgentChoice>
   localUsers: LocalUserEntity[]
   entityGroups: EntityGroupEntity[]
   /** Limited accounts cannot create Agents. */
@@ -201,12 +202,17 @@ export const newZoneUserInputSchema = z
         'usersAgents.newUser.error.usernameChars',
       ),
     displayName: z.string().trim().min(1, 'usersAgents.newUser.error.displayNameRequired').max(64),
-    password: z.string().min(8, 'usersAgents.newUser.error.passwordLength').max(128),
+    password: z.string().max(128),
     confirmPassword: z.string().max(128),
     userType: z.enum(['user', 'limited']),
     groups: z.array(z.string()),
+    /** A DID of another Zone that signs in as this account (its AICC); the password is then optional. */
+    boundDid: z.string().trim().max(512),
   })
   .superRefine((value, ctx) => {
+    if ((value.password || !value.boundDid) && value.password.length < 8) {
+      ctx.addIssue({ code: 'custom', path: ['password'], message: 'usersAgents.newUser.error.passwordLength' })
+    }
     if (['root', 'system', 'admin', 'guest'].includes(value.username.trim().toLowerCase())) {
       ctx.addIssue({
         code: 'custom',

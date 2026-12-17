@@ -1,6 +1,9 @@
-use crate::acl::{Actor, Level};
+use crate::acl::{Actor, Level, HOST_ROOT};
 use crate::error::*;
-use crate::fsutil::{file_id, join_root, normalize_rel, validate_name};
+use crate::fsutil::{
+    batch_order, join_root, native_stat, native_stat_of, normalize_rel, open_for_times, r7_siblings, sync_dir,
+    validate_name, FileId, NameSet,
+};
 use crate::namespace::Node;
 use crate::state::SharedState;
 use crate::types::WireRef;
@@ -22,8 +25,7 @@ struct Identity {
     birth: Option<SystemTime>,
 }
 impl Identity {
-    fn of(m: &Metadata) -> NfsResult<Self> {
-        let id = file_id(m);
+    fn of(m: &Metadata, id: FileId) -> NfsResult<Self> {
         if id.ino == 0 {
             return Err(NfsError::new(
                 ErrorCode::Unsupported,
@@ -34,25 +36,42 @@ impl Identity {
             dev: id.dev,
             ino: id.ino,
             birth: m.created().ok(),
-            kind: if m.is_dir() {
-                "dir"
-            } else if m.is_file() {
-                "file"
-            } else if m.is_symlink() {
-                "symlink"
-            } else {
-                "special"
-            }
-            .into(),
+            kind: kind_of(m).into(),
         })
     }
+    fn at(path: &Path, follow: bool) -> NfsResult<(Self, Metadata)> {
+        let (m, id) = native_stat(path, follow)?;
+        Ok((Self::of(&m, id)?, m))
+    }
+    fn of_file(file: &File) -> NfsResult<(Self, Metadata)> {
+        let (m, id) = native_stat_of(file)?;
+        Ok((Self::of(&m, id)?, m))
+    }
     fn check(&self, path: &Path) -> NfsResult<Metadata> {
-        let m = std::fs::symlink_metadata(path)?;
-        if Self::of(&m)? != *self {
+        self.check_at(path, false)
+    }
+    fn check_at(&self, path: &Path, follow: bool) -> NfsResult<Metadata> {
+        let (current, m) = Self::at(path, follow)?;
+        if current != *self {
             return Err(stale("file identity changed"));
         }
         Ok(m)
     }
+}
+
+fn kind_of(m: &Metadata) -> &'static str {
+    if m.is_dir() {
+        "dir"
+    } else if m.is_file() {
+        "file"
+    } else if m.is_symlink() {
+        "symlink"
+    } else {
+        "special"
+    }
+}
+fn is_host_path(path: &str) -> bool {
+    path.trim_start_matches('/').split('/').next() == Some(HOST_ROOT)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +95,13 @@ struct Row {
     modified: Option<SystemTime>,
     mode: u32,
     ctime: Option<(i64, i64)>,
+    /// An archive member source: `{"ref": <its ref>, "user": <task creator>}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive: Option<Value>,
+}
+/// A source the user picked is copied as what it leads to when it is on the computer or is a mount's link.
+fn follows_source(state: &SharedState, row: &Row) -> bool {
+    row.parent.is_none() && (is_host_path(&row.source) || state.mounts.is_mount_path(&row.source))
 }
 impl Row {
     fn result(&self) -> NfsCopyItemResult {
@@ -113,10 +139,9 @@ impl CopyJournal {
     pub fn open(data: &Path) -> NfsResult<Self> {
         let db = Connection::open(data.join("copy.sqlite"))?;
         db.busy_timeout(Duration::from_secs(10))?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
-            CREATE TABLE IF NOT EXISTS copy_job(task TEXT PRIMARY KEY, input TEXT NOT NULL, rules TEXT NOT NULL DEFAULT '{}');
-            CREATE TABLE IF NOT EXISTS copy_item(task TEXT NOT NULL, id INTEGER NOT NULL, parent INTEGER, state TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(task,id));
-            CREATE INDEX IF NOT EXISTS copy_state ON copy_item(task,state,id);")?;
+        buckyos_sqlite_schema::initialize(&db, 1, &[include_str!("copy.sql")])?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "FULL")?;
         let locks = data.join("copy-locks");
         std::fs::create_dir_all(&locks)?;
         Ok(Self {
@@ -254,12 +279,28 @@ fn native(state: &SharedState, value: &Value) -> NfsResult<(String, Identity)> {
         Node::Native { root, rel, .. } => {
             let path = format!("/{root}{}{}", if rel.is_empty() { "" } else { "/" }, rel);
             let full = local(state, &path)?;
-            Ok((path, Identity::of(&std::fs::symlink_metadata(full)?)?))
+            Ok((path, Identity::at(&full, root == HOST_ROOT || state.mounts.contains(&root, &rel))?.0))
         }
         _ => Err(NfsError::new(
             ErrorCode::Unsupported,
             "only local filesystem entities can be copied",
         )),
+    }
+}
+/// The archive a source or destination ref points into, if any.
+fn archive_ref(value: &Value) -> Option<WireRef> {
+    let r: WireRef = serde_json::from_value(value.clone()).ok()?;
+    match &r {
+        WireRef::Object { inner_path: Some(p), .. } if p == crate::archive::INNER_ROOT || p.starts_with("/archive/") => Some(r),
+        WireRef::Live { node_id, .. } if node_id.starts_with("na_") || node_id.starts_with("no_") => Some(r),
+        _ => None,
+    }
+}
+fn archive_node(state: &SharedState, r: &WireRef) -> NfsResult<crate::archive::ArchiveNode> {
+    match state.resolve_ref(r)? {
+        Node::Archive(a) if !a.is_dir() => Ok(*a),
+        Node::Archive(_) => Err(NfsError::new(ErrorCode::Unsupported, "folders in an archive cannot be copied; copy its files").with("reason", json!("archive_folder"))),
+        _ => Err(stale("not an archive member")),
     }
 }
 fn handle_path(state: &SharedState, value: &Value) -> Option<(String, String)> {
@@ -272,14 +313,41 @@ fn handle_path(state: &SharedState, value: &Value) -> Option<(String, String)> {
 }
 /// Checked on the paths the signed handles name, so stale sources still
 /// become per-item failures instead of rejecting the task.
-fn authorize_input(state: &SharedState, actor: &Actor, input: &NfsCopyInput) -> NfsResult<()> {
+fn authorize_input(state: &SharedState, actor: &Actor, input: &NfsCopyInput, started: bool) -> NfsResult<()> {
+    let host_ok = |root: &str, rel: &str| {
+        if started {
+            state.config.host.is_some() && matches!(actor, Actor::Admin(Some(_)))
+        } else {
+            state.acls.level(actor, root, rel) >= Level::Write
+        }
+    };
+    if archive_ref(&input.destination_ref).is_some() {
+        return Err(crate::archive::read_only());
+    }
     for source in &input.sources {
+        if let Some(r) = archive_ref(&source.source_ref) {
+            if !started {
+                let node = state.resolve_ref(&r)?;
+                state.require(actor, &node, Level::Read, "read")?;
+            }
+            continue;
+        }
         if let Some((root, rel)) = handle_path(state, &source.source_ref) {
+            if root == HOST_ROOT {
+                if !host_ok(&root, &rel) {
+                    return Err(crate::access::host_denied(actor));
+                }
+                continue;
+            }
             state.require_subtree(actor, &root, &rel, Level::Read, "read")?;
         }
     }
     if let Some((root, rel)) = handle_path(state, &input.destination_ref) {
-        if state.acls.level(actor, &root, &rel) < Level::Write {
+        if root == HOST_ROOT {
+            if !host_ok(&root, &rel) {
+                return Err(crate::access::host_denied(actor));
+            }
+        } else if state.acls.level(actor, &root, &rel) < Level::Write {
             return Err(crate::access::denied("write", actor));
         }
     }
@@ -290,12 +358,35 @@ fn authorize_input(state: &SharedState, actor: &Actor, input: &NfsCopyInput) -> 
 async fn authorize_task(state: &SharedState, task: &Task) -> NfsResult<()> {
     let input: NfsCopyInput = serde_json::from_value(task.input.clone())?;
     let user = task.creator.user_id.clone();
-    let actor = if crate::auth::is_zone_owner(state, &user).await {
-        Actor::Admin(Some(user))
-    } else {
-        Actor::User(user)
-    };
-    authorize_input(state, &actor, &input)
+    let owner = crate::auth::is_zone_owner(state, &user).await;
+    let actor = if owner { Actor::Admin(Some(user.clone())) } else { Actor::User(user.clone()) };
+    authorize_input(state, &actor, &input, true)?;
+    let ctx = crate::archive::current();
+    for source in &input.sources {
+        let Some(r) = archive_ref(&source.source_ref) else { continue };
+        let obj = match &r {
+            WireRef::Object { obj_id, .. } => Some(obj_id.clone()),
+            WireRef::Live { node_id, .. } if node_id.starts_with("no_") => state
+                .handles
+                .open("no_", node_id)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| v["o"].as_str().map(String::from)),
+            _ => None,
+        };
+        if let Some(obj) = obj {
+            let principal = crate::ndm::Principal::new(user.clone(), format!("app:{}", task.creator.app_id), task.creator.app_id.clone(), None);
+            if !(owner || crate::ndm::holds(state, &principal, &obj)) {
+                return Err(crate::access::denied("read", &actor));
+            }
+            if let Some(ctx) = &ctx {
+                ctx.grant(&obj);
+            }
+        }
+        let at = serde_json::to_value(&r).unwrap_or(Value::Null);
+        crate::archive::prepare(state, &actor, &axum::http::HeaderMap::new(), &[&at]).await;
+    }
+    Ok(())
 }
 fn local(state: &SharedState, path: &str) -> NfsResult<PathBuf> {
     let normalized = normalize_rel(path)?;
@@ -304,18 +395,28 @@ fn local(state: &SharedState, path: &str) -> NfsResult<PathBuf> {
         .config
         .root(root_id)
         .ok_or_else(|| stale("export no longer exists"))?;
+    if root.path.as_os_str().is_empty() {
+        let drive = crate::fsutil::windows_drive_path(rel)
+            .ok_or_else(|| invalid("copy needs a path on a drive"))?;
+        return Ok(PathBuf::from(format!(r"\\?\{drive}")));
+    }
     let root_path = std::fs::canonicalize(&root.path)?;
     let full = join_root(&root_path, rel);
-    if !rel.is_empty() {
+    if !rel.is_empty() && root_id != HOST_ROOT {
         let parent = full.parent().ok_or_else(|| invalid("missing parent"))?;
         let mut current = root_path.clone();
+        let mut walked = String::new();
         for component in parent
             .strip_prefix(&root_path)
             .map_err(|_| invalid("outside export"))?
             .components()
         {
             current.push(component);
+            walked = crate::fsutil::rel_join(&walked, &component.as_os_str().to_string_lossy());
             let m = std::fs::symlink_metadata(&current)?;
+            if m.is_symlink() && state.mounts.contains(root_id, &walked) {
+                continue;
+            }
             if !m.is_dir() || m.is_symlink() {
                 return Err(stale(
                     "copy path contains a symlink or a non-directory ancestor",
@@ -324,6 +425,20 @@ fn local(state: &SharedState, path: &str) -> NfsResult<PathBuf> {
         }
     }
     Ok(full)
+}
+/// The name a top-level copy into the Zone gets: `portable_name::fix`, numbered
+/// only when it collides under R7 with a name in the destination or an earlier
+/// source of this copy; an exact name goes through the conflict choice.
+fn copy_name(name: &str, siblings: &[String], assigned: &mut Vec<String>) -> String {
+    let fixed = portable_name::fix(name);
+    let all = || siblings.iter().chain(assigned.iter()).map(String::as_str);
+    let out = if portable_name::conflict(&fixed, all()).is_some() {
+        portable_name::unique(&fixed, all())
+    } else {
+        fixed
+    };
+    assigned.push(out.clone());
+    out
 }
 fn join(parent: &str, name: &str) -> String {
     format!("{}/{name}", parent.trim_end_matches('/'))
@@ -382,7 +497,7 @@ pub async fn dispatch(
                     "copy task schema is disabled",
                 ));
             }
-            Ok(json!({"supported": cfg!(unix), "schema_id": NFS_COPY_SCHEMA_ID}))
+            Ok(json!({"supported": cfg!(any(unix, windows)), "schema_id": NFS_COPY_SCHEMA_ID}))
         }
         "copy_submit" => {
             let key = args["idempotency_key"]
@@ -396,7 +511,11 @@ pub async fn dispatch(
             for source in &input.sources {
                 validate_name(&source.name)?;
             }
-            authorize_input(state, nfs_actor, &input)?;
+            authorize_input(state, nfs_actor, &input, false)?;
+            let host_destination = handle_path(state, &input.destination_ref).is_some_and(|(root, _)| root == HOST_ROOT);
+            if host_destination || input.sources.iter().any(|s| is_host_path(&s.source_path)) {
+                crate::access::host_audit(nfs_actor, "copy", format_args!("sources={:?} destination_ref={}", input.sources.iter().map(|s| &s.source_path).collect::<Vec<_>>(), input.destination_ref));
+            }
             let existing = api
                 .list_tasks(ListTasksReq {
                     creator_user_id: Some(actor.user_id.clone()),
@@ -552,7 +671,8 @@ pub async fn dispatch(
 
 fn spawn(state: SharedState, id: String) {
     tokio::spawn(async move {
-        if let Err(e) = execute(&state, &id).await {
+        let ctx = std::sync::Arc::new(crate::archive::RequestCtx::default());
+        if let Err(e) = crate::archive::scope(ctx, execute(&state, &id)).await {
             log::error!("copy task {id}: {e}");
         }
     });
@@ -627,17 +747,22 @@ fn initialize(state: &SharedState, task: &Task) -> NfsResult<()> {
         return Ok(());
     }
     let (destination, destination_identity) = native(state, &input.destination_ref)?;
+    // Names written into the Zone follow the file name rules; the computer keeps them.
+    let into_zone = !is_host_path(&destination);
+    let siblings = if into_zone { r7_siblings(&local(state, &destination)?)? } else { Vec::new() };
+    let mut assigned = Vec::new();
     tx.execute(
         "INSERT INTO copy_job(task,input) VALUES(?1,?2)",
         params![task.task_id, task.input.to_string()],
     )?;
     for (index, source) in input.sources.iter().enumerate() {
+        let name = if into_zone { copy_name(&source.name, &siblings, &mut assigned) } else { source.name.clone() };
         let mut row = Row {
             id: index as i64 + 1,
             source_index: index,
             parent: None,
             source: source.source_path.clone(),
-            target: join(&destination, &source.name),
+            target: join(&destination, &name),
             identity: None,
             target_parent: Some(destination_identity.clone()),
             copy_identity: None,
@@ -652,7 +777,29 @@ fn initialize(state: &SharedState, task: &Task) -> NfsResult<()> {
             modified: None,
             mode: 0,
             ctime: None,
+            archive: None,
         };
+        if let Some(r) = archive_ref(&source.source_ref) {
+            match archive_node(state, &r) {
+                Ok(a) => {
+                    let m = a.member().cloned().ok_or_else(|| stale("the member is gone"))?;
+                    row.identity = Some(Identity { dev: 0, ino: 0, kind: "file".into(), birth: None });
+                    row.size = m.size;
+                    row.modified = std::time::UNIX_EPOCH.checked_add(Duration::from_secs(m.mtime.max(0) as u64));
+                    row.mode = 0o644;
+                    row.archive = Some(json!({"ref": r, "user": task.creator.user_id}));
+                }
+                Err(e) => {
+                    row.state = "failed".into();
+                    row.error = Some(e.to_json());
+                }
+            }
+            tx.execute(
+                "INSERT INTO copy_item(task,id,parent,state,payload) VALUES(?1,?2,NULL,?3,?4)",
+                params![task.task_id, row.id, row.state, serde_json::to_string(&row)?],
+            )?;
+            continue;
+        }
         let result = (|| -> NfsResult<()> {
             let (source_path, identity) = native(state, &source.source_ref)?;
             if source_path != source.source_path {
@@ -695,11 +842,15 @@ fn check_parent(state: &SharedState, id: &str, row: &Row) -> NfsResult<PathBuf> 
         row.target_parent.clone()
     }
     .ok_or_else(|| stale("destination parent identity unavailable"))?;
-    identity.check(&path)?;
+    identity.check_at(&path, row.parent.is_none() && (is_host_path(&row.target) || state.mounts.is_mount_path(parent(&row.target))))?;
     Ok(path)
 }
-fn check_baseline(baseline: &Metadata, current: &Metadata) -> NfsResult<()> {
-    let changed = Identity::of(baseline)? != Identity::of(current)?
+fn check_baseline(
+    expected: &Identity,
+    baseline: &Metadata,
+    (identity, current): (Identity, Metadata),
+) -> NfsResult<()> {
+    let changed = identity != *expected
         || baseline.len() != current.len()
         || baseline.modified().ok() != current.modified().ok();
     #[cfg(unix)]
@@ -729,7 +880,7 @@ fn preserve(row: &Row, path: &Path) -> NfsResult<()> {
     if row.identity.as_ref().is_some_and(|i| i.kind == "symlink") {
         return Ok(());
     }
-    let file = File::open(path)?;
+    let file = open_for_times(path)?;
     if let Some(modified) = row.modified {
         file.set_times(std::fs::FileTimes::new().set_modified(modified))?;
     }
@@ -737,8 +888,8 @@ fn preserve(row: &Row, path: &Path) -> NfsResult<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(row.mode))?;
+        file.sync_all()?;
     }
-    file.sync_all()?;
     Ok(())
 }
 fn cleanup(state: &SharedState, row: &mut Row) -> NfsResult<()> {
@@ -753,7 +904,7 @@ fn cleanup(state: &SharedState, row: &mut Row) -> NfsResult<()> {
                 ));
             }
             std::fs::remove_file(&path)?;
-            File::open(path.parent().unwrap())?.sync_all()?;
+            sync_dir(path.parent().unwrap())?;
         }
         row.temporary = None;
         if row.state == "creating" {
@@ -941,7 +1092,7 @@ fn choose_target(state: &SharedState, id: &str, row: &mut Row) -> NfsResult<bool
     let kind = format!(
         "{}:{}",
         row.identity.as_ref().unwrap().kind,
-        Identity::of(&existing)?.kind
+        kind_of(&existing)
     );
     row.conflict_kind = Some(kind.clone());
     if row.choice == NfsCopyChoice::Ask {
@@ -959,7 +1110,7 @@ fn choose_target(state: &SharedState, id: &str, row: &mut Row) -> NfsResult<bool
         NfsCopyChoice::Ask | NfsCopyChoice::Cancel => {
             row.state = "conflict".into();
             row.error = Some(
-                json!({"code":"CONFLICT","message":"The destination name already exists","target_kind":Identity::of(&existing)?.kind,"target_size":existing.is_file().then_some(existing.len()),"target_mtime":existing.modified().ok().and_then(|time|time.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|time|time.as_secs_f64())}),
+                json!({"code":"CONFLICT","message":"The destination name already exists","target_kind":kind_of(&existing),"target_size":existing.is_file().then_some(existing.len()),"target_mtime":existing.modified().ok().and_then(|time|time.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|time|time.as_secs_f64())}),
             );
             state.copies.save(id, row)?;
             Ok(false)
@@ -1004,8 +1155,8 @@ fn notify_destination(state: &SharedState, row: &Row) {
 fn reconcile_prepared(state: &SharedState, id: &str, row: &mut Row) -> NfsResult<()> {
     check_parent(state, id, row)?;
     let target = local(state, &row.target)?;
-    match std::fs::symlink_metadata(&target) {
-        Ok(m) if row.copy_identity.as_ref() == Some(&Identity::of(&m)?) => {
+    match native_stat(&target, false) {
+        Ok((m, fid)) if row.copy_identity.as_ref() == Some(&Identity::of(&m, fid)?) => {
             cleanup(state, row)?;
             row.state = "success".into();
             row.error = None;
@@ -1066,18 +1217,33 @@ async fn process(
         state.copies.save(id, row)?;
         return Ok(());
     }
+    if row.archive.is_some() {
+        return process_archive(state, api, id, row).await;
+    }
     let source = local(state, &row.source)?;
-    let baseline = row
+    let follow = follows_source(state, row);
+    let identity = row
         .identity
-        .as_ref()
-        .ok_or_else(|| stale("source identity unavailable"))?
-        .check(&source)?;
-    let kind = row.identity.as_ref().unwrap().kind.clone();
+        .clone()
+        .ok_or_else(|| stale("source identity unavailable"))?;
+    let baseline = identity.check_at(&source, follow)?;
+    let kind = identity.kind.clone();
     if kind == "special" {
         return Err(NfsError::new(
             ErrorCode::Unsupported,
             "device files, FIFO and sockets cannot be copied",
         ));
+    }
+    #[cfg(not(unix))]
+    if kind == "symlink" {
+        return Err(NfsError::new(
+            ErrorCode::Unsupported,
+            "symlink copying is unsupported on this platform",
+        ));
+    }
+    if kind == "symlink" && state.mounts.is_mount_path(&row.source) {
+        return Err(NfsError::new(ErrorCode::Unsupported, "a mounted folder is not copied with the folder around it; copy it on its own")
+            .with("reason", json!("mount_nested")));
     }
     metadata_fields(row, &baseline);
     if !choose_target(state, id, row)? {
@@ -1101,8 +1267,8 @@ async fn process(
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700))?;
         }
-        row.copy_identity = Some(Identity::of(&std::fs::symlink_metadata(&target)?)?);
-        File::open(target.parent().unwrap())?.sync_all()?;
+        row.copy_identity = Some(Identity::at(&target, false)?.0);
+        sync_dir(target.parent().unwrap())?;
         row.state = "committed".into();
         state.copies.save(id, row)?;
         notify_destination(state, row);
@@ -1114,27 +1280,24 @@ async fn process(
     state.copies.save(id, row)?;
     let temporary = local(state, &temporary)?;
     if kind == "symlink" {
-        let link = std::fs::read_link(&source)?;
         #[cfg(unix)]
-        std::os::unix::fs::symlink(link, &temporary)?;
-        #[cfg(not(unix))]
-        return Err(NfsError::new(
-            ErrorCode::Unsupported,
-            "symlink copying is unsupported on this platform",
-        ));
-        row.copy_identity = Some(Identity::of(&std::fs::symlink_metadata(&temporary)?)?);
-        state.copies.save(id, row)?;
-        check_baseline(&baseline, &std::fs::symlink_metadata(&source)?)?;
+        {
+            let link = std::fs::read_link(&source)?;
+            std::os::unix::fs::symlink(link, &temporary)?;
+            row.copy_identity = Some(Identity::at(&temporary, false)?.0);
+            state.copies.save(id, row)?;
+            check_baseline(&identity, &baseline, Identity::at(&source, false)?)?;
+        }
     } else {
         let mut source_options = OpenOptions::new();
         source_options.read(true);
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            source_options.custom_flags(0x20000 | 0x800);
+            source_options.custom_flags(if follow { 0x800 } else { 0x20000 | 0x800 });
         }
         let source_file = source_options.open(&source)?;
-        check_baseline(&baseline, &source_file.metadata()?)?;
+        check_baseline(&identity, &baseline, Identity::of_file(&source_file)?)?;
         let mut options = OpenOptions::new();
         options.create_new(true).write(true);
         #[cfg(unix)]
@@ -1143,7 +1306,7 @@ async fn process(
             options.mode(0o600);
         }
         let file = options.open(&temporary)?;
-        row.copy_identity = Some(Identity::of(&file.metadata()?)?);
+        row.copy_identity = Some(Identity::of_file(&file)?.0);
         state.copies.save(id, row)?;
         let mut source_file = tokio::fs::File::from_std(source_file);
         let mut output = tokio::fs::File::from_std(file);
@@ -1176,11 +1339,66 @@ async fn process(
         }
         output.flush().await?;
         output.sync_all().await?;
-        check_baseline(&baseline, &source_file.metadata().await?)?;
-        check_baseline(&baseline, &std::fs::symlink_metadata(&source)?)?;
+        // Closed before `preserve`: Windows stamps the write time when the writing handle closes.
+        drop(output.into_std().await);
+        let source_file = source_file.into_std().await;
+        check_baseline(&identity, &baseline, Identity::of_file(&source_file)?)?;
+        check_baseline(&identity, &baseline, Identity::at(&source, follow)?)?;
         preserve(row, &temporary)?;
     }
-    File::open(temporary.parent().unwrap())?.sync_all()?;
+    sync_dir(temporary.parent().unwrap())?;
+    check_parent(state, id, row)?;
+    if cancelled(api, id).await? {
+        return Err(internal("copy cancellation requested"));
+    }
+    row.state = "prepared".into();
+    state.copies.save(id, row)?;
+    commit_file(state, id, row)
+}
+async fn process_archive(state: &SharedState, api: &TaskManagerClient, id: &str, row: &mut Row) -> NfsResult<()> {
+    let spec = row.archive.clone().unwrap_or_default();
+    let r: WireRef = serde_json::from_value(spec["ref"].clone())?;
+    let a = archive_node(state, &r)?;
+    let actor = Actor::User(spec["user"].as_str().unwrap_or_default().to_string());
+    if !choose_target(state, id, row)? {
+        return Ok(());
+    }
+    let temporary = join(parent(&row.target), &format!(".bucky-copy-{id}-{}", row.id));
+    row.temporary = Some(temporary.clone());
+    row.state = "creating".into();
+    state.copies.save(id, row)?;
+    let temporary = local(state, &temporary)?;
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&temporary)?;
+    row.copy_identity = Some(Identity::of_file(&file)?.0);
+    state.copies.save(id, row)?;
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let progress = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let copy = crate::archive::copy_member_to(state, &actor, &a, file, cancel.clone(), progress.clone());
+    tokio::pin!(copy);
+    let result = loop {
+        tokio::select! {
+            done = &mut copy => break done,
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                if cancelled(api, id).await? {
+                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                row.written = progress.load(std::sync::atomic::Ordering::Relaxed);
+                state.copies.save(id, row)?;
+                checkpoint(state, api, id).await?;
+            }
+        }
+    };
+    result?;
+    row.written = progress.load(std::sync::atomic::Ordering::Relaxed);
+    preserve(row, &temporary)?;
+    sync_dir(temporary.parent().unwrap())?;
     check_parent(state, id, row)?;
     if cancelled(api, id).await? {
         return Err(internal("copy cancellation requested"));
@@ -1190,8 +1408,12 @@ async fn process(
     commit_file(state, id, row)
 }
 fn check_recorded_source(state: &SharedState, row: &Row) -> NfsResult<()> {
+    if let Some(spec) = &row.archive {
+        let r: WireRef = serde_json::from_value(spec["ref"].clone())?;
+        return archive_node(state, &r).map(|_| ());
+    }
     let source = local(state, &row.source)?;
-    let current = row.identity.as_ref().unwrap().check(&source)?;
+    let current = row.identity.as_ref().unwrap().check_at(&source, follows_source(state, row))?;
     if current.modified().ok() != row.modified || (current.is_file() && current.len() != row.size) {
         return Err(stale("source changed before copy commit"));
     }
@@ -1229,7 +1451,7 @@ fn commit_file(state: &SharedState, id: &str, row: &mut Row) -> NfsResult<()> {
         }
         return Err(error.into());
     }
-    File::open(target.parent().unwrap())?.sync_all()?;
+    sync_dir(target.parent().unwrap())?;
     if state.config.copy_test.is_some()
         && std::env::var("NFS_COPY_TEST_FAULT").as_deref() == Ok("after-commit")
     {
@@ -1251,7 +1473,7 @@ fn commit_file(state: &SharedState, id: &str, row: &mut Row) -> NfsResult<()> {
 }
 fn expand_directory(state: &SharedState, id: &str, row: &mut Row) -> NfsResult<()> {
     let source = local(state, &row.source)?;
-    row.identity.as_ref().unwrap().check(&source)?;
+    row.identity.as_ref().unwrap().check_at(&source, follows_source(state, row))?;
     let mut db = state.copies.db.lock().unwrap();
     let tx = db.transaction()?;
     let mut next: i64 = tx.query_row(
@@ -1259,19 +1481,27 @@ fn expand_directory(state: &SharedState, id: &str, row: &mut Row) -> NfsResult<(
         [id],
         |r| r.get(0),
     )?;
+    let mut names = Vec::new();
     for entry in std::fs::read_dir(&source)? {
-        let entry = entry?;
-        let name = entry
+        let name = entry?
             .file_name()
             .into_string()
             .map_err(|_| invalid("non-UTF-8 directory entry cannot be represented"))?;
         validate_name(&name)?;
+        names.push(name);
+    }
+    // The target folder was made by this copy, so only these names share it.
+    let into_zone = !is_host_path(&row.target);
+    batch_order(&mut names);
+    let mut assigned = NameSet::new([]);
+    for name in names {
+        let target_name = if into_zone { assigned.assign(&name) } else { name.clone() };
         let mut child = Row {
             id: next,
             source_index: row.source_index,
             parent: Some(row.id),
             source: join(&row.source, &name),
-            target: join(&row.target, &name),
+            target: join(&row.target, &target_name),
             identity: None,
             target_parent: None,
             copy_identity: None,
@@ -1286,12 +1516,10 @@ fn expand_directory(state: &SharedState, id: &str, row: &mut Row) -> NfsResult<(
             modified: None,
             mode: 0,
             ctime: None,
+            archive: None,
         };
-        match std::fs::symlink_metadata(entry.path())
-            .map_err(NfsError::from)
-            .and_then(|m| Identity::of(&m))
-        {
-            Ok(identity) => child.identity = Some(identity),
+        match Identity::at(&source.join(&name), false) {
+            Ok((identity, _)) => child.identity = Some(identity),
             Err(e) => {
                 child.state = "failed".into();
                 child.error = Some(e.to_json());
@@ -1309,10 +1537,11 @@ fn expand_directory(state: &SharedState, id: &str, row: &mut Row) -> NfsResult<(
         )?;
         next += 1;
     }
-    if let Node::Native {
+    let bindings_parent = if is_host_path(&row.source) { None } else { Some(state.resolve_dfs_path(&row.source)?) };
+    if let Some(Node::Native {
         anchored: Some(entity),
         ..
-    } = state.resolve_dfs_path(&row.source)?
+    }) = bindings_parent
     {
         for binding in state.db.bindings_by_parent(entity.node_id)? {
             let child = Row {
@@ -1337,6 +1566,7 @@ fn expand_directory(state: &SharedState, id: &str, row: &mut Row) -> NfsResult<(
                 modified: None,
                 mode: 0,
                 ctime: None,
+                archive: None,
             };
             tx.execute(
                 "INSERT INTO copy_item(task,id,parent,state,payload) VALUES(?1,?2,?3,?4,?5)",
@@ -1406,6 +1636,44 @@ mod tests {
         assert_eq!(keep_name("a.tar.gz", 2, false).unwrap(), "a.tar (2).gz");
         assert_eq!(keep_name(".config", 2, false).unwrap(), ".config (2)");
     }
+    #[test]
+    fn copies_into_the_zone_get_portable_names() {
+        let siblings = vec!["Report.pdf".to_string(), "notes.txt".to_string()];
+        let mut assigned = Vec::new();
+        assert_eq!(copy_name("a:b.txt", &siblings, &mut assigned), "a_b.txt");
+        // An exact name is left to the conflict choice; a case twin is numbered.
+        assert_eq!(copy_name("notes.txt", &siblings, &mut assigned), "notes.txt");
+        assert_eq!(copy_name("report.pdf", &siblings, &mut assigned), "report (2).pdf");
+        // Two sources of one copy collide with each other too.
+        assert_eq!(copy_name("A_B.txt", &siblings, &mut assigned), "A_B (2).txt");
+        assert_eq!(copy_name("报告?.docx", &siblings, &mut assigned), "报告_.docx");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn copy_paths_pass_through_mounts_but_no_other_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, disk) = (tmp.path().join("home"), tmp.path().join("disk"));
+        std::fs::create_dir_all(home.join("alice")).unwrap();
+        std::fs::create_dir_all(disk.join("photos/2024")).unwrap();
+        std::fs::write(disk.join("photos/2024/a.jpg"), b"x").unwrap();
+        std::os::unix::fs::symlink(disk.join("photos"), home.join("alice/photo")).unwrap();
+        std::os::unix::fs::symlink(disk.join("photos"), home.join("alice/raw")).unwrap();
+        let config = crate::config::ServerConfig::new(tmp.path().join("fsdb"), vec![crate::config::ExportRoot { id: "home".into(), path: home }]);
+        let state = crate::state::AppState::new(config).unwrap();
+        state.mounts.insert(&state.db, crate::mount::MountRecord {
+            id: "m1".into(), root: "home".into(), path: "alice/photo".into(), target: "file:///disk/photos".into(),
+            username: None, password: None, created_by: "system".into(), created_at: 0,
+        }).unwrap();
+
+        assert!(local(&state, "/home/alice/photo/2024/a.jpg").unwrap().is_file());
+        assert_eq!(local(&state, "/home/alice/raw/2024/a.jpg").unwrap_err().code, ErrorCode::Stale);
+        // The mount itself, picked as a source or a destination, is the folder it leads to.
+        let link = local(&state, "/home/alice/photo").unwrap();
+        assert!(state.mounts.is_mount_path("/home/alice/photo") && !state.mounts.is_mount_path("/home/alice/raw"));
+        assert_eq!(Identity::at(&link, true).unwrap().0.kind, "dir");
+        assert_eq!(Identity::at(&local(&state, "/home/alice/raw").unwrap(), false).unwrap().0.kind, "symlink");
+    }
+
     #[test]
     fn journal_lock_excludes_concurrent_runners() {
         let dir = tempfile::tempdir().unwrap();

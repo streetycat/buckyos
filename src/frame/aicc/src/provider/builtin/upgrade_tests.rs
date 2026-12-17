@@ -1,7 +1,5 @@
 use super::*;
-use crate::catalog::{
-    CatalogBuildOptions, CatalogSnapshot, ModelIdentity, ModelMatchFailure, ProviderModelMatch,
-};
+use crate::catalog::{CatalogSnapshot, ModelIdentity, ModelMatchFailure, ProviderModelMatch};
 use crate::protocol::*;
 use crate::provider::inventory::ModelIdentitySource;
 use crate::provider::*;
@@ -13,22 +11,77 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The built-in catalog as a system holds it after pulling the price items.
 fn catalog() -> Arc<CatalogSnapshot> {
-    MetadataSources {
-        builtin: load_builtin_metadata().unwrap(),
-        ..Default::default()
-    }
-    .build_snapshot(
-        crate::settings::BUILTIN_CATALOG_REVISION_SEQ,
-        &CatalogBuildOptions::default(),
-    )
-    .unwrap()
+    crate::catalog::pulled_catalog()
 }
+
+/// The inventory price of one model on a fresh instance of `profile_id`.
+fn inventory_price(
+    catalog: &CatalogSnapshot,
+    profile_id: &str,
+    region: Option<&str>,
+    model: &str,
+) -> Option<crate::provider::inventory::InventoryPricing> {
+    let registry = builtin_provider_registry(catalog).unwrap();
+    let profile = registry
+        .profiles()
+        .find(|profile| profile.provider_profile_id == profile_id)
+        .unwrap();
+    let mut config = instance(profile, profile_id);
+    at_official_url(&mut config, region);
+    InventoryBuilder::build(profile, &config, discovery(&[model]), catalog, &registry.codecs())
+        .unwrap()
+        .models
+        .into_iter()
+        .find(|item| item.provider_model_id == model)
+        .unwrap_or_else(|| panic!("{profile_id} has no {model}"))
+        .pricing
+}
+
+fn price(
+    catalog: &CatalogSnapshot,
+    profile_id: &str,
+    region: Option<&str>,
+    model: &str,
+) -> crate::catalog::Pricing {
+    let pricing = inventory_price(catalog, profile_id, region, model)
+        .unwrap_or_else(|| panic!("{profile_id} {model} has no price"));
+    assert_eq!(pricing.source, PricingSource::ProviderBasis, "{model}");
+    pricing.value
+}
+
+fn close(actual: Option<f64>, expected: f64) -> bool {
+    actual.is_some_and(|actual| (actual - expected).abs() <= expected.abs() * 1e-9)
+}
+/// Points `config` at the Known Provider's official URL for `region`:
+/// a price belongs to the Provider URL, so tests that check prices must
+/// call the URL the price item names.
+fn at_official_url(config: &mut ProviderInstanceConfig, region: Option<&str>) {
+    config.region = region.map(str::to_owned);
+    let Ok(known) = crate::catalog::pulled_catalog()
+        .resolve_provider_configuration(&config.provider_profile_id)
+    else {
+        return;
+    };
+    config.base_url = region
+        .and_then(|region| known.connection.region_base_urls.get(region).cloned())
+        .unwrap_or(known.default_base_url);
+    config.operation_base_urls = known.connection.operation_base_urls;
+}
+
 fn instance(profile: &ProviderProfile, name: &str) -> ProviderInstanceConfig {
+    let mut config = instance_at_test_url(profile, name);
+    at_official_url(&mut config, None);
+    config
+}
+
+fn instance_at_test_url(profile: &ProviderProfile, name: &str) -> ProviderInstanceConfig {
     ProviderInstanceConfig {
         provider_instance_name: name.into(),
         provider_profile_id: profile.provider_profile_id.clone(),
         protocol_adapter_id: profile.default_protocol_adapter_id.clone(),
+        protocol_clients: Vec::new(),
         base_url: "https://example.test/v1".into(),
         operation_base_urls: BTreeMap::new(),
         credential: CredentialReference {
@@ -52,15 +105,19 @@ fn discovery(ids: &[&str]) -> ProviderDiscoverySnapshot {
         models: ids
             .iter()
             .map(|id| DiscoveredModel {
+                match_id: None,
                 provider_model_id: (*id).into(),
                 api_types: None,
                 supported_features: None,
                 unsupported_features: BTreeSet::new(),
+                identity: None,
+                variants: None,
                 remote_methods: None,
                 availability: ModelAvailability::Available,
                 deprecated: false,
                 pricing: None,
                 video: None,
+                max_context_tokens: None,
             })
             .collect(),
     }
@@ -148,15 +205,16 @@ fn overrides_provider_failures_and_aliases_are_terminal_and_isolated() {
         ..Default::default()
     });
     assert!(build(&config, None).unmatched_models.is_empty());
-    let router =
-        openrouter::OpenRouterDiscovery::new(HttpTransport::new(Default::default()).unwrap());
     assert_eq!(
-        router.match_model_driver("anthropic/claude-sonnet-5", &catalog),
-        ProviderModelMatch::Matched(ModelIdentity {
+        catalog.provider_vendor_prefixed_identity("openrouter", "anthropic/claude-sonnet-5"),
+        Some(Ok(ModelIdentity {
             model_driver_id: "claude".into(),
             model_id: "claude-sonnet-5".into()
-        })
+        }))
     );
+    assert!(catalog
+        .provider_vendor_prefixed_identity("deepseek", "anthropic/claude-sonnet-5")
+        .is_none());
     assert_eq!(
         catalog
             .provider_model_identity_override("deepseek", "deepseek-v4-flash")
@@ -234,7 +292,7 @@ fn deepseek_inventory_uses_provider_metadata_for_aliases_and_exclusions() {
 async fn builtin_presets_share_inventory_registry_and_wire_contracts() {
     use crate::call::{CallResolver, ProviderCallTarget};
     use crate::routing::policy::*;
-    use crate::routing::{CandidateRuntimeState, ProviderHealthStatus, Router, RoutingRequest};
+    use crate::routing::{CandidateRuntimeState, Router, RoutingRequest};
     struct Quota;
     impl QuotaSource for Quota {
         fn query(&self, _: &QuotaLookup) -> Result<QuotaSnapshot, QuotaSourceError> {
@@ -252,6 +310,27 @@ async fn builtin_presets_share_inventory_registry_and_wire_contracts() {
     let openrouter_matcher =
         openrouter::OpenRouterDiscovery::new(HttpTransport::new(Default::default()).unwrap());
     for (provider, id, effort, pointer, expected) in [
+        (
+            "doubao-agent-plan",
+            "kimi-k3.1-pro",
+            "max",
+            "/reasoning/effort",
+            json!("max"),
+        ),
+        (
+            "doubao-agent-plan",
+            "deepseek-v4.1-flash-economy",
+            "none",
+            "/reasoning/effort",
+            json!("none"),
+        ),
+        (
+            "doubao-agent-plan",
+            "deepseek-v4.1-flash-economy",
+            "high",
+            "/reasoning/effort",
+            json!("high"),
+        ),
         ("sn", "glm-5", "none", "/reasoning/enabled", json!(false)),
         ("sn", "glm-5", "thinking", "/reasoning/enabled", json!(true)),
         ("sn", "glm-5.3", "low", "/reasoning/effort", json!("low")),
@@ -310,7 +389,7 @@ async fn builtin_presets_share_inventory_registry_and_wire_contracts() {
             json!("xhigh"),
         ),
         (
-            "qwen",
+            "bailian",
             "qwen3.8-max-0902",
             "none",
             "/reasoning/effort",
@@ -324,29 +403,29 @@ async fn builtin_presets_share_inventory_registry_and_wire_contracts() {
             json!("xhigh"),
         ),
         (
-            "qwen",
+            "bailian",
             "qwen3.8-flash",
             "low",
             "/reasoning/effort",
             json!("low"),
         ),
         (
-            "qwen",
+            "bailian",
             "qwen3.7-plus",
             "thinking",
             "/reasoning/effort",
             json!("xhigh"),
         ),
         (
-            "qwen",
+            "bailian",
             "kimi/kimi-k2.8-preview",
             "max",
             "/reasoning_effort",
             json!("max"),
         ),
-        ("qwen", "kimi-k3", "low", "/reasoning_effort", json!("low")),
+        ("bailian", "kimi-k3", "low", "/reasoning_effort", json!("low")),
         (
-            "qwen",
+            "bailian",
             "MiniMax/MiniMax-M3",
             "none",
             "/thinking/type",
@@ -428,6 +507,20 @@ async fn builtin_presets_share_inventory_registry_and_wire_contracts() {
             "minimal",
             "/generation_config/thinking_level",
             json!("minimal"),
+        ),
+        (
+            "openai",
+            "gpt-6.3-astra",
+            "max",
+            "/reasoning/effort",
+            json!("max"),
+        ),
+        (
+            "openrouter",
+            "openai/gpt-6.3-astra",
+            "xhigh",
+            "/reasoning/effort",
+            json!("xhigh"),
         ),
         (
             "openai",
@@ -625,12 +718,9 @@ async fn builtin_presets_share_inventory_registry_and_wire_contracts() {
                     CandidateRuntimeState {
                         enabled: true,
                         credential_available: true,
-                        model_available: true,
-                        health: ProviderHealthStatus::Available,
                         provider_privacy: ProviderPrivacy::PublicCloud,
                         trust: Some(ProviderTrustView {
                             provider_type: ProviderType::CloudApi,
-                            provider_type_source: ProviderTypeSource::SystemConfig,
                             provider_type_revision: "test".into(),
                             asserted_at_ms: 1,
                             trust_level: ProviderTrustLevel::Verified,
@@ -639,24 +729,14 @@ async fn builtin_presets_share_inventory_registry_and_wire_contracts() {
                             tenant_id: "tenant".into(),
                         },
                         estimated_cost: None,
-                        p50_latency_ms: None,
                         p95_latency_ms: None,
-                        error_rate_5m: None,
-                        recent_failures: 0,
                         cache_hit_probability: None,
                     },
                 )
             })
             .collect();
         let policy = PolicyEngine::new(
-            EffectiveRoutingPolicy::merge(RoutingPolicyLayers {
-                system: None,
-                user: None,
-                app: None,
-                session: None,
-                request: None,
-            })
-            .unwrap(),
+            EffectiveRoutingPolicy::merge_ordered([]).unwrap(),
             Quota,
         )
         .unwrap();
@@ -682,7 +762,9 @@ async fn builtin_presets_share_inventory_registry_and_wire_contracts() {
             let mut request =
                 LlmChatInvokeRequest::new(&exact, vec![AiMessage::text(AiRole::User, "hello")]);
             request.max_output_tokens = max_output_tokens;
-            if provider == "openai" && id.starts_with("gpt-6.1-") {
+            let check_sampling = (provider == "openai" && id.starts_with("gpt-6.1-"))
+                || matches!(id, "gpt-6.3-astra" | "openai/gpt-6.3-astra");
+            if check_sampling {
                 request.temperature = Some(0.4);
                 request.top_p = Some(0.9);
             }
@@ -697,8 +779,11 @@ async fn builtin_presets_share_inventory_registry_and_wire_contracts() {
             };
             let target = ProviderCallTarget {
                 provider_rules_id: Some(provider.into()),
+                protocol_clients: profile.protocol_clients(),
+                state_namespace: profile.state_namespace.clone(),
                 use_server_defaults: false,
                 base_url: config.base_url.clone(),
+                client_base_urls: profile.client_base_urls(&config.base_url).unwrap(),
                 operation_base_urls: BTreeMap::new(),
                 credential,
                 credential_reference: "secret://test".into(),
@@ -710,6 +795,7 @@ async fn builtin_presets_share_inventory_registry_and_wire_contracts() {
                 },
                 pricing: None,
                 match_dimensions: Default::default(),
+                upstream_model_id: None,
                 video_contract: None,
                 video_facts: Default::default(),
             };
@@ -734,7 +820,7 @@ async fn builtin_presets_share_inventory_registry_and_wire_contracts() {
                 "{provider}/{id}/{effort}: {body}"
             );
             if provider == "sn" {
-                assert_eq!(lowered.protocol_adapter_id, "sn-openai");
+                assert_eq!(lowered.protocol_adapter_id, "openai-responses");
                 assert_eq!(lowered.operation, OPENAI_RESPONSES_OPERATION_ID);
                 assert_eq!(body["model"], id);
                 assert_eq!(
@@ -749,7 +835,7 @@ async fn builtin_presets_share_inventory_registry_and_wire_contracts() {
                     "{provider}/{id}/{effort}: {body}"
                 );
             }
-            if provider == "openai" && id.starts_with("gpt-6.1-") {
+            if check_sampling {
                 if effort == "none" {
                     assert_eq!(body["temperature"], json!(0.4));
                     assert_eq!(body["top_p"], json!(0.9));
@@ -777,7 +863,7 @@ async fn builtin_presets_share_inventory_registry_and_wire_contracts() {
 }
 
 #[test]
-fn gpt_6_1_presets_match_provider_channels_and_reject_unsupported_efforts() {
+fn gpt_6_presets_match_provider_channels_and_reject_unsupported_efforts() {
     let catalog = catalog();
     let providers = builtin_provider_registry(&catalog).unwrap();
     let openrouter_matcher =
@@ -787,14 +873,17 @@ fn gpt_6_1_presets_match_provider_channels_and_reject_unsupported_efforts() {
             .profiles()
             .find(|profile| profile.provider_profile_id == provider)
             .unwrap();
-        let ids = [
+        let mut ids = vec![
             format!("{prefix}gpt-6.1-sol"),
             format!("{prefix}gpt-6.1-terra"),
         ];
+        if provider != "sn" {
+            ids.push(format!("{prefix}gpt-6.3-astra"));
+        }
         let inventory = InventoryBuilder::build_with_matcher(
             profile,
             &instance(profile, "test"),
-            discovery(&[&ids[0], &ids[1]]),
+            discovery(&ids.iter().map(String::as_str).collect::<Vec<_>>()),
             &catalog,
             &providers.codecs(),
             (provider == "openrouter").then_some(&openrouter_matcher as &dyn ProviderDiscovery),
@@ -802,14 +891,7 @@ fn gpt_6_1_presets_match_provider_channels_and_reject_unsupported_efforts() {
         .unwrap();
         assert!(inventory.unmatched_models.is_empty(), "{provider}");
         assert!(inventory.unavailable_presets.is_empty(), "{provider}");
-        if provider == "sn" {
-            assert!(
-                inventory.models.is_empty(),
-                "unlisted SN models must remain excluded"
-            );
-            continue;
-        }
-        assert_eq!(inventory.models.len(), 2, "{provider}");
+        assert_eq!(inventory.models.len(), ids.len(), "{provider}");
         let registry =
             crate::service::builtin_registry_for_test(&catalog, &[inventory.as_model_inventory()]);
         for model in &inventory.models {
@@ -942,11 +1024,11 @@ fn qwen_kimi_k3_variants_follow_each_serving_channel() {
     let providers = builtin_provider_registry(&catalog).unwrap();
     let profile = providers
         .profiles()
-        .find(|profile| profile.provider_profile_id == "qwen")
+        .find(|profile| profile.provider_profile_id == "bailian")
         .unwrap();
     let inventory = InventoryBuilder::build(
         profile,
-        &instance(profile, "qwen"),
+        &instance(profile, "bailian"),
         discovery(&[
             "kimi-k2.8-preview",
             "kimi-k3",
@@ -1025,17 +1107,17 @@ impl openai_responses_compatible::OpenAiCompatibleModelsTransport for ModelsHttp
 }
 
 #[tokio::test]
-async fn shared_discovery_preserves_unknowns_and_explicit_channel_restrictions() {
+async fn shared_discovery_reads_model_ids_and_leaves_model_facts_to_the_catalog() {
     let request = || HttpRequest::new(reqwest::Method::GET, "https://example.test/v1/models");
     let body = json!({"object":"list","data":[{"object":"model","id":"kimi-k2.6","supports_reasoning":false,"supports_image_in":false,"supports_video_in":false},{"object":"model","id":"unknown"}]});
     let (models, _) =
-        openai_responses_compatible::discover_model_ids(&ModelsHttp(body), request(), "kimi", true)
+        openai_responses_compatible::discover_model_ids(&ModelsHttp(body), request(), "kimi", false)
             .await
             .unwrap();
-    assert!(models[0].unsupported_features.contains("reasoning"));
-    assert_eq!(models[0].api_types, Some(vec![ApiType::Llm]));
-    assert!(models[1].api_types.is_none());
-    assert!(models[1].unsupported_features.is_empty());
+    for model in &models {
+        assert!(model.api_types.is_none());
+        assert!(model.unsupported_features.is_empty());
+    }
     let catalog = catalog();
     let providers = builtin_provider_registry(&catalog).unwrap();
     let profile = providers
@@ -1053,21 +1135,20 @@ async fn shared_discovery_preserves_unknowns_and_explicit_channel_restrictions()
     )
     .unwrap();
     assert_eq!(inv.unmatched_models.len(), 1);
-    assert!(inv.models[0]
-        .variants
-        .iter()
-        .all(|v| v.name == "reasoning-none"));
+    assert!(inv.models[0].api_types.contains(&ApiType::VisionOcr));
     for body in [
         json!({"object":"list"}),
         json!({"object":"list","data":[{"object":"model","id":"same"},{"object":"model","id":"same"}]}),
         json!({"object":"list","data":[{"object":"model","id":"bad@id"}]}),
+        json!({"object":"model","data":[]}),
+        json!({"object":"list","data":[{"object":"file","id":"x"}]}),
     ] {
         assert!(matches!(
             openai_responses_compatible::discover_model_ids(
                 &ModelsHttp(body),
                 request(),
                 "kimi",
-                true
+                false
             )
             .await,
             Err(ProviderError::DiscoveryResponse(_))
@@ -1076,17 +1157,19 @@ async fn shared_discovery_preserves_unknowns_and_explicit_channel_restrictions()
 }
 
 #[tokio::test]
-async fn volcengine_ark_discovery_uses_catalog_lifecycle_and_task_types() {
+async fn volcengine_ark_discovery_reads_only_the_channel_status() {
     let body = json!({"object":"list","data":[
-        {"object":"model","id":"active-vlm","task_type":["TextGeneration","VisualQuestionAnswering","SpeechToText"]},
-        {"object":"model","id":"active-video","task_type":["MultimodalToVideo","VideoEditing","VideoExtension"]},
-        {"object":"model","id":"retiring","status":"Retiring","task_type":["TextGeneration"]},
-        {"object":"model","id":"unsupported-3d","task_type":["ImageTo3D"]}
+        {"object":"model","id":"active-vlm","task_type":["text_generation","visual_question_answering"]},
+        {"object":"model","id":"retiring","status":"Retiring","task_type":["text_generation"]},
+        {"object":"model","id":"shutdown","status":"Shutdown"}
     ]});
-    let (models, _) = openai_responses_compatible::discover_volcengine_ark_models(
-        &ModelsHttp(body),
-        HttpRequest::new(reqwest::Method::GET, "https://example.test/api/v3/models"),
+    let request =
+        || HttpRequest::new(reqwest::Method::GET, "https://example.test/api/v3/models");
+    let (models, _) = openai_responses_compatible::discover_model_ids(
+        &ModelsHttp(body.clone()),
+        request(),
         "doubao",
+        true,
     )
     .await
     .unwrap();
@@ -1096,28 +1179,47 @@ async fn volcengine_ark_discovery_uses_catalog_lifecycle_and_task_types() {
             .find(|model| model.provider_model_id == id)
             .unwrap()
     };
-    assert_eq!(
-        model("active-vlm").api_types.clone(),
-        Some(vec![
-            ApiType::Llm,
-            ApiType::VisionOcr,
-            ApiType::VisionCaption
-        ])
+    assert!(models.iter().all(|model| model.api_types.is_none()));
+    assert_eq!(model("active-vlm").availability, ModelAvailability::Available);
+    for id in ["retiring", "shutdown"] {
+        assert_eq!(model(id).availability, ModelAvailability::Unavailable);
+        assert!(model(id).deprecated);
+    }
+    let (models, _) =
+        openai_responses_compatible::discover_model_ids(&ModelsHttp(body), request(), "doubao", false)
+            .await
+            .unwrap();
+    assert!(models
+        .iter()
+        .all(|model| model.availability == ModelAvailability::Available));
+}
+
+#[tokio::test]
+async fn local_models_discovery_reads_what_each_model_cannot_do() {
+    let body = json!({"object":"list","data":[
+        {"object":"model","id":"qwen3.5-4b","context_length":16384,
+         "buckyos":{"engine":"llama.cpp","unsupported_features":["vision","web_search"]}},
+        {"object":"model","id":"other"}
+    ]});
+    let request = HttpRequest::new(
+        reqwest::Method::GET,
+        "http://127.0.0.1:3180/kapi/local-models/v1/models",
     );
+    let (models, _) = openai_responses_compatible::discover_model_ids(
+        &ModelsHttp(body),
+        request,
+        "buckyos-local",
+        false,
+    )
+    .await
+    .unwrap();
+    let model = |id: &str| models.iter().find(|model| model.provider_model_id == id).unwrap();
     assert_eq!(
-        model("active-video").api_types.clone(),
-        Some(vec![
-            ApiType::VideoGenerate,
-            ApiType::VideoEdit,
-            ApiType::VideoExtend,
-        ])
+        model("qwen3.5-4b").unsupported_features,
+        BTreeSet::from(["vision".to_owned(), "web_search".to_owned()])
     );
-    assert_eq!(
-        model("retiring").availability,
-        ModelAvailability::Unavailable
-    );
-    assert!(model("retiring").deprecated);
-    assert_eq!(model("unsupported-3d").api_types.clone(), Some(vec![]));
+    assert_eq!(model("qwen3.5-4b").max_context_tokens, Some(16384));
+    assert!(model("other").unsupported_features.is_empty());
 }
 
 #[test]
@@ -1130,6 +1232,7 @@ fn claude_account_models_are_matched_with_every_declared_preset() {
         .find(|p| p.provider_profile_id == "claude")
         .unwrap();
     let ids = [
+        "claude-fable-5-2",
         "claude-fable-5-1",
         "claude-fable-5",
         "claude-opus-5-5",
@@ -1169,13 +1272,465 @@ fn claude_account_models_are_matched_with_every_declared_preset() {
 }
 
 #[test]
+fn models_added_on_2026_11_16_close_the_discovery_to_route_loop() {
+    let catalog = catalog();
+    let providers = builtin_provider_registry(&catalog).unwrap();
+    let codecs = providers.codecs();
+    let mut inventories = Vec::new();
+    for (profile_id, instance_name, ids, presets) in [
+        (
+            "gemini",
+            "g",
+            &["gemini-4-carbon", "gemini-4-hydrogen"][..],
+            &[
+                ("gemini-4-carbon", &["low", "medium", "high"][..]),
+                ("gemini-4-hydrogen", &["low", "medium", "high", "xhigh"][..]),
+            ][..],
+        ),
+        (
+            "claude",
+            "c",
+            &["claude-fable-5-2"][..],
+            &[(
+                "claude-fable-5-2",
+                &["low", "medium", "high", "xhigh", "max"][..],
+            )][..],
+        ),
+    ] {
+        let profile = providers
+            .profiles()
+            .find(|p| p.provider_profile_id == profile_id)
+            .unwrap();
+        let inv = InventoryBuilder::build(
+            profile,
+            &instance(profile, instance_name),
+            discovery(ids),
+            &catalog,
+            &codecs,
+        )
+        .unwrap();
+        assert!(
+            inv.unmatched_models.is_empty(),
+            "{:?}",
+            inv.unmatched_models
+        );
+        assert!(
+            inv.unavailable_presets.is_empty(),
+            "{:?}",
+            inv.unavailable_presets
+        );
+        for (id, efforts) in presets {
+            let model = inv
+                .models
+                .iter()
+                .find(|model| model.provider_model_id == *id)
+                .unwrap();
+            assert!(model.pricing.is_some(), "{id}");
+            assert_eq!(
+                model
+                    .variants
+                    .iter()
+                    .map(|variant| variant.name.clone())
+                    .collect::<BTreeSet<_>>(),
+                efforts
+                    .iter()
+                    .map(|effort| format!("reasoning-{effort}"))
+                    .collect::<BTreeSet<_>>(),
+                "{id}"
+            );
+        }
+        inventories.push(inv.as_model_inventory());
+    }
+    let registry = crate::service::builtin_registry_for_test(&catalog, &inventories);
+    for (path, expected) in [
+        ("llm.plan", "claude-fable-5-2:reasoning-high@c"),
+        ("llm.gemini-pro", "gemini-4-carbon:reasoning-high@g"),
+        ("llm.gemini-flash", "gemini-4-hydrogen:reasoning-high@g"),
+        // Media understanding takes Gemini Flash at :low (2026-11-30 table).
+        ("llm.media", "gemini-4-hydrogen:reasoning-low@g"),
+        ("llm.explore", "gemini-4-hydrogen:reasoning-high@g"),
+        ("llm.fallback", "gemini-4-hydrogen:reasoning-high@g"),
+        (
+            "llm.gemini-4-hydrogen:xhigh",
+            "gemini-4-hydrogen:reasoning-xhigh@g",
+        ),
+    ] {
+        let candidates = registry
+            .resolve_candidates(path, ApiType::Llm)
+            .unwrap()
+            .candidates
+            .into_iter()
+            .map(|candidate| candidate.model.exact_model.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(candidates, [expected], "{path}");
+    }
+}
+
+#[test]
+fn cn_vendor_models_reviewed_on_2026_11_16_close_the_discovery_to_route_loop() {
+    let catalog = catalog();
+    let providers = builtin_provider_registry(&catalog).unwrap();
+    let codecs = providers.codecs();
+    let mut inventories = Vec::new();
+    for (profile_id, instance_name, ids, presets) in [
+        (
+            "bailian",
+            "q",
+            &["qwen4-max"][..],
+            &[("qwen4-max", "qwen4-max", &["none", "low", "high", "xhigh"][..])][..],
+        ),
+        (
+            "kimi",
+            "k",
+            &["kimi-k3.1-pro-highspeed"][..],
+            &[(
+                "kimi-k3.1-pro-highspeed",
+                "kimi-k3.1-pro-highspeed",
+                &["low", "high", "max"][..],
+            )][..],
+        ),
+        (
+            "minimax",
+            "m",
+            &["MiniMax-M3.1-Flash"][..],
+            &[(
+                "MiniMax-M3.1-Flash",
+                "MiniMax-M3.1-Flash",
+                &["low", "medium", "high", "xhigh", "max"][..],
+            )][..],
+        ),
+        (
+            "doubao",
+            "d",
+            &[
+                "doubao-seed-2-1-pro-260915",
+                "doubao-seed-evolving",
+                "doubao-seed-2-0-mini-260428",
+                "deepseek-v4-1-flash-261017",
+                "deepseek-v4-1-flash-economy-261017",
+            ][..],
+            &[
+                ("doubao-seed-2-1-pro-260915", "doubao-seed-2.1-pro", &["none", "low", "medium", "high"][..]),
+                ("doubao-seed-evolving", "doubao-seed-evolving", &["none", "low", "medium", "high"][..]),
+                ("doubao-seed-2-0-mini-260428", "doubao-seed-2.0-mini", &["none", "low", "medium", "high"][..]),
+                (
+                    "deepseek-v4-1-flash-261017",
+                    "deepseek-v4.1-flash",
+                    &["none", "low", "high", "max"][..],
+                ),
+                (
+                    "deepseek-v4-1-flash-economy-261017",
+                    "deepseek-v4.1-flash-economy",
+                    &["none", "low", "high", "max"][..],
+                ),
+            ][..],
+        ),
+    ] {
+        let profile = providers
+            .profiles()
+            .find(|p| p.provider_profile_id == profile_id)
+            .unwrap();
+        let mut config = instance(profile, instance_name);
+        at_official_url(
+            &mut config,
+            matches!(profile_id, "kimi" | "minimax").then_some("china"),
+        );
+        let inv = InventoryBuilder::build(
+            profile,
+            &config,
+            discovery(ids),
+            &catalog,
+            &codecs,
+        )
+        .unwrap();
+        assert!(
+            inv.unmatched_models.is_empty(),
+            "{:?}",
+            inv.unmatched_models
+        );
+        assert!(
+            inv.unavailable_presets
+                .iter()
+                .all(|preset| !ids.contains(&preset.provider_model_id.as_str())),
+            "{:?}",
+            inv.unavailable_presets
+        );
+        for (id, origin, efforts) in presets {
+            let model = inv
+                .models
+                .iter()
+                .find(|model| model.provider_model_id == *id)
+                .unwrap();
+            assert_eq!(model.origin_model_id, *origin, "{id}");
+            // DeepSeek on Ark is a third-party channel: no ratio price.
+            assert_eq!(
+                model.pricing.is_some(),
+                model.model_driver_id != "deepseek",
+                "{id}"
+            );
+            assert_eq!(
+                model
+                    .variants
+                    .iter()
+                    .map(|variant| variant.name.clone())
+                    .collect::<BTreeSet<_>>(),
+                efforts
+                    .iter()
+                    .map(|effort| format!("reasoning-{effort}"))
+                    .collect::<BTreeSet<_>>(),
+                "{id}"
+            );
+        }
+        inventories.push(inv.as_model_inventory());
+    }
+    let registry = crate::service::builtin_registry_for_test(&catalog, &inventories);
+    let resolve = |path: &str| {
+        registry
+            .resolve_candidates(path, ApiType::Llm)
+            .unwrap()
+            .candidates
+            .into_iter()
+            .map(|candidate| candidate.model.exact_model.to_string())
+            .collect::<BTreeSet<_>>()
+    };
+    for (path, expected) in [
+        ("llm.qwen-max", &["qwen4-max:reasoning-high@q"][..]),
+        ("llm.qwen4-max:xhigh", &["qwen4-max:reasoning-xhigh@q"][..]),
+        (
+            "llm.kimi-flagship-highspeed",
+            &["kimi-k3.1-pro-highspeed:reasoning-max@k"][..],
+        ),
+        ("llm.kimi-flagship", &[][..]),
+        (
+            "llm.minimax-standard",
+            &["MiniMax-M3.1-Flash:reasoning-max@m"][..],
+        ),
+        (
+            "llm.minimax-highspeed",
+            &["MiniMax-M3.1-Flash:reasoning-low@m"][..],
+        ),
+        ("llm.doubao-pro", &["doubao-seed-evolving:reasoning-high@d"][..]),
+        (
+            "llm.deepseek-flash",
+            &[
+                "deepseek-v4-1-flash-261017:reasoning-high@d",
+                "deepseek-v4-1-flash-economy-261017:reasoning-high@d",
+            ][..],
+        ),
+    ] {
+        assert_eq!(
+            resolve(path),
+            expected
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<BTreeSet<_>>(),
+            "{path}"
+        );
+    }
+    for (provider, region, model, input, output, cache) in [
+        ("bailian", Some("cn-beijing"), "qwen4-max", 1e-5, 3e-5, 5e-7),
+        ("kimi", Some("china"), "kimi-k3.1-pro-highspeed", 2.6e-5, 1.36e-4, 1.3e-6),
+        ("minimax", Some("china"), "MiniMax-M3.1-Flash", 1e-6, 4e-6, 1e-7),
+        ("doubao", Some("cn-beijing"), "doubao-seed-2-1-pro-260915", 6e-6, 3e-5, 1.2e-6),
+    ] {
+        let pricing = price(&catalog, provider, region, model);
+        assert_eq!(pricing.currency, "CNY", "{model}");
+        assert!(close(pricing.input_token, input), "{model}");
+        assert!(close(pricing.output_token, output), "{model}");
+        assert!(close(pricing.cache_input_token, cache), "{model}");
+    }
+    assert!(inventory_price(
+        &catalog,
+        "doubao",
+        Some("cn-beijing"),
+        "deepseek-v4-1-flash-economy-261017"
+    )
+    .is_none());
+    let flash = price(&catalog, "minimax", Some("global"), "MiniMax-M3.1-Flash");
+    assert_eq!(flash.currency, "USD");
+    assert!(close(flash.input_token, 1.5e-7) && close(flash.output_token, 6e-7));
+    for retired in ["MiniMax-M2.7", "MiniMax-M2.5", "MiniMax-M2.1", "MiniMax-M2"] {
+        assert!(
+            catalog.relative_pricing("minimax", retired).is_none(),
+            "{retired} is retired on the native channel but still carries pricing"
+        );
+    }
+}
+
+#[test]
+fn doubao_seed_thinking_presets_follow_official_efforts_on_both_ark_channels() {
+    let catalog = catalog();
+    let providers = builtin_provider_registry(&catalog).unwrap();
+    let codecs = providers.codecs();
+    let thinking = ["none", "low", "medium", "high"];
+    let mut inventories = Vec::new();
+    for (profile_id, instance_name, models) in [
+        (
+            "doubao",
+            "d",
+            &[
+                ("doubao-seed-2-1-pro-260915", &thinking[..]),
+                ("doubao-seed-2-1-lite-260915", &thinking[..]),
+                ("doubao-seed-2-1-turbo-260628", &thinking[..]),
+                ("doubao-seed-evolving", &thinking[..]),
+                ("doubao-seed-2-0-lite-260428", &thinking[..]),
+                ("doubao-seed-2-0-mini-260428", &thinking[..]),
+                ("doubao-seed-2-0-code-preview-260215", &thinking[..]),
+                ("doubao-seed-character-260628", &[][..]),
+                ("doubao-seed-translation-250915", &[][..]),
+            ][..],
+        ),
+        (
+            "doubao-agent-plan",
+            "p",
+            &[
+                ("doubao-seed-2.0-mini", &thinking[..]),
+                ("doubao-seed-2.0-lite", &thinking[..]),
+                ("doubao-seed-2.1-lite", &thinking[..]),
+                ("doubao-seed-2.1-turbo", &thinking[..]),
+                ("doubao-seed-2.1-pro", &thinking[..]),
+                ("doubao-seed-evolving", &thinking[..]),
+            ][..],
+        ),
+    ] {
+        let profile = providers
+            .profiles()
+            .find(|p| p.provider_profile_id == profile_id)
+            .unwrap();
+        let ids = models.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let inv = InventoryBuilder::build(
+            profile,
+            &instance(profile, instance_name),
+            discovery(&ids),
+            &catalog,
+            &codecs,
+        )
+        .unwrap();
+        assert!(
+            inv.unmatched_models.is_empty(),
+            "{:?}",
+            inv.unmatched_models
+        );
+        assert!(
+            inv.unavailable_presets
+                .iter()
+                .all(|preset| !ids.contains(&preset.provider_model_id.as_str())),
+            "{profile_id}: {:?}",
+            inv.unavailable_presets
+        );
+        for (id, efforts) in models {
+            let model = inv
+                .models
+                .iter()
+                .find(|model| model.provider_model_id == *id)
+                .unwrap();
+            assert_eq!(
+                model
+                    .variants
+                    .iter()
+                    .map(|variant| variant.name.clone())
+                    .collect::<BTreeSet<_>>(),
+                efforts
+                    .iter()
+                    .map(|effort| format!("reasoning-{effort}"))
+                    .collect::<BTreeSet<_>>(),
+                "{profile_id}/{id}"
+            );
+        }
+        inventories.push(inv.as_model_inventory());
+        let rules = catalog.provider_rules(profile_id).unwrap();
+        for (variant, wire) in [
+            ("reasoning-none", "minimal"),
+            ("reasoning-low", "low"),
+            ("reasoning-medium", "medium"),
+            ("reasoning-high", "high"),
+        ] {
+            let rule = rules
+                .variants
+                .iter()
+                .find(|rule| rule.model_driver == "doubao" && rule.variant == variant)
+                .unwrap();
+            assert_eq!(rule.provider_options["reasoning"]["effort"], wire, "{profile_id}");
+        }
+    }
+    for (driver, model, default) in [
+        ("doubao", "doubao-seed-2.1-pro", "high"),
+        ("doubao", "doubao-seed-evolving", "high"),
+        ("doubao", "doubao-seed-2.0-mini", "medium"),
+        ("doubao", "doubao-seed-2.0-code-preview", "medium"),
+        ("doubao", "doubao-seed-character", "native"),
+    ] {
+        assert_eq!(
+            catalog
+                .llm_model(driver, model)
+                .unwrap()
+                .semantics
+                .default_effort
+                .as_str(),
+            default,
+            "{model}"
+        );
+    }
+    let registry = crate::service::builtin_registry_for_test(&catalog, &inventories);
+    for (path, expected) in [
+        (
+            "llm.doubao-pro",
+            &[
+                "doubao-seed-evolving:reasoning-high@d",
+                "doubao-seed-evolving:reasoning-high@p",
+            ][..],
+        ),
+        (
+            "llm.doubao-mini",
+            &[
+                "doubao-seed-2-0-mini-260428:reasoning-none@d",
+                "doubao-seed-2.0-mini:reasoning-none@p",
+            ][..],
+        ),
+        (
+            "llm.doubao-code",
+            &["doubao-seed-2-0-code-preview-260215:reasoning-medium@d"][..],
+        ),
+        (
+            "llm.doubao-seed-2-1-pro",
+            &[
+                "doubao-seed-2-1-pro-260915:reasoning-high@d",
+                "doubao-seed-2.1-pro:reasoning-high@p",
+            ][..],
+        ),
+        (
+            "llm.doubao-seed-2-0-mini:low",
+            &[
+                "doubao-seed-2-0-mini-260428:reasoning-low@d",
+                "doubao-seed-2.0-mini:reasoning-low@p",
+            ][..],
+        ),
+    ] {
+        assert_eq!(
+            registry
+                .resolve_candidates(path, ApiType::Llm)
+                .unwrap()
+                .candidates
+                .into_iter()
+                .map(|candidate| candidate.model.exact_model.to_string())
+                .collect::<BTreeSet<_>>(),
+            expected
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<BTreeSet<_>>(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn invalid_exact_and_cached_presets_are_rejected_and_unmapped_presets_diagnosed() {
     let catalog = catalog();
     let providers = builtin_provider_registry(&catalog).unwrap();
     let codecs = providers.codecs();
     let profile = providers
         .profiles()
-        .find(|p| p.provider_profile_id == "qwen")
+        .find(|p| p.provider_profile_id == "bailian")
         .unwrap();
     let inv = InventoryBuilder::build(
         profile,
@@ -1351,7 +1906,7 @@ fn provider_normalization_is_scoped_and_reports_collisions() {
     )
     .unwrap();
     assert_eq!(inv.models[0].origin_model_id, "gpt-5.6");
-    let collision=crate::catalog::CatalogSnapshot::build(1,crate::catalog::CatalogDocuments {model_drivers:vec![serde_json::from_value(json!({"format":"buckyos.aicc.model-driver-catalog","schema_version":2,"schema_revision":0,"revision_seq":1,"model_driver_id":"collision","models":[{"id":"x-5.1","api_types":["image.txt2img"]},{"id":"x-5-1","api_types":["image.txt2img"]}],"specs":[]})).unwrap()],..Default::default()},&Default::default()).unwrap();
+    let collision=crate::catalog::CatalogSnapshot::build(1,crate::catalog::CatalogDocuments {model_drivers:vec![serde_json::from_value(json!({"format":"buckyos.aicc.model-driver-catalog","schema_version":2,"schema_revision":0,"model_driver_id":"collision","models":[{"id":"x-5.1","api_types":["image.txt2img"]},{"id":"x-5-1","api_types":["image.txt2img"]}],"specs":[]})).unwrap()],..Default::default()},&Default::default()).unwrap();
     assert!(
         matches!(Normalizing.match_model_driver("stable/x-5-1",&collision),ProviderModelMatch::Failed(ModelMatchFailure::Ambiguous{candidates}) if candidates.len()==2)
     );
@@ -1367,7 +1922,7 @@ fn domestic_prices_do_not_fill_global_regions() {
         .unwrap();
     let mut instance = instance(profile, "glm");
     for region in ["china", "global"] {
-        instance.region = Some(region.into());
+        at_official_url(&mut instance, Some(region));
         let inv = InventoryBuilder::build(
             profile,
             &instance,
@@ -1403,8 +1958,8 @@ fn builtin_media_models_mount_their_default_families() {
         ),
         (
             "doubao-agent-plan",
-            "doubao-seedream-5.0-lite",
-            "doubao-seedream-5.0-lite",
+            "doubao-seedream-5.0-flash",
+            "doubao-seedream-5.0-flash",
             "image.txt2img.seedream",
             "image.txt2img",
             "ark.images.generate",
@@ -1462,7 +2017,7 @@ fn builtin_media_models_mount_their_default_families() {
         assert_eq!(model.origin_model_id, expected_origin_id);
         assert!(model.logical_mounts.contains(&mount.to_owned()));
         assert_eq!(
-            model.operations.get(api_type).map(String::as_str),
+            model.operation_ids().get(api_type).map(String::as_str),
             Some(operation)
         );
         if provider_id == "doubao-agent-plan" {
@@ -1482,21 +2037,25 @@ fn agent_plan_inventory_uses_model_specific_official_capabilities() {
         .profiles()
         .find(|profile| profile.provider_profile_id == "doubao-agent-plan")
         .unwrap();
+    let rules = catalog.provider_rules("doubao-agent-plan").unwrap();
+    let retired = [
+        "doubao-seed-2.0-lite",
+        "doubao-seed-2.1-turbo",
+        "kimi-k2.7-code",
+        "minimax-m3",
+        "doubao-seedream-5.0-lite",
+        "kimi-k2.6",
+    ];
+    let model_ids = rules
+        .static_inventory_models
+        .iter()
+        .map(String::as_str)
+        .chain(["kimi-k2.6"])
+        .collect::<Vec<_>>();
     let inventory = InventoryBuilder::build(
         profile,
         &instance(profile, "doubao-agent-plan"),
-        discovery(&[
-            "doubao-seed-2.0-mini",
-            "deepseek-v4-flash",
-            "deepseek-v4.1-flash",
-            "glm-5.3",
-            "glm-5.3-flash",
-            "kimi-k2.7-code",
-            "kimi-k2.6",
-            "kimi-k2.8-preview",
-            "kimi-k3",
-            "minimax-m3",
-        ]),
+        discovery(&model_ids),
         &catalog,
         &providers.codecs(),
     )
@@ -1512,13 +2071,33 @@ fn agent_plan_inventory_uses_model_specific_official_capabilities() {
             .copied()
             .collect::<HashSet<_>>()
     };
-    assert!(
+    assert_eq!(
         inventory
             .models
             .iter()
-            .all(|model| model.provider_model_id != "kimi-k2.6"),
-        "unlisted Agent Plan models must fail closed"
+            .map(|model| model.provider_model_id.as_str())
+            .collect::<HashSet<_>>(),
+        rules
+            .static_inventory_models
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<_>>()
     );
+    for retired_id in retired {
+        assert!(!rules.static_inventory_models.iter().any(|id| id == retired_id));
+    }
+    for (model_id, context, output) in [
+        ("deepseek-v4.1-flash-economy", 1048576, 393216),
+        ("kimi-k3.1-pro", 1048576, 1048576),
+    ] {
+        let model = inventory
+            .models
+            .iter()
+            .find(|model| model.provider_model_id == model_id)
+            .unwrap();
+        assert_eq!(model.capabilities["max_context_tokens"], context);
+        assert_eq!(model.capabilities["max_output_tokens"], output);
+    }
     let text_only = HashSet::from([ApiType::Llm]);
     let vision = HashSet::from([ApiType::Llm, ApiType::VisionOcr, ApiType::VisionCaption]);
     for model_id in ["deepseek-v4-flash", "glm-5.3"] {
@@ -1527,97 +2106,151 @@ fn agent_plan_inventory_uses_model_specific_official_capabilities() {
     for model_id in [
         "doubao-seed-2.0-mini",
         "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-economy",
         "glm-5.3-flash",
-        "kimi-k2.7-code",
         "kimi-k2.8-preview",
         "kimi-k3",
-        "minimax-m3",
+        "kimi-k3.1-pro",
     ] {
         assert_eq!(api_types(model_id), vision, "{model_id}");
     }
 }
 
 #[test]
-fn provider_pricing_contains_all_rebased_model_defaults() {
+fn reviewed_channel_limits_and_glm_variants_are_effective() {
     let catalog = catalog();
-    for (provider, expected_count) in [
-        ("claude", 14),
-        ("deepseek", 3),
-        ("doubao", 12),
-        ("doubao-agent-plan", 0),
-        ("fal", 4),
-        ("gemini", 32),
-        ("glm", 101),
-        ("kimi", 4),
-        ("minimax", 23),
-        ("openai", 30),
-        ("qwen", 99),
+    for (provider, driver, model, channel_model, expected) in [
+        (
+            "sn",
+            "mistral",
+            "voxtral-small-24b-2507",
+            "voxtral-small-24b-2507",
+            26214,
+        ),
+        ("sn", "xai", "grok-4.7", "grok-4.7", 450000),
+        ("openrouter", "xai", "grok-4.7", "x-ai/grok-4.7", 450000),
     ] {
-        assert_eq!(
-            catalog
-                .provider_rules(provider)
-                .unwrap()
-                .model_pricing
-                .len(),
-            expected_count,
-            "{provider} pricing migration is incomplete"
+        let facts = catalog
+            .resolve_model(driver, model)
+            .unwrap()
+            .semantics
+            .capabilities
+            .unwrap();
+        let rule = catalog
+            .resolve_provider_rule(provider, channel_model, &Default::default())
+            .unwrap()
+            .unwrap();
+        let narrowed = rule.action.narrow(&BTreeSet::new(), &facts);
+        assert_eq!(narrowed.capabilities["max_output_tokens"], expected);
+    }
+    let flash = catalog.llm_model("glm", "glm-5.3-flash").unwrap();
+    let flashx = catalog.llm_model("glm", "glm-5.3-flashx").unwrap();
+    assert_eq!(flash.semantics.spec, "glm-flash");
+    assert_eq!(flashx.semantics.spec, "glm-flashx");
+    assert_eq!(flash.semantics.default_effort.as_str(), "max");
+    for provider in ["doubao", "doubao-agent-plan"] {
+        assert!(!catalog
+            .provider_rules(provider)
+            .unwrap()
+            .variants
+            .iter()
+            .any(|variant| {
+                variant.model_driver == "glm"
+                    && variant.variant == "reasoning-medium"
+                    && serde_json::to_string(&variant.match_rule)
+                        .unwrap()
+                        .contains("glm-5.3-flash")
+            }));
+    }
+    let pricing = price(&catalog, "kimi", Some("china"), "kimi-k3.1-pro");
+    let snapshot = crate::execution::PinnedPricingSnapshot::from_pricing(
+        &pricing,
+        None,
+        std::time::SystemTime::now(),
+    )
+    .unwrap()
+    .unwrap();
+    let cost = snapshot
+        .completion_cost(&buckyos_api::AiUsage {
+            input_tokens: Some(1_000_000),
+            output_tokens: Some(1_000_000),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(cost.currency, "CNY");
+    assert!((cost.amount - 81.0).abs() < 1e-9);
+}
+
+#[test]
+fn official_direct_providers_have_price_items_and_nothing_else_does() {
+    let catalog = catalog();
+    for provider in [
+        "bailian",
+        "claude",
+        "deepseek",
+        "doubao",
+        "doubao-speech",
+        "fal",
+        "gemini",
+        "glm",
+        "kimi",
+        "minimax",
+        "openai",
+        "typesafe",
+    ] {
+        assert!(
+            catalog.provider_pricing(provider).is_some(),
+            "{provider} has no price item"
         );
     }
-
-    let fallback = catalog
-        .resolve_provider_rule("openai", "gpt-5.6", &Default::default())
-        .unwrap()
-        .unwrap()
-        .action
-        .pricing
-        .unwrap();
-    assert_eq!(fallback.input_token, Some(4e-6));
-
-    let verified = catalog
-        .resolve_provider_rule("openai", "gpt-6-astra", &Default::default())
-        .unwrap()
-        .unwrap()
-        .action
-        .pricing
-        .unwrap();
-    assert_eq!(verified.cache_write_input_token, Some(1.25e-5));
+    for provider in ["doubao-agent-plan", "openrouter", "sn", "zone-aicc", "custom"] {
+        assert!(catalog.provider_pricing(provider).is_none(), "{provider}");
+    }
+    assert!(close(
+        price(&catalog, "openai", None, "gpt-5.6").input_token,
+        4e-6
+    ));
+    let astra = price(&catalog, "openai", None, "gpt-6-astra");
+    assert!(close(astra.cache_write_input_token, 1.25e-5));
     assert_eq!(
-        verified.source_url.as_deref(),
-        Some("https://developers.openai.com/api/docs/models/gpt-6-astra")
+        astra.source_url.as_deref(),
+        Some("https://developers.openai.com/api/docs/models/gpt-6.1-terra")
     );
 }
 
 #[test]
-fn every_builtin_provider_price_has_provenance() {
-    let files = load_builtin_metadata().unwrap();
-    let mut pricing_count = 0;
-    for file in files
-        .iter()
-        .filter(|file| file.kind == crate::catalog::CatalogKind::ProviderRules)
-    {
-        let rules: crate::catalog::ProviderRulesCatalog =
+fn builtin_metadata_carries_no_price_and_price_items_have_provenance() {
+    for file in load_builtin_metadata().unwrap() {
+        assert_ne!(file.kind, crate::catalog::CatalogKind::ProviderPricing);
+        let value: Value = serde_json::from_slice(&file.contents).unwrap();
+        assert!(value.get("model_pricing").is_none());
+    }
+    let mut entries = 0;
+    for file in crate::catalog::pulled_pricing_files() {
+        let pricing: crate::catalog::ProviderPricingCatalog =
             serde_json::from_slice(&file.contents).unwrap();
-        for (index, rule) in rules.model_pricing.iter().enumerate() {
-            pricing_count += 1;
-            assert!(
-                rule.pricing
-                    .source_url
-                    .as_deref()
-                    .is_some_and(|url| url.starts_with("https://")),
-                "{} model_pricing[{index}] is missing source_url",
-                rules.provider_profile_id
-            );
-            assert!(
-                rule.pricing
-                    .verified_at
-                    .as_deref()
-                    .is_some_and(|date| date.len() == 10),
-                "{} model_pricing[{index}] is missing verified_at",
-                rules.provider_profile_id
-            );
+        for entry in &pricing.pricing_basis {
+            entries += 1;
+            assert!(entry.source_url.starts_with("https://"), "{entry:?}");
+            assert_eq!(entry.verified_at.len(), 10, "{entry:?}");
         }
     }
-    assert_eq!(pricing_count, 328);
+    assert_eq!(entries, 32);
+}
+
+/// Owner 11-29: Bailian Singapore's prices do not follow the China ratios,
+/// so it has no basis for now and its models stay unpriced.
+#[test]
+fn bailian_singapore_has_no_ratio_price_and_other_regions_keep_theirs() {
+    let catalog = catalog();
+    let model = "qwen3.7-plus";
+    assert!(inventory_price(&catalog, "bailian", Some("ap-southeast-1"), model).is_none());
+    for region in ["cn-beijing", "us-east-1", "cn-hongkong"] {
+        assert!(
+            inventory_price(&catalog, "bailian", Some(region), model).is_some(),
+            "{region}"
+        );
+    }
 }
 
 #[test]
@@ -1627,70 +2260,71 @@ fn corrected_provider_prices_match_official_billing_dimensions() {
     for (model, input, output, cache, write) in [
         ("gpt-6.1-sol", 2e-6, 1e-5, 1e-7, 2.5e-6),
         ("gpt-6.1-terra", 1e-6, 5e-6, 5e-8, 1.25e-6),
+        ("gpt-6.2-sol", 2e-6, 1e-5, 1e-7, 2.5e-6),
+        ("gpt-6.2-astra", 8e-6, 4e-5, 4e-7, 1e-5),
+        ("gpt-6.3-astra", 8e-6, 4e-5, 4e-7, 1e-5),
     ] {
-        let pricing = catalog
-            .resolve_provider_rule("openai", model, &Default::default())
-            .unwrap()
-            .unwrap()
-            .action
-            .pricing
-            .unwrap();
-        assert_eq!(pricing.input_token, Some(input), "{model}");
-        assert_eq!(pricing.output_token, Some(output), "{model}");
-        assert_eq!(pricing.cache_input_token, Some(cache), "{model}");
-        assert_eq!(pricing.cache_write_input_token, Some(write), "{model}");
-        assert_eq!(
-            pricing.source_url,
-            Some(format!(
-                "https://developers.openai.com/api/docs/models/{model}"
-            ))
-        );
+        let pricing = price(&catalog, "openai", None, model);
+        assert!(close(pricing.input_token, input), "{model}");
+        assert!(close(pricing.output_token, output), "{model}");
+        assert!(close(pricing.cache_input_token, cache), "{model}");
+        assert!(close(pricing.cache_write_input_token, write), "{model}");
         assert_eq!(pricing.verified_at.as_deref(), Some("2026-10-26"));
         let tiers = pricing.tiers.as_ref().unwrap();
         assert_eq!(tiers.dimension, crate::catalog::TierDimension::InputTokens);
         assert_eq!(tiers.mode, crate::catalog::TierMode::Volume);
         assert_eq!(tiers.steps[0].up_to, Some(272_001));
         assert_eq!(tiers.steps[1].up_to, None);
-        assert_eq!(tiers.steps[1].input_token, Some(input * 2.0), "{model}");
-        assert!(
-            (tiers.steps[1].output_token.unwrap() - output * 1.5).abs() < 1e-15,
-            "{model}"
-        );
-        assert_eq!(
-            tiers.steps[1].cache_input_token,
-            Some(cache * 2.0),
-            "{model}"
-        );
-        assert_eq!(
-            tiers.steps[1].cache_write_input_token,
-            Some(write * 2.0),
-            "{model}"
-        );
+        assert!(close(tiers.steps[1].input_token, input * 2.0), "{model}");
+        assert!(close(tiers.steps[1].output_token, output * 1.5), "{model}");
+        assert!(close(tiers.steps[1].cache_input_token, cache * 2.0), "{model}");
+        assert!(close(tiers.steps[1].cache_write_input_token, write * 2.0), "{model}");
     }
 
-    let claude = catalog.provider_rules("claude").unwrap();
-    let haiku = claude
-        .model_pricing
-        .iter()
-        .find(|rule| rule.id.as_deref() == Some("claude-haiku-5-5"))
-        .unwrap();
-    let tiers = haiku.pricing.tiers.as_ref().unwrap();
+    let astra = price(&catalog, "openai", None, "gpt-6.3-astra");
+    let pinned = crate::execution::PinnedPricingSnapshot::from_pricing(
+        &astra,
+        None,
+        std::time::SystemTime::now(),
+    )
+    .unwrap()
+    .unwrap();
+    for (tokens, expected) in [(272_000, 2.216), (272_001, 4.412016)] {
+        let cost = pinned
+            .completion_cost(&buckyos_api::AiUsage {
+                input_tokens: Some(tokens),
+                output_tokens: Some(1_000),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!((cost.amount - expected).abs() < 1e-12, "{tokens}");
+    }
+
+    let healthcare = price(&catalog, "openai", None, "gpt-6.3-astra-healthcare");
+    assert!(close(healthcare.input_token, 8e-6));
+    assert!(close(healthcare.output_token, 4e-5));
+    assert!(close(healthcare.cache_input_token, 4e-7));
+    assert!(close(healthcare.cache_write_input_token, 1e-5));
+    assert!(healthcare.tiers.is_none());
+
+    let haiku = price(&catalog, "claude", None, "claude-haiku-5-5");
+    let tiers = haiku.tiers.as_ref().unwrap();
     assert_eq!(tiers.dimension, crate::catalog::TierDimension::InputTokens);
     assert_eq!(tiers.mode, crate::catalog::TierMode::Volume);
     assert_eq!(tiers.steps[0].up_to, Some(100_001));
-    assert_eq!(tiers.steps[0].input_token, Some(1e-7));
-    assert_eq!(tiers.steps[0].output_token, Some(5e-7));
-    assert_eq!(tiers.steps[0].cache_input_token, Some(1e-8));
-    assert_eq!(tiers.steps[0].cache_write_input_token, Some(1.25e-7));
-    assert_eq!(tiers.steps[0].cache_write_1h_input_token, Some(2e-7));
+    assert!(close(tiers.steps[0].input_token, 1e-7));
+    assert!(close(tiers.steps[0].output_token, 5e-7));
+    assert!(close(tiers.steps[0].cache_input_token, 1e-8));
+    assert!(close(tiers.steps[0].cache_write_input_token, 1.25e-7));
+    assert!(close(tiers.steps[0].cache_write_1h_input_token, 2e-7));
     assert_eq!(tiers.steps[1].up_to, None);
-    assert_eq!(tiers.steps[1].input_token, Some(5e-7));
-    assert_eq!(tiers.steps[1].output_token, Some(2.5e-6));
-    assert_eq!(tiers.steps[1].cache_input_token, Some(5e-8));
-    assert_eq!(tiers.steps[1].cache_write_input_token, Some(6.25e-7));
-    assert_eq!(tiers.steps[1].cache_write_1h_input_token, Some(1e-6));
+    assert!(close(tiers.steps[1].input_token, 5e-7));
+    assert!(close(tiers.steps[1].output_token, 2.5e-6));
+    assert!(close(tiers.steps[1].cache_input_token, 5e-8));
+    assert!(close(tiers.steps[1].cache_write_input_token, 6.25e-7));
+    assert!(close(tiers.steps[1].cache_write_1h_input_token, 1e-6));
     let pricing = crate::execution::PinnedPricingSnapshot::from_pricing(
-        &haiku.pricing,
+        &haiku,
         None,
         std::time::SystemTime::now(),
     )
@@ -1713,34 +2347,21 @@ fn corrected_provider_prices_match_official_billing_dimensions() {
         .unwrap();
     assert!((high.amount - 0.1025).abs() < 1e-12);
 
-    let agent_plan = catalog.provider_rules("doubao-agent-plan").unwrap();
-    assert!(agent_plan.model_pricing.is_empty());
+    assert!(catalog.provider_pricing("doubao-agent-plan").is_none());
 
-    let seedream = catalog
-        .resolve_provider_rule(
-            "doubao",
-            "doubao-seedream-4-0-20260415",
-            &Default::default(),
-        )
-        .unwrap();
-    let seedream = seedream.unwrap().action.pricing.unwrap();
+    let seedream = price(&catalog, "doubao", None, "doubao-seedream-4-0-20260415");
     assert_eq!(seedream.unit, Some(crate::catalog::PricingUnit::Image));
-    assert_eq!(seedream.amount, Some(0.2));
-    let doubao = catalog.provider_rules("doubao").unwrap();
-    assert!(doubao
-        .model_pricing
-        .iter()
-        .all(|rule| rule.id.as_deref() != Some("doubao-seed-tts-2.0")));
+    assert!(close(seedream.amount, 0.2));
+    // The speech models are priced by Doubao Speech, never by the Ark card.
+    assert!(inventory_price(&catalog, "doubao", None, "doubao-seed-tts-2.0").is_none());
+    assert!(close(
+        price(&catalog, "doubao-speech", None, "doubao-seed-tts-2.0").amount,
+        3e-4
+    ));
 
-    let fal = catalog.provider_rules("fal").unwrap();
-    let rembg = fal
-        .model_pricing
-        .iter()
-        .find(|rule| rule.id.as_deref() == Some("fal-ai/imageutils/rembg"))
-        .unwrap();
-    assert_eq!(rembg.pricing.amount, Some(0.0));
+    let rembg = price(&catalog, "fal", None, "fal-ai/imageutils/rembg");
+    assert_eq!(rembg.amount, Some(0.0));
 
-    let gemini = catalog.provider_rules("gemini").unwrap();
     // The Veo 3.1 previews were shut down on the Gemini API on 2026-10-22; they
     // must not linger as priced entries that discovery can still advertise.
     for retired in [
@@ -1749,49 +2370,27 @@ fn corrected_provider_prices_match_official_billing_dimensions() {
         "veo-3.1-lite-generate-preview",
     ] {
         assert!(
-            gemini
-                .model_pricing
-                .iter()
-                .all(|rule| rule.id.as_deref() != Some(retired)),
+            catalog.relative_pricing("gemini", retired).is_none(),
             "{retired} is retired but still carries pricing"
         );
     }
-    let omni = gemini
-        .model_pricing
-        .iter()
-        .find(|rule| rule.id.as_deref() == Some("gemini-omni-1.1-flash"))
-        .unwrap();
-    assert_eq!(omni.pricing.input_token, Some(1.5e-6));
-    assert_eq!(omni.pricing.output_token, Some(9e-6));
+    let omni = price(&catalog, "gemini", None, "gemini-omni-1.1-flash");
+    assert!(close(omni.input_token, 1.5e-6));
+    assert!(close(omni.output_token, 9e-6));
 
-    let kimi = catalog.provider_rules("kimi").unwrap();
-    let k3 = kimi
-        .model_pricing
-        .iter()
-        .find(|rule| rule.pricing.cache_write_input_token == Some(2e-5))
-        .unwrap();
-    assert_eq!(k3.pricing.cache_write_input_token, Some(2e-5));
-    assert_eq!(k3.pricing.cache_write_1h_input_token, Some(4e-5));
+    let k3 = price(&catalog, "kimi", Some("china"), "kimi-k3");
+    assert!(close(k3.cache_write_input_token, 2e-5));
+    assert!(close(k3.cache_write_1h_input_token, 4e-5));
 
-    let minimax = catalog.provider_rules("minimax").unwrap();
-    let h3 = minimax
-        .model_pricing
-        .iter()
-        .find(|rule| rule.pricing.rules.iter().any(|rule| rule.amount == 0.8))
-        .unwrap();
-    assert_eq!(h3.pricing.amount, Some(0.5));
-    assert!(h3.pricing.rules.iter().any(|rule| rule.amount == 0.8));
+    let h3 = price(&catalog, "minimax", Some("china"), "MiniMax-H3");
+    assert!(close(h3.amount, 0.5));
+    assert!(h3.rules.iter().any(|rule| close(Some(rule.amount), 0.8)));
     assert_eq!(
-        h3.pricing.source_url.as_deref(),
+        h3.source_url.as_deref(),
         Some("https://platform.minimaxi.com/docs/guides/pricing-paygo")
     );
-
-    let h3_max = minimax
-        .model_pricing
-        .iter()
-        .find(|rule| rule.pricing.rules.iter().any(|rule| rule.amount == 0.33))
-        .unwrap();
-    assert!(h3_max.pricing.rules.iter().any(|rule| rule.amount == 0.33));
+    let h3_max = price(&catalog, "minimax", Some("china"), "MiniMax-H3-Max");
+    assert!(h3_max.rules.iter().any(|rule| close(Some(rule.amount), 0.33)));
 }
 
 #[test]
@@ -1802,13 +2401,9 @@ fn domestic_currency_never_matches_global_and_minimax_vision_matches_contract() 
         ("minimax", "MiniMax-M3"),
         ("kimi", "kimi-k3"),
     ] {
-        let context = BTreeMap::from([("region".into(), json!("global"))]);
-        let pricing = catalog
-            .resolve_provider_rule(provider, model, &context)
-            .unwrap()
-            .and_then(|rule| rule.action.pricing);
+        let pricing = inventory_price(&catalog, provider, Some("global"), model);
         assert!(
-            pricing.is_none_or(|pricing| pricing.currency != "CNY"),
+            pricing.is_none_or(|pricing| pricing.value.currency != "CNY"),
             "{provider}/{model}"
         );
     }
@@ -1860,7 +2455,7 @@ fn custom_base_urls_override_inherited_operation_endpoints_and_policy_region_is_
     let binding = registry
         .resolve(BuiltinProviderRequest {
             provider_profile_id: "doubao-agent-plan",
-            protocol_adapter_id: "doubao-responses",
+            protocol_clients: &[],
             auth_mode: ProviderAuthMode::ApiKey,
             credential_kind: None,
             configured_inventory: None,
@@ -1940,7 +2535,6 @@ fn custom_base_urls_override_inherited_operation_endpoints_and_policy_region_is_
 
 #[test]
 fn all_builtin_prices_with_supported_units_can_complete_finance() {
-    use crate::catalog::PricingUnit;
     let catalog = catalog();
     let usage = buckyos_api::AiUsage {
         input_tokens: Some(100),
@@ -1951,14 +2545,13 @@ fn all_builtin_prices_with_supported_units_can_complete_finance() {
         audio_seconds: Some(1.0),
         video_seconds: Some(1.0),
         characters: Some(1),
+        compute_seconds: Some(1.0),
+        megapixels: Some(1.0),
         ..Default::default()
     };
-    for provider in catalog.known_providers() {
-        let Some(rules) = catalog.provider_rules(&provider.provider_profile_id) else {
-            continue;
-        };
-        for (index, entry) in rules.model_pricing.iter().enumerate() {
-            let price = &entry.pricing;
+    for driver in catalog.model_drivers() {
+        for (index, relative) in driver.relative_pricing.iter().enumerate() {
+            let price = &crate::catalog::pricing_from_relative(relative, 1.0, "USD");
             let mut usage = usage.clone();
             let first_tier = price.tiers.as_ref().and_then(|tiers| tiers.steps.first());
             if price.has_token_rates() {
@@ -1996,18 +2589,11 @@ fn all_builtin_prices_with_supported_units_can_complete_finance() {
             )
             .unwrap()
             .unwrap();
-            if matches!(
-                price.unit,
-                Some(PricingUnit::Second | PricingUnit::Megapixel)
-            ) {
-                assert!(pinned.completion_cost(&usage).is_none());
-            } else {
-                assert!(
-                    pinned.completion_cost(&usage).is_some(),
-                    "{} pricing[{index}] cannot be billed",
-                    provider.provider_profile_id
-                );
-            }
+            assert!(
+                pinned.completion_cost(&usage).is_some(),
+                "{} relative_pricing[{index}] cannot be billed",
+                driver.model_driver_id
+            );
         }
     }
 }
@@ -2095,12 +2681,12 @@ fn qwen_media_protocol_fixtures_resolve_to_routable_inventory() {
     let registry = builtin_provider_registry(&catalog).unwrap();
     let profile = registry
         .profiles()
-        .find(|profile| profile.provider_profile_id == "qwen")
+        .find(|profile| profile.provider_profile_id == "bailian")
         .unwrap();
     let ids = ["wanx2.1-t2i-turbo", "qwen-image-edit", "wan2.6-t2v"];
     let inventory = InventoryBuilder::build(
         profile,
-        &instance(profile, "qwen"),
+        &instance(profile, "bailian"),
         discovery(&[
             "qwen3.8-flash",
             "deepseek-v4-flash",
@@ -2133,7 +2719,7 @@ fn qwen_media_protocol_fixtures_resolve_to_routable_inventory() {
             .iter()
             .find(|item| item.provider_model_id == "qwen3.8-flash")
             .unwrap()
-            .operations["llm"],
+            .operation_ids()["llm"],
         "responses.create"
     );
     assert_eq!(
@@ -2142,7 +2728,7 @@ fn qwen_media_protocol_fixtures_resolve_to_routable_inventory() {
             .iter()
             .find(|item| item.provider_model_id == "deepseek-v4-flash")
             .unwrap()
-            .operations["llm"],
+            .operation_ids()["llm"],
         "chat.completions.create"
     );
     for model in ["deepseek-v4-flash"] {
@@ -2172,7 +2758,7 @@ fn qwen_media_protocol_fixtures_resolve_to_routable_inventory() {
                 .iter()
                 .find(|item| item.provider_model_id == model)
                 .unwrap()
-                .operations["vision.caption"],
+                .operation_ids()["vision.caption"],
             "chat.completions.create"
         );
     }
@@ -2188,5 +2774,116 @@ fn qwen_media_protocol_fixtures_resolve_to_routable_inventory() {
             .unwrap()
             .api_types
             .contains(&api));
+    }
+}
+
+#[test]
+fn doubao_november_inventory_resolves_official_models_and_operations() {
+    let catalog = catalog();
+    let providers = builtin_provider_registry(&catalog).unwrap();
+    for (provider_id, channel_id, origin_id, api_type, operation) in [
+        (
+            "doubao",
+            "doubao-seedream-5-0-flash-260915",
+            "doubao-seedream-5.0-flash",
+            "image.txt2img",
+            "ark.images.generate",
+        ),
+        (
+            "doubao",
+            "kimi-k3-1-pro-261024",
+            "kimi-k3.1-pro",
+            "llm",
+            "responses.create",
+        ),
+        (
+            "doubao",
+            "deepseek-v4-1-flash-261017",
+            "deepseek-v4.1-flash",
+            "llm",
+            "responses.create",
+        ),
+        (
+            "doubao",
+            "deepseek-v4-1-flash-economy-261017",
+            "deepseek-v4.1-flash-economy",
+            "llm",
+            "responses.create",
+        ),
+        (
+            "doubao",
+            "doubao-seedream-5-5-261028",
+            "doubao-seedream-5.5",
+            "image.img2img",
+            "ark.images.generate",
+        ),
+        (
+            "doubao",
+            "doubao-seedance-2-5-flash-261115",
+            "doubao-seedance-2.5-flash",
+            "video.edit",
+            "ark.contents.generate",
+        ),
+        (
+            "doubao-speech",
+            "doubao-seed-asr-2.0-idle",
+            "doubao-seed-asr-2.0-idle",
+            "audio.asr",
+            "asr.recognize.idle.submit",
+        ),
+    ] {
+        let profile = providers
+            .profiles()
+            .find(|p| p.provider_profile_id == provider_id)
+            .unwrap();
+        let inventory = InventoryBuilder::build(
+            profile,
+            &instance(profile, provider_id),
+            discovery(&[channel_id]),
+            &catalog,
+            &providers.codecs(),
+        )
+        .unwrap();
+        let model = inventory
+            .models
+            .iter()
+            .find(|m| m.provider_model_id == channel_id)
+            .unwrap();
+        assert_eq!(model.origin_model_id, origin_id);
+        assert_eq!(
+            model.operation_ids().get(api_type).map(String::as_str),
+            Some(operation)
+        );
+        if channel_id == "doubao-seedance-2-5-flash-261115" {
+            let video = &model.capabilities["video_generation"];
+            assert_eq!(video["references"]["image"]["max"], 10);
+            assert_eq!(video["references"]["video"]["max"], 5);
+            assert_eq!(video["references"]["audio"]["max"], 5);
+            assert_eq!(video["output"]["durations"]["max"], 30);
+            assert_eq!(video["output"]["resolutions"].as_array().unwrap().len(), 2);
+        }
+    }
+}
+
+/// A price belongs to a Provider URL: every URL a built-in price item names
+/// is one its Known Provider declares (`{workspace}` hosts as `*`).
+#[test]
+fn price_items_name_only_official_provider_urls() {
+    let catalog = catalog();
+    for file in crate::catalog::pulled_pricing_files() {
+        let item: Value = serde_json::from_slice(&file.contents).unwrap();
+        let profile = item["provider_profile_id"].as_str().unwrap();
+        let known = catalog.resolve_provider_configuration(profile).unwrap();
+        let official = std::iter::once(known.default_base_url.clone())
+            .chain(known.connection.region_base_urls.values().cloned())
+            .chain(known.connection.operation_base_urls.values().cloned())
+            .map(|url| url.replace("{workspace}", "*").trim_end_matches('/').to_owned())
+            .collect::<BTreeSet<_>>();
+        for entry in item["pricing_basis"].as_array().unwrap() {
+            for url in entry["base_urls"].as_array().unwrap() {
+                let url = url.as_str().unwrap().trim_end_matches('/');
+                assert!(official.contains(url), "{profile}: {url} is not an official URL");
+            }
+        }
     }
 }

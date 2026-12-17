@@ -4,7 +4,10 @@ import { isMockRuntime } from '../runtime'
 import type { ModelCatalog } from '../app/ai-center/datamodel/model-catalog'
 import { mockModelCatalog } from '../app/ai-center/mock/model-catalog'
 import { MockDataStore } from '../app/ai-center/mock/store'
+import { fetchCurrentAccount } from './account'
+import { isPrivilegedUserType } from './user_type'
 import { MockRoutingWorld } from '../app/ai-center/mock/routing'
+import { mockUsecaseWorld } from '../app/ai-center/mock/usecases'
 import type {
   AiccEvent,
   AiccEventFeed,
@@ -16,7 +19,17 @@ import type {
   RoutingWorkspace,
 } from '../app/ai-center/datamodel/routing'
 import { normalizeFinanceTotals } from '../app/ai-center/datamodel/transforms'
+import { toUsecaseRequirement, type UsecaseCoverageChange } from '../app/ai-center/datamodel/usecases'
 import { toAiccRpcCallOptions } from './aicc_rpc_options'
+import {
+  MockMetadataFeed,
+  toMetadataFeedCheckNow,
+  toMetadataFeedStatus,
+  toMetadataItemsList,
+  type MetadataFeedCheckNow,
+  type MetadataFeedStatus,
+  type MetadataItemsList,
+} from './aicc_metadata_feed'
 import { parseProviderAdvancedRules, toProviderInstanceRules } from './provider_model_selection'
 import type {
   AIStatus,
@@ -31,12 +44,16 @@ import type {
   ModelMetadata,
   PricingMode,
   ProviderConfig,
+  ProviderProbeResult,
+  ProviderProbeStatus,
+  ProviderProtocolAdapter,
   ProviderSetupCatalog,
   ProviderRuntimeType,
   ProviderSetupGroup,
   ProviderStatus,
   ProviderType,
   ProviderView,
+  RouteFallback,
   RouteTrace,
   SelectableInventoryModel,
   RoutePolicy,
@@ -59,7 +76,12 @@ export type {
   LogicalNode,
   ModelMetadata,
   ProviderView,
-  ProtocolFamilyOption,
+  ProtocolClientOption,
+  ProviderClientCredential,
+  ProviderProbeClient,
+  ProviderProbeResult,
+  ProviderProbeStatus,
+  ProviderProtocolAdapter,
   ProviderSetupCatalog,
   ProviderType,
   RoutePolicy,
@@ -79,6 +101,8 @@ const EMPTY_USAGE_SUMMARY: UsageSummary = {
   total_requests: 0,
   finance_totals: [],
   finance_complete: true,
+  credit_total: '0',
+  credit_complete: true,
   today_tokens: 0,
   this_month_tokens: 0,
   by_api_namespace: {
@@ -122,24 +146,49 @@ const EMPTY_SNAPSHOT: StoreSnapshot = {
     inventory_ok: false,
   },
   settingsRevision: 0,
+  usecaseRequirements: {},
 }
 
-const BUILTIN_PROVIDER_NAMES: Array<[ProviderType, string, string, string]> = [
-  ['sn', 'SN Router', 'https://sn.buckyos.ai/api/v1/ai', 'sn-openai'],
-  ['openai', 'OpenAI', 'https://api.openai.com/v1', 'openai-responses'],
+const BUILTIN_PROVIDER_NAMES: Array<[ProviderType, string, string, string, string[]?]> = [
+  ['sn', 'SN Router', 'https://sn.buckyos.ai/api/v1/ai', 'openai-responses', ['openai-chat-completions', 'openai-embeddings', 'openai-images', 'openai-audio', 'openai-videos']],
+  ['openai', 'OpenAI', 'https://api.openai.com/v1', 'openai-responses', ['openai-embeddings', 'openai-images', 'openai-audio', 'openai-videos']],
   ['claude', 'Anthropic Claude', 'https://api.anthropic.com/v1', 'claude-messages'],
-  ['gemini', 'Google Gemini', 'https://generativelanguage.googleapis.com/v1beta', 'gemini-interactions'],
+  ['gemini', 'Google Gemini', 'https://generativelanguage.googleapis.com/v1beta', 'gemini-interactions', ['gemini-generate-content']],
   ['fal', 'fal', 'https://queue.fal.run', 'fal-queue'],
-  ['openrouter', 'OpenRouter', 'https://openrouter.ai/api/v1', 'openrouter-responses'],
-  ['minimax', 'MiniMax', 'https://api.minimax.io/anthropic', 'minimax-messages'],
-  ['kimi', 'Moonshot Kimi', 'https://api.moonshot.ai/v1', 'kimi-chat'],
-  ['glm', 'Z.ai GLM', 'https://api.z.ai/api/paas/v4', 'glm-chat'],
-  ['deepseek', 'DeepSeek', 'https://api.deepseek.com', 'deepseek-responses'],
-  ['doubao', 'Doubao (Volcengine Ark Standard Account)', 'https://ark.cn-beijing.volces.com/api/v3', 'doubao-responses'],
-  ['doubao-speech', 'Doubao Speech (Volcengine Doubao Voice)', 'https://openspeech.bytedance.com/api/v3/tts', 'doubao-responses'],
-  ['doubao-agent-plan', 'Doubao (Volcengine Ark Agent Plan)', 'https://ark.cn-beijing.volces.com/api/plan/v3', 'doubao-responses'],
-  ['qwen', 'Qwen（阿里云百炼）', 'https://{workspace}.{region}.maas.aliyuncs.com/compatible-mode/v1', 'qwen-responses'],
+  ['openrouter', 'OpenRouter', 'https://openrouter.ai/api/v1', 'openrouter-responses', ['openai-chat-completions', 'openai-embeddings', 'openai-audio', 'rerank', 'openrouter-native']],
+  ['minimax', 'MiniMax', 'https://api.minimax.io/anthropic', 'legacy-claude-messages', ['minimax-media']],
+  ['kimi', 'Moonshot Kimi', 'https://api.moonshot.ai/v1', 'legacy-openai-chat-completions'],
+  ['glm', 'Z.ai GLM', 'https://api.z.ai/api/paas/v4', 'legacy-openai-chat-completions', ['openai-embeddings', 'openai-images', 'openai-audio', 'glm-video']],
+  ['deepseek', 'DeepSeek', 'https://api.deepseek.com', 'openai-responses'],
+  ['doubao', 'Doubao (Volcengine Ark Standard Account)', 'https://ark.cn-beijing.volces.com/api/v3', 'openai-responses', ['doubao-media', 'doubao-speech']],
+  ['doubao-speech', 'Doubao Speech (Volcengine Doubao Voice)', 'https://openspeech.bytedance.com/api/v3/tts', 'doubao-speech'],
+  ['doubao-agent-plan', 'Doubao (Volcengine Ark Agent Plan)', 'https://ark.cn-beijing.volces.com/api/plan/v3', 'openai-responses', ['doubao-media', 'doubao-speech']],
+  ['bailian', '阿里云百炼', 'https://{workspace}.{region}.maas.aliyuncs.com/compatible-mode/v1', 'bailian-responses', ['legacy-openai-chat-completions', 'bailian-media']],
+  ['zone-aicc', 'BuckyOS AICC', 'https://<zone>/kapi/aicc', 'aicc-krpc'],
+  ['buckyos-local', 'BuckyOS local models', 'http://127.0.0.1:3180/kapi/local-models/v1', 'openai-chat-completions', ['openai-embeddings', 'rerank']],
+  ['litellm', 'LiteLLM Proxy', 'http://127.0.0.1:4000/v1', 'openai-responses', ['openai-chat-completions', 'claude-messages', 'openai-embeddings', 'openai-images', 'openai-audio']],
+  ['cliproxyapi', 'CLIProxyAPI', 'http://127.0.0.1:8317/v1', 'openai-responses', ['legacy-openai-chat-completions', 'claude-messages', 'gemini-generate-content']],
+  ['lmstudio', 'LM Studio', 'http://127.0.0.1:1234/v1', 'legacy-openai-chat-completions', ['openai-embeddings']],
+  ['ollama', 'Ollama', 'http://127.0.0.1:11434/v1', 'legacy-openai-chat-completions', ['openai-embeddings']],
+  ['llama-cpp', 'llama.cpp (llama-server)', 'http://127.0.0.1:8080/v1', 'legacy-openai-chat-completions', ['openai-embeddings']],
+  ['vllm', 'vLLM', 'http://127.0.0.1:8000/v1', 'legacy-openai-chat-completions', ['openai-embeddings']],
+  ['sglang', 'SGLang', 'http://127.0.0.1:30000/v1', 'legacy-openai-chat-completions', ['openai-embeddings']],
+  ['localai', 'LocalAI', 'http://127.0.0.1:8080/v1', 'legacy-openai-chat-completions', ['openai-embeddings']],
+  ['xinference', 'Xinference', 'http://127.0.0.1:9997/v1', 'legacy-openai-chat-completions', ['openai-embeddings']],
 ]
+
+/** Self-hosted software and gateways (`ui_hints.category: "gateway"`); their key is optional. */
+const MOCK_GATEWAY_DESCRIPTIONS: Record<string, string> = {
+  litellm: 'LiteLLM proxy. Model aliases are matched through /model/info; only prices the administrator configured are used.',
+  cliproxyapi: 'CLIProxyAPI. Claude models use Messages and Gemini models use generateContent; other models use Responses.',
+  lmstudio: 'LM Studio local server. Models that are not loaded are loaded on demand.',
+  ollama: "Ollama. The context window shown is the model's limit; the server actually uses its num_ctx setting.",
+  'llama-cpp': 'llama.cpp llama-server. A model file name that does not match the catalog can be mapped in the Provider rules.',
+  vllm: 'vLLM OpenAI-compatible server.',
+  sglang: 'SGLang OpenAI-compatible server.',
+  localai: 'LocalAI OpenAI-compatible server.',
+  xinference: 'Xorbits Inference OpenAI-compatible server.',
+}
 
 const PROVIDER_INFLUENCE_ORDER = new Map<ProviderType, number>(
   BUILTIN_PROVIDER_NAMES.map(([profile], index) => [profile, index]),
@@ -166,8 +215,8 @@ function isDoubaoProfile(provider_profile_id: ProviderType): boolean {
 }
 
 const MOCK_PROVIDER_SETUP_CATALOG: ProviderSetupCatalog = {
-  catalog_revision: 1,
-  providers: BUILTIN_PROVIDER_NAMES.map(([provider_profile_id, display_name, base_url, protocol_adapter_id]) => ({
+  generation: 1,
+  providers: BUILTIN_PROVIDER_NAMES.map(([provider_profile_id, display_name, base_url, protocol_adapter_id, extra_protocol_adapters = []]) => ({
     provider_profile_id,
     display_name,
     base_url,
@@ -195,13 +244,14 @@ const MOCK_PROVIDER_SETUP_CATALOG: ProviderSetupCatalog = {
         } as Record<string, string>
       : undefined,
     protocol_adapter_id,
+    extra_protocol_adapters,
     discovery_behavior_id: provider_profile_id === 'doubao-speech' || provider_profile_id === 'fal'
       ? 'catalog-only'
-      : `${provider_profile_id}-models`,
+      : provider_profile_id === 'zone-aicc' ? 'aicc-models' : `${provider_profile_id}-models`,
     provider_rules_id: provider_profile_id,
     rules_catalog: {
       format: 'buckyos.aicc.provider-rules-catalog', schema_version: 1, schema_revision: 1,
-      revision_seq: 1, provider_profile_id, models: [], patterns: [{ match: '*',
+      provider_profile_id, models: [], patterns: [{ match: '*',
         ...(provider_profile_id === 'openrouter' ? { operations: { llm: 'responses.create' } } : {}),
       }],
       model_driver_overrides: provider_profile_id === 'deepseek'
@@ -217,7 +267,12 @@ const MOCK_PROVIDER_SETUP_CATALOG: ProviderSetupCatalog = {
           ? { selectable_inventory_models: MOCK_DOUBAO_SPEECH_MODELS }
           : {}),
       }
-      : {},
+      : MOCK_GATEWAY_DESCRIPTIONS[provider_profile_id]
+        ? { category: 'gateway', description: MOCK_GATEWAY_DESCRIPTIONS[provider_profile_id], credential: { kind: 'bearer', required: false } }
+        : {},
+    category: MOCK_GATEWAY_DESCRIPTIONS[provider_profile_id] ? 'gateway' : undefined,
+    description: MOCK_GATEWAY_DESCRIPTIONS[provider_profile_id],
+    credential_optional: Boolean(MOCK_GATEWAY_DESCRIPTIONS[provider_profile_id]),
     setup_group: isDoubaoProfile(provider_profile_id) ? doubaoSetupGroup(provider_profile_id) : undefined,
     endpoint_hints: provider_profile_id === 'openrouter'
       ? {
@@ -226,7 +281,7 @@ const MOCK_PROVIDER_SETUP_CATALOG: ProviderSetupCatalog = {
         eu: { label: 'European Union', description: 'OpenRouter Business or Enterprise plan required.' },
       }
       : {} as KnownProviderProfile['endpoint_hints'],
-    connection_fields: provider_profile_id === 'qwen'
+    connection_fields: provider_profile_id === 'bailian'
       ? {
         region: { mode: 'optional', default_value: 'cn-beijing', allowed_values: ['cn-beijing', 'ap-southeast-1', 'us-east-1', 'eu-central-1', 'ap-northeast-1'] },
         workspace: { mode: 'required', allowed_values: [] },
@@ -242,12 +297,20 @@ const MOCK_PROVIDER_SETUP_CATALOG: ProviderSetupCatalog = {
           ? { policy_region: { mode: 'optional', default_value: 'unknown', allowed_values: ['unknown', 'cn', 'other'] } }
           : {},
   })),
-  protocol_families: [
-    { protocol_family_id: 'openai', protocol_adapter_id: 'openai-chat-completions', display_name: 'OpenAI Chat Completions' },
-    { protocol_family_id: 'openai', protocol_adapter_id: 'openai-responses', display_name: 'OpenAI Responses' },
-    { protocol_family_id: 'claude', protocol_adapter_id: 'claude-messages', display_name: 'Claude compatible' },
-    { protocol_family_id: 'gemini', protocol_adapter_id: 'gemini-interactions', display_name: 'Gemini compatible' },
-  ],
+  protocol_clients: [
+    ['openai', 'legacy-openai-chat-completions', '{base}'],
+    ['openai', 'openai-chat-completions', '{base}'],
+    ['openai', 'openai-responses', '{base}'],
+    ['claude', 'legacy-claude-messages', '{base}'],
+    ['claude', 'claude-messages', '{base}'],
+    ['gemini', 'gemini-generate-content', '{base}'],
+    ['openai', 'openai-embeddings', '{base}'],
+    ['openai', 'openai-images', '{base}'],
+    ['openai', 'openai-audio', '{base}'],
+    ['openai', 'openai-videos', '{base}'],
+  ].map(([protocol_family_id, protocol_adapter_id, default_base_url]) => ({
+    protocol_family_id, protocol_adapter_id, default_base_url, display_name: protocolClientLabel(protocol_adapter_id),
+  })),
 }
 
 type Listener = () => void
@@ -307,7 +370,6 @@ interface RawLogicalDefinition {
   kind?: unknown
   api_type?: unknown
   min_line?: unknown
-  fallback?: unknown
   route_policy?: unknown
   scheduler_profile?: unknown
 }
@@ -328,6 +390,8 @@ interface RawUsageAggregate {
   finance_amount?: unknown
   finance_totals?: unknown[]
   finance_complete?: unknown
+  credit_total?: unknown
+  credit_complete?: unknown
 }
 
 interface RawProviderInstanceView {
@@ -340,11 +404,13 @@ interface RawProviderInstanceView {
   provider_type?: unknown
   provider_profile_id?: unknown
   protocol_adapter_id?: unknown
+  protocol_adapters?: unknown
   base_url?: unknown
   enabled?: unknown
   auth?: unknown
   inventory?: unknown
   health?: unknown
+  marked_faulty?: unknown
 }
 
 interface RawProviderListResponse {
@@ -354,7 +420,7 @@ interface RawProviderListResponse {
 }
 
 interface RawProviderCatalogResponse {
-  catalog_revision?: unknown
+  generation?: unknown
   providers?: unknown[]
 }
 
@@ -376,6 +442,7 @@ interface RawUsageBucketedRow {
 interface RawUsageEvent {
   event_id?: unknown
   tenant_id?: unknown
+  user_id?: unknown
   caller_app_id?: unknown
   task_id?: unknown
   capability?: unknown
@@ -387,14 +454,21 @@ interface RawUsageEvent {
   total_tokens?: unknown
   request_units?: unknown
   finance_snapshot_json?: unknown
+  credit?: unknown
+  credit_status?: unknown
+  subjects?: unknown
+  fallback_from?: unknown
   created_at_ms?: unknown
 }
 
 interface RawUsageQueryResponse {
   total?: RawUsageAggregate
   grouped?: RawUsageGroupedRow[]
+  next_group_offset?: unknown
+  total_count?: unknown
   buckets?: RawUsageBucketedRow[]
   events?: RawUsageEvent[]
+  execution_states?: Record<string, unknown>
   next_cursor?: unknown
 }
 
@@ -416,25 +490,32 @@ interface AiccDataProvider {
   updateProviderKey(provider: ProviderView, apiKey: string): Promise<void>
   updateProviderRules(provider: ProviderView, draft: Partial<WizardDraft>): Promise<void>
   setProviderEnabled(provider: ProviderView, enabled: boolean): Promise<void>
+  setProviderMarkedFaulty(provider: ProviderView, marked: boolean): Promise<void>
   setProviderWeight(providerInstanceName: string, weight: number): Promise<void>
   validateConnection(draft: WizardDraft): Promise<ValidationResult>
+  probeProvider(baseUrl: string, apiKey: string): Promise<ProviderProbeResult>
   getUsageSummary(): UsageSummary
   getUsageTrend(granularity?: string): UsageTrendPoint[]
+  queryUsageTotals(scope: UsageScope): Promise<UsageTotals>
+  queryUsageBreakdown(scope: UsageScope, dimension: UsageBreakdownDimension, page: UsageBreakdownPageQuery): Promise<UsageBreakdownPage>
+  queryUsageFilteredTotal(params: UsageFilteredTotalQuery): Promise<UsageAmount>
   queryUsageEvents(params: UsageEventsQuery): Promise<UsageEventsPage>
-  fetchRoutingWorkspace(): Promise<RoutingWorkspace>
+  fetchRoutingWorkspace(view?: string): Promise<RoutingWorkspace>
   getRoutingState(): Promise<RoutingState>
-  previewRoute(path: string): Promise<RoutePreview>
+  previewRoute(path: string, view?: string): Promise<RoutePreview>
   saveRoutingCommands(commands: RoutingCommand[], expectedRevision: number): Promise<RoutingState>
   listEvents(limit: number): Promise<AiccEventFeed>
   queryRouteTraces(params: RouteTracesQuery): Promise<RouteTracesPage>
-  getCloudUpdateSettings(): Promise<CloudUpdateSettings>
-  setCloudUpdateSettings(settings: CloudUpdateSettingsUpdate): Promise<CloudUpdateSettings>
+  getMetadataFeedStatus(): Promise<MetadataFeedStatus>
+  checkMetadataFeedNow(): Promise<MetadataFeedCheckNow>
+  listMetadataItems(): Promise<MetadataItemsList>
 }
 
 export interface AICCMgr {
   subscribe(listener: Listener): () => void
   getSnapshot(): StoreSnapshot
   getSnapshotVersion(): number
+  notifyPolicyChanged(): void
   refresh(): Promise<void>
   fetchProviderSetupCatalog(): Promise<ProviderSetupCatalog>
   fetchProviderRuleOptions(): Promise<ProviderRuleOptions>
@@ -442,53 +523,93 @@ export interface AICCMgr {
   fetchModelCatalog(): Promise<ModelCatalog>
   getUsageSummary(): UsageSummary
   getUsageTrend(granularity?: string): UsageTrendPoint[]
+  queryUsageTotals(scope: UsageScope): Promise<UsageTotals>
+  queryUsageBreakdown(scope: UsageScope, dimension: UsageBreakdownDimension, page: UsageBreakdownPageQuery): Promise<UsageBreakdownPage>
+  queryUsageFilteredTotal(params: UsageFilteredTotalQuery): Promise<UsageAmount>
   addProvider(draft: WizardDraft): Promise<ProviderView>
   deleteProvider(id: string): Promise<void>
   refreshProviderModels(id: string): Promise<void>
   updateProviderKey(provider: ProviderView, apiKey: string): Promise<void>
   updateProviderRules(provider: ProviderView, draft: Partial<WizardDraft>): Promise<void>
   setProviderEnabled(provider: ProviderView, enabled: boolean): Promise<void>
+  setProviderMarkedFaulty(provider: ProviderView, marked: boolean): Promise<void>
   setProviderRoutingWeight(providerInstanceName: string, weight: number): Promise<void>
   validateConnection(draft: WizardDraft): Promise<ValidationResult>
+  /** `provider.probe`: which protocol clients the endpoint serves; nothing is stored. */
+  probeProvider(baseUrl: string, apiKey: string): Promise<ProviderProbeResult>
   queryUsageEvents(params: UsageEventsQuery): Promise<UsageEventsPage>
-  fetchRoutingWorkspace(): Promise<RoutingWorkspace>
+  fetchRoutingWorkspace(view?: string): Promise<RoutingWorkspace>
   getRoutingState(): Promise<RoutingState>
-  previewRoute(path: string): Promise<RoutePreview>
+  previewRoute(path: string, view?: string): Promise<RoutePreview>
   saveRoutingCommands(commands: RoutingCommand[], expectedRevision: number): Promise<RoutingState>
   listEvents(limit: number): Promise<AiccEventFeed>
   queryRouteTraces(params: RouteTracesQuery): Promise<RouteTracesPage>
-  getCloudUpdateSettings(): Promise<CloudUpdateSettings>
-  setCloudUpdateSettings(settings: CloudUpdateSettingsUpdate): Promise<CloudUpdateSettings>
+  getMetadataFeedStatus(): Promise<MetadataFeedStatus>
+  checkMetadataFeedNow(): Promise<MetadataFeedCheckNow>
+  listMetadataItems(): Promise<MetadataItemsList>
 }
 
-export interface CloudUpdateSettings {
-  enabled: boolean
-  sourceUrl?: string
-  sourceConfigured: boolean
-  intervalSecs: number
-  status: CloudUpdateStatus
-  activeRevision?: number
-  lastAttemptAtMs?: number
-  lastSuccessAtMs?: number
-  lastError?: string
-  consecutiveFailures: number
-}
-
-export type CloudUpdateStatus = 'disabled' | 'idle' | 'updating' | 'healthy' | 'degraded' | 'error'
-
-export interface CloudUpdateSettingsUpdate {
-  enabled: boolean
-  sourceUrl?: string
-  intervalSecs?: number
-}
+export type { MetadataFeedCheckNow, MetadataFeedStatus, MetadataItemsList } from './aicc_metadata_feed'
 
 export interface UsageTimeRange {
   startTimeMs: number
   endTimeMs: number
 }
 
+export interface UsageScope {
+  zoneWide?: boolean
+  userId?: string
+}
+
+/** Requests, tokens and charges of a set of usage events. */
+export interface UsageAmount {
+  total_tokens: number
+  total_requests: number
+  finance_totals: UsageSummary['finance_totals']
+  finance_complete: boolean
+  credit_total: string
+  credit_complete: boolean
+}
+
+/** The usage of a scope over the last 30 days, with today, this month and the daily trend. */
+export interface UsageTotals extends UsageAmount {
+  today_tokens: number
+  this_month_tokens: number
+  trend: UsageTrendPoint[]
+}
+
+/**
+ * What a usage breakdown groups by over the last 30 days: Provider instance, exact model, App, API type
+ * (namespace), user, and `type:*` / `group:*` subject (the user's groups at the time of each call;
+ * Zone-wide, administrators only).
+ */
+export type UsageBreakdownDimension = 'provider' | 'model' | 'app' | 'apiType' | 'user' | 'group'
+
+export interface UsageBreakdownRow extends UsageAmount {
+  key: string
+}
+
+/** Rows come largest first; `offset` is the previous page's `nextOffset`. */
+export interface UsageBreakdownPageQuery {
+  limit: number
+  offset?: number
+}
+
+export interface UsageBreakdownPage {
+  rows: UsageBreakdownRow[]
+  /** Absent when no more rows remain. */
+  nextOffset?: number
+}
+
+export interface UsageFilteredTotalQuery {
+  timeRange: UsageTimeRange
+  scope?: UsageScope
+  filters?: UsageEventsQuery['filters']
+}
+
 export interface UsageEventsQuery {
   timeRange: UsageTimeRange
+  scope?: UsageScope
   filters?: {
     providerModels?: string[]
     providerModelQuery?: string
@@ -496,6 +617,8 @@ export interface UsageEventsQuery {
     providerInstanceQuery?: string
     appIds?: string[]
     appQuery?: string
+    /** Only calls served by a usecase's "when unavailable" policy. */
+    fallbackOnly?: boolean
   }
   cursor?: string
   limit: number
@@ -541,7 +664,9 @@ export class SettingsRevisionConflictError extends Error {
 
 export function isSettingsRevisionConflict(error: unknown): error is SettingsRevisionConflictError {
   return error instanceof SettingsRevisionConflictError
-    || (error instanceof Error && error.message.includes('settings_revision_conflict'))
+    || parseSettingsConflict(error) !== null
+    // The mock routing world throws a plain Error.
+    || (error instanceof Error && error.message === 'settings_revision_conflict')
 }
 
 export class AICCModelStore implements AICCMgr {
@@ -564,6 +689,12 @@ export class AICCModelStore implements AICCMgr {
   getSnapshot = (): StoreSnapshot => this.snapshot
 
   getSnapshotVersion = (): number => this.snapshotVersion
+
+  /** Effective policy reads use this revision even when the Provider inventory is unchanged. */
+  notifyPolicyChanged() {
+    this.snapshotVersion++
+    this.emit()
+  }
 
   async refresh(): Promise<void> {
     const seq = ++this.refreshSeq
@@ -597,6 +728,18 @@ export class AICCModelStore implements AICCMgr {
 
   getUsageTrend(granularity = 'day'): UsageTrendPoint[] {
     return this.provider.getUsageTrend(granularity)
+  }
+
+  queryUsageTotals(scope: UsageScope): Promise<UsageTotals> {
+    return this.provider.queryUsageTotals(scope)
+  }
+
+  queryUsageBreakdown(scope: UsageScope, dimension: UsageBreakdownDimension, page: UsageBreakdownPageQuery): Promise<UsageBreakdownPage> {
+    return this.provider.queryUsageBreakdown(scope, dimension, page)
+  }
+
+  queryUsageFilteredTotal(params: UsageFilteredTotalQuery): Promise<UsageAmount> {
+    return this.provider.queryUsageFilteredTotal(params)
   }
 
   async addProvider(draft: WizardDraft): Promise<ProviderView> {
@@ -656,6 +799,16 @@ export class AICCModelStore implements AICCMgr {
     await this.refresh()
   }
 
+  async setProviderMarkedFaulty(provider: ProviderView, marked: boolean): Promise<void> {
+    try {
+      await this.provider.setProviderMarkedFaulty(provider, marked)
+    } catch (error) {
+      if (isSettingsRevisionConflict(error)) await this.refresh()
+      throw error
+    }
+    await this.refresh()
+  }
+
   async setProviderRoutingWeight(providerInstanceName: string, weight: number): Promise<void> {
     try {
       await this.provider.setProviderWeight(providerInstanceName, weight)
@@ -670,20 +823,24 @@ export class AICCModelStore implements AICCMgr {
     return this.provider.validateConnection(draft)
   }
 
+  probeProvider(baseUrl: string, apiKey: string): Promise<ProviderProbeResult> {
+    return this.provider.probeProvider(baseUrl, apiKey)
+  }
+
   queryUsageEvents(params: UsageEventsQuery): Promise<UsageEventsPage> {
     return this.provider.queryUsageEvents(params)
   }
 
-  fetchRoutingWorkspace(): Promise<RoutingWorkspace> {
-    return this.provider.fetchRoutingWorkspace()
+  fetchRoutingWorkspace(view?: string): Promise<RoutingWorkspace> {
+    return this.provider.fetchRoutingWorkspace(view)
   }
 
   getRoutingState(): Promise<RoutingState> {
     return this.provider.getRoutingState()
   }
 
-  previewRoute(path: string): Promise<RoutePreview> {
-    return this.provider.previewRoute(path)
+  previewRoute(path: string, view?: string): Promise<RoutePreview> {
+    return this.provider.previewRoute(path, view)
   }
 
   async saveRoutingCommands(commands: RoutingCommand[], expectedRevision: number): Promise<RoutingState> {
@@ -706,12 +863,16 @@ export class AICCModelStore implements AICCMgr {
     return this.provider.queryRouteTraces(params)
   }
 
-  getCloudUpdateSettings(): Promise<CloudUpdateSettings> {
-    return this.provider.getCloudUpdateSettings()
+  getMetadataFeedStatus(): Promise<MetadataFeedStatus> {
+    return this.provider.getMetadataFeedStatus()
   }
 
-  setCloudUpdateSettings(settings: CloudUpdateSettingsUpdate): Promise<CloudUpdateSettings> {
-    return this.provider.setCloudUpdateSettings(settings)
+  checkMetadataFeedNow(): Promise<MetadataFeedCheckNow> {
+    return this.provider.checkMetadataFeedNow()
+  }
+
+  listMetadataItems(): Promise<MetadataItemsList> {
+    return this.provider.listMetadataItems()
   }
 
   private emit() {
@@ -731,13 +892,20 @@ export function createAICCMgr(options: { useMock?: boolean } = {}): AICCMgr {
 class MockAiccProvider implements AiccDataProvider {
   private readonly store = new MockDataStore()
   private readonly routing = new MockRoutingWorld()
-  private cloudUpdateSettings: CloudUpdateSettings = {
-    enabled: false,
-    sourceConfigured: false,
-    intervalSecs: 3600,
-    status: 'disabled',
-    consecutiveFailures: 0,
+
+  constructor() {
+    mockUsecaseWorld().connect(
+      (level, kind, message, details) => this.routing.record(level, kind, message, details),
+      (snapshot) => this.routing.adjustedUsecaseModels(snapshot),
+    )
+    if (this.store.getSnapshot().providers.length > 0) {
+      this.routing.record('warning', 'unavailable_fallback', 'claude-sonnet-4.5@anthropic-work was unavailable; gpt-5.1@openai-main served the request', {
+        from: 'claude-sonnet-4.5@anthropic-work', to: 'gpt-5.1@openai-main', policy: 'next_model', reason: 'upstream returned 503', usecase: 'llm.code',
+      })
+    }
   }
+
+  private readonly metadataFeed = new MockMetadataFeed()
 
   fetchSnapshotSync(): StoreSnapshot {
     return this.store.getSnapshot()
@@ -772,10 +940,12 @@ class MockAiccProvider implements AiccDataProvider {
       operations: Object.entries(defaults).map(([api_type, operation_id]) => ({ operation_id, api_types: [api_type] })),
     })
     return toProviderRuleOptions(catalog, routing.directories, [
-      adapter('openai-responses', { llm: 'responses.create', 'image.txt2img': 'images.generate' }),
-      adapter('openai-chat-completions', { llm: 'chat.completions' }),
+      adapter('openai-responses', { llm: 'responses.create' }),
+      adapter('openai-chat-completions', { llm: 'chat.completions.create' }),
+      adapter('openai-embeddings', { 'embedding.text': 'embeddings.create' }),
+      adapter('openai-images', { 'image.txt2img': 'images.generate' }),
       adapter('claude-messages', { llm: 'messages.create' }),
-      adapter('gemini-interactions', { llm: 'interactions.create' }),
+      adapter('gemini-generate-content', { llm: 'models.generateContent' }),
     ])
   }
 
@@ -807,12 +977,29 @@ class MockAiccProvider implements AiccDataProvider {
     this.store.setProviderEnabled(provider.config.id, enabled)
   }
 
+  async setProviderMarkedFaulty(provider: ProviderView, marked: boolean): Promise<void> {
+    this.store.setProviderMarkedFaulty(provider.config.id, marked)
+    const name = provider.config.provider_instance_name
+    this.routing.record(marked ? 'warning' : 'info', marked ? 'provider_marked_faulty' : 'provider_fault_cleared',
+      marked ? `${name} was marked faulty: its usecases use their unavailable policy` : `${name} is no longer marked faulty`,
+      { provider_instance_name: name })
+  }
+
   async setProviderWeight(providerInstanceName: string, weight: number): Promise<void> {
     this.store.setProviderWeight(providerInstanceName, weight)
   }
 
+  async probeProvider(baseUrl: string, apiKey: string): Promise<ProviderProbeResult> {
+    await delay(300)
+    return this.store.probe(baseUrl, apiKey)
+  }
+
   async validateConnection(draft: WizardDraft): Promise<ValidationResult> {
-    return this.store.validateConnection(draft)
+    const result = this.store.validateConnection(draft)
+    if (!result.auth_valid || !result.base_url_reachable) return result
+    const before = this.store.getSnapshot()
+    const after = this.store.previewWithProvider(withProviderInstanceName(draft, before))
+    return { ...result, usecase_coverage: mockUsecaseWorld().coverage(before, after) }
   }
 
   getUsageSummary(): UsageSummary {
@@ -823,8 +1010,79 @@ class MockAiccProvider implements AiccDataProvider {
     return this.store.getUsageTrend()
   }
 
+  private async scopedUsageEvents(scope: UsageScope): Promise<StoreSnapshot['usageEvents']> {
+    const { mockCurrentAccount } = await import('./control_panel_mock')
+    const account = mockCurrentAccount()
+    if (!account) throw new Error('usage query requires an account')
+    if (scope.zoneWide && account.user_type !== 'admin' && account.user_type !== 'root') {
+      throw new Error('only an administrator may query usage of the whole Zone')
+    }
+    return this.store.getSnapshot().usageEvents.filter((event) =>
+      (scope.zoneWide || event.tenant_id === account.user_id)
+      && (!scope.userId || (event.user_id ?? event.tenant_id) === scope.userId),
+    )
+  }
+
+  async queryUsageTotals(scope: UsageScope): Promise<UsageTotals> {
+    const scopedEvents = await this.scopedUsageEvents(scope)
+    const timeRange = localTrailingDaysRange(30)
+    const events = scopedEvents.filter((event) => usageEventMatchesQuery(event, { timeRange }))
+    const current = this.store.getUsageSummary(scopedEvents)
+    return {
+      ...this.usageAmount(events),
+      today_tokens: current.today_tokens,
+      this_month_tokens: current.this_month_tokens,
+      trend: this.store.getUsageTrend(events),
+    }
+  }
+
+  async queryUsageBreakdown(scope: UsageScope, dimension: UsageBreakdownDimension, page: UsageBreakdownPageQuery): Promise<UsageBreakdownPage> {
+    const scopedEvents = await this.scopedUsageEvents(scope)
+    const timeRange = localTrailingDaysRange(30)
+    const events = scopedEvents.filter((event) => usageEventMatchesQuery(event, { timeRange }))
+    const keysOf = dimension === 'group' ? await this.subjectsOf() : (event: StoreSnapshot['usageEvents'][number]) => [mockBreakdownKey(event, dimension)]
+    const byKey = new Map<string, StoreSnapshot['usageEvents']>()
+    for (const event of events) {
+      for (const key of keysOf(event)) byKey.set(key, [...(byKey.get(key) ?? []), event])
+    }
+    const rows = [...byKey.entries()]
+      .map(([key, keyEvents]) => ({ key, ...this.usageAmount(keyEvents) }))
+      .sort((left, right) => right.total_tokens - left.total_tokens || right.total_requests - left.total_requests || left.key.localeCompare(right.key))
+    const offset = page.offset ?? 0
+    const end = offset + page.limit
+    return { rows: rows.slice(offset, end), nextOffset: end < rows.length ? end : undefined }
+  }
+
+  async queryUsageFilteredTotal(params: UsageFilteredTotalQuery): Promise<UsageAmount> {
+    const events = await this.scopedUsageEvents(params.scope ?? {})
+    return this.usageAmount(events.filter((event) => usageEventMatchesQuery(event, params)))
+  }
+
+  private usageAmount(events: StoreSnapshot['usageEvents']): UsageAmount {
+    const usage = this.store.getUsageSummary(events)
+    return {
+      total_tokens: usage.total_tokens,
+      total_requests: usage.total_requests,
+      finance_totals: usage.finance_totals,
+      finance_complete: usage.finance_complete,
+      credit_total: usage.credit_total,
+      credit_complete: usage.credit_complete,
+    }
+  }
+
+  /** Each event counts once per `type:*` / `group:*` subject of its user. */
+  private async subjectsOf(): Promise<(event: StoreSnapshot['usageEvents'][number]) => string[]> {
+    const { fetchUserList } = await import('./user_mgr')
+    const users = (await fetchUserList()).data?.users ?? []
+    const subjectsOf = new Map(users.map((user) => {
+      const type = user.user_type === 'root' || user.user_type === 'admin' ? 'admin' : user.user_type === 'limited' ? 'limited' : 'user'
+      return [user.user_id, [`type:${type}`, ...((user as { groups?: string[] }).groups ?? []).map((group) => `group:${group}`)]]
+    }))
+    return (event) => event.subjects ?? subjectsOf.get(event.user_id ?? event.tenant_id) ?? []
+  }
+
   async queryUsageEvents(params: UsageEventsQuery): Promise<UsageEventsPage> {
-    const events = this.store.getSnapshot().usageEvents
+    const events = await this.scopedUsageEvents(params.scope ?? {})
     const filtered = events
       .filter((event) => usageEventMatchesQuery(event, params))
       .sort((left, right) => new Date(right.timestamp).getTime() - new Date(left.timestamp).getTime())
@@ -853,9 +1111,16 @@ class MockAiccProvider implements AiccDataProvider {
     }
   }
 
-  async fetchRoutingWorkspace(): Promise<RoutingWorkspace> {
+  private async routingRows(snapshot: StoreSnapshot, view: string) {
+    const account = await fetchCurrentAccount()
+    const viewer = { user_id: account?.user_id ?? 'alice', admin: account ? isPrivilegedUserType(account.user_type) : true }
+    return mockUsecaseWorld().table(snapshot, viewer, { view }).rows
+  }
+
+  async fetchRoutingWorkspace(view?: string): Promise<RoutingWorkspace> {
     const snapshot = this.store.getSnapshot()
-    return this.routing.workspace(snapshot, mockModelCatalog(snapshot))
+    const rows = view ? await this.routingRows(snapshot, view) : []
+    return this.routing.workspace(snapshot, mockModelCatalog(snapshot), rows)
   }
 
   async getRoutingState(): Promise<RoutingState> {
@@ -863,9 +1128,10 @@ class MockAiccProvider implements AiccDataProvider {
     return this.routing.routingState(snapshot, mockModelCatalog(snapshot))
   }
 
-  async previewRoute(path: string): Promise<RoutePreview> {
+  async previewRoute(path: string, view?: string): Promise<RoutePreview> {
     const snapshot = this.store.getSnapshot()
-    return this.routing.preview(snapshot, mockModelCatalog(snapshot), path)
+    const rows = view ? await this.routingRows(snapshot, view) : []
+    return this.routing.preview(snapshot, mockModelCatalog(snapshot), path, rows.find((row) => row.usecase === path))
   }
 
   async saveRoutingCommands(commands: RoutingCommand[], expectedRevision: number): Promise<RoutingState> {
@@ -877,83 +1143,44 @@ class MockAiccProvider implements AiccDataProvider {
     return this.routing.eventFeed(limit)
   }
 
-  async getCloudUpdateSettings(): Promise<CloudUpdateSettings> {
-    return this.cloudUpdateSettings
+  private providerNames(): string[] {
+    return this.store.getSnapshot().providers.map((provider) => provider.config.provider_instance_name)
   }
 
-  async setCloudUpdateSettings(settings: CloudUpdateSettingsUpdate): Promise<CloudUpdateSettings> {
-    this.cloudUpdateSettings = {
-      enabled: settings.enabled,
-      sourceUrl: settings.sourceUrl ?? this.cloudUpdateSettings.sourceUrl,
-      sourceConfigured: Boolean(settings.sourceUrl ?? this.cloudUpdateSettings.sourceUrl),
-      intervalSecs: this.cloudUpdateSettings.intervalSecs,
-      status: settings.enabled ? 'healthy' : 'disabled',
-      lastAttemptAtMs: Date.now(),
-      lastSuccessAtMs: settings.enabled ? Date.now() : this.cloudUpdateSettings.lastSuccessAtMs,
-      consecutiveFailures: 0,
-    }
-    return this.cloudUpdateSettings
+  async getMetadataFeedStatus(): Promise<MetadataFeedStatus> {
+    return this.metadataFeed.status(this.providerNames())
+  }
+
+  async checkMetadataFeedNow(): Promise<MetadataFeedCheckNow> {
+    return this.metadataFeed.checkNow(this.providerNames())
+  }
+
+  async listMetadataItems(): Promise<MetadataItemsList> {
+    return this.metadataFeed.items()
   }
 }
 
 class BuckyOSAiccProvider implements AiccDataProvider {
   private client: AiccRpcClient | null = null
   private usageSummary = EMPTY_USAGE_SUMMARY
-  private usageTrend: UsageTrendPoint[] = []
   private settingsRevision = 0
 
   async fetchSnapshot(): Promise<StoreSnapshot> {
-    const dashboardRange = localTrailingDaysRange(30)
-    const todayRange = localTodayRange()
-    const monthRange = localCurrentMonthRange()
-    const [directory, providerList, routing, usageByModel, usageByCapability, usageByApp, usageTrend, usageToday, usageThisMonth, traceQuery] = await Promise.all([
+    // The usage dashboard loads its own parts; the snapshot keeps only the Apps that have used AI (Policies lists them).
+    const [directory, providerList, routing, usageByApp, traceQuery] = await Promise.all([
       this.call<RawModelDirectory>('models.list', {}),
       this.call<RawProviderListResponse>('provider.list', {}),
       this.call<Record<string, unknown>>('routing.get', {}),
-      this.queryUsage({
-        time_range: toRawTimeRange(dashboardRange),
-        filters: {},
-        group_by: ['provider_model'],
-        output_mode: 'summary',
-      }),
       this.queryUsageOrEmpty({
-        time_range: toRawTimeRange(dashboardRange),
-        filters: {},
-        group_by: ['capability'],
-        output_mode: 'summary',
-      }),
-      this.queryUsageOrEmpty({
-        time_range: toRawTimeRange(dashboardRange),
+        time_range: toRawTimeRange(localTrailingDaysRange(30)),
         filters: {},
         group_by: ['caller_app_id'],
-        output_mode: 'summary',
-      }),
-      this.queryUsageOrEmpty({
-        time_range: toRawTimeRange(dashboardRange),
-        filters: {},
-        time_bucket: 'day',
-        output_mode: 'summary',
-      }),
-      this.queryUsageOrEmpty({
-        time_range: toRawTimeRange(todayRange),
-        filters: {},
-        output_mode: 'summary',
-      }),
-      this.queryUsageOrEmpty({
-        time_range: toRawTimeRange(monthRange),
-        filters: {},
-        output_mode: 'summary',
+        output_mode: 'groups',
+        group_limit: USAGE_GROUP_LIMIT_MAX,
       }),
       this.queryRouteTracesOrEmpty({ limit: 20 }),
     ])
-    this.usageSummary = toUsageSummary({
-      byModel: usageByModel,
-      byCapability: usageByCapability,
-      byApp: usageByApp,
-      today: usageToday,
-      thisMonth: usageThisMonth,
-    })
-    this.usageTrend = toUsageTrend(usageTrend)
+    this.usageSummary = { ...EMPTY_USAGE_SUMMARY, by_app: toUsageByApp(usageByApp) }
     this.settingsRevision = asNumber(providerList.settings_revision, 0)
     directory.routing_settings = asRecord(routing.routing) as RawRoutingSettings
     return toStoreSnapshot(directory, providerList, [], traceQuery.traces)
@@ -1055,6 +1282,15 @@ class BuckyOSAiccProvider implements AiccDataProvider {
     this.settingsRevision = asNumber(result.settings_revision, this.settingsRevision)
   }
 
+  async setProviderMarkedFaulty(provider: ProviderView, marked: boolean): Promise<void> {
+    const result = await this.callProviderUpdate({
+      provider_instance_name: provider.config.provider_instance_name,
+      settings_revision: this.settingsRevision,
+      marked_faulty: marked,
+    })
+    this.settingsRevision = asNumber(result.settings_revision, this.settingsRevision)
+  }
+
   async setProviderWeight(providerInstanceName: string, weight: number): Promise<void> {
     const current = await this.call<Record<string, unknown>>('routing.get', {})
     const revision = asNumber(current.settings_revision, this.settingsRevision)
@@ -1069,6 +1305,14 @@ class BuckyOSAiccProvider implements AiccDataProvider {
     this.settingsRevision = asNumber(result.settings_revision, revision)
   }
 
+  async probeProvider(baseUrl: string, apiKey: string): Promise<ProviderProbeResult> {
+    const result = await this.call<Record<string, unknown>>('provider.probe', {
+      base_url: baseUrl.trim(),
+      credentials: toCredential(apiKey),
+    }, { requireSession: true })
+    return toProbeResult(result)
+  }
+
   async validateConnection(draft: WizardDraft): Promise<ValidationResult> {
     const result = await this.call<Record<string, unknown>>('provider.validate', toProviderWritePayload(draft))
     return {
@@ -1079,7 +1323,7 @@ class BuckyOSAiccProvider implements AiccDataProvider {
       filtered_capabilities: toFilteredCapabilities(result.filtered_capabilities),
       unmatched_models: Array.isArray(result.unmatched_models) ? result.unmatched_models : [],
       unavailable_presets: Array.isArray(result.unavailable_presets) ? result.unavailable_presets : [],
-      routing_candidates: Object.fromEntries(Object.entries(asRecord(result.routing_candidates)).map(([path, models]) => [path, toStringArray(models)])),
+      usecase_coverage: toUsecaseCoverage(result.usecase_coverage),
       warnings: toStringArray(result.warnings),
       balance_available: asBoolean(result.balance_available, false),
       errors: toStringArray(result.errors),
@@ -1092,32 +1336,95 @@ class BuckyOSAiccProvider implements AiccDataProvider {
     return this.usageSummary
   }
 
+  /** Only the usage dashboard shows a trend, and it queries its own (`queryUsageTotals`). */
   getUsageTrend(): UsageTrendPoint[] {
-    return this.usageTrend
+    return []
+  }
+
+  async queryUsageTotals(scope: UsageScope): Promise<UsageTotals> {
+    const query = (timeRange: UsageTimeRange, extra: Record<string, unknown> = {}) => this.queryUsage({
+      time_range: toRawTimeRange(timeRange),
+      zone_wide: scope.zoneWide === true,
+      filters: scopeUsageFilters(scope),
+      output_mode: 'summary',
+      ...extra,
+    })
+    const [trailing, today, thisMonth] = await Promise.all([
+      query(localTrailingDaysRange(30), { time_bucket: 'day' }),
+      query(localTodayRange()),
+      query(localCurrentMonthRange()),
+    ])
+    return {
+      ...toUsageAmount(trailing.total),
+      today_tokens: aggregateTokens(today.total),
+      this_month_tokens: aggregateTokens(thisMonth.total),
+      trend: toUsageTrend(trailing),
+    }
+  }
+
+  async queryUsageBreakdown(scope: UsageScope, dimension: UsageBreakdownDimension, page: UsageBreakdownPageQuery): Promise<UsageBreakdownPage> {
+    const group = USAGE_BREAKDOWN_GROUPS[dimension]
+    // API types merge capabilities, so every capability is read at once (there are only a few).
+    const merged = dimension === 'apiType'
+    const response = await this.queryUsage({
+      time_range: toRawTimeRange(localTrailingDaysRange(30)),
+      zone_wide: scope.zoneWide === true,
+      filters: scopeUsageFilters(scope),
+      output_mode: 'groups',
+      group_by: [group],
+      group_limit: merged ? USAGE_GROUP_LIMIT_MAX : page.limit,
+      group_offset: merged ? 0 : page.offset ?? 0,
+    })
+    const rows = groupedRows(response).map((row) => ({
+      key: asNonEmptyString(row.group?.[group], group === 'caller_app_id' ? 'system' : ''),
+      ...toUsageAmount(row.aggregate),
+    })).filter((row) => row.key)
+    if (!merged) return { rows, nextOffset: asOptionalNumber(response.next_group_offset) }
+    const namespaces = new Map<string, UsageBreakdownRow[]>()
+    for (const row of rows) {
+      const namespace = capabilityToApiNamespace(row.key)
+      namespaces.set(namespace, [...(namespaces.get(namespace) ?? []), row])
+    }
+    return {
+      rows: [...namespaces.entries()]
+        .map(([key, parts]) => ({ key, ...sumUsageAmounts(parts) }))
+        .sort((left, right) => right.total_tokens - left.total_tokens || left.key.localeCompare(right.key)),
+    }
+  }
+
+  async queryUsageFilteredTotal(params: UsageFilteredTotalQuery): Promise<UsageAmount> {
+    const response = await this.queryUsage({
+      time_range: toRawTimeRange(params.timeRange),
+      zone_wide: params.scope?.zoneWide === true,
+      filters: { ...toRawUsageFilters(params.filters), ...scopeUsageFilters(params.scope ?? {}) },
+      output_mode: 'summary',
+    })
+    return toUsageAmount(response.total)
   }
 
   async queryUsageEvents(params: UsageEventsQuery): Promise<UsageEventsPage> {
     const response = await this.queryUsage({
       time_range: toRawTimeRange(params.timeRange),
-      filters: toRawUsageFilters(params.filters),
-      output_mode: 'events',
+      zone_wide: params.scope?.zoneWide === true,
+      filters: { ...toRawUsageFilters(params.filters), ...scopeUsageFilters(params.scope ?? {}) },
+      output_mode: 'page',
       limit: params.limit,
       cursor: params.cursor,
     })
     return {
       events: toUsageEvents(response),
-      totalRequests: asNumber(response.total?.total_requests, 0),
+      totalRequests: asNumber(response.total_count, 0),
       nextCursor: asOptionalString(response.next_cursor),
     }
   }
 
-  async fetchRoutingWorkspace(): Promise<RoutingWorkspace> {
+  async fetchRoutingWorkspace(view?: string): Promise<RoutingWorkspace> {
     const [directory, routing, preview] = await Promise.all([
       this.call<RawModelDirectory>('models.list', {}),
-      this.call<RawRecord>('routing.get', {}),
-      this.call<RawRecord>('routing.preview', {}),
+      !view || view === 'zone' ? this.call<RawRecord>('routing.get', {}) : undefined,
+      this.call<RawRecord>('routing.preview', view ? { view } : {}, { requireSession: Boolean(view) }),
     ])
-    const state = toRoutingState(routing)
+    const state = toRoutingState(routing ?? preview)
     this.settingsRevision = state.settingsRevision
     return { ...state, directories: toRoutingDirectories(directory, preview) }
   }
@@ -1128,8 +1435,8 @@ class BuckyOSAiccProvider implements AiccDataProvider {
     return state
   }
 
-  async previewRoute(path: string): Promise<RoutePreview> {
-    const result = await this.call<RawRecord>('routing.preview', { paths: [path], explain: true })
+  async previewRoute(path: string, view?: string): Promise<RoutePreview> {
+    const result = await this.call<RawRecord>('routing.preview', { paths: [path], explain: true, ...(view ? { view } : {}) }, { requireSession: Boolean(view) })
     const entry = asRecord(Array.isArray(result.entries) ? result.entries[0] : undefined)
     return toRoutePreview(path, entry)
   }
@@ -1150,26 +1457,17 @@ class BuckyOSAiccProvider implements AiccDataProvider {
     }
   }
 
-  async getCloudUpdateSettings(): Promise<CloudUpdateSettings> {
-    const result = await this.call<Record<string, unknown>>(
-      'driver_metadata_update.get',
-      {},
-      { requireSession: true },
-    )
-    return toCloudUpdateSettings(result)
+  async getMetadataFeedStatus(): Promise<MetadataFeedStatus> {
+    return toMetadataFeedStatus(await this.call<Record<string, unknown>>('metadata_feed.status', {}, { requireSession: true }))
   }
 
-  async setCloudUpdateSettings(settings: CloudUpdateSettingsUpdate): Promise<CloudUpdateSettings> {
-    const result = await this.call<Record<string, unknown>>(
-      'driver_metadata_update.set',
-      {
-        enabled: settings.enabled,
-        source_url: settings.sourceUrl?.trim() || undefined,
-        interval_secs: settings.intervalSecs,
-      },
-      { requireSession: true },
-    )
-    return cloudUpdateSettingsFromSetResult(result)
+  /** Pulls every enabled source and recomposes; also how a trust change takes effect at once (admin). */
+  async checkMetadataFeedNow(): Promise<MetadataFeedCheckNow> {
+    return toMetadataFeedCheckNow(await this.call<Record<string, unknown>>('metadata_feed.check_now', {}, { requireSession: true }))
+  }
+
+  async listMetadataItems(): Promise<MetadataItemsList> {
+    return toMetadataItemsList(await this.call<Record<string, unknown>>('metadata_items.list', {}, { requireSession: true }))
   }
 
   private async call<T>(
@@ -1289,40 +1587,6 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-function toCloudUpdateSettings(raw: Record<string, unknown>): CloudUpdateSettings {
-  const status = asOptionalString(raw.status)
-  return {
-    enabled: asBoolean(raw.enabled, false),
-    sourceUrl: asOptionalString(raw.source_url),
-    sourceConfigured: asBoolean(raw.source_configured, false),
-    intervalSecs: asOptionalNumber(raw.interval_secs) ?? 3600,
-    status: isCloudUpdateStatus(status) ? status : 'disabled',
-    activeRevision: asOptionalNumber(raw.active_revision),
-    lastAttemptAtMs: asOptionalNumber(raw.last_attempt_at_ms),
-    lastSuccessAtMs: asOptionalNumber(raw.last_success_at_ms),
-    lastError: asOptionalString(raw.last_error),
-    consecutiveFailures: asOptionalNumber(raw.consecutive_failures) ?? 0,
-  }
-}
-
-function cloudUpdateSettingsFromSetResult(
-  result: Record<string, unknown>,
-): CloudUpdateSettings {
-  if (result.ok !== true) {
-    throw new Error(asNonEmptyString(result.error, asNonEmptyString(result.reason, 'aicc.cloud_update_save_failed')))
-  }
-  return toCloudUpdateSettings(isRecord(result.settings) ? result.settings : result)
-}
-
-function isCloudUpdateStatus(value: string | undefined): value is CloudUpdateStatus {
-  return value === 'disabled'
-    || value === 'idle'
-    || value === 'updating'
-    || value === 'healthy'
-    || value === 'degraded'
-    || value === 'error'
-}
-
 function defaultProviderInstanceName(providerType: ProviderType, name: string): string {
   switch (providerType) {
     case 'sn': return 'sn-ai-provider-main'
@@ -1346,97 +1610,174 @@ function slugify(value: string): string {
 
 function toProviderWritePayload(draft: WizardDraft): Record<string, unknown> {
   const providerType = draft.provider_profile_id ?? 'custom'
+  // A BuckyOS AICC without a key: this Zone signs in to the other Zone with its owner's DID.
+  const zoneLogin = providerType === 'zone-aicc' && draft.auth_mode === 'dynamic_login'
   return {
     provider_instance_name: draft.provider_instance_name ?? defaultProviderInstanceName(providerType, draft.display_name),
     provider_type: 'cloud_api',
     provider_rules_id: draft.provider_rules_id?.trim() || undefined,
     provider_profile_id: providerType,
-    protocol_family_id: providerType === 'custom' ? draft.protocol_family_id : undefined,
-    protocol_adapter_id: draft.protocol_adapter_id,
+    protocol_adapters: providerType === 'custom' ? draft.protocol_adapters : undefined,
     base_url: draft.base_url.trim(),
     operation_base_urls: Object.fromEntries(
       Object.entries(draft.operation_base_urls)
         .map(([operation, url]) => [operation, url.trim()])
         .filter(([, url]) => url.length > 0),
     ),
-    credentials: toCredential(draft.api_key),
+    // dynamic_login needs a runtime credential; AICC fills it by signing in across Zones.
+    credentials: zoneLogin ? { session: { runtime_ref: 'runtime://zone-aicc-login' } } : toCredential(draft.api_key),
+    ...(zoneLogin ? { auth: { mode: 'dynamic_login', login_profile: 'zone-aicc', login_endpoint: urlOrigin(draft.base_url) } } : {}),
     region: draft.region?.trim() || undefined,
     workspace: draft.workspace?.trim() || undefined,
     account: draft.account?.trim() || undefined,
     instance_rules: toProviderInstanceRules(draft),
+    discovery: providerType === 'custom' ? manualDiscovery(draft.manual_models) : undefined,
     auto_sync_models: draft.auto_sync_models,
   }
 }
 
-function toCredential(apiKey: string): Record<string, unknown> {
-  return { api_token: { inline_secret: apiKey.trim() } }
+/** Typed model names, kept as the instance's inventory for an endpoint that lists none. */
+function manualDiscovery(models: string[] | undefined): Record<string, unknown> | undefined {
+  const names = [...new Set((models ?? []).map((model) => model.trim()).filter(Boolean))]
+  if (names.length === 0) return undefined
+  return {
+    discovered_at_ms: Date.now(),
+    health: 'unknown',
+    models: names.map((provider_model_id) => ({ provider_model_id, availability: 'unknown' })),
+  }
 }
 
-function toUsageSummary(raw: {
-  byModel: RawUsageQueryResponse
-  byCapability: RawUsageQueryResponse
-  byApp: RawUsageQueryResponse
-  today: RawUsageQueryResponse
-  thisMonth: RawUsageQueryResponse
-}): UsageSummary {
-  const total = raw.byModel.total ?? {}
-  const byModel: Record<string, number> = {}
-  const byProvider: Record<string, number> = {}
-  for (const row of groupedRows(raw.byModel)) {
-    const model = asNonEmptyString(row.group?.provider_model, '')
-    if (!model) continue
-    const tokens = aggregateTokens(row.aggregate)
-    byModel[model] = tokens
-    const provider = providerInstanceFromExactModel(model)
-    if (provider) {
-      byProvider[provider] = (byProvider[provider] ?? 0) + tokens
-    }
-  }
+function urlOrigin(url: string): string {
+  try { return new URL(url.trim()).origin } catch { return url.trim() }
+}
 
-  const byApiNamespace = emptyApiNamespaceUsage()
-  for (const row of groupedRows(raw.byCapability)) {
-    const capability = asNonEmptyString(row.group?.capability, '')
-    const namespace = capabilityToApiNamespace(capability)
-    byApiNamespace[namespace] += aggregateTokens(row.aggregate)
-  }
+/** No key, no credential: the instance sends no authentication header. */
+function toCredential(apiKey: string): Record<string, unknown> {
+  const secret = apiKey.trim()
+  return secret ? { api_token: { inline_secret: secret } } : {}
+}
 
-  const byApp: Record<string, number> = {}
-  for (const row of groupedRows(raw.byApp)) {
-    const app = asNonEmptyString(row.group?.caller_app_id, 'system')
-    byApp[app || 'system'] = aggregateTokens(row.aggregate)
-  }
+const PROBE_STATUSES: ProviderProbeStatus[] = ['present', 'unauthorized', 'absent', 'unknown']
 
+function toProbeStatus(value: unknown): ProviderProbeStatus {
+  return PROBE_STATUSES.find((status) => status === value) ?? 'unknown'
+}
+
+function toProbeEvidence(value: unknown): ProviderProbeResult['clients'][number]['evidence'] {
+  const evidence = asRecord(value)
   return {
-    ...EMPTY_USAGE_SUMMARY,
-    by_api_namespace: byApiNamespace,
-    total_tokens: aggregateTokens(total),
-    total_requests: asNumber(total.total_requests, 0),
-    finance_totals: normalizeFinanceTotals(total.finance_totals),
-    finance_complete: asBoolean(total.finance_complete, true),
-    today_tokens: aggregateTokens(raw.today.total),
-    this_month_tokens: aggregateTokens(raw.thisMonth.total),
-    by_provider: byProvider,
-    by_model: byModel,
-    by_app: byApp,
+    method: asNonEmptyString(evidence.method, 'GET'),
+    url: asNonEmptyString(evidence.url, ''),
+    http_status: asOptionalNumber(evidence.http_status),
+    error: asOptionalString(evidence.error),
+  }
+}
+
+function toClientCredential(value: unknown): ProviderProtocolAdapter['credential'] {
+  const credential = asRecord(value)
+  if (credential.kind === 'bearer') return { kind: 'bearer' }
+  const header = asOptionalString(credential.header_name)
+  return credential.kind === 'named_header' && header ? { kind: 'named_header', header_name: header } : undefined
+}
+
+function toProtocolAdapters(value: unknown): ProviderProtocolAdapter[] {
+  return (Array.isArray(value) ? value : []).map(asRecord).flatMap((item) => {
+    const id = asOptionalString(item.id)
+    if (!id) return []
+    const base_url = asOptionalString(item.base_url)
+    const credential = toClientCredential(item.credential)
+    return [{ id, ...(base_url ? { base_url } : {}), ...(credential ? { credential } : {}) }]
+  })
+}
+
+function toProbeResult(raw: Record<string, unknown>): ProviderProbeResult {
+  const items = (value: unknown) => (Array.isArray(value) ? value : []).map(asRecord)
+  return {
+    base_url: asNonEmptyString(raw.base_url, ''),
+    recognized: items(raw.recognized).map((item) => ({
+      provider_profile_id: asNonEmptyString(item.provider_profile_id, ''),
+      display_name: asNonEmptyString(item.display_name, asNonEmptyString(item.provider_profile_id, '')),
+      evidence: toProbeEvidence(item.evidence),
+    })),
+    families: items(raw.families).map((item) => ({
+      protocol_family_id: asNonEmptyString(item.protocol_family_id, ''),
+      status: toProbeStatus(item.status),
+      evidence: toProbeEvidence(item.evidence),
+      credential: toClientCredential(item.credential),
+      models: toStringArray(item.models),
+    })),
+    clients: items(raw.clients).map((item) => ({
+      protocol_adapter_id: asNonEmptyString(item.protocol_adapter_id, ''),
+      protocol_family_id: asNonEmptyString(item.protocol_family_id, ''),
+      status: toProbeStatus(item.status),
+      evidence: toProbeEvidence(item.evidence),
+      selected: item.selected === true,
+      needs_confirmation: item.needs_confirmation === true,
+      base_url: asOptionalString(item.base_url),
+      credential: toClientCredential(item.credential),
+    })),
+    protocol_adapters: toProtocolAdapters(raw.protocol_adapters),
+    needs_confirmation: raw.needs_confirmation === true,
+  }
+}
+
+function toUsageByApp(raw: RawUsageQueryResponse): Record<string, number> {
+  const byApp: Record<string, number> = {}
+  for (const row of groupedRows(raw)) {
+    const app = asNonEmptyString(row.group?.caller_app_id, 'system')
+    byApp[app] = (byApp[app] ?? 0) + aggregateTokens(row.aggregate)
+  }
+  return byApp
+}
+
+/** The AICC `group_by` key of each breakdown. */
+const USAGE_BREAKDOWN_GROUPS: Record<UsageBreakdownDimension, string> = {
+  provider: 'provider_instance_name',
+  model: 'provider_model',
+  app: 'caller_app_id',
+  apiType: 'capability',
+  user: 'user_id',
+  group: 'user_group',
+}
+
+/** The largest page of groups AICC returns. */
+const USAGE_GROUP_LIMIT_MAX = 1000
+
+function scopeUsageFilters(scope: UsageScope): Record<string, unknown> {
+  return scope.userId ? { user_ids: [scope.userId] } : {}
+}
+
+function toUsageAmount(raw?: RawUsageAggregate): UsageAmount {
+  return {
+    total_tokens: aggregateTokens(raw),
+    total_requests: asNumber(raw?.total_requests, 0),
+    finance_totals: normalizeFinanceTotals(raw?.finance_totals),
+    finance_complete: asBoolean(raw?.finance_complete, true),
+    credit_total: creditTotal(raw),
+    credit_complete: asBoolean(raw?.credit_complete, true),
+  }
+}
+
+/** Credit is a decimal string with at most six places. */
+function sumUsageAmounts(parts: UsageAmount[]): UsageAmount {
+  const money = new Map<string, number>()
+  let creditMicro = 0
+  for (const part of parts) {
+    for (const item of part.finance_totals) money.set(item.currency, (money.get(item.currency) ?? 0) + item.amount)
+    creditMicro += Math.round(Number(part.credit_total) * 1_000_000)
+  }
+  return {
+    total_tokens: parts.reduce((total, part) => total + part.total_tokens, 0),
+    total_requests: parts.reduce((total, part) => total + part.total_requests, 0),
+    finance_totals: [...money].map(([currency, amount]) => ({ currency, amount })).sort((left, right) => left.currency.localeCompare(right.currency)),
+    finance_complete: parts.every((part) => part.finance_complete),
+    credit_total: (creditMicro / 1_000_000).toFixed(6).replace(/\.?0+$/, '') || '0',
+    credit_complete: parts.every((part) => part.credit_complete),
   }
 }
 
 function groupedRows(raw: RawUsageQueryResponse): RawUsageGroupedRow[] {
   return Array.isArray(raw.grouped) ? raw.grouped : []
-}
-
-function emptyApiNamespaceUsage(): Record<ApiNamespace, number> {
-  return {
-    llm: 0,
-    embedding: 0,
-    decision: 0,
-    rerank: 0,
-    image: 0,
-    vision: 0,
-    audio: 0,
-    video: 0,
-    agent: 0,
-  }
 }
 
 function capabilityToApiNamespace(value: string): ApiNamespace {
@@ -1485,6 +1826,7 @@ function toUsageEvents(raw: RawUsageQueryResponse): StoreSnapshot['usageEvents']
       requested_model: asNonEmptyString(event.request_model, providerModel || 'unknown-model'),
       api_type: capabilityToApiType(asNonEmptyString(event.capability, 'llm')),
       tenant_id: asNonEmptyString(event.tenant_id, 'default'),
+      user_id: asOptionalString(event.user_id),
       app_id: asOptionalString(event.caller_app_id),
       session_id: asOptionalString(event.task_id),
       tokens_in: tokensIn,
@@ -1492,9 +1834,33 @@ function toUsageEvents(raw: RawUsageQueryResponse): StoreSnapshot['usageEvents']
       token_equivalent: tokenEquivalent,
       estimated_cost: estimatedCost(event.finance_snapshot_json),
       finance_snapshot: toUsageFinanceSnapshot(event.finance_snapshot_json),
-      status: 'success',
+      credit: asOptionalString(event.credit),
+      credit_status: toCreditStatus(event.credit_status),
+      subjects: Array.isArray(event.subjects) ? event.subjects.filter((item): item is string => typeof item === 'string') : undefined,
+      fallback_from: asOptionalString(event.fallback_from),
+      status: toUsageStatus(typeof event.event_id === 'string' ? raw.execution_states?.[event.event_id] : undefined),
     }
   })
+}
+
+function toUsageStatus(state: unknown): StoreSnapshot['usageEvents'][number]['status'] {
+  switch (state) {
+    case 'succeeded': return 'success'
+    case 'failed': return 'failed'
+    case 'cancelled': return 'cancelled'
+    case 'submitted':
+    case 'queued':
+    case 'running': return 'pending'
+    default: return 'unknown'
+  }
+}
+
+function creditTotal(raw?: RawUsageAggregate): string {
+  return typeof raw?.credit_total === 'string' && raw.credit_total ? raw.credit_total : '0'
+}
+
+function toCreditStatus(value: unknown): StoreSnapshot['usageEvents'][number]['credit_status'] {
+  return value === 'charged' || value === 'free' || value === 'unpriced' || value === 'unknown_usage' ? value : undefined
 }
 
 function capabilityToApiType(value: string): ApiType {
@@ -1571,24 +1937,23 @@ function toRouteTrace(value: unknown, index: number): RouteTrace | null {
     duration_ms: asOptionalNumber(trace.duration_ms),
     ranked_candidates: rankedCandidates,
     filtered_candidates: toFilteredCandidates(trace.filtered_candidates),
-    fallback_applied: asBoolean(trace.fallback_applied, false),
-    fallback_chain: toFallbackChain(trace.fallback_chain),
+    fallback: toRouteFallback(trace.fallback),
     session_sticky_hit: asBoolean(trace.session_sticky_hit, false),
     scheduler_profile: normalizeSchedulerProfile(trace.scheduler_profile) ?? 'balanced',
-    runtime_failover_count: asNumber(trace.runtime_failover_count, 0),
     user_summary: toRouteUserSummary(trace.user_summary),
     warnings: toStringArray(trace.warnings),
   }
 }
 
 // AICC route traces only carry the selected route's pre-call `estimated_cost`
-// (`Money { amount, currency }`); per-token pricing is not part of the trace.
+// (`Money { amount, currency }`) in the Provider's currency; it is never
+// converted, and per-token pricing is not part of the trace.
 function toRoutePricingSnapshot(value: unknown): RouteTrace['pricing_snapshot'] {
   const money = asRecord(value)
   const amount = asOptionalNumber(money.amount)
-  const currency = asOptionalString(money.currency)
-  if (amount == null || currency?.toUpperCase() !== 'USD') return undefined
-  return { estimated_cost_usd: amount }
+  const currency = asOptionalString(money.currency)?.toUpperCase()
+  if (amount == null || !currency) return undefined
+  return { estimated_cost: amount, currency }
 }
 
 function toRankedCandidates(value: unknown): RouteTrace['ranked_candidates'] {
@@ -1795,7 +2160,8 @@ function toRoutePreview(path: string, entry: RawRecord): RoutePreview {
       exactModel: asNonEmptyString(candidate.exact_model, ''),
       reasons: toFilterReasons(candidate.reasons),
     })),
-    fallbackChain: toFallbackChain(trace.fallback_chain),
+    fallback: toRouteFallback(trace.fallback),
+    usecaseSource: asOptionalString(asRecord(trace.usecase).usecase_source),
   }
 }
 
@@ -1813,17 +2179,38 @@ function toAiccEvents(value: unknown): AiccEvent[] {
     : []
 }
 
-function toFallbackChain(value: unknown): RouteTrace['fallback_chain'] {
-  return Array.isArray(value)
-    ? value.map((item) => {
-      const fallback = asRecord(item)
-      return {
-        from: asNonEmptyString(fallback.from, ''),
-        to: asNonEmptyString(fallback.to, ''),
-        reason: asNonEmptyString(fallback.reason, 'fallback'),
-      }
-    })
-    : []
+function toRouteFallback(value: unknown): RouteFallback | undefined {
+  const fallback = asRecord(value)
+  const from = asOptionalString(fallback.from)
+  const to = asOptionalString(fallback.to)
+  if (!from || !to || (fallback.kind !== 'coverage' && fallback.kind !== 'unavailable')) return undefined
+  const policy = fallback.policy
+  return {
+    kind: fallback.kind,
+    from,
+    to,
+    policy: policy === 'none' || policy === 'same_model' || policy === 'not_pricier' || policy === 'next_model' ? policy : undefined,
+    reason: asOptionalString(fallback.reason),
+  }
+}
+
+const COVERAGE_STATES = new Set(['covered', 'fallback_llm', 'uncovered'])
+
+function toUsecaseCoverage(value: unknown): UsecaseCoverageChange[] {
+  if (!Array.isArray(value)) return []
+  return value.map(asRecord).flatMap((change) => {
+    const usecase = asOptionalString(change.usecase)
+    if (!usecase) return []
+    const coverage = (raw: unknown) => (typeof raw === 'string' && COVERAGE_STATES.has(raw) ? raw : 'uncovered') as UsecaseCoverageChange['after_coverage']
+    return [{
+      usecase,
+      before: asOptionalString(change.before),
+      before_coverage: coverage(change.before_coverage),
+      after: asOptionalString(change.after),
+      after_coverage: coverage(change.after_coverage),
+      ...(change.essential === true ? { essential: true } : {}),
+    }]
+  })
 }
 
 function toRouteUserSummary(value: unknown): RouteTrace['user_summary'] {
@@ -1911,10 +2298,23 @@ function toRawUsageFilters(filters: UsageEventsQuery['filters'] = {}): Record<st
   if (filters.appQuery?.trim()) {
     result.caller_app_query = filters.appQuery.trim()
   }
+  if (filters.fallbackOnly) {
+    result.fallback_only = true
+  }
   return result
 }
 
-function usageEventMatchesQuery(event: StoreSnapshot['usageEvents'][number], params: UsageEventsQuery): boolean {
+function mockBreakdownKey(event: StoreSnapshot['usageEvents'][number], dimension: Exclude<UsageBreakdownDimension, 'group'>): string {
+  switch (dimension) {
+    case 'provider': return event.provider_instance_name
+    case 'model': return event.exact_model
+    case 'app': return event.app_id || 'system'
+    case 'apiType': return capabilityToApiNamespace(event.api_type)
+    case 'user': return event.user_id ?? event.tenant_id
+  }
+}
+
+function usageEventMatchesQuery(event: StoreSnapshot['usageEvents'][number], params: UsageFilteredTotalQuery): boolean {
   const eventTime = new Date(event.timestamp).getTime()
   if (!Number.isFinite(eventTime)) return false
   if (eventTime < params.timeRange.startTimeMs || eventTime >= params.timeRange.endTimeMs) return false
@@ -1926,6 +2326,7 @@ function usageEventMatchesQuery(event: StoreSnapshot['usageEvents'][number], par
   const appValue = `${event.app_id ?? 'system'} ${event.agent_id ?? ''}`.trim()
   if (filters.appIds?.length && !filters.appIds.some((id) => id === (event.app_id ?? 'system') || id === event.agent_id)) return false
   if (filters.appQuery?.trim() && !includesFuzzy(appValue, filters.appQuery)) return false
+  if (filters.fallbackOnly && !event.fallback_from) return false
   return true
 }
 
@@ -1941,7 +2342,7 @@ function routeTraceMatchesQuery(trace: RouteTrace, params: RouteTracesQuery): bo
     if (trace.created_at_ms < params.timeRange.startTimeMs) return false
     if (trace.created_at_ms > params.timeRange.endTimeMs) return false
   }
-  if (params.outcome === 'fallback' && !trace.fallback_applied) return false
+  if (params.outcome === 'fallback' && !trace.fallback) return false
   if (params.outcome === 'failed' && trace.selected_exact_model) return false
   if (params.outcome === 'warning' && trace.warnings.length === 0) return false
   if (params.apiTypes?.length && !params.apiTypes.includes(trace.api_type)) return false
@@ -2035,6 +2436,9 @@ function toStoreSnapshot(
     localModels,
     aiStatus: computeAIStatus(cloudProviders, localModels, routingView),
     settingsRevision: asNumber(providerList.settings_revision, 0),
+    usecaseRequirements: Object.fromEntries((directory.logical_definitions ?? [])
+      .filter((definition) => definition.kind === 'task' && typeof definition.path === 'string')
+      .map((definition) => [definition.path as string, toUsecaseRequirement(definition.min_line)])),
   }
 }
 
@@ -2085,6 +2489,7 @@ function toProviderView(raw: RawProviderInstanceView, allModels: RawModelMetadat
     provider_runtime_type: normalizeRuntimeType(raw.provider_type),
     provider_profile_id: profile,
     protocol_adapter_id: adapter,
+    protocol_adapters: toProtocolAdapters(raw.protocol_adapters),
     provider_origin: 'system_config',
     provider_rules_id: asOptionalString(raw.provider_rules_id),
     instance_rules: asRecord(raw.instance_rules),
@@ -2096,6 +2501,7 @@ function toProviderView(raw: RawProviderInstanceView, allModels: RawModelMetadat
     base_url: asNonEmptyString(raw.base_url, ''),
     auto_sync_models: true,
     created_at: new Date(0).toISOString(),
+    marked_faulty: raw.marked_faulty === true,
   }
 
   const status: ProviderStatus = {
@@ -2247,11 +2653,8 @@ function logicalTreeFromDirectory(
       level: 'L3',
       api_type: apiTypeFromLogicalDefinition(definition) ?? inferApiType(path),
       exact_model_weights: {},
-      fallback: toFallback(definition?.fallback) ?? { mode: 'parent' },
       policy: {
         profile: 'balanced',
-        allow_fallback: true,
-        runtime_failover: true,
         ...policy,
       },
       resolved_exact_model: resolveModelForPath(path, modelIndex),
@@ -2289,7 +2692,6 @@ function logicalTreeFromDirectory(
     const definition = definitionsByPath.get(path)
     node.items = toLogicalItems(items)
     node.api_type = apiTypeFromLogicalDefinition(definition) ?? inferApiType(path)
-    node.fallback = toFallback(definition?.fallback) ?? node.fallback
     node.policy = {
       ...node.policy,
       ...toLogicalDefinitionPolicy(definition),
@@ -2561,31 +2963,11 @@ function toRoutePolicy(raw: unknown): RoutePolicy {
   return {
     profile: normalizeSchedulerProfile(profileValue),
     local_only: asOptionalBoolean(lockedValue(value.local_only)),
-    allow_fallback: asOptionalBoolean(lockedValue(value.allow_fallback)),
-    runtime_failover: asOptionalBoolean(lockedValue(value.runtime_failover)),
     required_features: requiredFeatures(required),
     allowed_provider_instances: toStringArray(lockedValue(value.allowed_provider_instances)),
     blocked_provider_instances: toStringArray(lockedValue(value.blocked_provider_instances)),
     max_estimated_cost_usd: asOptionalNumber(lockedValue(value.max_estimated_cost_usd)),
   }
-}
-
-function toFallback(raw: unknown): LogicalNode['fallback'] {
-  const value = asRecord(raw)
-  const mode = asOptionalString(value.mode)
-  if (
-    mode === 'parent' ||
-    mode === 'strict' ||
-    mode === 'disabled' ||
-    mode === 'target_logical' ||
-    mode === 'target_exact'
-  ) {
-    return {
-      mode,
-      target: asOptionalString(value.target),
-    }
-  }
-  return undefined
 }
 
 function requiredFeatures(raw: RawRecord): string[] {
@@ -2606,6 +2988,13 @@ function providerDisplayName(providerType: ProviderType, instanceName: string): 
 export function isManagedSnProvider(provider: ProviderView): boolean {
   return provider.config.provider_profile_id === 'sn'
     && provider.config.auth_mode === 'dynamic_login'
+}
+
+/** The Known Provider of the Zone's own model Apps: its one instance (`local`) is registered by `local-models`. */
+export const LOCAL_MODELS_PROVIDER_PROFILE = 'buckyos-local'
+
+export function isLocalModelsProvider(provider: ProviderView): boolean {
+  return provider.config.provider_profile_id === LOCAL_MODELS_PROVIDER_PROFILE
 }
 
 function inferPricingMode(models: ModelMetadata[]): PricingMode {
@@ -2683,11 +3072,15 @@ function toProviderSetupCatalog(
         region_base_urls: asStringRecord(entry.region_base_urls),
         operation_base_urls: asStringRecord(entry.operation_base_urls),
         protocol_adapter_id: asNonEmptyString(entry.protocol_adapter_id, ''),
+        extra_protocol_adapters: toStringArray(entry.extra_protocol_adapters),
         discovery_behavior_id: asNonEmptyString(entry.discovery_behavior_id, ''),
         provider_rules_id: asOptionalString(entry.provider_rules_id),
         model_driver_overrides: asStringRecord(entry.model_driver_overrides),
         rules_catalog: isRecord(entry.rules_catalog) ? entry.rules_catalog : undefined,
         ui_hints: asRecord(entry.ui_hints),
+        category: asOptionalString(asRecord(entry.ui_hints).category),
+        description: asOptionalString(asRecord(entry.ui_hints).description),
+        credential_optional: asRecord(asRecord(entry.ui_hints).credential).required === false,
         setup_group: toProviderSetupGroup(entry.ui_hints),
         endpoint_hints: toProviderEndpointHints(entry.ui_hints),
         connection_fields: toProviderConnectionFields(entry.ui_hints),
@@ -2695,7 +3088,7 @@ function toProviderSetupCatalog(
       }
     })
     .filter((item): item is NonNullable<typeof item> => item !== null)
-  const protocol_families = (Array.isArray(adapters.adapters) ? adapters.adapters : [])
+  const protocol_clients = (Array.isArray(adapters.adapters) ? adapters.adapters : [])
     .map(asRecord)
     .filter((adapter) => adapter.custom_provider_selectable === true)
     .map((adapter) => {
@@ -2703,19 +3096,24 @@ function toProviderSetupCatalog(
       return {
         protocol_family_id: asNonEmptyString(adapter.protocol_family_id, ''),
         protocol_adapter_id,
-        display_name: protocol_adapter_id === 'openai-chat-completions'
-          ? 'OpenAI Chat Completions'
-          : protocol_adapter_id === 'openai-responses'
-            ? 'OpenAI Responses'
-            : labelFromPath(protocol_adapter_id),
+        display_name: protocolClientLabel(protocol_adapter_id),
+        default_base_url: asNonEmptyString(adapter.default_base_url, '{base}'),
       }
     })
     .sort((a, b) => a.display_name.localeCompare(b.display_name))
   return {
-    catalog_revision: asNumber(catalog.catalog_revision, 0),
+    generation: asNumber(catalog.generation, 0),
     providers: sortProviderProfiles(providers),
-    protocol_families,
+    protocol_clients,
   }
+}
+
+/** `legacy-*` clients are the ecosystem-style variants generic endpoints implement. */
+function protocolClientLabel(protocolAdapterId: string): string {
+  const legacy = protocolAdapterId.startsWith('legacy-')
+  const id = legacy ? protocolAdapterId.slice('legacy-'.length) : protocolAdapterId
+  const label = id.startsWith('openai-') ? `OpenAI ${labelFromPath(id.slice('openai-'.length))}` : labelFromPath(id)
+  return legacy ? `${label} (compatible)` : label
 }
 
 function toSelectableInventoryModels(value: unknown): SelectableInventoryModel[] {
@@ -2785,39 +3183,12 @@ function toProviderEndpointHints(value: unknown): KnownProviderProfile['endpoint
   return result
 }
 
-function parseSettingsConflict(error: unknown): SettingsRevisionConflictError | null {
-  const direct = settingsConflictRecord(error)
-  if (direct) return conflictFromRecord(direct)
-  const message = error instanceof Error ? error.message : String(error)
-  if (!message.includes('settings_revision_conflict')) return null
-  const jsonStart = message.indexOf('{')
-  const jsonEnd = message.lastIndexOf('}')
-  if (jsonStart >= 0 && jsonEnd > jsonStart) {
-    try {
-      const parsed = JSON.parse(message.slice(jsonStart, jsonEnd + 1))
-      const record = settingsConflictRecord(parsed)
-      if (record) return conflictFromRecord(record)
-    } catch {
-      return new SettingsRevisionConflictError()
-    }
-  }
-  return new SettingsRevisionConflictError()
-}
-
-function settingsConflictRecord(value: unknown): RawRecord | null {
-  const record = asRecord(value)
-  if (record.code === 'settings_revision_conflict') return record
-  for (const key of ['error', 'data', 'aicc']) {
-    const nested = asRecord(record[key])
-    if (nested.code === 'settings_revision_conflict') return nested
-    const nestedError = asRecord(nested.error)
-    if (nestedError.code === 'settings_revision_conflict') return nestedError
-  }
-  return null
-}
-
-function conflictFromRecord(record: RawRecord): SettingsRevisionConflictError {
-  const details = asRecord(record.details)
+/** A `settings_revision_conflict` of an AICC call. Every AICC error is a detailed kRPC error: its `code` beside the
+ * text and the whole `AiccError` as `data` (`details`: expected / actual revision); the text is never parsed. */
+export function parseSettingsConflict(error: unknown): SettingsRevisionConflictError | null {
+  const record = asRecord(error)
+  if (record.code !== 'settings_revision_conflict') return null
+  const details = asRecord(asRecord(record.data).details)
   return new SettingsRevisionConflictError(
     asOptionalNumber(details.expected_revision),
     asOptionalNumber(details.actual_revision),
@@ -2867,7 +3238,6 @@ function normalizeTier(value: unknown): ModelMetadata['attributes']['tier'] {
 
 function normalizeSchedulerProfile(value: unknown): SchedulerProfile | undefined {
   if (
-    value === 'cost_first' ||
     value === 'latency_first' ||
     value === 'quality_first' ||
     value === 'balanced' ||
@@ -2996,6 +3366,7 @@ const API_TYPES: ApiType[] = [
   'vision.segment',
   'audio.tts',
   'audio.asr',
+  'audio.caption',
   'audio.music',
   'audio.enhance',
   'video.generate',

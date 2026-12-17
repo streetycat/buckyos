@@ -3,15 +3,17 @@
 //! `shell` runs a bash command in the runtime of the current run (native
 //! process, Node Executor or remote host — see `runtime`). Its lifecycle
 //! follows standard parent / child process semantics
-//! (`notepads/llm-context-long-tool-todo.md` §3.2): only the command in
+//! (`notepads/done/llm-context-long-tool-todo.md` §3.2): only the command in
 //! progress is managed; whatever the command leaves behind (`&`, nohup,
 //! setsid, daemons) is not tracked and never killed.
 //!
-//! Two execution modes, chosen by configuration, never by the model (§5):
-//! - `wait`: run to completion or `timeout_ms` (the command is stopped);
-//! - `auto` (default): wait `wait_ms`, then hand the still-running command
-//!   to the in-process task manager and return "still running" with a
-//!   `task_id` the model follows up with `wait_task` / `get_task_state`.
+//! How long the call waits is the runtime's budget (`task_wait_ms`), never
+//! the tool's mode: the command runs until it finishes, `timeout_ms` passes
+//! (it is stopped) or the budget passes — then, with a task manager, the
+//! still-running command is handed to it and the call returns "still
+//! running" with a `task_id` the model follows up with `wait_task` /
+//! `get_task_state`. A budget of at least the timeout, or no task manager,
+//! means the call waits for the command (the former `wait` mode).
 //!
 //! Every runner writes `command`, `stdout`, `stderr` and `exit` into an
 //! execution directory derived from `(run, call_id)`, so a command survives
@@ -25,14 +27,11 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use llm_context::deps::CancelCause;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Map as JsonMap, Value as Json};
-use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::{timeout as tokio_timeout, Duration};
 
 use crate::path_utils::to_abs_path;
-use crate::tasks::{ShellTaskContext, ShellTaskManager, ShellTask};
+use crate::tasks::{InProcessTaskManager, ShellTask};
 use crate::tool::CallingConventions;
 use crate::{
     build_builtin_tool_result, AgentTool, AgentToolError, AgentToolResult, AgentToolStatus,
@@ -41,30 +40,33 @@ use crate::{
 
 pub const TOOL_SHELL: &str = "shell";
 
-/// `wait` mode: default `timeout_ms`.
+/// Default `timeout_ms`.
 pub const DEFAULT_TIMEOUT_MS: u64 = 30 * 60_000;
-/// `wait` mode: default upper bound of `timeout_ms` (0 = unlimited).
+/// Default upper bound of `timeout_ms` (0 = unlimited).
 pub const DEFAULT_MAX_TIMEOUT_MS: u64 = 60 * 60_000;
-/// `auto` mode: default in-call wait before the command becomes a task.
-pub const DEFAULT_AUTO_WAIT_MS: u64 = llm_context::tasks::DEFAULT_TASK_WAIT_MS;
-/// `auto` mode: upper bound of `wait_ms`.
-pub const MAX_AUTO_WAIT_MS: u64 = llm_context::tasks::MAX_IN_TOOL_WAIT_MS;
-const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
+/// Default in-call wait before the command becomes a task.
+pub const DEFAULT_AUTO_WAIT_MS: u64 = crate::task_model::DEFAULT_TASK_WAIT_MS;
+/// Upper bound of `wait_ms`.
+pub const MAX_AUTO_WAIT_MS: u64 = crate::task_model::MAX_IN_TOOL_WAIT_MS;
+/// Bytes of stdout and stderr together a `shell` result shows: within the
+/// per-result budget ([`crate::text_budget`]) with room for its hints.
+pub const SHELL_OUTPUT_BYTES: usize = 60 * 1024;
+const DEFAULT_MAX_OUTPUT_BYTES: usize = SHELL_OUTPUT_BYTES;
 /// Bytes of output kept in a progress / cancel text.
 pub const OUTPUT_TAIL_BYTES: usize = 2048;
 pub(crate) const LOCAL_ENGINE: &str = "native";
 pub const TIMEOUT_EXIT_CODE: i32 = 124;
+/// `once` key of the hint that says how a task is followed.
+pub const SHELL_TASK_FOLLOWUP_HINT: &str = "shell.task_followup";
 const UNLIMITED_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 3600);
 
-/// How long `shell` waits inside the call.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ShellMode {
-    /// Hard wait: to completion or `timeout_ms` (then the command is
-    /// stopped). Not bound by the 30 minute in-tool wait rule.
+/// How `shell` ends a call (derived from the wait budget, see the module
+/// doc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellMode {
+    /// To completion or `timeout_ms` (then the command is stopped).
     Wait,
     /// Wait `wait_ms`, then turn the command into a task and return.
-    #[default]
     Auto,
 }
 
@@ -87,6 +89,9 @@ pub fn new_run_binding_slot() -> RunBindingSlot {
 /// Environment variable carrying the id of the tool call a `shell` command
 /// runs for.
 pub const ENV_CALL_ID: &str = "XLLM_CALL_ID";
+/// Environment variable carrying the id of the run the call belongs to
+/// (with `XLLM_CALL_ID`, an idempotency key of what the command creates).
+pub const ENV_RUN_ID: &str = "XLLM_RUN_ID";
 
 /// `<run_dir>/exec/<call_id>`, the execution directory of one call (native
 /// runtime). `None` without a persistent run directory or call id.
@@ -198,15 +203,6 @@ pub enum BashTarget {
     Unsupported(String),
 }
 
-impl BashTarget {
-    pub fn label(&self) -> &str {
-        match self {
-            BashTarget::Local => "local",
-            BashTarget::Unsupported(value) => value.as_str(),
-        }
-    }
-}
-
 /// PATH overlay: an ordered list of bin directories prepended to `PATH`.
 /// `layers[0]` has the highest precedence.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -263,17 +259,19 @@ pub struct LlmBashConfig {
     pub target: BashTargetSpec,
     pub overlay: BinOverlayConfig,
     pub tool_name: String,
-    pub mode: ShellMode,
-    /// `auto` mode: default `wait_ms`.
+    /// The runtime's in-call wait budget (default `wait_ms`).
     pub default_wait_ms: u64,
     pub runtime: ShellRuntimeNote,
-    /// `auto` mode: where a command that outlives `wait_ms` goes. Without
-    /// it the tool behaves as `wait`.
-    pub tasks: Option<Arc<dyn ShellTaskManager>>,
-    /// What a handed-over command belongs to (session, Turn task, run).
-    pub task_context: ShellTaskContext,
+    /// `auto` mode: the task manager of this process, where a command that
+    /// outlives `wait_ms` goes. Without it the tool behaves as `wait`.
+    pub tasks: Option<Arc<InProcessTaskManager>>,
+    /// The run the commands belong to (`XLLM_RUN_ID`), bound late.
+    pub run: Option<RunBindingSlot>,
+    /// Whether the model may choose `wait_ms`. A session host follows the
+    /// tasks itself: there the wait is the runtime's alone.
+    pub expose_wait_ms: bool,
     /// How the model follows a command that became a task.
-    pub task_followup: llm_context::tasks::TaskFollowup,
+    pub task_followup: crate::task_model::TaskFollowup,
     /// The run's task bridge (`XLLM_TASK_ENDPOINT` of every command).
     pub task_endpoint: Option<String>,
     /// Host facts appended to the description (e.g. what PATH provides).
@@ -292,10 +290,10 @@ impl std::fmt::Debug for LlmBashConfig {
             .field("target", &self.target)
             .field("overlay", &self.overlay)
             .field("tool_name", &self.tool_name)
-            .field("mode", &self.mode)
             .field("default_wait_ms", &self.default_wait_ms)
             .field("runtime", &self.runtime)
             .field("tasks", &self.tasks.is_some())
+            .field("expose_wait_ms", &self.expose_wait_ms)
             .field("task_followup", &self.task_followup)
             .field("task_endpoint", &self.task_endpoint)
             .field("note", &self.note)
@@ -315,12 +313,12 @@ impl LlmBashConfig {
             target: BashTargetSpec::Local,
             overlay: BinOverlayConfig::disabled(),
             tool_name: TOOL_SHELL.to_string(),
-            mode: ShellMode::Wait,
             default_wait_ms: DEFAULT_AUTO_WAIT_MS,
             runtime: ShellRuntimeNote::native(),
             tasks: None,
-            task_context: ShellTaskContext::default(),
-            task_followup: llm_context::tasks::TaskFollowup::Tools,
+            run: None,
+            expose_wait_ms: true,
+            task_followup: crate::task_model::TaskFollowup::Tools,
             task_endpoint: None,
             note: None,
         }
@@ -362,11 +360,6 @@ impl LlmBashConfig {
         self
     }
 
-    pub fn with_mode(mut self, mode: ShellMode) -> Self {
-        self.mode = mode;
-        self
-    }
-
     pub fn with_default_wait_ms(mut self, ms: u64) -> Self {
         self.default_wait_ms = ms.clamp(1, MAX_AUTO_WAIT_MS);
         self
@@ -377,17 +370,22 @@ impl LlmBashConfig {
         self
     }
 
-    pub fn with_tasks(mut self, tasks: Arc<dyn ShellTaskManager>) -> Self {
+    pub fn with_tasks(mut self, tasks: Arc<InProcessTaskManager>) -> Self {
         self.tasks = Some(tasks);
         self
     }
 
-    pub fn with_task_context(mut self, ctx: ShellTaskContext) -> Self {
-        self.task_context = ctx;
+    pub fn with_run(mut self, run: Option<RunBindingSlot>) -> Self {
+        self.run = run;
         self
     }
 
-    pub fn with_task_followup(mut self, followup: llm_context::tasks::TaskFollowup) -> Self {
+    pub fn with_expose_wait_ms(mut self, expose: bool) -> Self {
+        self.expose_wait_ms = expose;
+        self
+    }
+
+    pub fn with_task_followup(mut self, followup: crate::task_model::TaskFollowup) -> Self {
         self.task_followup = followup;
         self
     }
@@ -403,9 +401,10 @@ impl LlmBashConfig {
     }
 
     fn effective_mode(&self) -> ShellMode {
-        match self.mode {
-            ShellMode::Auto if self.tasks.is_some() => ShellMode::Auto,
-            _ => ShellMode::Wait,
+        if self.tasks.is_some() && self.default_wait_ms < self.default_timeout_ms {
+            ShellMode::Auto
+        } else {
+            ShellMode::Wait
         }
     }
 }
@@ -561,14 +560,6 @@ pub(crate) fn wait_duration(ms: u64) -> Duration {
     }
 }
 
-/// Build the env list applied to the spawned shell (overlay layers first).
-pub fn prepare_overlay_env(
-    overlay: &BinOverlayConfig,
-    user_env: &[(String, String)],
-) -> Vec<(String, String)> {
-    prepare_shell_env(overlay, user_env, cfg!(windows))
-}
-
 fn prepare_shell_env(
     overlay: &BinOverlayConfig,
     user_env: &[(String, String)],
@@ -695,7 +686,9 @@ impl OutputCollector {
         self.total > self.head.len() + self.tail.len()
     }
 
-    pub(crate) fn render(&self) -> String {
+    /// Head and tail; the marker between them says how many bytes were left
+    /// out and, with `source`, which file holds them all.
+    pub(crate) fn render(&self, source: Option<&str>) -> String {
         let (a, b) = self.tail.as_slices();
         let mut tail = Vec::with_capacity(self.tail.len());
         tail.extend_from_slice(a);
@@ -704,34 +697,46 @@ impl OutputCollector {
         let tail = String::from_utf8_lossy(&tail);
         if self.is_truncated() {
             let omitted = self.total - self.head.len() - self.tail.len();
-            format!("{head}\n…[{omitted} bytes omitted]…\n{tail}")
+            format!("{head}\n{}\n{tail}", omitted_marker(omitted, source))
         } else {
             format!("{head}{tail}")
         }
     }
 }
 
-pub(crate) async fn drain_pipe<R: AsyncRead + Unpin>(
-    mut reader: R,
-    collector: Arc<Mutex<OutputCollector>>,
-) {
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => collector.lock().expect("bash output lock").push(&buf[..n]),
-        }
+/// `…[N bytes omitted; full stdout: <path>]…`.
+pub(crate) fn omitted_marker(omitted: usize, source: Option<&str>) -> String {
+    match source {
+        Some(path) => format!("…[{omitted} bytes omitted; full {}: {path}]…", stream_name(path)),
+        None => format!("…[{omitted} bytes omitted]…"),
     }
 }
 
-/// Head + tail of a file, bounded by `max` bytes, with the omitted count.
-pub(crate) fn read_file_bounded(path: &Path, max: usize) -> (String, bool) {
-    let Ok(bytes) = std::fs::read(path) else {
-        return (String::new(), false);
-    };
+fn stream_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).unwrap_or("output")
+}
+
+/// The bytes stdout and stderr each show of `max` together: a stream that
+/// fits keeps all of it, the rest goes to the other.
+pub(crate) fn stream_shares(stdout: usize, stderr: usize, max: usize) -> (usize, usize) {
+    if stdout + stderr <= max {
+        return (stdout, stderr);
+    }
+    let half = max / 2;
+    if stdout <= half {
+        (stdout, max - stdout)
+    } else if stderr <= half {
+        (max - stderr, stderr)
+    } else {
+        (half, max - half)
+    }
+}
+
+/// Head + tail of `bytes`, bounded by `max`, naming `source` in the marker.
+pub(crate) fn bounded_text(bytes: &[u8], max: usize, source: Option<&str>) -> (String, bool) {
     let mut c = OutputCollector::new(max.max(16));
-    c.push(&bytes);
-    (c.render(), c.is_truncated())
+    c.push(bytes);
+    (c.render(source), c.is_truncated())
 }
 
 /// Last `max` bytes of a file as text.
@@ -752,9 +757,16 @@ pub(crate) fn output_from_exec_dir(
     max: usize,
     engine: &str,
     cwd: PathBuf,
+    kept: bool,
 ) -> BashRunOutput {
-    let (stdout, out_trunc) = read_file_bounded(&dir.join("stdout"), max);
-    let (stderr, err_trunc) = read_file_bounded(&dir.join("stderr"), max);
+    let out_path = dir.join("stdout");
+    let err_path = dir.join("stderr");
+    let out = std::fs::read(&out_path).unwrap_or_default();
+    let err = std::fs::read(&err_path).unwrap_or_default();
+    let (out_max, err_max) = stream_shares(out.len(), err.len(), max);
+    let named = |p: &Path| kept.then(|| p.to_string_lossy().to_string());
+    let (stdout, out_trunc) = bounded_text(&out, out_max, named(&out_path).as_deref());
+    let (stderr, err_trunc) = bounded_text(&err, err_max, named(&err_path).as_deref());
     let mut output = stdout.clone();
     if !stderr.is_empty() {
         if !output.is_empty() && !output.ends_with('\n') {
@@ -1293,6 +1305,7 @@ impl LocalCommand {
             self.max_output,
             LOCAL_ENGINE,
             self.cwd.clone(),
+            !self.temp,
         )
     }
 
@@ -1410,10 +1423,6 @@ impl ShellTool {
         Self::new(LlmBashConfig::local_workspace(workspace))
     }
 
-    pub fn config(&self) -> &LlmBashConfig {
-        &self.config
-    }
-
     fn tool_name(&self) -> &str {
         self.config.tool_name.as_str()
     }
@@ -1509,94 +1518,18 @@ impl ShellTool {
         Ok(out)
     }
 
-    fn build_details(&self, command: &str, output: &BashRunOutput) -> Json {
-        json!({
-            "command": command,
-            "cwd": output.cwd.to_string_lossy().to_string(),
-            "exit_code": output.exit_code,
-            "stdout": output.stdout,
-            "stderr": output.stderr,
-            "output": output.output,
-            "output_truncated": output.output_truncated,
-            "timed_out": output.timed_out,
-            "duration_ms": output.duration_ms,
-            "engine": output.engine,
-            "runtime": self.config.runtime.kind,
-        })
-    }
-
-    fn try_forward_inner_agent_tool_result(
-        &self,
-        command: &str,
-        output: &BashRunOutput,
-    ) -> Option<AgentToolResult> {
-        if !command_is_simple_for_protocol_forward(command) {
-            return None;
+    /// What this call's result is built from besides the output.
+    fn shape(&self, timeout_ms: u64) -> ShellResultShape {
+        ShellResultShape {
+            tool_name: self.tool_name().to_string(),
+            runtime: self.config.runtime.clone(),
+            timeout_ms,
+            max_timeout_ms: self.config.max_timeout_ms,
         }
-
-        let stdout = output.stdout.trim();
-        if stdout.is_empty() {
-            return None;
-        }
-
-        let mut result = match serde_json::from_str::<AgentToolResult>(stdout) {
-            Ok(result) => result,
-            Err(_) => return None,
-        };
-
-        if result.status == AgentToolStatus::Pending && result.task_id.is_none() {
-            log::warn!(
-                "shell inner AgentTool returned pending without task_id; falling back to the shell envelope command={}",
-                command
-            );
-            return None;
-        }
-
-        if result.return_code.is_none() && output.exit_code != 0 {
-            result.return_code = Some(output.exit_code);
-        }
-
-        Some(result)
     }
 
     fn finished_result(&self, command: &str, output: BashRunOutput, timeout_ms: u64) -> AgentToolResult {
-        if !output.timed_out {
-            if let Some(result) = self.try_forward_inner_agent_tool_result(command, &output) {
-                return result;
-            }
-        }
-        let summary = if output.timed_out {
-            format!(
-                "timed out after {}ms (timeout_ms={timeout_ms}); the command was stopped. Retry with a larger timeout_ms{}, or start a long-lived service with {} and return at once.",
-                output.duration_ms,
-                if self.config.max_timeout_ms == 0 {
-                    String::new()
-                } else {
-                    format!(" (max {})", self.config.max_timeout_ms)
-                },
-                if self.config.runtime.powershell() { "Start-Process -WindowStyle Hidden without -Wait" } else { "nohup / setsid" }
-            )
-        } else if output.exit_code == 0 {
-            format!("exit=0 in {}ms", output.duration_ms)
-        } else {
-            format!("exit={} in {}ms", output.exit_code, output.duration_ms)
-        };
-        let details = self.build_details(command, &output);
-        let status = if output.exit_code == 0 && !output.timed_out {
-            AgentToolStatus::Success
-        } else {
-            AgentToolStatus::Error
-        };
-        let fallback_cmd_line = format!("{} {}", self.tool_name(), command);
-        let mut result = build_builtin_tool_result(details, fallback_cmd_line, summary)
-            .with_tool(self.tool_name())
-            .with_status(status)
-            .with_return_code(output.exit_code)
-            .refresh_default_title();
-        if !output.output.is_empty() {
-            result = result.with_output(output.output.clone());
-        }
-        result
+        shell_finished_result(&self.shape(timeout_ms), command, output)
     }
 
     /// The command was cancelled by the run (interrupt / finish / deadline):
@@ -1648,32 +1581,35 @@ impl ShellTool {
         }
     }
 
-    /// `auto` mode: the command outlived `wait_ms`; it becomes a task.
+    /// `auto` mode: the command outlived `wait_ms`; it becomes a task of
+    /// this process.
     async fn detach_into_task(
         &self,
         handle: Box<dyn CommandHandle>,
         command: &str,
         call_id: Option<&str>,
         wait_ms: u64,
+        timeout_ms: u64,
     ) -> AgentToolResult {
         let tasks = self.config.tasks.as_ref().expect("auto mode requires tasks");
         let progress = handle.progress().await;
         let cancellable = handle.cancellable();
         let locator = handle.locator();
-        let task = ShellTask::new(command, handle, &self.config.runtime.kind);
-        let task_id = tasks
-            .take_over(&self.config.task_context, call_id, task)
-            .await;
+        let task = ShellTask::new(command, handle, self.shape(timeout_ms));
+        let task_id = tasks.register_shell(call_id, task);
         let mut text = format!(
-            "`{command}` is still running after {wait_ms}ms ({} elapsed); it continues as task {task_id} ({locator}).",
+            "`{command}` is still running after {} ({} elapsed); it continues as task {task_id} ({locator}).",
+            if wait_ms < 1000 {
+                format!("{wait_ms}ms")
+            } else {
+                fmt_elapsed(wait_ms)
+            },
             fmt_elapsed(progress.elapsed_ms)
         );
         if !progress.output_tail.trim().is_empty() {
             text.push_str("\n--- output so far (tail) ---\n");
             text.push_str(progress.output_tail.trim_end());
         }
-        text.push('\n');
-        text.push_str(&self.config.task_followup.hint(&task_id, cancellable));
         let details = json!({
             "command": command,
             "task_id": task_id,
@@ -1692,12 +1628,148 @@ impl ShellTool {
         .with_status(AgentToolStatus::Success)
         .with_task_id(task_id)
         .refresh_default_title()
-        .with_output(text);
+        .with_output(text)
+        // How a task is followed is said once per session.
+        .with_hint(
+            self.config.task_followup.general_hint(),
+            Some(SHELL_TASK_FOLLOWUP_HINT),
+        );
         if !progress.output_tail.is_empty() {
             result = result.with_partial_output(progress.output_tail);
         }
         result
     }
+}
+
+/// What the result of a `shell` call is built from besides the command's
+/// output: the same for a call that ended within its wait and for the task
+/// it became, so both read the same to the model.
+#[derive(Clone, Debug)]
+pub struct ShellResultShape {
+    pub tool_name: String,
+    pub runtime: ShellRuntimeNote,
+    pub timeout_ms: u64,
+    pub max_timeout_ms: u64,
+}
+
+fn build_details(shape: &ShellResultShape, command: &str, output: &BashRunOutput) -> Json {
+    json!({
+        "command": command,
+        "cwd": output.cwd.to_string_lossy().to_string(),
+        "exit_code": output.exit_code,
+        "stdout": output.stdout,
+        "stderr": output.stderr,
+        "output": output.output,
+        "output_truncated": output.output_truncated,
+        "timed_out": output.timed_out,
+        "duration_ms": output.duration_ms,
+        "engine": output.engine,
+        "runtime": shape.runtime.kind,
+    })
+}
+
+fn try_forward_inner_agent_tool_result(
+    command: &str,
+    output: &BashRunOutput,
+) -> Option<AgentToolResult> {
+    if !command_is_simple_for_protocol_forward(command) {
+        return None;
+    }
+
+    let stdout = output.stdout.trim();
+    if stdout.is_empty() {
+        return None;
+    }
+
+    let mut result = match serde_json::from_str::<AgentToolResult>(stdout) {
+        Ok(result) => result,
+        Err(_) => return None,
+    };
+
+    if result.status == AgentToolStatus::Pending && result.task_id.is_none() {
+        log::warn!(
+            "shell inner AgentTool returned pending without task_id; falling back to the shell envelope command={}",
+            command
+        );
+        return None;
+    }
+
+    if result.return_code.is_none() && output.exit_code != 0 {
+        result.return_code = Some(output.exit_code);
+    }
+
+    Some(result)
+}
+
+/// The result of a `shell` command that ended (or timed out and was
+/// stopped).
+pub fn shell_finished_result(
+    shape: &ShellResultShape,
+    command: &str,
+    output: BashRunOutput,
+) -> AgentToolResult {
+    if !output.timed_out {
+        if let Some(result) = try_forward_inner_agent_tool_result(command, &output) {
+            return result;
+        }
+    }
+    let timeout_ms = shape.timeout_ms;
+    let summary = if output.timed_out {
+        format!(
+            "timed out after {}ms (timeout_ms={timeout_ms}); the command was stopped. Retry with a larger timeout_ms{}, or start a long-lived service with {} and return at once.",
+            output.duration_ms,
+            if shape.max_timeout_ms == 0 {
+                String::new()
+            } else {
+                format!(" (max {})", shape.max_timeout_ms)
+            },
+            if shape.runtime.powershell() { "Start-Process -WindowStyle Hidden without -Wait" } else { "nohup / setsid" }
+        )
+    } else if output.exit_code == 0 {
+        format!("exit=0 in {}ms", output.duration_ms)
+    } else {
+        format!("exit={} in {}ms", output.exit_code, output.duration_ms)
+    };
+    let details = build_details(shape, command, &output);
+    let status = if output.exit_code == 0 && !output.timed_out {
+        AgentToolStatus::Success
+    } else {
+        AgentToolStatus::Error
+    };
+    let fallback_cmd_line = format!("{} {}", shape.tool_name, command);
+    let mut result = build_builtin_tool_result(details, fallback_cmd_line, summary)
+        .with_tool(shape.tool_name.as_str())
+        .with_status(status)
+        .with_return_code(output.exit_code)
+        .refresh_default_title();
+    if !output.output.is_empty() {
+        result = result.with_output(output.output.clone());
+    }
+    result
+}
+
+/// The result of a `shell` task that was cancelled.
+pub fn shell_cancelled_result(
+    shape: &ShellResultShape,
+    command: &str,
+    output: BashRunOutput,
+) -> AgentToolResult {
+    let mut details = build_details(shape, command, &output);
+    details["cancelled"] = json!(true);
+    let fallback_cmd_line = format!("{} {}", shape.tool_name, command);
+    let mut result = build_builtin_tool_result(
+        details,
+        fallback_cmd_line,
+        format!("cancelled after {}ms", output.duration_ms),
+    )
+    .with_tool(shape.tool_name.as_str())
+    .with_status(AgentToolStatus::Error)
+    .with_return_code(output.exit_code)
+    .refresh_default_title();
+    if !output.output.is_empty() {
+        result = result.with_output(output.output.clone());
+    }
+    result
 }
 
 pub(crate) fn fmt_elapsed(ms: u64) -> String {
@@ -1787,15 +1859,21 @@ impl AgentTool for ShellTool {
                     format!(", max {}s", max_timeout_ms / 1000)
                 }
             )),
+            ShellMode::Auto if !self.config.expose_wait_ms => description.push_str(&format!(
+                "Waits up to {}s for the command to finish. A command still running then continues as a task: this call returns its task_id with the output so far, and the task's end comes back to you as input with its full result — there is no need to wait for it. ",
+                default_wait_ms / 1000
+            )),
             ShellMode::Auto => description.push_str(&format!(
                 "Waits up to wait_ms (default {}s, max {} min) for the command to finish; a command still running then continues as a task and this call returns its task_id with the output so far — follow up with {}. Raise wait_ms for commands you expect to take long (builds, tests). ",
                 default_wait_ms / 1000,
                 MAX_AUTO_WAIT_MS / 60_000,
                 match &self.config.task_followup {
-                    llm_context::tasks::TaskFollowup::Tools =>
+                    crate::task_model::TaskFollowup::Tools =>
                         "`wait_task` / `get_task_state`".to_string(),
-                    llm_context::tasks::TaskFollowup::Command(cli) =>
+                    crate::task_model::TaskFollowup::Command(cli) =>
                         format!("`{cli} wait <task_id>` / `{cli} state <task_id>`"),
+                    crate::task_model::TaskFollowup::Input(_) =>
+                        "nothing: its end comes back to you as input".to_string(),
                 }
             )),
         }
@@ -1838,6 +1916,9 @@ impl AgentTool for ShellTool {
                     "{name} command='<shell>' [timeout_ms={default_timeout_ms}]",
                     name = self.tool_name()
                 )
+            }
+            ShellMode::Auto if !self.config.expose_wait_ms => {
+                format!("{name} command='<shell>'", name = self.tool_name())
             }
             ShellMode::Auto => {
                 properties["wait_ms"] = json!({
@@ -1929,7 +2010,11 @@ impl AgentTool for ShellTool {
         };
         let mode = self.config.effective_mode();
         let timeout_ms = self.parse_timeout(map.get("timeout_ms"))?;
-        let wait_ms = self.parse_wait(map.get("wait_ms"))?;
+        let wait_ms = if self.config.expose_wait_ms {
+            self.parse_wait(map.get("wait_ms"))?
+        } else {
+            self.config.default_wait_ms
+        };
         let call_id = crate::runtime::CURRENT_TOOL_CALL
             .try_with(|c| c.clone())
             .ok();
@@ -1939,6 +2024,14 @@ impl AgentTool for ShellTool {
         let mut env = env;
         if let Some(id) = call_id.as_ref().filter(|id| !id.is_empty()) {
             env.push((ENV_CALL_ID.to_string(), id.clone()));
+        }
+        if let Some(run) = self
+            .config
+            .run
+            .as_ref()
+            .and_then(|slot| slot.lock().expect("run binding").clone())
+        {
+            env.push((ENV_RUN_ID.to_string(), run.run_id));
         }
         // Commands following this run's tasks reach its resolver here.
         if let Some(endpoint) = &self.config.task_endpoint {
@@ -1976,7 +2069,7 @@ impl AgentTool for ShellTool {
                     Ok(self.finished_result(&command, output, timeout_ms))
                 }
                 ShellMode::Auto => Ok(self
-                    .detach_into_task(handle, &command, call_id.as_deref(), wait_ms)
+                    .detach_into_task(handle, &command, call_id.as_deref(), wait_ms, timeout_ms)
                     .await),
             },
         }
@@ -1984,728 +2077,5 @@ impl AgentTool for ShellTool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    use std::fs;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
-
-    use crate::AgentToolPendingReason;
-    use tempfile::tempdir;
-
-    fn ctx() -> SessionRuntimeContext {
-        SessionRuntimeContext {
-            trace_id: "t".into(),
-            agent_name: "a".into(),
-            behavior: "b".into(),
-            tool_call_index: 0,
-            wakeup_id: "w".into(),
-            session_id: "s".into(),
-            read_token_limit: crate::DEFAULT_READ_TOKEN_LIMIT,
-        }
-    }
-
-    fn ws() -> (tempfile::TempDir, PathBuf) {
-        let dir = tempdir().expect("tempdir");
-        let workspace = dir.path().join("workspace");
-        fs::create_dir_all(&workspace).expect("mkdir workspace");
-        (dir, workspace)
-    }
-
-    #[cfg(windows)]
-    fn powershell_child(script: &str) -> String {
-        use base64::Engine;
-        let bytes: Vec<u8> = script
-            .encode_utf16()
-            .flat_map(|unit| unit.to_le_bytes())
-            .collect();
-        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-        format!("Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}' -WindowStyle Hidden -PassThru")
-    }
-
-    #[cfg(unix)]
-    fn write_shim(path: &Path, stdout: &str, exit_code: i32) {
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' '{}'\nexit {}\n",
-            stdout.replace('\'', "'\\''"),
-            exit_code
-        );
-        fs::write(path, script).expect("write shim");
-        let mut perms = fs::metadata(path).expect("meta").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(path, perms).expect("chmod");
-    }
-
-    #[cfg(unix)]
-    fn shell_with_overlay(workspace: PathBuf, bin_dir: PathBuf) -> ShellTool {
-        let cfg = LlmBashConfig::local_workspace(workspace)
-            .with_overlay(BinOverlayConfig::local(bin_dir));
-        ShellTool::new(cfg)
-    }
-
-    #[tokio::test]
-    async fn local_pwd_runs_inside_workspace() {
-        let (_dir, workspace) = ws();
-        let tool = ShellTool::local_workspace(workspace.clone());
-
-        let result = tool
-            .call(&ctx(), json!({ "command": if cfg!(windows) { "[Console]::Write((Get-Location).ProviderPath)" } else { "pwd" } }))
-            .await
-            .expect("call ok");
-
-        assert_eq!(result.status, AgentToolStatus::Success);
-        assert_eq!(result.details["exit_code"], 0);
-        let stdout = result.details["stdout"].as_str().unwrap().trim();
-        let canonical_ws = fs::canonicalize(&workspace).expect("canonicalize");
-        let canonical_stdout = fs::canonicalize(Path::new(stdout)).expect("canonicalize stdout");
-        assert_eq!(canonical_stdout, canonical_ws);
-        assert_eq!(result.details["engine"], LOCAL_ENGINE);
-        assert_eq!(result.details["runtime"], "native");
-    }
-
-    #[tokio::test]
-    async fn bin_overlay_shadows_system_path() {
-        let (dir, workspace) = ws();
-        let bin_dir = dir.path().join("bin 中文 ' space");
-        fs::create_dir_all(&bin_dir).expect("mkdir bin");
-
-        let unique_path = bin_dir.join(if cfg!(windows) {
-            "llm_bash_overlay_probe.ps1"
-        } else {
-            "llm_bash_overlay_probe"
-        });
-        fs::write(
-            &unique_path,
-            if cfg!(windows) {
-                "Write-Output UNIQUE_HIT\n"
-            } else {
-                "#!/bin/sh\necho UNIQUE_HIT\n"
-            },
-        )
-        .expect("write unique shim");
-        #[cfg(unix)]
-        {
-            let mut perms = fs::metadata(&unique_path).expect("meta").permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&unique_path, perms).expect("chmod");
-        }
-
-        let cat_shim = bin_dir.join(if cfg!(windows) { "whoami.ps1" } else { "cat" });
-        fs::write(
-            &cat_shim,
-            if cfg!(windows) {
-                "Write-Output SHIM_CAT_WINS\n"
-            } else {
-                "#!/bin/sh\necho SHIM_CAT_WINS\n"
-            },
-        )
-        .expect("write cat shim");
-        #[cfg(unix)]
-        {
-            let mut perms = fs::metadata(&cat_shim).expect("meta").permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&cat_shim, perms).expect("chmod");
-        }
-
-        let cfg = LlmBashConfig::local_workspace(workspace.clone())
-            .with_overlay(BinOverlayConfig::local(bin_dir.clone()));
-        let tool = ShellTool::new(cfg);
-
-        let unique_result = tool
-            .call(&ctx(), json!({ "command": "llm_bash_overlay_probe" }))
-            .await
-            .expect("call ok");
-        let unique_stdout = unique_result.details["stdout"].as_str().unwrap();
-        assert!(
-            unique_stdout.contains("UNIQUE_HIT"),
-            "overlay shim not found, got: {unique_stdout}"
-        );
-
-        let shadow_result = tool
-            .call(
-                &ctx(),
-                json!({ "command": if cfg!(windows) { "whoami" } else { "cat /dev/null" } }),
-            )
-            .await
-            .expect("call ok");
-        let shadow_stdout = shadow_result.details["stdout"].as_str().unwrap();
-        assert!(
-            shadow_stdout.contains("SHIM_CAT_WINS"),
-            "overlay should win over system cat, got: {shadow_stdout}"
-        );
-        #[cfg(windows)]
-        {
-            let plain_tool = ShellTool::local_workspace(workspace);
-            let result = plain_tool
-                .call(&ctx(), json!({ "command": "llm_bash_overlay_probe", "env": { "PATH": bin_dir } }))
-                .await
-                .expect("call ok");
-            assert!(result.details["stdout"].as_str().unwrap().contains("UNIQUE_HIT"), "{result:?}");
-        }
-    }
-
-    #[tokio::test]
-    #[cfg(unix)]
-    async fn forwards_inner_builtin_envelope() {
-        let (dir, workspace) = ws();
-        let bin_dir = dir.path().join("bin");
-        fs::create_dir_all(&bin_dir).expect("mkdir bin");
-        write_shim(
-            &bin_dir.join("fake_tool"),
-            r#"{"agent_tool_protocol":"1","status":"success","cmd_name":"fake_tool","detail":{"x":1}}"#,
-            0,
-        );
-        let tool = shell_with_overlay(workspace, bin_dir);
-
-        let result = tool
-            .call(&ctx(), json!({ "command": "fake_tool arg1" }))
-            .await
-            .expect("call ok");
-
-        assert_eq!(result.status, AgentToolStatus::Success);
-        assert_eq!(result.cmd_name.as_deref(), Some("fake_tool"));
-        assert_eq!(result.details["x"], 1);
-        assert_eq!(result.output, None);
-    }
-
-    #[tokio::test]
-    #[cfg(unix)]
-    async fn forwards_inner_pending_envelope() {
-        let (dir, workspace) = ws();
-        let bin_dir = dir.path().join("bin");
-        fs::create_dir_all(&bin_dir).expect("mkdir bin");
-        write_shim(
-            &bin_dir.join("fake_tool"),
-            r#"{"agent_tool_protocol":"1","status":"pending","cmd_name":"fake_tool","task_id":"42","pending_reason":"long_running","check_after":3,"detail":{"queued":true}}"#,
-            0,
-        );
-        let tool = shell_with_overlay(workspace, bin_dir);
-
-        let result = tool
-            .call(&ctx(), json!({ "command": "fake_tool start" }))
-            .await
-            .expect("call ok");
-
-        assert_eq!(result.status, AgentToolStatus::Pending);
-        assert_eq!(result.task_id.as_deref(), Some("42"));
-        assert_eq!(
-            result.pending_reason,
-            Some(AgentToolPendingReason::LongRunning)
-        );
-        assert_eq!(result.check_after, Some(3));
-        assert_eq!(result.details["queued"], true);
-    }
-
-    #[tokio::test]
-    #[cfg(unix)]
-    async fn plain_bash_protocol_stdout_is_forwarded() {
-        let (_dir, workspace) = ws();
-        let tool = ShellTool::local_workspace(workspace);
-
-        let result = tool
-            .call(
-                &ctx(),
-                json!({ "command": "echo '{\"agent_tool_protocol\":\"1\",\"status\":\"success\",\"cmd_name\":\"echo_protocol\",\"detail\":{\"x\":1}}'" }),
-            )
-            .await
-            .expect("call ok");
-
-        assert_eq!(result.status, AgentToolStatus::Success);
-        assert_eq!(result.cmd_name.as_deref(), Some("echo_protocol"));
-        assert_eq!(result.details["x"], 1);
-        assert_eq!(result.output, None);
-    }
-
-    #[tokio::test]
-    #[cfg(unix)]
-    async fn plain_bash_non_protocol_json_is_not_forwarded() {
-        let (_dir, workspace) = ws();
-        let tool = ShellTool::local_workspace(workspace);
-
-        let result = tool
-            .call(
-                &ctx(),
-                json!({ "command": "echo '{\"status\":\"success\"}'" }),
-            )
-            .await
-            .expect("call ok");
-
-        assert_eq!(result.cmd_name.as_deref(), Some(TOOL_SHELL));
-        assert_eq!(
-            result.details["stdout"].as_str().unwrap().trim(),
-            r#"{"status":"success"}"#
-        );
-        assert_eq!(
-            result.output.as_deref().unwrap_or_default().trim(),
-            r#"{"status":"success"}"#
-        );
-    }
-
-    #[tokio::test]
-    #[cfg(unix)]
-    async fn compound_command_is_not_forwarded() {
-        let (dir, workspace) = ws();
-        let bin_dir = dir.path().join("bin");
-        fs::create_dir_all(&bin_dir).expect("mkdir bin");
-        write_shim(
-            &bin_dir.join("fake_tool"),
-            r#"{"agent_tool_protocol":"1","status":"success","cmd_name":"fake_tool","detail":{"x":1}}"#,
-            0,
-        );
-        let tool = shell_with_overlay(workspace, bin_dir);
-
-        let result = tool
-            .call(&ctx(), json!({ "command": "fake_tool args | cat" }))
-            .await
-            .expect("call ok");
-
-        assert_eq!(result.cmd_name.as_deref(), Some(TOOL_SHELL));
-        assert_eq!(result.details["exit_code"], 0);
-        assert!(result
-            .output
-            .as_deref()
-            .unwrap_or_default()
-            .contains("fake_tool"));
-    }
-
-    #[tokio::test]
-    #[cfg(unix)]
-    async fn non_zero_exit_with_inner_envelope() {
-        let (dir, workspace) = ws();
-        let bin_dir = dir.path().join("bin");
-        fs::create_dir_all(&bin_dir).expect("mkdir bin");
-        write_shim(
-            &bin_dir.join("fake_tool"),
-            r#"{"agent_tool_protocol":"1","status":"error","cmd_name":"fake_tool","detail":{"failed":true}}"#,
-            1,
-        );
-        let tool = shell_with_overlay(workspace, bin_dir);
-
-        let result = tool
-            .call(&ctx(), json!({ "command": "fake_tool fail" }))
-            .await
-            .expect("call ok");
-
-        assert_eq!(result.status, AgentToolStatus::Error);
-        assert_eq!(result.return_code, Some(1));
-        assert_eq!(result.cmd_name.as_deref(), Some("fake_tool"));
-        assert_eq!(result.details["failed"], true);
-    }
-
-    #[tokio::test]
-    async fn cwd_outside_workspace_rejected() {
-        let (dir, workspace) = ws();
-        let outside = dir.path().join("outside");
-        fs::create_dir_all(&outside).expect("mkdir outside");
-        let tool = ShellTool::local_workspace(workspace);
-
-        let err = tool
-            .call(
-                &ctx(),
-                json!({
-                    "command": "pwd",
-                    "cwd": outside.to_string_lossy().to_string()
-                }),
-            )
-            .await
-            .expect_err("should reject");
-        assert!(matches!(err, AgentToolError::InvalidArgs(_)), "got {err:?}");
-    }
-
-    #[tokio::test]
-    async fn invalid_env_key_rejected() {
-        let (_dir, workspace) = ws();
-        let tool = ShellTool::local_workspace(workspace);
-
-        let err = tool
-            .call(
-                &ctx(),
-                json!({
-                    "command": "true",
-                    "env": { "1BAD": "value" }
-                }),
-            )
-            .await
-            .expect_err("should reject");
-        assert!(matches!(err, AgentToolError::InvalidArgs(_)), "got {err:?}");
-    }
-
-    #[tokio::test]
-    async fn allow_env_false_rejects_env_arg() {
-        let (_dir, workspace) = ws();
-        let cfg = LlmBashConfig::local_workspace(workspace).with_allow_env(false);
-        let tool = ShellTool::new(cfg);
-
-        let err = tool
-            .call(
-                &ctx(),
-                json!({
-                    "command": "true",
-                    "env": { "FOO": "bar" }
-                }),
-            )
-            .await
-            .expect_err("should reject");
-        assert!(matches!(err, AgentToolError::InvalidArgs(_)));
-    }
-
-    #[tokio::test]
-    async fn non_zero_exit_is_error_with_exit_code() {
-        let (_dir, workspace) = ws();
-        let tool = ShellTool::local_workspace(workspace);
-
-        let commands = if cfg!(windows) {
-            vec![
-                "exit 7",
-                "& powershell.exe -NoLogo -NoProfile -NonInteractive -Command 'exit 7'",
-            ]
-        } else {
-            vec!["exit 7"]
-        };
-        for command in commands {
-            let result = tool
-                .call(&ctx(), json!({ "command": command }))
-                .await
-                .expect("call ok despite non-zero exit");
-            assert_eq!(result.status, AgentToolStatus::Error);
-            assert_eq!(result.details["exit_code"], 7);
-            assert_eq!(result.return_code, Some(7));
-            assert!(
-                result.title.contains("=> error"),
-                "failed command title must not say success: {}",
-                result.title
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn timeout_returns_error_with_partial_output() {
-        let (_dir, workspace) = ws();
-        let cfg = LlmBashConfig::local_workspace(workspace)
-            .with_default_timeout_ms(if cfg!(windows) { 2500 } else { 300 })
-            .with_max_timeout_ms(if cfg!(windows) { 3000 } else { 500 });
-        let tool = ShellTool::new(cfg);
-
-        let started = Instant::now();
-        let result = tool
-            .call(&ctx(), json!({ "command": "echo started; sleep 5" }))
-            .await
-            .expect("timeout is reported as a tool result");
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert_eq!(result.status, AgentToolStatus::Error);
-        assert_eq!(result.details["timed_out"], true);
-        assert_eq!(result.return_code, Some(TIMEOUT_EXIT_CODE));
-        assert!(result.summary.contains("timed out"), "{}", result.summary);
-        assert!(result.output.as_deref().unwrap_or("").contains("started"));
-    }
-
-    #[tokio::test]
-    async fn timeout_kills_child_processes() {
-        let (_dir, workspace) = ws();
-        let marker = workspace.join("survived");
-        let cfg = LlmBashConfig::local_workspace(workspace.clone())
-            .with_default_timeout_ms(if cfg!(windows) { 2500 } else { 300 })
-            .with_max_timeout_ms(if cfg!(windows) { 3000 } else { 500 });
-        let tool = ShellTool::new(cfg);
-
-        #[cfg(not(windows))]
-        let command = "(sleep 1; touch survived) & wait".to_string();
-        #[cfg(windows)]
-        let command = format!("$child = {}; $child.WaitForExit()", powershell_child("Start-Sleep -Seconds 4; [IO.File]::WriteAllText((Join-Path (Get-Location).ProviderPath 'survived'), 'yes')"));
-        let result = tool
-            .call(&ctx(), json!({ "command": command }))
-            .await
-            .expect("call ok");
-        assert_eq!(result.details["timed_out"], true);
-        tokio::time::sleep(Duration::from_millis(if cfg!(windows) {
-            4500
-        } else {
-            1500
-        }))
-        .await;
-        assert!(!marker.exists(), "child of timed-out command kept running");
-    }
-
-    #[tokio::test]
-    async fn background_job_does_not_block_and_survives_the_call() {
-        let (_dir, workspace) = ws();
-        let marker = workspace.join("bg-done");
-        let cfg = LlmBashConfig::local_workspace(workspace.clone()).with_default_timeout_ms(20_000);
-        let tool = ShellTool::new(cfg);
-        #[cfg(not(windows))]
-        let command =
-            "echo hi; nohup \"$BASH\" -c 'sleep 1; touch bg-done' >/dev/null 2>&1 &".to_string();
-        #[cfg(windows)]
-        let command = format!("$null = {}; Write-Output hi", powershell_child("Start-Sleep -Seconds 1; [IO.File]::WriteAllText((Join-Path (Get-Location).ProviderPath 'bg-done'), 'yes')"));
-
-        let started = Instant::now();
-        let result = tool
-            .call(&ctx(), json!({ "command": command }))
-            .await
-            .expect("call ok");
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert_eq!(result.status, AgentToolStatus::Success);
-        assert_eq!(result.details["timed_out"], false);
-        assert!(result.output.as_deref().unwrap_or("").contains("hi"));
-        tokio::time::sleep(Duration::from_millis(if cfg!(windows) {
-            3000
-        } else {
-            1800
-        }))
-        .await;
-        assert!(
-            marker.exists(),
-            "a process the command left behind is not killed"
-        );
-    }
-
-    #[test]
-    fn xml_string_timeout_is_honored() {
-        let (_dir, workspace) = ws();
-        let cfg = LlmBashConfig::local_workspace(workspace)
-            .with_default_timeout_ms(5_000)
-            .with_max_timeout_ms(200);
-        let tool = ShellTool::new(cfg);
-
-        assert_eq!(
-            tool.parse_timeout(Some(&Json::String("120".to_string())))
-                .expect("XML string timeout must be accepted"),
-            120
-        );
-    }
-
-    #[test]
-    fn unlimited_wait_mode_accepts_zero() {
-        let (_dir, workspace) = ws();
-        let cfg = LlmBashConfig::local_workspace(workspace).with_max_timeout_ms(0);
-        let tool = ShellTool::new(cfg);
-        assert_eq!(tool.parse_timeout(Some(&json!(0))).unwrap(), 0);
-        assert_eq!(
-            tool.parse_timeout(Some(&json!(10_000_000))).unwrap(),
-            10_000_000
-        );
-        assert!(tool.spec().args_schema["properties"]["timeout_ms"]["maximum"].is_null());
-    }
-
-    #[test]
-    fn spec_follows_mode_and_runtime() {
-        let (_dir, workspace) = ws();
-        let spec = ShellTool::local_workspace(workspace.clone()).spec();
-        assert_eq!(spec.name, TOOL_SHELL);
-        assert_eq!(
-            spec.args_schema["properties"]["timeout_ms"]["maximum"],
-            DEFAULT_MAX_TIMEOUT_MS
-        );
-        assert!(spec.args_schema["properties"]["wait_ms"].is_null());
-        assert!(spec.description.contains("child process of this executor"));
-        if cfg!(windows) {
-            assert!(spec.description.contains("PowerShell"));
-            assert!(spec.description.contains("Start-Process"));
-            assert!(!spec.description.contains("nohup"));
-        }
-
-        let cfg = LlmBashConfig::local_workspace(workspace)
-            .with_default_timeout_ms(90_000)
-            .with_max_timeout_ms(120_000)
-            .with_runtime_note(ShellRuntimeNote {
-                kind: "remote_ssh".into(),
-                target: "build-host".into(),
-                os: String::new(),
-            });
-        let spec = ShellTool::new(cfg).spec();
-        assert!(spec.description.contains("Default timeout 90s, max 120s"));
-        assert!(spec.description.contains("remote host `build-host`"));
-        assert!(spec.description.contains("bash"));
-
-        for (os, language) in [("windows", "PowerShell"), ("linux", "bash")] {
-            let (_dir, workspace) = ws();
-            let cfg = LlmBashConfig::local_workspace(workspace).with_runtime_note(ShellRuntimeNote {
-                kind: "remote_node".into(),
-                target: "did:web:pc.test.buckyos.io".into(),
-                os: os.into(),
-            });
-            let spec = ShellTool::new(cfg).spec();
-            assert!(spec.description.contains(&format!("with {language} syntax")), "{os}");
-        }
-        assert!(spec.usage.unwrap_or_default().contains("timeout_ms=90000"));
-    }
-
-    #[tokio::test]
-    async fn output_truncated_flag_is_set() {
-        let (_dir, workspace) = ws();
-        let cfg = LlmBashConfig::local_workspace(workspace).with_max_output_bytes(32);
-        let tool = ShellTool::new(cfg);
-
-        let result = tool
-            .call(
-                &ctx(),
-                json!({ "command": if cfg!(windows) { "[Console]::Write(('abcdefghij' * 200))" } else { "for i in $(seq 1 200); do echo -n abcdefghij; done" } }),
-            )
-            .await
-            .expect("call ok");
-        assert_eq!(result.details["output_truncated"], true);
-        let output = result.details["output"].as_str().unwrap();
-        assert!(output.contains("bytes omitted"), "{output}");
-        assert!(
-            output.len() <= 32 + 64,
-            "output should be truncated, got {} bytes",
-            output.len()
-        );
-    }
-
-    #[tokio::test]
-    async fn truncation_keeps_head_and_tail() {
-        let (_dir, workspace) = ws();
-        let cfg = LlmBashConfig::local_workspace(workspace).with_max_output_bytes(64);
-        let tool = ShellTool::new(cfg);
-
-        let result = tool
-            .call(
-                &ctx(),
-                json!({ "command": if cfg!(windows) { "Write-Output BEGIN; 1..2000; Write-Output FINAL_LINE" } else { "echo BEGIN; seq 1 2000; echo FINAL_LINE" } }),
-            )
-            .await
-            .expect("call ok");
-        let output = result.output.as_deref().unwrap_or("");
-        assert!(output.starts_with("BEGIN"), "{output}");
-        assert!(output.trim_end().ends_with("FINAL_LINE"), "{output}");
-        assert_eq!(result.details["output_truncated"], true);
-    }
-
-    #[test]
-    fn parse_target_spec() {
-        assert_eq!(BashTargetSpec::parse(None), BashTarget::Local);
-        assert_eq!(BashTargetSpec::parse(Some("")), BashTarget::Local);
-        assert_eq!(BashTargetSpec::parse(Some("local")), BashTarget::Local);
-        assert_eq!(BashTargetSpec::parse(Some("LocalHost")), BashTarget::Local);
-        assert_eq!(BashTargetSpec::parse(Some(".")), BashTarget::Local);
-        assert!(matches!(
-            BashTargetSpec::parse(Some("node-1")),
-            BashTarget::Unsupported(_)
-        ));
-    }
-
-    #[test]
-    fn overlay_env_prepends_bin_dir() {
-        let overlay = BinOverlayConfig::local("/tmp/llm_bash_overlay");
-        let env = prepare_shell_env(
-            &overlay,
-            &[("PATH".to_string(), "/usr/bin:/bin".to_string())],
-            false,
-        );
-        let path = env
-            .iter()
-            .find(|(k, _)| k == "PATH")
-            .map(|(_, v)| v.as_str())
-            .unwrap_or_default();
-        assert!(
-            path.starts_with("/tmp/llm_bash_overlay:"),
-            "got PATH={path}"
-        );
-
-        let env_disabled = prepare_shell_env(
-            &BinOverlayConfig::disabled(),
-            &[("PATH".into(), "/p".into())],
-            false,
-        );
-        let path2 = env_disabled
-            .iter()
-            .find(|(k, _)| k == "PATH")
-            .map(|(_, v)| v.clone())
-            .unwrap();
-        assert_eq!(
-            path2,
-            "/p:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-        );
-    }
-
-    #[test]
-    fn overlay_env_stacks_multiple_layers_in_priority_order() {
-        let overlay =
-            BinOverlayConfig::layered(["/a/session", "/a/agent", "/a/runtime", "/a/system"]);
-        let env = prepare_shell_env(
-            &overlay,
-            &[("PATH".to_string(), "/usr/bin:/bin".to_string())],
-            false,
-        );
-        let path = env
-            .iter()
-            .find(|(k, _)| k == "PATH")
-            .map(|(_, v)| v.clone())
-            .unwrap();
-        assert_eq!(
-            path,
-            "/a/session:/a/agent:/a/runtime:/a/system:/usr/bin:/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin"
-        );
-    }
-
-    #[test]
-    fn overlay_env_adds_system_bins_when_path_missing() {
-        let env = prepare_overlay_env(&BinOverlayConfig::disabled(), &[]);
-        let path = env
-            .iter()
-            .find(|(k, _)| k == "PATH")
-            .map(|(_, v)| v.as_str())
-            .unwrap_or_default();
-        if cfg!(windows) {
-            let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
-            assert!(
-                path.split(';')
-                    .any(|entry| Path::new(entry) == root.join("System32")),
-                "got PATH={path}"
-            );
-        } else {
-            assert!(
-                path.split(':').any(|entry| entry == "/usr/bin"),
-                "got PATH={path}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn exec_dir_under_the_run_keeps_command_output_and_exit() {
-        let (dir, workspace) = ws();
-        let run_dir = dir.path().join("runs 中文 ' space").join("r1");
-        let slot = new_run_binding_slot();
-        *slot.lock().unwrap() = Some(RunBinding {
-            run_id: "r1".into(),
-            run_dir: Some(run_dir.clone()),
-        });
-        let runner = Arc::new(LocalProcessBashRunner::new().with_run_binding(slot));
-        let tool = ShellTool::with_runner(LlmBashConfig::local_workspace(workspace), runner);
-        let command = if cfg!(windows) {
-            "[Console]::WriteLine('out'); [Console]::Error.WriteLine('err'); exit 3"
-        } else {
-            "echo out; echo err >&2; exit 3"
-        };
-        let result = crate::runtime::CURRENT_TOOL_CALL
-            .scope(
-                "call-7".into(),
-                tool.call(&ctx(), json!({ "command": command })),
-            )
-            .await
-            .unwrap();
-        assert_eq!(result.details["exit_code"], 3);
-        let exec = run_dir.join("exec").join("call-7");
-        assert_eq!(fs::read_to_string(exec.join("exit")).unwrap().trim(), "3");
-        assert_eq!(
-            fs::read_to_string(exec.join("stdout"))
-                .unwrap()
-                .replace("\r\n", "\n"),
-            "out\n"
-        );
-        assert_eq!(
-            fs::read_to_string(exec.join("stderr"))
-                .unwrap()
-                .replace("\r\n", "\n"),
-            "err\n"
-        );
-        assert_eq!(
-            fs::read_to_string(exec.join("command")).unwrap().trim(),
-            command
-        );
-        assert_eq!(read_exit_file(&exec), Some(3));
-    }
-}
+#[path = "llm_bash_tests.rs"]
+mod tests;

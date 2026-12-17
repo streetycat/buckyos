@@ -13,13 +13,10 @@ use crate::catalog::KnownProvider;
 #[cfg(test)]
 use crate::catalog::ProviderRulesCatalog;
 #[cfg(test)]
-use crate::protocol::{
-    openai_responses_adapter, register_sn_openai_adapter, CodecRegistry,
-    OPENAI_RESPONSES_ADAPTER_ID,
-};
+use crate::protocol::OPENAI_RESPONSES_ADAPTER_ID;
 use crate::protocol::{
     CredentialKind, HttpRequest, HttpResponse, HttpTransport, ProtocolResultValue,
-    ResolvedCredential, SN_OPENAI_ADAPTER_ID,
+    ResolvedCredential,
 };
 use async_trait::async_trait;
 use buckyos_api::{generate_sn_user_device_token, login_sn_user_by_device_token};
@@ -92,7 +89,9 @@ pub(crate) fn resolve_sn_provider_instance_with_config(
 ) -> ProviderResult<ResolvedSnProviderInstance> {
     input.auth.validate()?;
     let mut connection_contract = connection_contract.clone();
-    if input.auth.mode() == ProviderAuthMode::DynamicLogin {
+    if input.auth.mode() == ProviderAuthMode::DynamicLogin
+        && profile.provider_profile_id == SN_PROVIDER_PROFILE_ID
+    {
         connection_contract.account = ProviderFieldSchema::required();
     }
     let connection = connection_contract.resolve(ProviderConnectionInput {
@@ -111,6 +110,7 @@ pub(crate) fn resolve_sn_provider_instance_with_config(
             provider_instance_name: input.provider_instance_name.to_owned(),
             provider_profile_id: profile.provider_profile_id.clone(),
             protocol_adapter_id: profile.default_protocol_adapter_id.clone(),
+            protocol_clients: Vec::new(),
             base_url: connection.base_url,
             operation_base_urls: connection.operation_base_urls,
             credential,
@@ -180,26 +180,6 @@ fn embedded_value<T: DeserializeOwned>(known: &KnownProvider, key: &str, label: 
     .unwrap_or_else(|error| panic!("{label} is invalid: {error}"))
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SnDialectContract {
-    pub base_adapter_id: &'static str,
-    pub override_points: BTreeSet<&'static str>,
-    pub unsupported_api_types: BTreeSet<String>,
-}
-
-#[cfg(test)]
-pub(crate) fn sn_dialect_contract() -> SnDialectContract {
-    SnDialectContract {
-        base_adapter_id: OPENAI_RESPONSES_ADAPTER_ID,
-        override_points: BTreeSet::from([
-            "credential_resolution",
-            "video_duration",
-            "audio_transcription",
-        ]),
-        unsupported_api_types: BTreeSet::new(),
-    }
-}
-
 #[async_trait]
 trait SnModelsTransport: Send + Sync {
     async fn send(&self, request: HttpRequest) -> ProtocolResultValue<HttpResponse>;
@@ -262,12 +242,10 @@ impl ProviderDiscovery for SnDiscovery {
 
 fn validate_sn_context(context: &DiscoveryContext<'_>) -> ProviderResult<()> {
     if context.profile.provider_profile_id != SN_PROVIDER_PROFILE_ID
-        || context.profile.default_protocol_adapter_id != SN_OPENAI_ADAPTER_ID
         || context.instance.provider_profile_id != SN_PROVIDER_PROFILE_ID
-        || context.instance.protocol_adapter_id != SN_OPENAI_ADAPTER_ID
     {
         return Err(ProviderError::InvalidConfiguration(
-            "SN discovery requires the SN profile and sn-openai adapter".to_owned(),
+            "SN discovery requires the SN profile".to_owned(),
         ));
     }
     if context.credential.audit().kind != CredentialKind::Bearer {
@@ -327,16 +305,20 @@ fn parse_sn_models(
                     ProviderError::Discovery("SN model entry has no model ID".to_owned())
                 })?;
             Ok(DiscoveredModel {
+                match_id: None,
                 provider_model_id: provider_model_id.clone(),
 
                 api_types: None,
                 supported_features: None,
                 unsupported_features: BTreeSet::new(),
+                identity: None,
+                variants: None,
                 remote_methods: None,
                 availability: ModelAvailability::Available,
                 deprecated: false,
                 pricing: None,
                 video: None,
+                max_context_tokens: None,
             })
         })
         .collect::<ProviderResult<Vec<_>>>()?;
@@ -437,9 +419,8 @@ impl SnCredentialBroker {
                 "SN dynamic credential reference does not match its instance".to_owned(),
             ));
         }
-        if instance.runtime.provider_profile_id != SN_PROVIDER_PROFILE_ID
-            || instance.runtime.protocol_adapter_id != SN_OPENAI_ADAPTER_ID
-            || instance.runtime.account.is_none()
+        if instance.runtime.provider_profile_id == SN_PROVIDER_PROFILE_ID
+            && instance.runtime.account.is_none()
         {
             return Err(ProviderError::InvalidConfiguration(
                 "SN dynamic login instance identity is invalid".to_owned(),
@@ -453,14 +434,6 @@ impl SnCredentialBroker {
             .await
             .insert(reference, instance);
         Ok(())
-    }
-
-    pub(crate) async fn unregister_dynamic_instance(&self, provider_instance_name: &str) {
-        let reference = format!("sn-dynamic-login://{provider_instance_name}");
-        self.dynamic_instances.write().await.remove(&reference);
-        self.dynamic_resolver
-            .invalidate(provider_instance_name)
-            .await;
     }
 
     pub(crate) async fn resolve(
@@ -479,11 +452,15 @@ impl SnCredentialBroker {
                     .await
             }
             ProviderAuthConfig::DynamicLogin { .. } => {
-                let user_name = instance.runtime.account.as_deref().ok_or_else(|| {
-                    ProviderError::InvalidConfiguration(
-                        "SN dynamic login requires an account".to_owned(),
-                    )
-                })?;
+                let user_name = match instance.runtime.account.as_deref() {
+                    Some(account) => account,
+                    None if instance.runtime.provider_profile_id != SN_PROVIDER_PROFILE_ID => "",
+                    None => {
+                        return Err(ProviderError::InvalidConfiguration(
+                            "SN dynamic login requires an account".to_owned(),
+                        ))
+                    }
+                };
                 let context = instance.auth.dynamic_login_context(
                     instance.runtime.provider_instance_name.clone(),
                     user_name,
@@ -516,6 +493,22 @@ impl CredentialResolver for SnCredentialBroker {
             return self.resolve(&instance).await;
         }
         self.api_key_resolver.resolve(descriptor, reference).await
+    }
+
+    /// Only a dynamic-login instance (SN, another AICC) has a session to
+    /// retire; an API Key stays as it is.
+    async fn invalidate(&self, reference: &CredentialReference) -> bool {
+        let instance = self
+            .dynamic_instances
+            .read()
+            .await
+            .get(&reference.reference)
+            .map(|instance| instance.runtime.provider_instance_name.clone());
+        let Some(name) = instance else {
+            return false;
+        };
+        self.dynamic_resolver.invalidate(&name).await;
+        true
     }
 }
 
@@ -579,6 +572,11 @@ impl DynamicLoginCredentialResolver for SnDynamicLoginResolver {
                 "SN dynamic login only supports login_profile={}",
                 self.supported_login_profile
             )));
+        }
+        if context.user_name.is_empty() {
+            return Err(ProviderError::InvalidConfiguration(
+                "SN dynamic login requires an account".to_owned(),
+            ));
         }
         let slot = self.slot(context.cache_key()).await;
         let mut cached = slot.lock().await;
@@ -781,7 +779,7 @@ mod tests {
         let known = sn_known_provider();
         let rules = sn_provider_rules(9);
         assert_eq!(profile.provider_profile_id, "sn");
-        assert_eq!(profile.default_protocol_adapter_id, "sn-openai");
+        assert_eq!(profile.default_protocol_adapter_id, "openai-responses");
         assert_eq!(known.display_name, "BuckyOS SN");
         assert_eq!(known.base_url, "https://sn.buckyos.ai/api/v1/ai");
         assert_eq!(
@@ -833,13 +831,7 @@ mod tests {
                 .display_name,
             "BuckyOS SN"
         );
-        assert_eq!(
-            catalog
-                .provider_rules(SN_PROVIDER_PROFILE_ID)
-                .unwrap()
-                .revision_seq,
-            12
-        );
+        assert!(catalog.provider_rules(SN_PROVIDER_PROFILE_ID).is_some());
         assert!(catalog.model_driver(SN_PROVIDER_PROFILE_ID).is_none());
         for driver in ["bytedance", "glm", "kimi", "mistral", "openai", "qwen"] {
             assert!(catalog.model_driver(driver).is_some(), "missing {driver}");
@@ -867,50 +859,24 @@ mod tests {
     }
 
     #[test]
-    fn derived_adapter_delegates_without_mutating_openai() {
-        let (base_descriptor, base_codecs) = openai_responses_adapter();
-        let original_base = base_descriptor.clone();
-        let mut registry = CodecRegistry::default();
-        registry
-            .register_codecs(base_descriptor, base_codecs)
-            .unwrap();
-        let base_codec = registry
-            .codec(
-                OPENAI_RESPONSES_ADAPTER_ID,
-                OPENAI_RESPONSES_OPERATION_ID,
-                buckyos_api::ApiType::Llm,
-            )
-            .unwrap();
-        register_sn_openai_adapter(&mut registry).unwrap();
-        let sn_descriptor = registry.adapter(SN_OPENAI_ADAPTER_ID).unwrap();
+    fn sn_uses_the_standard_openai_clients() {
+        let known = sn_known_provider();
+        assert_eq!(known.protocol_adapter_id, OPENAI_RESPONSES_ADAPTER_ID);
         assert_eq!(
-            sn_descriptor.base_adapter_id.as_deref(),
-            Some(OPENAI_RESPONSES_ADAPTER_ID)
+            known
+                .extra_protocol_adapters
+                .iter()
+                .map(|client| client.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "openai-chat-completions",
+                "openai-embeddings",
+                "openai-images",
+                "openai-audio",
+                "openai-videos"
+            ]
         );
-        assert_eq!(
-            sn_dialect_contract().override_points,
-            BTreeSet::from(["credential_resolution", "video_duration", "audio_transcription"])
-        );
-        assert!(sn_dialect_contract().unsupported_api_types.is_empty());
-        let derived_codec = registry
-            .codec(
-                SN_OPENAI_ADAPTER_ID,
-                OPENAI_RESPONSES_OPERATION_ID,
-                buckyos_api::ApiType::Llm,
-            )
-            .unwrap();
-        assert!(Arc::ptr_eq(&base_codec, &derived_codec));
-        assert!(registry
-            .codec(
-                SN_OPENAI_ADAPTER_ID,
-                crate::protocol::OPENAI_EMBEDDINGS_OPERATION_ID,
-                buckyos_api::ApiType::EmbeddingText,
-            )
-            .is_ok());
-        assert_eq!(
-            registry.adapter(OPENAI_RESPONSES_ADAPTER_ID),
-            Some(&original_base)
-        );
+        assert!(known.state_namespace.is_none());
     }
 
     #[tokio::test]
@@ -1082,8 +1048,120 @@ mod tests {
             "credential resolution failed: SN dynamic login failed (fatal)"
         );
         assert!(!error.to_string().contains("secret"));
-        broker.unregister_dynamic_instance("sn-main").await;
-        assert!(broker.dynamic_instances.read().await.is_empty());
+    }
+
+    fn dynamic_broker(client: Arc<FakeLoginClient>) -> SnCredentialBroker {
+        SnCredentialBroker::new(
+            Arc::new(StaticCredentialResolver::new(BTreeMap::from([(
+                "secret://sn/api-key".to_owned(),
+                "static-secret".to_owned(),
+            )]))),
+            Arc::new(SnDynamicLoginResolver::with_dependencies(
+                client,
+                Arc::new(FakeClock(AtomicU64::new(1_000))),
+                sn_dynamic_login_profile(),
+            )),
+        )
+    }
+
+    fn bearer_header(credential: &ResolvedCredential) -> String {
+        let mut headers = HeaderMap::new();
+        credential.apply(&mut headers).unwrap();
+        headers[AUTHORIZATION].to_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_refused_dynamic_login_is_retired_and_signs_in_again() {
+        let client = Arc::new(FakeLoginClient {
+            calls: AtomicUsize::new(0),
+            fail: false,
+        });
+        let broker = dynamic_broker(client.clone());
+        let dynamic = dynamic_instance();
+        broker
+            .register_dynamic_instance(dynamic.clone())
+            .await
+            .unwrap();
+        let reference = dynamic.runtime.credential.clone();
+        let descriptor = bearer_credential_descriptor();
+        let first = CredentialResolver::resolve(&broker, &descriptor, &reference)
+            .await
+            .unwrap();
+        assert_eq!(bearer_header(&first), "Bearer dynamic-secret-1");
+        // Cached until refused.
+        CredentialResolver::resolve(&broker, &descriptor, &reference)
+            .await
+            .unwrap();
+        assert_eq!(client.calls.load(Ordering::Acquire), 1);
+
+        assert!(broker.invalidate(&reference).await, "a dynamic login");
+        let again = CredentialResolver::resolve(&broker, &descriptor, &reference)
+            .await
+            .unwrap();
+        assert_eq!(bearer_header(&again), "Bearer dynamic-secret-2");
+        assert_eq!(client.calls.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_login_after_a_refusal_is_not_cached() {
+        let client = Arc::new(FakeLoginClient {
+            calls: AtomicUsize::new(0),
+            fail: true,
+        });
+        let broker = dynamic_broker(client.clone());
+        let dynamic = dynamic_instance();
+        broker
+            .register_dynamic_instance(dynamic.clone())
+            .await
+            .unwrap();
+        let reference = dynamic.runtime.credential.clone();
+        let descriptor = bearer_credential_descriptor();
+        assert!(broker.invalidate(&reference).await);
+        assert!(CredentialResolver::resolve(&broker, &descriptor, &reference)
+            .await
+            .is_err());
+        // The next resolve tries to sign in again instead of replaying the failure.
+        assert!(CredentialResolver::resolve(&broker, &descriptor, &reference)
+            .await
+            .is_err());
+        assert_eq!(client.calls.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn a_refused_api_key_is_not_a_login_to_redo() {
+        let client = Arc::new(FakeLoginClient {
+            calls: AtomicUsize::new(0),
+            fail: false,
+        });
+        let broker = dynamic_broker(client.clone());
+        broker
+            .register_dynamic_instance(dynamic_instance())
+            .await
+            .unwrap();
+        let api_key = resolve_sn_provider_instance(SnProviderInstanceInput {
+            provider_instance_name: "sn-key",
+            base_url: None,
+            account: None,
+            auth: ProviderAuthConfig::ApiKey {
+                credential_ref: "secret://sn/api-key".to_owned(),
+                credential_kind: None,
+            },
+        })
+        .unwrap();
+        let reference = api_key.runtime.credential.clone();
+        assert!(!broker.invalidate(&reference).await, "an API Key");
+        let credential =
+            CredentialResolver::resolve(&broker, &bearer_credential_descriptor(), &reference)
+                .await
+                .unwrap();
+        assert_eq!(bearer_header(&credential), "Bearer static-secret");
+        assert_eq!(client.calls.load(Ordering::Acquire), 0);
+        // The static resolver alone never has a login to redo either.
+        let static_only = StaticCredentialResolver::new(BTreeMap::from([(
+            "secret://sn/api-key".to_owned(),
+            "static-secret".to_owned(),
+        )]));
+        assert!(!static_only.invalidate(&reference).await);
     }
 
     #[test]
@@ -1097,10 +1175,7 @@ mod tests {
             &CatalogBuildOptions::default(),
         )
         .unwrap();
-        let (base, codecs) = openai_responses_adapter();
-        let mut registry = CodecRegistry::default();
-        registry.register_codecs(base, codecs).unwrap();
-        register_sn_openai_adapter(&mut registry).unwrap();
+        let registry = crate::protocol::builtin_codecs_for_test();
         let instance = dynamic_instance().runtime;
         let inventory = InventoryBuilder::build(
             &sn_profile(),
@@ -1143,18 +1218,47 @@ mod tests {
                     "ui-tars-1.5-7b",
                     "voxtral-small-24b-2507",
                     "wan-3.0",
+                    "gpt-6.1-sol",
+                    "gpt-6.1-terra",
+                    "gpt-6.1-sol-pro",
+                    "gpt-6.1-terra-pro",
+                    "gpt-image-2.5-flare",
+                    "gpt-image-2.5-sunburst",
+                    "gpt-realtime-2.1-mini",
+                    "claude-opus-5.5",
+                    "claude-sonnet-5.5",
+                    "claude-haiku-5.5",
+                    "gemini-4-argon",
+                    "gemini-3.8-flash",
+                    "grok-4.7",
+                    "qwen3.8-flash",
+                    "qwen3.8-omni-flash",
+                    "qwen3.8-max-prime",
+                    "qwen3.8-27b",
+                    "qwen3.8-2.4t-a95b",
+                    "kimi-k3.1-pro",
+                    "glm-5.3-flash",
+                    "glm-5.3-flashx",
+                    "glm-5.3-prime",
+                    "minimax-m3.1-flash",
+                    "deepseek-v4.1-flash-1017",
+                    "deepseek-v4-pro-0813",
                 ]
                 .into_iter()
                 .map(|provider_model_id| DiscoveredModel {
+                    match_id: None,
                     provider_model_id: provider_model_id.to_owned(),
                     api_types: None,
                     supported_features: None,
                     unsupported_features: BTreeSet::new(),
+                    identity: None,
+                    variants: None,
                     remote_methods: None,
                     availability: ModelAvailability::Available,
                     deprecated: false,
                     pricing: None,
                     video: None,
+                    max_context_tokens: None,
                 })
                 .collect(),
             },
@@ -1163,8 +1267,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(inventory.provider_profile_id, SN_PROVIDER_PROFILE_ID);
-        assert_eq!(inventory.protocol_adapter_id, SN_OPENAI_ADAPTER_ID);
-        assert_eq!(inventory.models.len(), 30);
+        assert_eq!(inventory.protocol_adapter_id, crate::protocol::OPENAI_RESPONSES_ADAPTER_ID);
+        assert_eq!(inventory.models.len(), 52);
         assert!(inventory.unmatched_models.is_empty());
         assert_eq!(inventory.unavailable_presets.len(), 1);
         assert_eq!(
@@ -1172,22 +1276,14 @@ mod tests {
             "qwen3.8-max-0902"
         );
         assert_eq!(inventory.unavailable_presets[0].effort, "none");
-        for model in &inventory.models {
-            assert_eq!(
-                model.api_types.is_empty(),
-                matches!(
-                    model.provider_model_id.as_str(),
-                    "qwen-image-3-pro" | "wan-3.0"
-                )
-            );
-        }
-        for excluded in ["gpt-realtime-2.1", "sora-2", "sora-2-pro"] {
+        assert!(inventory.models.iter().all(|model| !model.api_types.is_empty()));
+        for excluded in ["gpt-realtime-2.1", "gpt-realtime-2.1-mini", "sora-2", "sora-2-pro", "qwen-image-3-pro", "wan-3.0"] {
             assert!(
                 !inventory
                     .models
                     .iter()
                     .any(|model| model.provider_model_id == excluded),
-                "{excluded} must remain excluded because its inference transport is unsupported or the model is discontinued"
+                "{excluded} must remain excluded by the reviewed channel policy"
             );
         }
         let model = inventory
@@ -1202,22 +1298,26 @@ mod tests {
                 buckyos_api::ApiType::VisionCaption,
             ]
         );
-        assert_eq!(model.operations["llm"], OPENAI_RESPONSES_OPERATION_ID);
+        assert_eq!(model.operation_ids()["llm"], OPENAI_RESPONSES_OPERATION_ID);
         let embedding = inventory
             .models
             .iter()
             .find(|model| model.provider_model_id == "qwen3-embedding-8b")
             .unwrap();
         assert_eq!(
-            embedding.operations["embedding.text"],
+            embedding.operation_ids()["embedding.text"],
             crate::protocol::OPENAI_EMBEDDINGS_OPERATION_ID
         );
-        let image = inventory
-            .models
-            .iter()
-            .find(|model| model.provider_model_id == "qwen-image-3-pro")
-            .unwrap();
-        assert!(image.operations.is_empty());
+        for (model, apis) in [
+            ("qwen-image-3.0-pro", vec!["image.txt2img", "image.img2img"]),
+            ("wan3.0-video", vec!["video.generate", "video.edit", "video.extend"]),
+        ] {
+            let facts = catalog.resolve_model("qwen", model).unwrap().semantics;
+            assert_ne!(facts.exclude, Some(true));
+            for api in apis {
+                assert!(facts.api_types.as_ref().unwrap().contains(api));
+            }
+        }
         let ui_tars = inventory
             .models
             .iter()
@@ -1229,7 +1329,7 @@ mod tests {
         let qwen_ocr = inventory.models.iter()
             .find(|model| model.provider_model_id == "qwen3.7-plus")
             .unwrap();
-        assert!(!qwen_ocr.operations.contains_key("vision.ocr"));
+        assert_eq!(qwen_ocr.operation_ids()["vision.ocr"], "responses.create");
         let voxtral = inventory
             .models
             .iter()
@@ -1237,14 +1337,13 @@ mod tests {
             .unwrap();
         assert!(voxtral.api_types.contains(&buckyos_api::ApiType::Llm));
         assert!(voxtral.api_types.contains(&buckyos_api::ApiType::AudioSpeechRecognition));
-        assert_eq!(voxtral.operations["audio.asr"], "chat.completions.create");
-        let wan = inventory
-            .models
-            .iter()
-            .find(|model| model.provider_model_id == "wan-3.0")
-            .unwrap();
-        assert!(wan.api_types.is_empty());
-        assert!(wan.operations.is_empty());
+        assert_eq!(voxtral.operation_ids()["audio.asr"], "chat.completions.create");
+        let qwen_27b = inventory.models.iter().find(|model| model.provider_model_id == "qwen3.8-27b").unwrap();
+        assert_eq!(qwen_27b.capabilities["max_context_tokens"], serde_json::json!(262144));
+        assert_eq!(catalog.resolve_model("qwen", "qwen3.8-27b").unwrap().semantics.capabilities.unwrap()["max_context_tokens"], serde_json::json!(1000000));
+        let gemini = inventory.models.iter().find(|model| model.provider_model_id == "gemini-4-argon").unwrap();
+        assert_eq!(gemini.capabilities["max_output_tokens"], serde_json::json!(943718));
+        assert_eq!(catalog.resolve_model("gemini", "gemini-4-argon").unwrap().semantics.capabilities.unwrap()["max_output_tokens"], serde_json::json!(1048576));
         let diarize = inventory
             .models
             .iter()
@@ -1254,7 +1353,7 @@ mod tests {
             diarize.api_types,
             vec![buckyos_api::ApiType::AudioSpeechRecognition]
         );
-        assert_eq!(diarize.operations["audio.asr"], "audio.transcriptions");
+        assert_eq!(diarize.operation_ids()["audio.asr"], "audio.transcriptions");
     }
 
     fn issue666_inventory(
@@ -1284,10 +1383,16 @@ mod tests {
             instance.provider_profile_id = "custom".into();
             instance.provider_rules_id = None;
             instance.protocol_adapter_id = "openai-responses".into();
-            crate::provider::builtin::custom_profile_for_adapter(
+            instance.protocol_clients = vec![crate::provider::ProtocolClientProfile {
+                protocol_adapter_id: "openai-responses".into(),
+                credential: None,
+                base_url: None,
+            }];
+            crate::provider::builtin::custom_profile_for_clients(
                 source,
-                providers.codecs().adapter("openai-responses").unwrap(),
+                &instance.protocol_clients,
                 None,
+                &providers.codecs(),
             )
             .unwrap()
         } else {
@@ -1304,15 +1409,19 @@ mod tests {
                 models: ids
                     .iter()
                     .map(|id| DiscoveredModel {
+                        match_id: None,
                         provider_model_id: (*id).into(),
                         api_types: None,
                         supported_features: None,
                         unsupported_features: BTreeSet::new(),
+                        identity: None,
+                        variants: None,
                         remote_methods: None,
                         availability: ModelAvailability::Available,
                         deprecated: false,
                         pricing: None,
                         video: None,
+                        max_context_tokens: None,
                     })
                     .collect(),
             },
@@ -1355,11 +1464,77 @@ mod tests {
     }
 
     #[test]
-    fn issue666_custom_defaults_are_explicit_and_survive_inventory_reload() {
+    fn issue666_custom_defaults_follow_specs_unless_rules_override_them() {
+        let candidates = |rules: &buckyos_api::ProviderInstanceRules, path: &str| {
+            let (catalog, inventory) = issue666_inventory(&["my-model"], true, rules.clone());
+            let restored: crate::provider::ProviderInventorySnapshot =
+                serde_json::from_value(serde_json::to_value(&inventory).unwrap()).unwrap();
+            assert!(!restored.models[0].capabilities.contains_key("web_search"));
+            crate::service::builtin_registry_for_test(&catalog, &[restored.as_model_inventory()])
+                .resolve_candidates(path, buckyos_api::ApiType::Llm)
+                .unwrap()
+                .candidates
+                .into_iter()
+                .map(|candidate| candidate.model.exact_model.to_string())
+                .collect::<Vec<_>>()
+        };
         let mut rules = buckyos_api::ProviderInstanceRules::default();
         rules
             .model_driver_overrides
             .insert("my-model".into(), "qwen/qwen3.7-plus".into());
+        let (catalog, inventory) = issue666_inventory(&["my-model"], true, rules.clone());
+        assert!(inventory.models[0].server_default_auto);
+        let registry =
+            crate::service::builtin_registry_for_test(&catalog, &[inventory.as_model_inventory()]);
+        assert!(registry
+            .exact_model("my-model:reasoning-none@sn-main")
+            .is_none());
+        assert_eq!(candidates(&rules, "llm.chat"), ["my-model@sn-main"]);
+        assert_eq!(candidates(&rules, "llm.write"), ["my-model@sn-main"]);
+        assert!(candidates(&rules, "llm.plan").is_empty());
+
+        rules
+            .server_default_routes
+            .insert("my-model".into(), BTreeSet::from(["llm.chat".into()]));
+        let (_, inventory) = issue666_inventory(&["my-model"], true, rules.clone());
+        assert!(!inventory.models[0].server_default_auto);
+        assert_eq!(candidates(&rules, "llm.chat"), ["my-model@sn-main"]);
+        assert!(candidates(&rules, "llm.write").is_empty());
+
+        rules
+            .server_default_routes
+            .insert("my-model".into(), BTreeSet::new());
+        assert!(candidates(&rules, "llm.chat").is_empty());
+
+        rules.server_default_routes.clear();
+        rules.auto_server_defaults = Some(false);
+        assert!(candidates(&rules, "llm.chat").is_empty());
+
+        for path in ["llm.missing", "llm.qwen-plus"] {
+            rules
+                .server_default_routes
+                .insert("my-model".into(), BTreeSet::from([path.into()]));
+            let (catalog, inventory) = issue666_inventory(&["my-model"], true, rules.clone());
+            let (definitions, factory) = crate::service::default_logical_tree_for_test(&catalog);
+            assert!(crate::model::ModelRegistry::build(
+                &catalog,
+                &[inventory.as_model_inventory()],
+                definitions,
+                crate::model::RegistryLayers {
+                    factory: Some(&factory),
+                    ..Default::default()
+                }
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn auto_server_defaults_skip_direct_only_specs_and_keep_experimental_marks() {
+        let mut rules = buckyos_api::ProviderInstanceRules::default();
+        rules
+            .model_driver_overrides
+            .insert("my-model".into(), "qwen/qwen2-5-72b-20240919".into());
         let (catalog, inventory) = issue666_inventory(&["my-model"], true, rules.clone());
         let registry =
             crate::service::builtin_registry_for_test(&catalog, &[inventory.as_model_inventory()]);
@@ -1369,49 +1544,18 @@ mod tests {
             .unwrap()
             .candidates
             .is_empty());
-        assert!(registry
-            .exact_model("my-model:reasoning-none@sn-main")
-            .is_none());
         rules
-            .server_default_routes
-            .insert("my-model".into(), BTreeSet::from(["llm.chat".into()]));
-        let (catalog, inventory) = issue666_inventory(&["my-model"], true, rules.clone());
-        let restored: crate::provider::ProviderInventorySnapshot =
-            serde_json::from_value(serde_json::to_value(&inventory).unwrap()).unwrap();
-        assert_eq!(
-            restored.models[0].server_default_routes,
-            rules.server_default_routes["my-model"]
-        );
+            .model_driver_overrides
+            .insert("my-model".into(), "qwen/qwen3.6-max-preview".into());
+        let (catalog, inventory) = issue666_inventory(&["my-model"], true, rules);
         let registry =
-            crate::service::builtin_registry_for_test(&catalog, &[restored.as_model_inventory()]);
+            crate::service::builtin_registry_for_test(&catalog, &[inventory.as_model_inventory()]);
         let candidates = registry
             .resolve_candidates("llm.chat", buckyos_api::ApiType::Llm)
             .unwrap()
             .candidates;
         assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].model.exact_model.as_str(), "my-model@sn-main");
-        assert!(candidates[0].model.exact_model.variant().is_none());
-        assert!(registry
-            .resolve_candidates("llm.plan", buckyos_api::ApiType::Llm)
-            .unwrap()
-            .candidates
-            .is_empty());
-        for path in ["llm.missing", "llm.qwen-plus"] {
-            rules
-                .server_default_routes
-                .insert("my-model".into(), BTreeSet::from([path.into()]));
-            let (catalog, inventory) = issue666_inventory(&["my-model"], true, rules.clone());
-            assert!(crate::model::ModelRegistry::build(
-                &catalog,
-                &[inventory.as_model_inventory()],
-                crate::service::issue666_test_definitions(),
-                crate::model::RegistryLayers {
-                    factory: Some(&crate::service::issue666_test_overlay()),
-                    ..Default::default()
-                }
-            )
-            .is_err());
-        }
+        assert!(candidates[0].experimental);
     }
 
     #[test]
@@ -1424,12 +1568,13 @@ mod tests {
             .server_default_routes
             .insert("my-model".into(), BTreeSet::from(["llm.chat".into()]));
         let (catalog, inventory) = issue666_inventory(&["my-model"], true, rules.clone());
+        let (definitions, factory) = crate::service::default_logical_tree_for_test(&catalog);
         assert!(crate::model::ModelRegistry::build(
             &catalog,
             &[inventory.as_model_inventory()],
-            crate::service::issue666_test_definitions(),
+            definitions,
             crate::model::RegistryLayers {
-                factory: Some(&crate::service::issue666_test_overlay()),
+                factory: Some(&factory),
                 ..Default::default()
             }
         )

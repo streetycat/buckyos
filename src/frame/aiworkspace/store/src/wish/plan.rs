@@ -1,19 +1,22 @@
-//! The result planner (许愿格 §10, §11): one candidate (`wish.results.v2`, from any executor) →
-//! the ordinary operations and preconditions of exactly one Commit, plus the preview the user
-//! confirms. Deterministic for a given document state, candidate and choices; the preview's
-//! `plan_digest` names the plan the user saw and is the only plan that can be applied.
+//! The result planner (许愿格 §10, §11; 许愿格交互升级 §3.3): one candidate (`wish.results.v2`) → the ordinary
+//! operations and preconditions of exactly one Commit, which the service writes when the stage ends. Deterministic for
+//! a given document state and candidate. Nothing is asked first: a result edited by hand is overwritten and rows or
+//! fields the wish wrote and no longer produces are deleted — each said in `warnings`, and undone by rolling the run
+//! back; what cannot be written (`problems`) fails the run.
 //!
 //! Identity rules: a logical result keeps its data entity through `last_run.result_bindings`
 //! (never inferred from titles); table rows keep their record ids through the logical key
 //! (`record_id_for_key`), fields through their names; a type change of a logical result is a
 //! conflict, not a silent conversion; results missing this time are listed, never deleted.
 
+use super::history::warning;
 use super::outline::{node_title, tree_of, OutlineNode};
 use crate::docdb::SqlCtx;
 use crate::workspace::{Caller, Workspace};
 use aiworkspace_core::canonical::{canonical_json, sha256_hex};
 use aiworkspace_core::filter::live_fields;
 use aiworkspace_core::model::*;
+use aiworkspace_core::types::MANIFEST_VERSION;
 use aiworkspace_core::order_key::order_key_between;
 use aiworkspace_core::value::{reference_entity_id, FieldType};
 use aiworkspace_core::wish::{config_digest, current_results, record_id_for_key, with_basis};
@@ -127,7 +130,44 @@ pub fn store_value(ty: FieldType, scale: Option<u8>, options: &BTreeMap<String, 
             Value::Object(_) => v.clone(),
             _ => return None,
         },
+        // a bare amount takes the field's default currency (the core fills it in)
+        FieldType::Currency => {
+            let digits = scale.unwrap_or(aiworkspace_core::value::CURRENCY_DEFAULT_SCALE) as usize;
+            let amount = |a: &Value| match a {
+                Value::Number(n) => n.as_f64().map(|n| format!("{n:.digits$}")),
+                Value::String(s) => super::profile::numeric_text(s).map(|n| format!("{n:.digits$}")),
+                _ => None,
+            };
+            match v {
+                Value::Object(o) => json!({ "amount": amount(o.get("amount")?)?, "currency": o.get("currency")?.as_str()?.to_ascii_uppercase() }),
+                other => json!(amount(other)?),
+            }
+        }
+        FieldType::Json => match v {
+            Value::Object(_) | Value::Array(_) => v.clone(),
+            _ => return None,
+        },
+        // principal ids, as given (one, or a list for a field that takes several)
+        FieldType::Person => match v {
+            Value::String(_) => v.clone(),
+            Value::Array(a) if a.iter().all(Value::is_string) => v.clone(),
+            _ => return None,
+        },
     })
+}
+
+/// The default currency of a result's currency field: declared, else the most common code of its values, else USD.
+fn default_currency(declared: Option<&str>, values: &mut dyn Iterator<Item = &Value>) -> String {
+    if let Some(c) = declared.filter(|c| c.len() == 3 && c.chars().all(|c| c.is_ascii_alphabetic())) {
+        return c.to_ascii_uppercase();
+    }
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for v in values {
+        if let Some(c) = v.get("currency").and_then(Value::as_str) {
+            *counts.entry(c.to_ascii_uppercase()).or_default() += 1;
+        }
+    }
+    counts.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))).map(|(c, _)| c).unwrap_or_else(|| "USD".into())
 }
 
 fn field_type(s: &str) -> FieldType {
@@ -139,6 +179,7 @@ fn field_type(s: &str) -> FieldType {
         "datetime" => FieldType::Datetime,
         "select" => FieldType::Select,
         "multi_select" => FieldType::MultiSelect,
+        "currency" => FieldType::Currency,
         _ => FieldType::Text,
     }
 }
@@ -151,15 +192,18 @@ pub struct Plan {
     pub assets: Vec<String>,
     pub summary: Value,
     pub digest: String,
-    /// No blocking problem and every required choice was made.
+    /// No problem: the plan can be written.
     pub ready: bool,
+    /// What writing it does that a person may not expect (overwritten hand edits, deleted rows or fields, results not
+    /// produced this time), most important first: `{ code, … }` (README "Run records").
+    pub warnings: Vec<Value>,
 }
 
 impl Plan {
     pub fn to_json(&self) -> Value {
         json!({ "operations": self.operations, "preconditions": self.preconditions,
                 "assets": self.assets.iter().map(|o| json!({ "object_id": o })).collect::<Vec<_>>(),
-                "summary": self.summary, "plan_digest": self.digest, "ready": self.ready })
+                "summary": self.summary, "plan_digest": self.digest, "ready": self.ready, "warnings": self.warnings })
     }
 }
 
@@ -179,16 +223,19 @@ struct Planner<'a> {
     ctx: SqlCtx<'a>,
     ops: Vec<Value>,
     problems: Vec<String>,
-    manual: Vec<Value>,
+    warnings: Vec<Value>,
     structure: Vec<Value>,
     destructive: bool,
-    confirm_structure: bool,
     results_summary: Vec<Value>,
     assets: Vec<String>,
     /// result name → entity id (links between results and html bindings)
     ids: BTreeMap<String, String>,
     inputs: BTreeMap<String, String>,
     last_key: BTreeMap<String, String>,
+    /// The author of the controls a wish generates (扩展控件 P0 identity): the Workspace itself, `did:aiws:<workspace_id>`.
+    author_did: String,
+    /// HTML result name → the code digest the macro version written with these results fixed.
+    code_digests: Map<String, Value>,
 }
 
 impl<'a> Planner<'a> {
@@ -219,14 +266,74 @@ impl<'a> Planner<'a> {
     }
 }
 
-/// What the planner needs besides the candidate: the run, the user's choices and where it started.
+/// What the planner needs besides the candidate: the run and where it started.
 pub struct PlanRequest<'a> {
     pub run_id: &'a str,
     pub candidate: &'a Value,
-    /// `{ results: { <name>: keep | replace | new }, confirm_structure?: bool }`
-    pub choices: &'a Value,
     /// `{ cell_id?, surface_id? }`
     pub location: &'a Value,
+}
+
+/// What a candidate changes of the wish's configuration (§11.4): the inputs the coding appended, the refinements it
+/// distilled, the macro it wrote — and the analysis re-stated when its inputs or refinements moved, so its basis
+/// includes what the host sanctioned. `after` is the wish as it is once they are written.
+struct ConfigKeys {
+    after: JsonMap,
+    keys: Vec<Value>,
+    assets: Vec<String>,
+    program_change: Value,
+}
+
+fn config_keys(wish: &EntityRow, cand: &Value, run_id: &str) -> ConfigKeys {
+    let payload = &wish.payload;
+    let mut after = payload.clone();
+    let mut keys: Vec<Value> = Vec::new();
+    let mut assets = Vec::new();
+    let mut inputs_changed = false;
+    if let Some(app) = cand["appended_inputs"].as_array().filter(|a| !a.is_empty()) {
+        let mut list = payload.get("inputs").and_then(Value::as_array).cloned().unwrap_or_default();
+        for a in app {
+            if !list.iter().any(|i| i["entity_id"] == a["entity_id"] && i.get("selector").is_none()) {
+                list.push(a.clone());
+                inputs_changed = true;
+            }
+        }
+        if inputs_changed {
+            after.insert("inputs".into(), json!(list));
+            keys.push(json!({ "key": "inputs", "value": list, "expect": { "rev": wish.key_rev("inputs") } }));
+        }
+    }
+    let mut refinements_changed = false;
+    if let Some(add) = cand["refinements"].as_array().filter(|a| !a.is_empty()) {
+        let mut list = payload.get("refinements").and_then(Value::as_array).cloned().unwrap_or_default();
+        list.extend(add.iter().cloned());
+        let start = list.len().saturating_sub(aiworkspace_core::wish::MAX_REFINEMENTS);
+        let list: Vec<Value> = list[start..].to_vec();
+        after.insert("refinements".into(), json!(list));
+        keys.push(json!({ "key": "refinements", "value": list, "expect": { "rev": wish.key_rev("refinements") } }));
+        refinements_changed = true;
+    }
+    let mut program_change = Value::Null;
+    if let Some(prog) = cand.get("program").filter(|p| p.is_object() && p.get("digest").is_some()) {
+        let before = payload.get("program").and_then(|p| p.get("digest")).cloned();
+        if before.as_ref() != prog.get("digest") {
+            let stored = json!({ "language": "js", "api_version": aiworkspace_core::wish::PROGRAM_API_VERSION, "source": prog["object_id"], "digest": prog["digest"],
+                                 "manifest": prog.get("manifest").cloned().unwrap_or(json!({ "inputs": {}, "results": {} })),
+                                 "produces": prog.get("produces").cloned().unwrap_or(json!([])), "run_id": run_id });
+            if let Some(source) = prog.get("object_id").and_then(Value::as_str) {
+                assets.push(source.to_string());
+            }
+            after.insert("program".into(), stored.clone());
+            keys.push(json!({ "key": "program", "value": stored, "expect": { "rev": wish.key_rev("program") } }));
+            program_change = json!({ "from": before, "to": prog["digest"] });
+        }
+    }
+    if (inputs_changed || refinements_changed) && after.get("analysis").is_some() {
+        let a = after.get("analysis").cloned().unwrap_or(Value::Null);
+        with_basis(&mut after);
+        keys.push(json!({ "key": "analysis", "value": a, "expect": { "rev": wish.key_rev("analysis") } }));
+    }
+    ConfigKeys { after, keys, assets, program_change }
 }
 
 impl Workspace {
@@ -245,27 +352,29 @@ impl Workspace {
             ctx,
             ops: Vec::new(),
             problems: Vec::new(),
-            manual: Vec::new(),
+            warnings: Vec::new(),
             structure: Vec::new(),
             destructive: false,
-            confirm_structure: req.choices.get("confirm_structure") == Some(&json!(true)),
             results_summary: Vec::new(),
             assets: Vec::new(),
             ids: BTreeMap::new(),
             inputs: BTreeMap::new(),
             last_key: BTreeMap::new(),
+            author_did: format!("did:aiws:{}", self.workspace_id),
+            code_digests: Map::new(),
         };
         let payload = &wish.payload;
         // the wish as it was when the run started: any change since means the candidate answers an old question
         let basis = cand.get("basis").and_then(|b| b.get("key_revs")).cloned().unwrap_or(json!({}));
-        let mut preconditions: Vec<Value> = super::readset::preconditions(cand["read_set"].as_array().map(Vec::as_slice).unwrap_or(&[]));
+        let guarded = super::readset::guarded(&p.ctx, cand["read_set"].as_array().map(Vec::as_slice).unwrap_or(&[]));
+        let mut preconditions: Vec<Value> = super::readset::preconditions(&guarded);
         for k in GUARDED_KEYS {
             let at_start = basis.get(*k).and_then(Value::as_u64).unwrap_or(0);
             preconditions.push(json!({ "target": { "entity_id": wish_id, "selector": { "kind": "doc_key", "key": k } }, "expect": { "rev": at_start } }));
             if wish.key_rev(k) != at_start {
                 p.problems.push(match *k {
-                    "last_run" => "This wish block has applied another set of results since this run started: run it again (or preview again and choose to create a new set)".to_string(),
-                    _ => format!("The wish block's {k} was modified after the run started: this candidate was made for the old configuration and cannot be applied"),
+                    "last_run" => "This wish block wrote another set of results since this run started: run it again".to_string(),
+                    _ => format!("The wish block's {k} was modified after the run started: the run was made for the old configuration; run it again"),
                 });
             }
         }
@@ -329,7 +438,6 @@ impl Workspace {
             }
             (make_id(&[&wish_id, &format!("run{n}")]), make_id(&[&wish_id, &format!("run{n}"), "data"]), format!("{out_name} #{n}"))
         };
-        let simulated = cand.get("simulated") == Some(&json!(true));
         let folder_exists = p.alive(&folder_id)?.is_some();
         if !folder_exists {
             let key = p.next_key(&container)?;
@@ -338,16 +446,21 @@ impl Workspace {
         }
 
         // ---- results
-        let results: Vec<Value> = cand["results"].as_array().cloned().unwrap_or_default();
-        let empty_choices = json!({});
-        let choices = req.choices.get("results").unwrap_or(&empty_choices);
+        let mut results: Vec<Value> = cand["results"].as_array().cloned().unwrap_or_default();
+        // a table result of a business schema (B0-4): its contract names the schema, its table carries it
+        let schemas: BTreeMap<String, String> = payload.get("analysis").and_then(|a| a["output_contract"]["results"].as_array()).into_iter().flatten()
+            .filter_map(|r| Some((r["name"].as_str()?.to_string(), r["schema_id"].as_str()?.to_string()))).collect();
+        for r in results.iter_mut().filter(|r| r["type"] == json!("table")) {
+            if let Some(sid) = r["name"].as_str().and_then(|n| schemas.get(n)) {
+                r["schema_id"] = json!(sid);
+            }
+        }
         // pass 1: identities (links between results need them before content is built)
         let mut items = Vec::new();
         for r in &results {
             let name = r["name"].as_str().unwrap_or("").to_string();
             let ty = r["type"].as_str().unwrap_or("").to_string();
             let binding = if mode == "overwrite" { prev_bindings.get(&name).cloned() } else { None };
-            let choice = choices.get(&name).and_then(Value::as_str).map(str::to_string);
             if ty == "control" {
                 // a control is a new container each time (an overwrite deletes the last one), or nodes under a node
                 // the wish read; there is no data entity
@@ -362,7 +475,7 @@ impl Workspace {
                     p.problems.push(format!("The type of result \"{name}\" changed from {was} to control: it cannot be converted in place; use a different result name, or switch to \"Create a new set each time\""));
                 }
                 p.ids.insert(name.clone(), entity_id.clone());
-                items.push(Item { r: r.clone(), name, ty, entity_id, existing: None, binding, choice, new_copy: false });
+                items.push(Item { r: r.clone(), name, ty, entity_id, existing: None, binding });
                 continue;
             }
             let mut entity_id = match (&binding, ty.as_str()) {
@@ -370,7 +483,7 @@ impl Workspace {
                 (Some(b), _) => b["entity_id"].as_str().unwrap_or("").to_string(),
                 (None, _) => make_id(&[&group_id, &slug(&name)]),
             };
-            let mut existing = if ty == "table_columns" { None } else { p.alive(&entity_id)? };
+            let existing = if ty == "table_columns" { None } else { p.alive(&entity_id)? };
             if let (Some(b), Some(e)) = (&binding, &existing) {
                 let was = b["type"].as_str().unwrap_or("");
                 if was != ty && ty != "table_columns" {
@@ -390,77 +503,24 @@ impl Workspace {
                     }
                 }
             }
-            let mut new_copy = false;
             if let Some(e) = &existing {
-                let manual = e.derived.as_ref().is_some_and(|d| e.content_rev > d.get("generated_rev").and_then(Value::as_u64).unwrap_or(0));
-                if manual {
-                    match choice.as_deref() {
-                        Some("keep") | Some("replace") => {}
-                        Some("new") => {
-                            new_copy = true;
-                            entity_id = make_id(&[&group_id, &slug(&name), &format!("m{seq}")]);
-                            existing = None;
-                        }
-                        _ => p.manual.push(json!({ "name": name, "entity_id": e.entity_id })),
-                    }
+                // a hand edit is overwritten (D3): the run's rollback brings it back
+                if e.derived.as_ref().is_some_and(|d| aiworkspace_core::freshness::hand_edited(e, d.get("generated_rev").and_then(Value::as_u64).unwrap_or(0))) {
+                    p.warnings.push(warning("overwrote_manual", json!({ "name": name })));
                 }
             }
             p.ids.insert(name.clone(), entity_id.clone());
-            items.push(Item { r: r.clone(), name, ty, entity_id, existing, binding, choice, new_copy });
+            items.push(Item { r: r.clone(), name, ty, entity_id, existing, binding });
         }
-        // the configuration the results are generated under: the wish as it is after this application
-        let mut after = payload.clone();
-        let mut wish_keys: Vec<Value> = Vec::new();
-        let mut inputs_changed = false;
-        if let Some(app) = cand["appended_inputs"].as_array().filter(|a| !a.is_empty()) {
-            let mut list = payload.get("inputs").and_then(Value::as_array).cloned().unwrap_or_default();
-            for a in app {
-                if !list.iter().any(|i| i["entity_id"] == a["entity_id"] && i.get("selector").is_none()) {
-                    list.push(a.clone());
-                    inputs_changed = true;
-                }
-            }
-            if inputs_changed {
-                after.insert("inputs".into(), json!(list));
-                wish_keys.push(json!({ "key": "inputs", "value": list, "expect": { "rev": wish.key_rev("inputs") } }));
-            }
-        }
-        let mut refinements_changed = false;
-        if let Some(add) = cand["refinements"].as_array().filter(|a| !a.is_empty()) {
-            let mut list = payload.get("refinements").and_then(Value::as_array).cloned().unwrap_or_default();
-            list.extend(add.iter().cloned());
-            let start = list.len().saturating_sub(aiworkspace_core::wish::MAX_REFINEMENTS);
-            let list: Vec<Value> = list[start..].to_vec();
-            after.insert("refinements".into(), json!(list));
-            wish_keys.push(json!({ "key": "refinements", "value": list, "expect": { "rev": wish.key_rev("refinements") } }));
-            refinements_changed = true;
-        }
-        let program_after = cand.get("program").filter(|p| p.is_object() && p.get("digest").is_some()).cloned();
-        let mut program_change = Value::Null;
-        if let Some(prog) = &program_after {
-            let before = payload.get("program").and_then(|p| p.get("digest")).cloned();
-            if before.as_ref() != prog.get("digest") {
-                let stored = json!({ "language": "js", "api_version": aiworkspace_core::wish::PROGRAM_API_VERSION, "source": prog["object_id"], "digest": prog["digest"],
-                                     "produces": prog.get("produces").cloned().unwrap_or(json!([])), "run_id": req.run_id });
-                if let Some(source) = prog.get("object_id").and_then(Value::as_str) {
-                    p.assets.push(source.to_string());
-                }
-                after.insert("program".into(), stored.clone());
-                wish_keys.push(json!({ "key": "program", "value": stored, "expect": { "rev": wish.key_rev("program") } }));
-                program_change = json!({ "from": before, "to": prog["digest"] });
-            }
-        }
-        if (inputs_changed || refinements_changed) && after.get("analysis").is_some() {
-            // the host re-states the analysis so its basis includes the inputs / refinements it sanctioned
-            let a = after.get("analysis").cloned().unwrap_or(Value::Null);
-            with_basis(&mut after);
-            wish_keys.push(json!({ "key": "analysis", "value": a, "expect": { "rev": wish.key_rev("analysis") } }));
-        }
+        // the configuration the results are generated under: the wish as it is after this Commit
+        let ConfigKeys { after, keys: mut wish_keys, assets, program_change } = config_keys(&wish, cand, req.run_id);
+        p.assets.extend(assets);
+        p.code_digests = after.get("program").and_then(|g| g["manifest"]["results"].as_object()).map(|r| r.iter().map(|(n, x)| (n.clone(), x["code_digest"].clone())).collect()).unwrap_or_default();
         let config = config_digest(&after);
         let program_digest = after.get("program").and_then(|p| p.get("digest")).cloned();
         let derived_base = |name: &str, approach: &Value| {
             let mut d = json!({ "wish_id": wish_id, "run_id": req.run_id, "executor": cand["executor"], "inputs": cand["read_set"],
-                                "simulated": simulated, "at": cand["executed_at"], "output_mode": mode, "group": group_id,
+                                "at": cand["executed_at"], "output_mode": mode, "group": group_id,
                                 "config_digest": config, "result_key": name, "mode": cand.get("mode").cloned().unwrap_or(json!("generate")) });
             if approach.is_string() {
                 d["approach"] = approach.clone();
@@ -484,8 +544,14 @@ impl Workspace {
         let mut cells_to_place: Vec<Place> = Vec::new();
         let mut bindings_out: Map<String, Value> = Map::new();
         let mut produced: Vec<String> = Vec::new();
+        // composites go last: their slots take the Blocks of other results of this run
+        let mut composites: Vec<&Item> = Vec::new();
         for it in &items {
             let approach = it.r.get("approach").cloned().unwrap_or(Value::Null);
+            if it.ty == "control" && it.r["control"]["kind"] == json!(aiworkspace_core::types::COMPOSITE) {
+                composites.push(it);
+                continue;
+            }
             if it.ty == "control" {
                 let id_base = make_id(&[&wish_id, &slug(&it.name), req.run_id]);
                 let (binding, summary) = plan_control(&mut p, it, &approach, surface.is_some(), &id_base, &mut cells_to_place)?;
@@ -500,29 +566,13 @@ impl Workspace {
             let mut action = if it.existing.is_some() { "update" } else { "create" };
             let mut cells: Vec<String> = it.binding.as_ref().and_then(|b| b["cells"].as_array()).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
             let mut binding = json!({ "type": it.ty, "entity_id": it.entity_id, "approach": approach, "title": it.r.get("title") });
-            if it.existing.is_some() && it.choice.as_deref() == Some("keep") && p.manual.iter().all(|m| m["name"] != json!(it.name)) {
-                let is_manual = it.existing.as_ref().is_some_and(|e| e.derived.as_ref().is_some_and(|d| e.content_rev > d.get("generated_rev").and_then(Value::as_u64).unwrap_or(0)));
-                if is_manual {
-                    // the user confirms keeping their version: re-recorded with this run's read set (§11.3)
-                    let mut d = derived_base(&it.name, &approach);
-                    d["kept_manual"] = json!(true);
-                    p.ops.push(json!({ "op": "entity.set_derived", "entity_id": it.entity_id, "derived": d }));
-                    if let Some(prev) = &it.binding {
-                        binding = prev.clone();
-                    }
-                    p.results_summary.push(json!({ "name": it.name, "type": it.ty, "entity_id": it.entity_id, "action": "keep_manual" }));
-                    produced.push(it.entity_id.clone());
-                    bindings_out.insert(it.name.clone(), binding);
-                    continue;
-                }
-            }
             let parent = folder_id.clone();
             let mut row_order: Option<Vec<String>> = None;
             let changed = match it.ty.as_str() {
                 "richtext" => plan_richtext(&mut p, it, &parent)?,
                 "record" | "video" => plan_record(&mut p, it, &parent)?,
                 "table" => plan_table(&mut p, it, &parent, &mut binding, &mut row_order)?,
-                "table_columns" => plan_columns(&mut p, it, &wish_id, req.run_id, it.choice.as_deref(), &mut binding)?,
+                "table_columns" => plan_columns(&mut p, it, &wish_id, req.run_id, &mut binding)?,
                 "image" | "asset" => plan_asset(&mut p, it, &parent)?,
                 "html" => plan_html(&mut p, it, &parent, &wish_id, &mut binding)?,
                 t => {
@@ -533,15 +583,12 @@ impl Workspace {
             if it.existing.is_some() && !changed {
                 action = "unchanged";
             }
-            if it.new_copy {
-                action = "new_copy";
-            }
             if it.ty != "table_columns" {
                 p.ops.push(json!({ "op": "entity.set_derived", "entity_id": it.entity_id, "derived": derived_base(&it.name, &approach) }));
                 produced.push(it.entity_id.clone());
             }
             // the program's row order is shown by its table Blocks (records have no order of their own)
-            let order = row_order.filter(|ids| ids.len() <= MAX_ORDERED_ROWS).map(|ids| manual_order(&ids));
+            let order = row_order.filter(|ids| ids.len() <= MAX_ORDERED_ROWS).map(|ids| result_row_order(&ids));
             let order_digest = order.as_ref().map(|o| sha256_hex(canonical_json(o).unwrap_or_default().as_bytes())[..16].to_string());
             let mut reordered = false;
             if let Some(d) = &order_digest {
@@ -583,7 +630,7 @@ impl Workspace {
                         cp["options"] = json!({ "fit": "contain" });
                     }
                     if let (true, Some(o)) = (renderer == "table", &order) {
-                        cp["manual_order"] = o.clone();
+                        cp["row_order"] = o.clone();
                     }
                     cells_to_place.push(Place { id: cell_id.clone(), type_id: TYPE_CELL, payload: cp, size: (w, h), auto_size: false, then: Vec::new() });
                     cells.push(cell_id);
@@ -595,10 +642,10 @@ impl Workspace {
                     let Some(cell) = p.alive(c)? else { continue };
                     let is_table = cell.payload.get("view").and_then(|v| v["type"].as_str()) == Some("table");
                     let sorted = cell.payload.get("sorts").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
-                    let current = cell.payload.get("manual_order").filter(|m| !m.is_null());
+                    let current = cell.payload.get("row_order").filter(|m| !m.is_null());
                     let current_digest = current.map(|m| sha256_hex(canonical_json(m).unwrap_or_default().as_bytes())[..16].to_string());
                     if is_table && !sorted && current_digest.as_deref() == prev && current != Some(o) {
-                        p.ops.push(json!({ "op": "entity.set_keys", "entity_id": c, "keys": [{ "key": "manual_order", "value": o, "expect": { "rev": cell.key_rev("manual_order") } }] }));
+                        p.ops.push(json!({ "op": "entity.set_keys", "entity_id": c, "keys": [{ "key": "row_order", "value": o, "expect": { "rev": cell.key_rev("row_order") } }] }));
                         reordered = true;
                     }
                 }
@@ -618,17 +665,23 @@ impl Workspace {
                                            "approach": approach, "blocks": binding["cells"].as_array().map_or(0, Vec::len), "reordered": reordered }));
             bindings_out.insert(it.name.clone(), binding);
         }
+        for it in composites {
+            let approach = it.r.get("approach").cloned().unwrap_or(Value::Null);
+            let id_base = make_id(&[&wish_id, &slug(&it.name), req.run_id]);
+            let (binding, summary) = plan_composite(&mut p, it, &approach, surface.is_some(), &id_base, &folder_id, &items, &mut bindings_out, &mut cells_to_place)?;
+            match binding.get("under") {
+                Some(_) => produced.extend(binding["nodes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string)),
+                None => produced.push(it.entity_id.clone()),
+            }
+            p.results_summary.push(summary);
+            bindings_out.insert(it.name.clone(), binding);
+        }
         // results produced earlier and not this time: listed, never deleted (§10.2); a program re-run
         // leaves the written results as they are
         let mut missing = Vec::new();
         if mode == "overwrite" {
             for (name, b) in &prev_bindings {
                 if bindings_out.contains_key(name) {
-                    continue;
-                }
-                let keep_direct = cand.get("mode") == Some(&json!("program")) && b["approach"] == json!("direct");
-                if keep_direct {
-                    bindings_out.insert(name.clone(), b.clone());
                     continue;
                 }
                 if p.alive(b["entity_id"].as_str().unwrap_or(""))?.is_some() {
@@ -698,7 +751,7 @@ impl Workspace {
                     p.ops.insert(
                         if folder_exists { 0 } else { 1 },
                         json!({ "op": "entity.create", "entity_id": group_id, "type_id": TYPE_CONTAINER, "parent_id": s, "order_key": key, "placement": rect,
-                                "payload": { "kind": "group", "layout": { "mode": "free" }, "title": format!("{title}{}", if simulated { " (simulated)" } else { "" }) } }),
+                                "payload": { "kind": "group", "layout": { "mode": "free" }, "title": title } }),
                     );
                     group_rect = rect;
                 }
@@ -712,17 +765,29 @@ impl Workspace {
         let check_summary = summarize_checks(&checks);
         let last = json!({
             "run_id": req.run_id, "state": "succeeded", "at": cand["executed_at"], "seq": seq, "mode": cand.get("mode").cloned().unwrap_or(json!("generate")),
-            "executor": cand["executor"], "simulated": simulated, "group": group_id,
+            "executor": cand["executor"], "group": group_id,
             "config_digest": config, "program_digest": program_digest, "read_set": cand["read_set"], "produced": produced,
             "missing": missing.iter().map(|m| m["entity_id"].clone()).collect::<Vec<_>>(), "checks": check_summary,
             "result_bindings": { "group": group_id, "folder": folder_id, "results": bindings_out },
         });
         wish_keys.push(json!({ "key": "last_run", "value": last, "expect": { "rev": wish.key_rev("last_run") } }));
         p.ops.push(json!({ "op": "entity.set_keys", "entity_id": wish_id, "keys": wish_keys }));
-        if p.destructive && !p.confirm_structure {
-            p.problems.push("Structure changes will delete rows or fields: confirm the structure differences in the preview before applying".into());
+        // rows and fields the wish no longer produces go (D4): said, not asked
+        for st in &p.structure {
+            let name = st["name"].as_str().unwrap_or("");
+            for c in st["changes"].as_array().into_iter().flatten().filter(|c| c["destructive"] == json!(true)) {
+                p.warnings.push(match c["kind"].as_str() {
+                    Some("delete_rows") => warning("deleted_rows", json!({ "name": name, "count": c["count"] })),
+                    Some("delete_field") => warning("deleted_field", json!({ "name": name, "field": c["field"] })),
+                    Some("change_type") => warning("changed_type", json!({ "name": name, "field": c["field"], "from": c["from"], "to": c["to"] })),
+                    _ => warning("changed_structure", json!({ "name": name })),
+                });
+            }
         }
-        let mut plan = Plan { operations: std::mem::take(&mut p.ops), preconditions, assets: std::mem::take(&mut p.assets), ..Default::default() };
+        for m in &missing {
+            p.warnings.push(warning("not_produced", json!({ "name": m["name"] })));
+        }
+        let mut plan = Plan { operations: std::mem::take(&mut p.ops), preconditions, assets: std::mem::take(&mut p.assets), warnings: std::mem::take(&mut p.warnings), ..Default::default() };
         let size = canonical_json(&json!({ "o": plan.operations })).map(|s| s.len()).unwrap_or(0);
         if size > MAX_PLAN_BYTES {
             p.problems.push(format!("The application is about {} MiB, over the limit for a single commit: reduce the size of the results", size / (1024 * 1024)));
@@ -730,14 +795,13 @@ impl Workspace {
         if plan.operations.len() > 9000 {
             p.problems.push("The application contains too many operations: reduce the size of the results".into());
         }
-        let blocking_checks = false; // failed checks need confirmation, not a block (§8.7)
         let failed_checks: Vec<Value> = checks.as_array().into_iter().flatten().filter(|c| c["status"] == json!("failed")).cloned().collect();
-        plan.ready = p.problems.is_empty() && p.manual.is_empty() && !blocking_checks;
+        plan.ready = p.problems.is_empty();
         plan.digest = sha256_hex(canonical_json(&json!({ "o": plan.operations, "p": plan.preconditions }))?.as_bytes())[..32].to_string();
         plan.summary = json!({
-            "mode": mode, "simulated": simulated,
+            "mode": mode,
             "group": { "group_id": group_id, "folder_id": folder_id, "surface_id": surface, "exists": group_exists, "rect": group_rect, "title": title },
-            "results": p.results_summary, "missing": missing, "manual": p.manual, "structure": p.structure, "destructive": p.destructive,
+            "results": p.results_summary, "missing": missing, "structure": p.structure, "destructive": p.destructive,
             "appended_inputs": cand["appended_inputs"], "program": program_change, "refinements": cand["refinements"],
             "checks": checks, "failed_checks": failed_checks.len(), "problems": p.problems, "operations": plan.operations.len(), "config_digest": config,
         });
@@ -774,15 +838,7 @@ pub fn summarize_checks(checks: &Value) -> Value {
 }
 
 fn surface_of(ctx: &dyn ReadCtx, id: &str) -> WsResult<Option<String>> {
-    let mut cur = id.to_string();
-    for _ in 0..32 {
-        let Some(edge) = ctx.edge(&cur)? else { return Ok(None) };
-        if edge.parent_id == SURFACES_ID {
-            return Ok(Some(cur));
-        }
-        cur = edge.parent_id;
-    }
-    Ok(None)
+    Ok(aiworkspace_core::plan::surface_of(ctx, id)?.map(|s| s.entity_id))
 }
 
 /// A Block's rectangle in Surface coordinates.
@@ -795,7 +851,7 @@ fn abs_rect(ctx: &dyn ReadCtx, id: &str) -> WsResult<(f64, f64, f64, f64)> {
     for _ in 0..32 {
         let Some(pid) = parent.clone() else { break };
         let Some(pe) = ctx.edge(&pid)? else { break };
-        if pe.parent_id == SURFACES_ID {
+        if ctx.entity(&pid)?.is_some_and(|e| e.type_id == TYPE_CONTAINER && e.payload.get("kind").and_then(Value::as_str) == Some("surface")) {
             break;
         }
         if let Some(pp) = &pe.placement {
@@ -832,8 +888,6 @@ struct Item {
     entity_id: String,
     existing: Option<EntityRow>,
     binding: Option<Value>,
-    choice: Option<String>,
-    new_copy: bool,
 }
 
 impl Item {
@@ -917,9 +971,16 @@ fn plan_record(p: &mut Planner, it: &Item, parent: &str) -> WsResult<bool> {
         used.insert(key.clone());
         let mut def = json!({ "key": key, "name": name, "type": ty });
         let ft = field_type(ty);
-        let scale = if ft == FieldType::Decimal { Some(prop["scale"].as_u64().unwrap_or(2) as u8) } else { None };
+        let scale = match ft {
+            FieldType::Decimal => Some(prop["scale"].as_u64().unwrap_or(2) as u8),
+            FieldType::Currency => prop["scale"].as_u64().map(|s| s.min(18) as u8),
+            _ => None,
+        };
         if let Some(s) = scale {
             def["scale"] = json!(s);
+        }
+        if ft == FieldType::Currency {
+            def["currency"] = json!(default_currency(prop["currency"].as_str(), &mut rec["props"].get(&name).into_iter()));
         }
         let mut options = BTreeMap::new();
         if matches!(ft, FieldType::Select | FieldType::MultiSelect) {
@@ -1001,7 +1062,7 @@ fn needed_scale(rows: &[&Map<String, Value>], name: &str) -> u8 {
     rows.iter().filter_map(|r| r.get(name)).map(digits).max().unwrap_or(0).min(6) as u8
 }
 
-fn field_plans(spec: &[Value], rows: &[&Map<String, Value>], existing: &[FieldRow], prefix: &str, taken_ids: &BTreeSet<String>) -> Vec<FieldPlan> {
+fn field_plans(spec: &[Value], rows: &[&Map<String, Value>], existing: &[FieldRow], prefix: &str, taken_ids: &BTreeSet<String>, schema_ids: &[String]) -> Vec<FieldPlan> {
     let mut ids: BTreeSet<String> = taken_ids.clone();
     let mut n = existing.len() + 1;
     let mut out = Vec::new();
@@ -1011,6 +1072,7 @@ fn field_plans(spec: &[Value], rows: &[&Map<String, Value>], existing: &[FieldRo
         let cur = existing.iter().find(|x| x.def.name == name && x.def.ty == ty);
         let field_id = match cur {
             Some(c) => c.field_id.clone(),
+            None if schema_ids.contains(&name) && ids.insert(name.clone()) => name.clone(),
             None => loop {
                 let id = format!("{prefix}{n}");
                 n += 1;
@@ -1022,7 +1084,9 @@ fn field_plans(spec: &[Value], rows: &[&Map<String, Value>], existing: &[FieldRo
         };
         // decimals are never rounded silently: the declared scale, else what the values need; an
         // existing field keeps its scale unless that is too small
-        let (scale, widen) = if ty == FieldType::Decimal {
+        let (scale, widen) = if ty == FieldType::Currency {
+            (f["scale"].as_u64().map(|s| s.min(18) as u8).or_else(|| cur.and_then(|c| c.def.scale)), None)
+        } else if ty == FieldType::Decimal {
             let need = f["scale"].as_u64().map_or_else(|| needed_scale(rows, &name), |s| s.min(18) as u8);
             match cur.and_then(|c| c.def.scale.map(|s| (s, c.def_rev))) {
                 Some((s, rev)) if s < need => (Some(need), Some(rev)),
@@ -1061,6 +1125,11 @@ fn field_plans(spec: &[Value], rows: &[&Map<String, Value>], existing: &[FieldRo
         if let Some(s) = scale {
             def["scale"] = json!(s);
         }
+        if ty == FieldType::Currency {
+            // an existing field keeps its default currency (stored values carry their own)
+            let code = cur.and_then(|c| c.def.currency.clone()).unwrap_or_else(|| default_currency(f["currency"].as_str(), &mut rows.iter().filter_map(|r| r.get(&name))));
+            def["currency"] = json!(code);
+        }
         if matches!(ty, FieldType::Select | FieldType::MultiSelect) {
             let mut opts: Vec<(&String, &String)> = options.iter().collect();
             opts.sort_by_key(|(_, id)| id[1..].parse::<u64>().unwrap_or(u64::MAX));
@@ -1082,10 +1151,10 @@ fn widen_op(f: &FieldPlan, source_id: &str, changes: &mut Vec<Value>, ops: &mut 
 /// Table results keep the program's row order on their Blocks up to this many rows.
 const MAX_ORDERED_ROWS: usize = 1000;
 
-/// A table Block's `manual_order` for rows in this order (fixed-width keys sort as listed).
-fn manual_order(ids: &[String]) -> Value {
+/// A table Block's `row_order` for rows in this order (fixed-width keys sort as listed).
+fn result_row_order(ids: &[String]) -> Value {
     let width = format!("{:x}", ids.len()).len();
-    Value::Object(ids.iter().enumerate().map(|(i, id)| (id.clone(), json!(format!("{:0>w$x}x", i, w = width)))).collect())
+    Value::Object(ids.iter().enumerate().map(|(i, id)| (id.clone(), json!(format!("0000000000000000!wish!{:0>w$x}x", i, w = width)))).collect())
 }
 
 fn plan_table(p: &mut Planner, it: &Item, parent: &str, binding: &mut Value, row_order: &mut Option<Vec<String>>) -> WsResult<bool> {
@@ -1101,7 +1170,25 @@ fn plan_table(p: &mut Planner, it: &Item, parent: &str, binding: &mut Value, row
         Some(e) => p.ctx.fields(&e.entity_id)?.into_iter().map(|f| f.field_id).collect(),
         None => BTreeSet::new(),
     };
-    let fps = field_plans(&spec, &rows, &existing_fields, "f", &all_ids);
+    // the fields of its schema: a result field named like one of them takes its id
+    let schema = it.r()["schema_id"].as_str().map(str::to_string);
+    let schema_ids: Vec<String> = match schema.as_deref() {
+        None => Vec::new(),
+        Some(sid) if aiworkspace_core::standard::is_standard_schema(sid) => aiworkspace_core::standard::schema_field_ids(sid),
+        Some(sid) => match aiworkspace_core::standard::user_schema_fields(&p.ctx, sid)? {
+            Some((_, f)) => f.into_iter().map(|(id, _)| id).collect(),
+            None => {
+                p.problems.push(format!("Result \"{}\" names schema {sid}, which no table of this Workspace defines (a table with that schema_id and a source.def)", it.name()));
+                Vec::new()
+            }
+        },
+    };
+    if let (Some(e), Some(sid)) = (it.existing(), schema.as_deref()) {
+        if e.schema_id.as_deref() != Some(sid) {
+            p.problems.push(format!("Result \"{}\" now names schema {sid}, but its table was made without it: use a different result name, or switch to \"Create a new set each time\"", it.name()));
+        }
+    }
+    let fps = field_plans(&spec, &rows, &existing_fields, "f", &all_ids, &schema_ids);
     // record ids from the logical key (or the row position when the result has no key)
     let mut desired: Vec<(String, Map<String, Value>)> = Vec::new();
     let mut seen = BTreeSet::new();
@@ -1134,8 +1221,16 @@ fn plan_table(p: &mut Planner, it: &Item, parent: &str, binding: &mut Value, row
             if let Some(kf) = key_field {
                 payload["title_field_id"] = json!(kf.field_id);
             }
+            // a standard table's title field is `title`
+            if schema.as_deref().is_some_and(aiworkspace_core::standard::is_standard_schema) && fps.iter().any(|f| f.field_id == "title") {
+                payload["title_field_id"] = json!("title");
+            }
             let k = p.next_key(parent)?;
-            p.ops.push(json!({ "op": "entity.create", "entity_id": sid, "type_id": TYPE_TABLE, "parent_id": parent, "order_key": k, "name": it.name(), "payload": payload }));
+            let mut create = json!({ "op": "entity.create", "entity_id": sid, "type_id": TYPE_TABLE, "parent_id": parent, "order_key": k, "name": it.name(), "payload": payload });
+            if let Some(s) = &schema {
+                create["schema_id"] = json!(s);
+            }
+            p.ops.push(create);
             for chunk in desired.chunks(CHUNK) {
                 p.ops.push(json!({ "op": "table.insert_records", "source_id": sid, "records": chunk.iter().map(|(id, v)| json!({ "record_id": id, "values": v })).collect::<Vec<_>>() }));
             }
@@ -1266,7 +1361,7 @@ fn plan_table(p: &mut Planner, it: &Item, parent: &str, binding: &mut Value, row
 }
 
 /// Derived columns on an input table (§10.4): only the wish's own fields are written.
-fn plan_columns(p: &mut Planner, it: &Item, wish_id: &str, run_id: &str, choice: Option<&str>, binding: &mut Value) -> WsResult<bool> {
+fn plan_columns(p: &mut Planner, it: &Item, wish_id: &str, run_id: &str, binding: &mut Value) -> WsResult<bool> {
     let c = &it.r()["columns"];
     let tid = c["target_id"].as_str().unwrap_or("").to_string();
     let Some(table) = p.alive(&tid)?.filter(|t| t.type_id == TYPE_TABLE) else {
@@ -1286,16 +1381,13 @@ fn plan_columns(p: &mut Planner, it: &Item, wish_id: &str, run_id: &str, choice:
     // fields: the wish's own by id; a new one must not collide with a person's field name
     let own_rows: Vec<FieldRow> = fields.iter().filter(|f| owned.values().any(|id| *id == f.field_id)).cloned().collect();
     let prefix = format!("w{}", short_hash(&format!("{wish_id}/{}", it.name()), 6));
-    let mut fps = field_plans(&spec, &rows, &own_rows, &format!("{prefix}-"), &all_ids);
+    let mut fps = field_plans(&spec, &rows, &own_rows, &format!("{prefix}-"), &all_ids, &[]);
     let mut ops = Vec::new();
     let mut changes = Vec::new();
     for f in &mut fps {
         if owned.get(&f.name).is_some_and(|id| !fields.iter().any(|x| x.field_id == *id)) {
-            // the person deleted the wish's column: it is recreated only when they asked for it
-            if choice.is_none() {
-                p.manual.push(json!({ "name": it.name(), "entity_id": tid, "field_deleted": f.name }));
-                continue;
-            }
+            // the person deleted the wish's column: the run writes it again, and says so
+            p.warnings.push(warning("recreated_column", json!({ "name": it.name(), "field": f.name })));
             changes.push(json!({ "kind": "recreate_field", "field": f.name }));
         }
         if !f.exists {
@@ -1323,7 +1415,7 @@ fn plan_columns(p: &mut Planner, it: &Item, wish_id: &str, run_id: &str, choice:
             }
         }
     }
-    // values; cells changed by hand need the user's decision (§11.3)
+    // values; cells changed by hand are overwritten and counted (D3)
     let mut sets = Vec::new();
     let mut manual_cells = 0;
     for (rid, vals) in &values {
@@ -1337,17 +1429,14 @@ fn plan_columns(p: &mut Planner, it: &Item, wish_id: &str, run_id: &str, choice:
             }
             if r.meta.get(&f.field_id).is_some_and(|m| m["manual_override"] == json!(true)) {
                 manual_cells += 1;
-                if choice != Some("replace") {
-                    continue;
-                }
             }
             if let Some(v) = want {
                 sets.push(json!({ "record_id": rid, "field_id": f.field_id, "value": v, "expect": { "rev": r.value_rev(&f.field_id) } }));
             }
         }
     }
-    if manual_cells > 0 && choice.is_none() {
-        p.manual.push(json!({ "name": it.name(), "entity_id": tid, "cells": manual_cells }));
+    if manual_cells > 0 {
+        p.warnings.push(warning("overwrote_manual_cells", json!({ "name": it.name(), "count": manual_cells })));
     }
     if !sets.is_empty() {
         changes.push(json!({ "kind": "update_values", "count": sets.len() }));
@@ -1356,7 +1445,7 @@ fn plan_columns(p: &mut Planner, it: &Item, wish_id: &str, run_id: &str, choice:
         }
     }
     if !changes.is_empty() {
-        p.structure.push(json!({ "name": it.name(), "entity_id": tid, "changes": changes, "kept_manual_cells": if choice == Some("replace") { 0 } else { manual_cells } }));
+        p.structure.push(json!({ "name": it.name(), "entity_id": tid, "changes": changes, "manual_cells": manual_cells }));
     }
     binding["entity_id"] = json!(tid);
     binding["target"] = c["target"].clone();
@@ -1396,7 +1485,9 @@ fn plan_asset(p: &mut Planner, it: &Item, parent: &str) -> WsResult<bool> {
     }
 }
 
-/// An HTML result: a Block definition (kind html, `aiws` v2) plus Blocks bound by name (§8.5, §9.4).
+/// An HTML result: a Block definition (kind html, `aiws` v2) plus Blocks bound by name (§8.5, §9.4). Its code belongs
+/// to the macro version (AI Native 第一期 §2.5): coding writes it; running the stored macro only moves the data its
+/// Blocks are bound to, never the definition.
 fn plan_html(p: &mut Planner, it: &Item, parent: &str, wish_id: &str, binding: &mut Value) -> WsResult<bool> {
     let h = &it.r()["html"];
     let def_id = format!("wish.{}", short_hash(&format!("{wish_id}/{}", it.name()), 12));
@@ -1420,19 +1511,27 @@ fn plan_html(p: &mut Planner, it: &Item, parent: &str, wish_id: &str, binding: &
     let body = json!({ "html": h["html"], "css": h.get("css").cloned().unwrap_or(json!("")), "js": h.get("js").cloned().unwrap_or(json!("")), "api_version": aiworkspace_core::types::HTML_API_VERSION });
     match it.existing() {
         Some(e) => {
-            if e.payload.get("html") == Some(&body) {
+            // only the code the macro version fixed is written (the first run after a coding); other code never is
+            let coded = p.code_digests.get(it.name()).and_then(Value::as_str) == Some(super::results::html_code_digest(h).as_str());
+            if e.payload.get("html") == Some(&body) || !coded {
                 return Ok(false);
             }
             let version = e.payload.get("version").and_then(Value::as_u64).unwrap_or(1) + 1;
-            p.ops.push(json!({ "op": "entity.set_keys", "entity_id": e.entity_id, "keys": [
-                { "key": "html", "value": body, "expect": { "rev": e.key_rev("html") } },
-                { "key": "version", "value": version, "expect": { "rev": e.key_rev("version") } }] }));
+            let mut keys = vec![json!({ "key": "html", "value": body, "expect": { "rev": e.key_rev("html") } }),
+                                json!({ "key": "version", "value": version, "expect": { "rev": e.key_rev("version") } })];
+            // definitions generated before controls had identities get one (the control catalogue lists them alike)
+            if e.payload.get("ident").is_none() && e.payload.get("def_id").and_then(Value::as_str) == Some(def_id.as_str()) {
+                keys.push(json!({ "key": "ident", "value": { "author_did": p.author_did, "name": def_id }, "expect": { "rev": e.key_rev("ident") } }));
+                keys.push(json!({ "key": "manifest_version", "value": MANIFEST_VERSION, "expect": { "rev": e.key_rev("manifest_version") } }));
+            }
+            p.ops.push(json!({ "op": "entity.set_keys", "entity_id": e.entity_id, "keys": keys }));
             Ok(true)
         }
         None => {
             let key = p.next_key(parent)?;
             p.ops.push(json!({ "op": "entity.create", "entity_id": it.entity_id(), "type_id": TYPE_BLOCK_DEF, "parent_id": parent, "order_key": key, "name": it.name(),
                                "payload": { "def_id": def_id, "version": 1, "kind": "html", "title": it.r().get("title").cloned().unwrap_or(json!(it.name())),
+                                            "ident": { "author_did": p.author_did, "name": def_id }, "manifest_version": MANIFEST_VERSION,
                                             "allow_no_source": true, "html": body, "description": h.get("description").cloned().unwrap_or(json!("HTML block generated by a wish block")) } }));
             Ok(true)
         }
@@ -1560,6 +1659,187 @@ fn plan_control(p: &mut Planner, it: &Item, approach: &Value, on_canvas: bool, i
     Ok((binding, summary))
 }
 
+/// A composite result (扩展控件 P3): an instance of a composite definition of the Workspace whose slots hold Blocks — the
+/// Blocks of other results of this run (taken off the result grid), copies of input Blocks (`tree.clone`), new Blocks
+/// showing input data, and new rich texts — or (`under`) those Blocks added to a slot of a composite the wish read. Like
+/// a mind map result it has no data entity: an overwrite deletes the last instance (or what it added) and plans anew.
+#[allow(clippy::too_many_arguments)]
+fn plan_composite(p: &mut Planner, it: &Item, approach: &Value, on_canvas: bool, id_base: &str, folder: &str, items: &[Item], bindings: &mut Map<String, Value>, places: &mut Vec<Place>) -> WsResult<(Value, Value)> {
+    let c = &it.r()["control"];
+    let def_id = c["def_id"].as_str().unwrap_or("").to_string();
+    let under = c["under_id"].as_str().map(str::to_string);
+    let container = under.clone().unwrap_or_else(|| it.entity_id().to_string());
+    let def = p.alive(&def_id)?;
+    let algorithm = def.as_ref().and_then(|d| d.payload.get("composition")?.get("layout")?.get("algorithm")?.as_str().map(str::to_string)).unwrap_or_else(|| "stack".into());
+    let slots_def = def.as_ref().and_then(|d| d.payload.get("composition")?.get("slots")?.as_object().cloned()).unwrap_or_default();
+    if def.is_none() {
+        p.problems.push(format!("The composite control {} of result \"{}\" is no longer in this Workspace", c["def"].as_str().unwrap_or(""), it.name()));
+    }
+    let mut old_place: Option<TreeEdge> = None;
+    let mut replaced = false;
+    let mut doomed: BTreeSet<String> = BTreeSet::new();
+    if let Some(b) = it.binding().filter(|b| b["type"] == json!("control")) {
+        let was_under = b.get("under").is_some();
+        let owned: Vec<String> = if was_under { b["nodes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect() } else { b["entity_id"].as_str().map(str::to_string).into_iter().collect() };
+        for id in owned {
+            if p.alive(&id)?.is_none() {
+                continue;
+            }
+            if !was_under {
+                old_place = p.ctx.edge(&id)?;
+            }
+            let mut stack = vec![id.clone()];
+            while let Some(cur) = stack.pop() {
+                doomed.insert(cur.clone());
+                for edge in p.ctx.children(&cur)? {
+                    stack.push(edge.child_id);
+                }
+            }
+            delete_subtree(p, &id)?;
+            replaced = true;
+        }
+    }
+    let mut ops = Vec::new();
+    let mut nodes: Vec<String> = Vec::new();
+    let mut n = 0;
+    let mut key: Option<String> = if under.is_some() { p.ctx.children(&container)?.last().map(|e| e.order_key.clone()) } else { None };
+    let next = |key: &mut Option<String>| -> WsResult<String> {
+        let k = order_key_between(key.as_deref(), None)?;
+        *key = Some(k.clone());
+        Ok(k)
+    };
+    for (slot, list) in c["slots"].as_object().into_iter().flatten() {
+        let free = algorithm == "fixed" || slots_def.get(slot).and_then(|s| s["placement"].as_str()) == Some("free");
+        for item in list.as_array().into_iter().flatten() {
+            let place = |w: f64, h: f64, i: usize| if free { json!({ "x": 16, "y": 16 + i as u64 * 24, "w": w, "h": h }) } else { json!({ "x": "auto", "y": "auto", "w": w, "h": h }) };
+            let cell_id = make_id(&[id_base, &format!("s{n}")]);
+            let i = n;
+            n += 1;
+            let cell = |payload: Value, size: (f64, f64), ops: &mut Vec<Value>, key: &mut Option<String>| -> WsResult<String> {
+                let mut payload = payload;
+                payload["slot"] = json!(slot);
+                ops.push(json!({ "op": "entity.create", "entity_id": cell_id, "type_id": TYPE_CELL, "parent_id": container, "order_key": next(key)?, "placement": place(size.0, size.1, i), "payload": payload }));
+                Ok(cell_id.clone())
+            };
+            let id = match item {
+                Value::String(s) if s.starts_with("result:") => {
+                    let r = &s[7..];
+                    let Some(src) = items.iter().find(|x| x.name == r && x.ty != "control") else {
+                        p.problems.push(format!("Control result \"{}\" puts {s} into {slot}: no result of this run is called {r}", it.name()));
+                        continue;
+                    };
+                    // the result's new Blocks leave the grid for the slot; Blocks of an earlier instance are replaced
+                    let mut kept: Vec<Value> = Vec::new();
+                    let mut moved = None;
+                    for cid in bindings.get(r).and_then(|b| b["cells"].as_array()).cloned().unwrap_or_default() {
+                        let Some(cid) = cid.as_str() else { continue };
+                        if let Some(pos) = places.iter().position(|pl| pl.id == cid) {
+                            let pl = places.remove(pos);
+                            let mut payload = pl.payload;
+                            payload["slot"] = json!(slot);
+                            ops.push(json!({ "op": "entity.create", "entity_id": pl.id, "type_id": TYPE_CELL, "parent_id": container, "order_key": next(&mut key)?, "placement": place(pl.size.0, pl.size.1, i), "payload": payload }));
+                            moved.get_or_insert(pl.id.clone());
+                            kept.push(json!(pl.id));
+                        } else if !doomed.contains(cid) {
+                            kept.push(json!(cid));
+                        }
+                    }
+                    let id = match moved {
+                        Some(id) => id,
+                        None => {
+                            let renderer = if src.ty == "html" { "html" } else { src.r.get("renderer").and_then(Value::as_str).unwrap_or(default_renderer(&src.ty)) };
+                            let mut payload = json!({ "view": { "type": renderer }, "title": src.r.get("title").cloned().unwrap_or(json!(src.name)) });
+                            if src.ty == "html" {
+                                payload["def_ref"] = json!({ "entity_id": src.entity_id });
+                            } else {
+                                payload["source_ref"] = json!({ "entity_id": src.entity_id });
+                            }
+                            let id = cell(payload, default_size(renderer, &src.ty), &mut ops, &mut key)?;
+                            kept.push(json!(id));
+                            id
+                        }
+                    };
+                    if let Some(b) = bindings.get_mut(r) {
+                        b["cells"] = json!(kept);
+                    }
+                    id
+                }
+                Value::String(s) if s.starts_with("input:") => {
+                    let Some(src_id) = p.inputs.get(&s[6..]).cloned() else { continue };
+                    let Some(src) = p.alive(&src_id)? else {
+                        p.problems.push(format!("Control result \"{}\": the input {} is gone", it.name(), &s[6..]));
+                        continue;
+                    };
+                    if src.type_id == TYPE_CELL || aiworkspace_core::types::is_block_container(&src) {
+                        let seed = make_id(&[id_base, &format!("c{i}")]);
+                        let pl = p.ctx.edge(&src_id)?.and_then(|e| e.placement).unwrap_or(json!({ "w": 360, "h": 240 }));
+                        let num = |k: &str, d: f64| pl[k].as_f64().unwrap_or(d);
+                        ops.push(json!({ "op": "tree.clone", "source_id": src_id, "parent_id": container, "order_key": next(&mut key)?, "slot": slot, "id_seed": seed,
+                                         "placement": place(num("w", 360.0), num("h", 240.0), i) }));
+                        aiworkspace_core::plan::clone_id(&seed, &src_id)
+                    } else {
+                        let ty = match src.type_id.as_str() {
+                            TYPE_TABLE => "table",
+                            TYPE_RICHTEXT => "richtext",
+                            TYPE_RECORD => "record",
+                            TYPE_ASSET => "asset",
+                            t => {
+                                p.problems.push(format!("Control result \"{}\": the input {} is a {t}, which no Block shows", it.name(), &s[6..]));
+                                continue;
+                            }
+                        };
+                        cell(json!({ "view": { "type": ty }, "source_ref": { "entity_id": src_id } }), default_size(ty, ty), &mut ops, &mut key)?
+                    }
+                }
+                Value::Object(o) => {
+                    let text_id = make_id(&[id_base, &format!("t{i}")]);
+                    let ast = {
+                        let resolve = link_resolver(p);
+                        aiworkspace_core::markdown::to_richtext(o.get("markdown").and_then(Value::as_str).unwrap_or(""), &block_prefix(&text_id), &resolve)?
+                    };
+                    let k = p.next_key(folder)?;
+                    p.ops.push(json!({ "op": "entity.create", "entity_id": text_id, "type_id": TYPE_RICHTEXT, "parent_id": folder, "order_key": k, "payload": { "content": ast } }));
+                    cell(json!({ "view": { "type": "richtext" }, "source_ref": { "entity_id": text_id } }), default_size("richtext", "richtext"), &mut ops, &mut key)?
+                }
+                _ => continue,
+            };
+            nodes.push(id);
+        }
+    }
+    if under.is_none() {
+        let mut payload = json!({ "kind": aiworkspace_core::types::COMPOSITE, "def_ref": { "entity_id": def_id } });
+        if c["config"].as_object().is_some_and(|o| !o.is_empty()) {
+            payload["config"] = c["config"].clone();
+        }
+        if let Some(t) = it.r()["title"].as_str() {
+            payload["title"] = json!(node_title(t));
+        }
+        match old_place {
+            Some(edge) => {
+                let mut op = json!({ "op": "entity.create", "entity_id": it.entity_id(), "type_id": TYPE_CONTAINER, "parent_id": edge.parent_id, "order_key": edge.order_key, "payload": payload });
+                if let Some(mut pl) = edge.placement {
+                    pl["w"] = json!("auto");
+                    pl["h"] = json!("auto");
+                    op["placement"] = pl;
+                }
+                p.ops.push(op);
+                p.ops.extend(ops);
+            }
+            None if on_canvas => places.push(Place { id: it.entity_id().to_string(), type_id: TYPE_CONTAINER, payload, size: CONTROL_SIZE, auto_size: true, then: ops }),
+            None => p.problems.push(format!("Control result \"{}\" is drawn on a canvas: set the wish block's output canvas", it.name())),
+        }
+    } else {
+        p.ops.extend(ops);
+    }
+    let mut binding = json!({ "type": "control", "entity_id": it.entity_id(), "approach": approach, "title": it.r().get("title"), "kind": aiworkspace_core::types::COMPOSITE, "def": c["def"], "nodes": nodes });
+    if let Some(u) = &under {
+        binding["under"] = json!(u);
+    }
+    let summary = json!({ "name": it.name(), "type": "control", "title": it.r().get("title"), "entity_id": it.entity_id(), "action": if replaced { "update" } else { "create" },
+                          "approach": approach, "kind": aiworkspace_core::types::COMPOSITE, "def": c["def"], "nodes": n, "under": under, "blocks": if under.is_some() { 0 } else { 1 } });
+    Ok((binding, summary))
+}
+
 /// Is `entity_id` referenced as the source of any Block (helper for callers).
 pub fn bound_source(cell: &EntityRow) -> Option<&str> {
     cell.payload.get("source_ref").and_then(reference_entity_id)
@@ -1593,12 +1873,71 @@ impl Workspace {
             { "key": "inputs", "value": candidate["inputs"], "expect": { "rev": wish.key_rev("inputs") } }] })];
         let digest = sha256_hex(canonical_json(&json!({ "o": operations, "p": preconditions }))?.as_bytes())[..32].to_string();
         Ok(Plan {
-            summary: json!({ "kind": "analysis", "status": candidate["analysis"]["status"], "inputs": candidate["inputs"], "problems": problems }),
+            summary: json!({ "kind": "analysis", "inputs": candidate["inputs"], "problems": problems }),
             ready: problems.is_empty(),
             operations,
             preconditions,
             assets: Vec::new(),
             digest,
+            warnings: Vec::new(),
         })
+    }
+
+    /// What a coding run writes (§3.3, D1): the macro and what it brought — refinements, appended inputs, the analysis
+    /// re-stated — never its trial results, guarded by the wish's configuration as the run found it.
+    pub fn wish_macro_plan(&self, caller: &Caller, run_id: &str, candidate: &Value) -> WsResult<Plan> {
+        let access = self.require_ws_any(caller)?;
+        let now = self.now();
+        let ctx = self.ctx(&now);
+        let wish_id = candidate["wish_id"].as_str().ok_or_else(|| WsError::invalid_op("candidate.wish_id missing"))?;
+        let wish = aiworkspace_core::read::readable_entity(&ctx, &access, wish_id)?;
+        let basis = candidate.get("basis").and_then(|b| b.get("key_revs")).cloned().unwrap_or(json!({}));
+        let mut problems = Vec::new();
+        let mut preconditions = Vec::new();
+        for k in ANALYSIS_GUARDED_KEYS.iter().chain(["program", "output"].iter()) {
+            let at_start = basis.get(*k).and_then(Value::as_u64).unwrap_or(0);
+            preconditions.push(json!({ "target": { "entity_id": wish_id, "selector": { "kind": "doc_key", "key": k } }, "expect": { "rev": at_start } }));
+            if wish.key_rev(k) != at_start {
+                problems.push(format!("The wish block's {k} was modified during the coding: code it again"));
+            }
+        }
+        let ConfigKeys { keys, assets, program_change, .. } = config_keys(&wish, candidate, run_id);
+        let operations = if keys.is_empty() { Vec::new() } else { vec![json!({ "op": "entity.set_keys", "entity_id": wish_id, "keys": keys })] };
+        let digest = sha256_hex(canonical_json(&json!({ "o": operations, "p": preconditions }))?.as_bytes())[..32].to_string();
+        Ok(Plan {
+            summary: json!({ "kind": "macro", "program": program_change, "refinements": candidate["refinements"], "appended_inputs": candidate["appended_inputs"], "problems": problems }),
+            ready: problems.is_empty(),
+            operations,
+            preconditions,
+            assets,
+            digest,
+            warnings: Vec::new(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn currency_results() {
+        let none = BTreeMap::new();
+        let usd = |v: Value| store_value(FieldType::Currency, None, &none, &v);
+        assert_eq!(usd(json!(12.5)), Some(json!("12.50")));
+        assert_eq!(usd(json!("1,200")), Some(json!("1200.00")));
+        assert_eq!(usd(json!({ "amount": 3, "currency": "cny" })), Some(json!({ "amount": "3.00", "currency": "CNY" })));
+        assert_eq!(store_value(FieldType::Currency, Some(0), &none, &json!({ "amount": "300", "currency": "JPY" })), Some(json!({ "amount": "300", "currency": "JPY" })));
+        assert_eq!(usd(json!({ "amount": "x", "currency": "USD" })), None);
+        assert_eq!(usd(Value::Null), None);
+        let a = json!({ "price": { "amount": 1, "currency": "EUR" } });
+        let b = json!({ "price": { "amount": 2, "currency": "EUR" } });
+        let c = json!({ "price": 3 });
+        let rows: Vec<&Map<String, Value>> = vec![a.as_object().unwrap(), b.as_object().unwrap(), c.as_object().unwrap()];
+        let fps = field_plans(&[json!({ "name": "price", "type": "currency" })], &rows, &[], "f", &BTreeSet::new(), &[]);
+        assert_eq!(fps[0].def, json!({ "field_id": "f1", "name": "price", "type": "currency", "currency": "EUR" }));
+        let fps = field_plans(&[json!({ "name": "price", "type": "currency", "currency": "gbp", "scale": 0 })], &rows, &[], "f", &BTreeSet::new(), &[]);
+        assert_eq!(fps[0].def, json!({ "field_id": "f1", "name": "price", "type": "currency", "scale": 0, "currency": "GBP" }));
+        aiworkspace_core::value::FieldDef::from_value(&fps[0].def).expect("a valid field definition");
     }
 }

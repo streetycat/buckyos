@@ -7,7 +7,7 @@
 
 import type {
   CollectionSummary,
-  DeviceNode,
+  HostInfo,
   DfsNode,
   FileEntry,
   ISODateTime,
@@ -16,7 +16,7 @@ import type {
   Topic,
 } from '../types'
 import type { FileItem, LocationCapabilities, LocationMeta } from './FolderReader'
-import type { UploadCandidateInput } from './schemas'
+import type { RenamedName, UploadCandidateInput } from './schemas'
 
 export type LoadingState = 'idle' | 'loading' | 'success' | 'error'
 
@@ -112,7 +112,7 @@ export type LocationListState = DataState<LocationListData>
 
 export interface FileBrowserSidebarState {
   dfs: DataState<DfsNode[]>
-  devices: DataState<DeviceNode[]>
+  host: DataState<HostInfo | null>
   topics: DataState<Topic[]>
   collections: DataState<CollectionSummary[]>
 }
@@ -155,4 +155,5 @@ export interface TransferTask {
   committedAt?: ISODateTime
   /** The entry produced by a successful commit (mock: inserted into the index). */
   committedEntry?: FileEntry
+  renamed?: RenamedName[]
 }

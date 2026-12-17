@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import { openFromAllApps } from '../fixtures/desktop'
 
 test.use({
   viewport: { width: 390, height: 844 },
@@ -45,14 +46,15 @@ test('message tray lists unread conversations, hides their content on request an
   const reloadedAlice = page.getByTestId('status-tray-messages-panel').getByTestId('tray-message-row').filter({ hasText: 'Alice Chen' })
   await expect(reloadedAlice.getByTestId('tray-row-text')).toHaveText('1 new message')
 
-  const sessionId = await reloadedAlice.getAttribute('data-session-id')
   await reloadedAlice.click()
-  await expect(page).toHaveURL(new RegExp(`/messagehub\\?entityId=.+&sessionId=${sessionId}`))
-  await expect(page.getByText('And the brief for Friday.').first()).toBeVisible()
+  // Over the home, as the app opens from its icon: the taskbar switches to and from it.
+  const hub = page.locator('[data-window-id*="|messagehub|"]')
+  await expect(hub.getByText('And the brief for Friday.').first()).toBeVisible()
+  await expect(page).not.toHaveURL(/\/messagehub/)
   expect(errors).toEqual([])
 })
 
-test('the message preview setting lives in Settings > Appearance', async ({ page }) => {
+test('the message preview setting lives in Settings > Notifications', async ({ page }) => {
   await page.goto('/?scenario=normal')
   await page.evaluate(() => window.localStorage.setItem('buckyos.desktop.messagePreview', 'hidden'))
   await page.reload()
@@ -61,8 +63,8 @@ test('the message preview setting lives in Settings > Appearance', async ({ page
   await expect(alice.getByTestId('tray-row-text')).toHaveText('1 new message')
   await page.keyboard.press('Escape')
 
-  await page.getByTestId('desktop-app-settings').tap()
-  await page.getByText('Appearance', { exact: true }).first().click()
+  await openFromAllApps(page, 'settings')
+  await page.getByText('Notifications', { exact: true }).first().click()
   const toggle = page.getByRole('switch', { name: 'Show message content in the status bar' })
   await expect(toggle).not.toBeChecked()
   await toggle.check()
@@ -87,8 +89,8 @@ test('the bell lists open notifications and opens their MessageHub card', async 
   const backup = rows.filter({ hasText: 'Backup finished' })
   await expect(backup).toHaveAttribute('data-notify-id', 'nt-app-backup')
   await backup.click()
-  await expect(page).toHaveURL(/\/messagehub\?notify=nt-app-backup/)
-  await expect(page.getByText('Backup finished').first()).toBeVisible()
+  await expect(page.locator('[data-window-id*="|messagehub|"]').getByText('Backup finished').first()).toBeVisible()
+  await expect(page).not.toHaveURL(/\/messagehub/)
   expect(errors.filter((text) => !text.includes('flushSync'))).toEqual([])
 })
 
@@ -136,12 +138,12 @@ test('a running download opens its Task Center page, which can cancel it', async
   await page.goto('/?scenario=normal')
   await page.getByTestId('status-tray-notifications-button').click()
   const row = page.getByTestId('tray-task-row').filter({ hasText: 'Download dataset.tar.gz' })
-  const taskId = await row.getAttribute('data-task-id')
   await row.getByRole('button').first().click()
-  await expect(page).toHaveURL(new RegExp(`/taskcenter\\?taskid=${taskId}`))
+  await expect(page.locator('[data-window-id*="|task-center|"]').getByTestId('task-download-info')).toContainText('dataset.tar.gz')
+  await expect(page).not.toHaveURL(/\/taskcenter/)
 
   await page.getByTestId('task-cancel').click()
-  await expect(page.getByText('cancelled', { exact: true }).first()).toBeVisible()
+  await expect(page.getByText('Cancelled', { exact: true }).first()).toBeVisible()
   await page.goto('/?scenario=normal')
   await page.getByTestId('status-tray-notifications-button').click()
   await expect(page.getByTestId('tray-task-row').filter({ hasText: 'Download dataset.tar.gz' })).toHaveAttribute('data-state', 'canceled')

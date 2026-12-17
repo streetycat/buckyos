@@ -1,4 +1,4 @@
-use crate::app_loader::{process_node_session_id, AppLoader};
+use crate::app_loader::{process_node_session_id, AppLoader, NodePackageUse};
 use crate::run_item::*;
 use async_trait::async_trait;
 use buckyos_api::AppServiceInstanceConfig;
@@ -7,7 +7,6 @@ use buckyos_kit::buckyos_get_unix_timestamp;
 
 // 统一交给 Rust AppLoader 处理 app runtime 的 deploy/start/stop/status。
 pub struct AppRunItem {
-    pub app_id: String,
     pub app_instance_config: AppServiceInstanceConfig,
     pub app_loader: AppLoader,
 }
@@ -17,9 +16,7 @@ impl AppRunItem {
         app_instance_id: &AppInstanceId,
         app_service_config: AppServiceInstanceConfig,
     ) -> Self {
-        let app_id = app_instance_id.app_id().to_string();
         AppRunItem {
-            app_id: app_id,
             app_instance_config: app_service_config.clone(),
             app_loader: AppLoader::new_for_service(
                 &app_instance_id.to_string(),
@@ -77,6 +74,49 @@ impl AppRunItem {
         }
     }
 
+    /// M4: once the uninstalled instance is stopped, remove what it left on this node and report it
+    /// at `services/<app_instance_id>/removal/<node>`. Done once per uninstall task.
+    pub async fn carry_out_removal(&self, node_apps: &[AppServiceInstanceConfig]) {
+        let Some(request) = self.app_instance_config.removal.as_ref() else {
+            return;
+        };
+        if self.app_instance_config.target_state == ServiceInstanceState::Started
+            || self.app_loader.removal_done(&request.task_id)
+        {
+            return;
+        }
+        let app_instance_id = &self.app_instance_config.node_execution_spec.app_instance_id;
+        let in_use = NodePackageUse::of_others(node_apps.iter(), app_instance_id);
+        let report = self
+            .app_loader
+            .remove_instance(request, &self.app_instance_config.node_id, &in_use)
+            .await;
+        let Ok(runtime) = get_buckyos_api_runtime() else {
+            return;
+        };
+        let Ok(client) = runtime.get_system_config_client().await else {
+            return;
+        };
+        let key = app_removal_report_key(app_instance_id, &self.app_instance_config.node_id);
+        let Ok(raw) = serde_json::to_string(&report) else {
+            return;
+        };
+        match client.set(&key, &raw).await {
+            Ok(_) => {
+                log::info!(
+                    "removed app {app_instance_id} from this node: {} paths, {} volumes, {} packages, {} images, {} errors",
+                    report.deleted_paths.len(),
+                    report.removed_volumes.len(),
+                    report.removed_packages.len(),
+                    report.removed_images.len(),
+                    report.errors.len()
+                );
+                self.app_loader.mark_removal_done(&request.task_id);
+            }
+            Err(error) => log::warn!("report removal of {app_instance_id} failed: {error}"),
+        }
+    }
+
     async fn report_deployment_failure(&self, code: &str, message: &str) {
         self.report_state(
             ServiceInstanceState::Exited,
@@ -105,7 +145,11 @@ impl RunItemControl for AppRunItem {
         "app_service"
     }
 
-    async fn deploy(&self, params: Option<&Vec<String>>) -> Result<()> {
+    fn deploys_in_background(&self) -> bool {
+        self.app_instance_config.node_execution_spec.app_type == AppType::Model
+    }
+
+    async fn deploy(&self, _params: Option<&Vec<String>>) -> Result<()> {
         match self.app_loader.deploy().await {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -117,7 +161,7 @@ impl RunItemControl for AppRunItem {
         }
     }
 
-    async fn start(&self, params: Option<&Vec<String>>) -> Result<()> {
+    async fn start(&self, _params: Option<&Vec<String>>) -> Result<()> {
         match self.app_loader.start().await {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -142,11 +186,11 @@ impl RunItemControl for AppRunItem {
         }
     }
 
-    async fn stop(&self, params: Option<&Vec<String>>) -> Result<()> {
+    async fn stop(&self, _params: Option<&Vec<String>>) -> Result<()> {
         self.app_loader.stop().await
     }
 
-    async fn get_state(&self, params: Option<&Vec<String>>) -> Result<ServiceInstanceState> {
+    async fn get_state(&self, _params: Option<&Vec<String>>) -> Result<ServiceInstanceState> {
         let observation = self.app_loader.observe_deployment().await?;
         self.report_state(
             observation.state.clone(),

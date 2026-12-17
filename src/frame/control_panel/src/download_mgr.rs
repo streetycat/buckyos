@@ -2,8 +2,7 @@
 //!
 //! Each download is a `download/v1` task (the revision that asks for system
 //! notifications) created on behalf of the calling user and run by
-//! control-panel itself, the way `diagnostic.collect` is. The file goes to
-//! `/home/<user>/Downloads/`: it is written as a hidden `.part` file next to
+//! control-panel itself, the way `diagnostic.collect` is. The file is written as a hidden `.part` file next to
 //! the destination and renamed when complete, so a half-written download is
 //! never mistaken for a finished one.
 //!
@@ -13,16 +12,19 @@
 use crate::{ControlPanelServer, RpcAuthPrincipal};
 use ::kRPC::{RPCErrors, RPCRequest, RPCResponse, RPCResult};
 use buckyos_api::{
-    builtin_task_schemas, get_buckyos_api_runtime, task_mgr_error_code, AckControlReq, ActorRef,
-    CancelCapability, CreateDelegatedTaskReq, DownloadTaskData, DownloadTaskOptions,
-    DownloadTaskRequest, DownloadTaskResult, ListTasksReq, ReportProgressReq, RunnerWriteEnvelope,
-    StorageDomain, Task, TaskControlAction, TaskControlProfile, TaskDataProgress,
-    TaskManagerClient, TaskPhase, UpdateControlProfileReq, DOWNLOAD_TASK_SCHEMA_ID,
-    DOWNLOAD_TASK_SCHEMA_NOTIFY_VERSION, TASK_ERR_REVISION_CONFLICT, TASK_ERR_SCHEMA_NOT_FOUND,
+    builtin_task_schemas, get_buckyos_api_runtime, portable_name, task_mgr_error_code,
+    AckControlReq, ActorRef, CancelCapability, CreateDelegatedTaskReq, DownloadTaskData,
+    DownloadTaskOptions, DownloadTaskRequest, DownloadTaskResult, ListTasksReq, ReportProgressReq,
+    RunnerWriteEnvelope, StorageDomain, Task, TaskControlAction, TaskControlProfile,
+    TaskDataProgress, TaskManagerClient, TaskPhase, UpdateControlProfileReq,
+    DOWNLOAD_TASK_SCHEMA_ID, DOWNLOAD_TASK_SCHEMA_SERVER_VERSION, TASK_ERR_REVISION_CONFLICT,
+    TASK_ERR_SCHEMA_NOT_FOUND,
 };
 use buckyos_kit::get_buckyos_root_dir;
 use serde_json::{json, Value};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 
@@ -41,7 +43,7 @@ const MAX_FILENAME_BYTES: usize = 200;
 struct DownloadJob {
     task_id: String,
     url: String,
-    username: String,
+    dir: DownloadDir,
     /// The name the user asked for; otherwise derived from the response.
     filename: Option<String>,
 }
@@ -58,10 +60,26 @@ impl ControlPanelServer {
         principal: Option<&RpcAuthPrincipal>,
     ) -> Result<RPCResponse, RPCErrors> {
         let principal = Self::require_rpc_principal(principal)?;
+        if principal.principal_kind != buckyos_api::TokenPrincipalKind::User
+            || principal.session.is_external
+        {
+            return Err(RPCErrors::NoPermission(
+                "downloads need a Zone account".into(),
+            ));
+        }
         let username = home_segment(&principal.username).ok_or_else(|| {
             RPCErrors::NoPermission("downloads need a signed-in Zone user".to_string())
         })?;
         let url = validate_url(&Self::require_param_str(&req, "url")?)?;
+        let requested = req
+            .params
+            .get("dir")
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or_else(|| RPCErrors::ParseRequestError("invalid dir".into()))
+            })
+            .transpose()?;
         let filename = match Self::param_str(&req, "filename") {
             Some(value) if !value.trim().is_empty() => Some(
                 sanitize_filename(&value)
@@ -70,6 +88,8 @@ impl ControlPanelServer {
             _ => None,
         };
         let idempotency_key = Self::require_param_str(&req, "idempotency_key")?;
+        let dir = download_dir(username, requested, true)
+            .map_err(|e| RPCErrors::ParseRequestError(format!("invalid dir: {e}")))?;
         let input = DownloadTaskData {
             request: DownloadTaskRequest {
                 download_url: Some(url.clone()),
@@ -77,7 +97,7 @@ impl ControlPanelServer {
                 objid: None,
                 resolved_objid: None,
                 options: Some(DownloadTaskOptions {
-                    local_path: Some(format!("/home/{}/{}", username, DOWNLOAD_DIR)),
+                    local_path: Some(dir.virtual_path.clone()),
                     filename: filename.clone(),
                     ..Default::default()
                 }),
@@ -95,7 +115,7 @@ impl ControlPanelServer {
             task_id: None,
             name: format!("Download {}", display_name),
             schema_id: DOWNLOAD_TASK_SCHEMA_ID.to_string(),
-            schema_version: Some(DOWNLOAD_TASK_SCHEMA_NOTIFY_VERSION),
+            schema_version: Some(DOWNLOAD_TASK_SCHEMA_SERVER_VERSION),
             input: serde_json::to_value(&input)
                 .map_err(|error| RPCErrors::ReasonError(error.to_string()))?,
             creator: ActorRef::new(
@@ -113,22 +133,7 @@ impl ControlPanelServer {
             supersedes: None,
             message: None,
         };
-        let task = match client.create_delegated_task(request.clone()).await {
-            // A task-manager older than this control-panel has not seeded the
-            // revision yet; control-panel publishes it, so it can do that itself.
-            Err(error) if task_mgr_error_code(&error) == Some(TASK_ERR_SCHEMA_NOT_FOUND) => {
-                let definition = builtin_task_schemas()
-                    .into_iter()
-                    .find(|schema| {
-                        schema.schema_id == DOWNLOAD_TASK_SCHEMA_ID
-                            && schema.schema_version == DOWNLOAD_TASK_SCHEMA_NOTIFY_VERSION
-                    })
-                    .ok_or(error)?;
-                client.register_task_schema(definition).await?;
-                client.create_delegated_task(request).await?
-            }
-            result => result?,
-        };
+        let task = create_notify_download_task(&client, request).await?;
         if task.phase != TaskPhase::Terminal {
             let should_spawn = self
                 .running_download_tasks
@@ -140,7 +145,7 @@ impl ControlPanelServer {
                 let job = DownloadJob {
                     task_id: task.task_id.clone(),
                     url,
-                    username: username.to_string(),
+                    dir,
                     filename,
                 };
                 tokio::spawn(async move {
@@ -184,6 +189,7 @@ impl ControlPanelServer {
         let client = get_buckyos_api_runtime()?.get_task_mgr_client().await?;
         let mut cursor = None;
         let mut interrupted = Vec::new();
+        let mut failed_ids = Vec::new();
         loop {
             let page = client
                 .list_tasks(ListTasksReq {
@@ -194,6 +200,10 @@ impl ControlPanelServer {
                     ..Default::default()
                 })
                 .await?;
+            failed_ids.extend(page.tasks.iter().filter(|t| {
+                t.schema_version == DOWNLOAD_TASK_SCHEMA_SERVER_VERSION
+                    && t.outcome == Some(buckyos_api::TaskOutcome::Failed)
+            }).map(|t| t.task_id.clone()));
             interrupted.extend(
                 page.tasks
                     .into_iter()
@@ -208,11 +218,20 @@ impl ControlPanelServer {
         let mut count = 0;
         for (task_id, user_id) in interrupted {
             // A download this process already runs is not interrupted.
-            if self.running_download_tasks.lock().await.contains(&task_id) {
+            if self.running_download_tasks.lock().await.contains(&task_id)
+                || crate::model_apps::is_weights_download_task(&task_id)
+            {
                 continue;
             }
             if let Some(user) = home_segment(&user_id) {
-                remove_partial(&partial_path(&downloads_dir(user), &task_id)).await;
+                let task = client.get_task(&task_id).await?;
+                let dir = task
+                    .input
+                    .pointer("/request/options/local_path")
+                    .and_then(Value::as_str);
+                if let Ok(dir) = download_dir(user, dir, false) {
+                    remove_partial(&partial_path(&dir.path, &task_id)).await;
+                }
             }
             let failed = client
                 .runner_fail(
@@ -222,10 +241,21 @@ impl ControlPanelServer {
                     None,
                 )
                 .await;
+            failed_ids.push(task_id.clone());
             match failed {
                 Ok(_) => count += 1,
                 Err(error) => log::warn!("download {} recovery failed: {}", task_id, error),
             }
+        }
+        let mut last_error = None;
+        for id in failed_ids {
+            if let Err(error) = report_download_failure(&client, &id).await {
+                log::warn!("download {} notification deferred", id);
+                last_error = Some(error);
+            }
+        }
+        if let Some(error) = last_error {
+            return Err(error);
         }
         Ok(count)
     }
@@ -246,7 +276,7 @@ impl ControlPanelServer {
             }
         };
         if let Some(client) = client {
-            let partial = partial_path(&downloads_dir(&job.username), &task_id);
+            let partial = partial_path(&job.dir.path, &task_id);
             match download(&client, &job, &partial).await {
                 Ok(DownloadEnd::Completed(result)) => {
                     if let Err(error) = client.runner_complete(&task_id, result).await {
@@ -278,10 +308,49 @@ impl ControlPanelServer {
                     {
                         log::error!("download {} failure report failed: {}", task_id, error);
                     }
+                    for attempt in 0..5 {
+                        match report_download_failure(&client, &task_id).await {
+                            Ok(()) => break,
+                            Err(e) => log::warn!("download {task_id} notice pending: {e}"),
+                        }
+                        tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                    }
                 }
             }
         }
         self.running_download_tasks.lock().await.remove(&task_id);
+    }
+}
+
+async fn report_download_failure(client: &TaskManagerClient, id: &str) -> Result<(), RPCErrors> {
+    let task = client.get_task(id).await?;
+    if let Some(req) = buckyos_api::download_notice(&task) {
+        let view = get_buckyos_api_runtime()?.get_msg_center_client().await?.notify_send(req).await?;
+        log::info!("download {id} notice {}", view.notify_id);
+    }
+    Ok(())
+}
+
+/// Creates a `download/v1` task of the revision that asks for system notifications (the tray lists it).
+pub(crate) async fn create_notify_download_task(
+    client: &TaskManagerClient,
+    request: CreateDelegatedTaskReq,
+) -> Result<Task, RPCErrors> {
+    match client.create_delegated_task(request.clone()).await {
+        // A task-manager older than this control-panel has not seeded the
+        // revision yet; control-panel publishes it, so it can do that itself.
+        Err(error) if task_mgr_error_code(&error) == Some(TASK_ERR_SCHEMA_NOT_FOUND) => {
+            let definition = builtin_task_schemas()
+                .into_iter()
+                .find(|schema| {
+                    schema.schema_id == DOWNLOAD_TASK_SCHEMA_ID
+                        && Some(schema.schema_version) == request.schema_version
+                })
+                .ok_or(error)?;
+            client.register_task_schema(definition).await?;
+            client.create_delegated_task(request).await
+        }
+        result => result,
     }
 }
 
@@ -312,8 +381,7 @@ async fn download(
         return Ok(DownloadEnd::Canceled(task));
     }
 
-    let http = reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
+    let http = download_client()
         .build()
         .map_err(|error| format!("http client: {}", error))?;
     let mut response = http
@@ -333,11 +401,17 @@ async fn download(
         .or_else(|| filename_from_url(&job.url))
         .unwrap_or_else(|| "download".to_string());
 
-    let dir = downloads_dir(&job.username);
-    tokio::fs::create_dir_all(&dir)
-        .await
-        .map_err(|error| format!("create {}: {}", dir.display(), error))?;
-    let mut file = tokio::fs::File::create(partial)
+    let dir = &job.dir.path;
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(str::to_owned);
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(partial)
         .await
         .map_err(|error| format!("create {}: {}", partial.display(), error))?;
 
@@ -400,7 +474,7 @@ async fn download(
     if cancel_requested(&task) {
         return Ok(DownloadEnd::Canceled(task));
     }
-    let target = unique_target(&dir, &filename).await;
+    let target = unique_target(dir, &filename).await;
     tokio::fs::rename(partial, &target)
         .await
         .map_err(|error| format!("move into place: {}", error))?;
@@ -410,10 +484,8 @@ async fn download(
         .unwrap_or(filename);
     let result = DownloadTaskResult {
         state: Some("completed".to_string()),
-        local_path: Some(format!(
-            "/home/{}/{}/{}",
-            job.username, DOWNLOAD_DIR, final_name
-        )),
+        local_path: Some(format!("{}/{}", job.dir.virtual_path, final_name)),
+        output: content_type.map(|mime| json!({"content_type": mime})),
         downloaded_bytes: Some(downloaded),
         total_bytes: Some(downloaded),
         completed_at: Some(now_ms()),
@@ -467,7 +539,7 @@ async fn report_progress(
     Err("task progress is changing too quickly".to_string())
 }
 
-fn envelope(task: &Task) -> RunnerWriteEnvelope {
+pub(crate) fn envelope(task: &Task) -> RunnerWriteEnvelope {
     RunnerWriteEnvelope {
         task_id: task.task_id.clone(),
         app_instance_id: None,
@@ -476,7 +548,7 @@ fn envelope(task: &Task) -> RunnerWriteEnvelope {
     }
 }
 
-fn cancel_requested(task: &Task) -> bool {
+pub(crate) fn cancel_requested(task: &Task) -> bool {
     task.pending_control
         .as_ref()
         .is_some_and(|control| control.action == TaskControlAction::Cancel)
@@ -489,12 +561,85 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn downloads_dir(username: &str) -> PathBuf {
-    get_buckyos_root_dir()
-        .join("data")
-        .join("home")
-        .join(username)
-        .join(DOWNLOAD_DIR)
+#[derive(Clone, Debug)]
+struct DownloadDir {
+    virtual_path: String,
+    path: PathBuf,
+    #[cfg(target_os = "linux")]
+    _handle: Arc<std::fs::File>,
+}
+
+fn download_dir(user: &str, requested: Option<&str>, create: bool) -> std::io::Result<DownloadDir> {
+    open_directory(
+        &get_buckyos_root_dir().join("data/home"),
+        user,
+        requested,
+        create,
+    )
+}
+
+fn open_directory(
+    base: &Path,
+    user: &str,
+    requested: Option<&str>,
+    create: bool,
+) -> std::io::Result<DownloadDir> {
+    use std::{fs, io};
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "expected a directory in your home",
+        )
+    };
+    let home = format!("/home/{user}");
+    let default = format!("{home}/{DOWNLOAD_DIR}");
+    let dir = requested.unwrap_or(&default).trim_end_matches('/');
+    let relative = dir.strip_prefix(&home).ok_or_else(invalid)?;
+    if !relative.is_empty()
+        && (!relative.starts_with('/')
+            || relative[1..]
+                .split('/')
+                .any(|s| s.is_empty() || matches!(s, "." | "..") || s.contains(['\\', ':', '\0'])))
+    {
+        return Err(invalid());
+    }
+    let mut path = base.join(user);
+    if create && dir == default && !path.try_exists()? {
+        fs::create_dir_all(&path)?;
+    }
+    let root = fs::canonicalize(base)?.join(user);
+    if fs::canonicalize(&path)? != root {
+        return Err(invalid());
+    }
+    for part in relative.split('/').skip(1) {
+        path.push(part);
+        if create && dir == default && !path.try_exists()? {
+            fs::create_dir(&path)?;
+        }
+        if fs::symlink_metadata(&path)?.is_symlink() {
+            return Err(invalid());
+        }
+    }
+    let path = fs::canonicalize(path)?;
+    if !path.starts_with(&root) || !path.is_dir() || path.metadata()?.permissions().readonly() {
+        return Err(invalid());
+    }
+    #[cfg(target_os = "linux")]
+    let (path, handle) = {
+        use std::os::fd::AsRawFd;
+        let handle = Arc::new(fs::File::open(&path)?);
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+        if fs::canonicalize(&pinned)? != path {
+            return Err(invalid());
+        }
+        (pinned, handle)
+    };
+    Ok(DownloadDir {
+        virtual_path: dir.to_owned(),
+        path,
+        #[cfg(target_os = "linux")]
+        _handle: handle,
+    })
 }
 
 fn partial_path(dir: &Path, task_id: &str) -> PathBuf {
@@ -509,16 +654,26 @@ async fn remove_partial(path: &Path) {
     }
 }
 
-/// `name.ext`, or `name (1).ext`, `name (2).ext`, … when taken.
+/// `name.ext`, or `name (1).ext`, `name (2).ext`, … when taken. A name that
+/// differs from one in the folder only by case or Unicode form counts as taken
+/// (rule R7, which macOS and Windows enforce on their own).
 async fn unique_target(dir: &Path, filename: &str) -> PathBuf {
+    let mut taken = std::collections::HashSet::new();
+    if let Ok(mut entries) = tokio::fs::read_dir(dir).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            taken.insert(portable_name::fold(&entry.file_name().to_string_lossy()));
+        }
+    }
+    let free = |name: &str| !taken.contains(&portable_name::fold(name));
     let first = dir.join(filename);
-    if !path_exists(&first).await {
+    if free(filename) && !path_exists(&first).await {
         return first;
     }
     let (stem, ext) = split_extension(filename);
     for index in 1..10_000 {
-        let candidate = dir.join(format!("{} ({}){}", stem, index, ext));
-        if !path_exists(&candidate).await {
+        let name = format!("{} ({}){}", stem, index, ext);
+        let candidate = dir.join(&name);
+        if free(&name) && !path_exists(&candidate).await {
             return candidate;
         }
     }
@@ -559,33 +714,97 @@ pub(crate) fn home_segment(username: &str) -> Option<&str> {
     safe.then_some(name)
 }
 
+fn allowed_ip(ip: IpAddr, local: &[IpAddr]) -> bool {
+    let ip = ip.to_canonical();
+    if ip.is_unspecified() || ip.is_loopback() || local.contains(&ip) {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v) => !v.is_link_local() && v.octets()[0] != 0,
+        IpAddr::V6(v) => !v.is_unicast_link_local(),
+    }
+}
+
+fn own_addresses() -> std::io::Result<Vec<IpAddr>> {
+    Ok(if_addrs::get_if_addrs()?
+        .into_iter()
+        .map(|i| i.ip().to_canonical())
+        .collect())
+}
+
+fn check_destination(url: &url::Url) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let denied = || Error::new(ErrorKind::PermissionDenied, "download address not allowed");
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(denied());
+    }
+    let ip = match url.host().ok_or_else(denied)? {
+        url::Host::Ipv4(ip) => IpAddr::V4(ip),
+        url::Host::Ipv6(ip) => IpAddr::V6(ip),
+        url::Host::Domain(host) => {
+            if host.trim_end_matches('.') == "localhost" {
+                return Err(denied());
+            }
+            return Ok(());
+        }
+    };
+    if !allowed_ip(ip, &own_addresses()?) {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+struct DownloadResolver;
+impl reqwest::dns::Resolve for DownloadResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let resolved = tokio::net::lookup_host((name.as_str(), 0)).await?;
+            let local = own_addresses()?;
+            let allowed: Vec<SocketAddr> =
+                resolved.filter(|a| allowed_ip(a.ip(), &local)).collect();
+            if allowed.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "no permitted download address",
+                )
+                .into());
+            }
+            Ok(Box::new(allowed.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn download_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .dns_resolver(Arc::new(DownloadResolver))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if let Err(error) = check_destination(attempt.url()) {
+                return attempt.error(error);
+            }
+            reqwest::redirect::Policy::limited(10).redirect(attempt)
+        }))
+}
+
 fn validate_url(value: &str) -> Result<String, RPCErrors> {
     let parsed = url::Url::parse(value.trim())
         .map_err(|error| RPCErrors::ParseRequestError(format!("invalid url: {}", error)))?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err(RPCErrors::ParseRequestError(
-            "only http and https URLs can be downloaded".to_string(),
-        ));
-    }
+    check_destination(&parsed).map_err(|e| RPCErrors::ParseRequestError(e.to_string()))?;
     Ok(parsed.to_string())
 }
 
-/// A single path segment: no separators, control characters or dot names,
-/// at most `MAX_FILENAME_BYTES`.
+/// A single path segment that follows the file name rules (`portable_name::fix`,
+/// design/path_usage.md), not hidden, at most `MAX_FILENAME_BYTES`.
 fn sanitize_filename(value: &str) -> Option<String> {
-    let cleaned: String = value
-        .trim()
-        .chars()
-        .map(|ch| match ch {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            ch if ch.is_control() => '_',
-            ch => ch,
-        })
-        .collect();
-    let cleaned = cleaned.trim().trim_start_matches('.').trim().to_string();
+    let cleaned = value.trim().trim_start_matches('.').trim();
     if cleaned.is_empty() {
         return None;
     }
+    let cleaned = portable_name::fix(cleaned);
     if cleaned.len() <= MAX_FILENAME_BYTES {
         return Some(cleaned);
     }
@@ -595,7 +814,8 @@ fn sanitize_filename(value: &str) -> Option<String> {
     while !stem.is_char_boundary(end) {
         end -= 1;
     }
-    Some(format!("{}{}", &stem[..end], ext))
+    // Cutting can leave a trailing dot or space; `fix` takes it off again.
+    Some(portable_name::fix(&format!("{}{}", &stem[..end], ext)))
 }
 
 fn filename_from_url(value: &str) -> Option<String> {
@@ -640,7 +860,7 @@ fn percent_decode(value: &str) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
-fn format_bytes(bytes: u64) -> String {
+pub(crate) fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
     let mut unit = 0;
@@ -671,6 +891,31 @@ mod tests {
         );
         assert_eq!(sanitize_filename("  .hidden ").as_deref(), Some("hidden"));
         assert_eq!(sanitize_filename("a:b?c").as_deref(), Some("a_b_c"));
+        // The file name rules: device names, trailing dots, NFC; CJK names stay as they are.
+        assert_eq!(
+            sanitize_filename("2026:Q4 report.pdf").as_deref(),
+            Some("2026_Q4 report.pdf")
+        );
+        assert_eq!(sanitize_filename("aux.txt").as_deref(), Some("aux_.txt"));
+        assert_eq!(sanitize_filename("notes...").as_deref(), Some("notes"));
+        assert_eq!(
+            sanitize_filename("Cafe\u{301}.txt").as_deref(),
+            Some("Caf\u{e9}.txt")
+        );
+        assert_eq!(
+            sanitize_filename("季度报告.pdf").as_deref(),
+            Some("季度报告.pdf")
+        );
+        assert_eq!(
+            sanitize_filename("議事録 2026.docx").as_deref(),
+            Some("議事録 2026.docx")
+        );
+        let dotted = format!("{}.{}", "a".repeat(195), "b".repeat(40));
+        let cut = sanitize_filename(&dotted).unwrap();
+        assert!(
+            cut.len() <= MAX_FILENAME_BYTES && portable_name::is_portable(&cut),
+            "{cut}"
+        );
         assert_eq!(sanitize_filename(".."), None);
         assert_eq!(sanitize_filename("   "), None);
         let long = format!("{}.zip", "x".repeat(400));
@@ -725,6 +970,93 @@ mod tests {
         assert_eq!(home_segment(""), None);
     }
 
+    #[test]
+    fn validates_direct_and_redirect_addresses() {
+        for address in [
+            "127.1",
+            "0",
+            "169.254.169.254",
+            "[::]",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+            "[fe80::1]",
+            "[febf::1]",
+            "localhost",
+        ] {
+            let url = format!("http://{address}/");
+            assert!(validate_url(&url).is_err(), "{url}");
+            assert!(check_destination(&url.parse().unwrap()).is_err());
+        }
+        let local = ["192.168.10.1".parse().unwrap()];
+        assert!(!allowed_ip(local[0], &local));
+        assert!(allowed_ip("192.168.10.2".parse().unwrap(), &local));
+        assert!(allowed_ip("fd00::1".parse().unwrap(), &local));
+        for ip in own_addresses().unwrap() {
+            assert!(!allowed_ip(ip, &own_addresses().unwrap()));
+        }
+    }
+
+    #[tokio::test]
+    async fn filters_local_dns_results() {
+        use reqwest::dns::Resolve;
+        assert!(DownloadResolver
+            .resolve("localhost".parse().unwrap())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn redirect_is_checked_before_following() {
+        use tokio::io::AsyncReadExt;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = server.local_addr().unwrap();
+        let responder = tokio::spawn(async move {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut request = [0; 2048];
+            stream.read(&mut request).await.unwrap();
+            stream.write_all(format!("HTTP/1.1 302 Found\r\nLocation: http://{origin}/forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        });
+        let error = download_client()
+            .resolve("initial.test", origin)
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap()
+            .get("http://initial.test/start")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.is_redirect(), "{error:?}");
+        responder.await.unwrap();
+    }
+
+    #[test]
+    fn confines_chosen_and_default_directories() {
+        let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let open = |s| open_directory(&base, "alice", s, true);
+        assert_eq!(open(None).unwrap().virtual_path, "/home/alice/Downloads");
+        std::fs::create_dir(base.join("alice/docs")).unwrap();
+        std::fs::create_dir(base.join("bob")).unwrap();
+        let dir = open(Some("/home/alice/docs")).unwrap();
+        std::fs::write(dir.path.join("test"), "ok").unwrap();
+        assert!(base.join("alice/docs/test").exists());
+        for bad in [
+            "/home/alice2",
+            "/home/bob",
+            "/home/alice/../bob",
+            "/home/alice/..\\bob",
+            "/tmp",
+            "",
+        ] {
+            assert!(open(Some(bad)).is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("bob"), base.join("alice/escape")).unwrap();
+            assert!(open(Some("/home/alice/escape")).is_err());
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     #[tokio::test]
     async fn taken_names_get_a_number() {
         let dir = std::env::temp_dir().join(format!("cp-download-{}", uuid::Uuid::new_v4()));
@@ -733,6 +1065,9 @@ mod tests {
         std::fs::write(dir.join("a.txt"), b"1").unwrap();
         std::fs::write(dir.join("a (1).txt"), b"2").unwrap();
         assert_eq!(unique_target(&dir, "a.txt").await, dir.join("a (2).txt"));
+        // Another case of a name in the folder is taken too.
+        assert_eq!(unique_target(&dir, "A.TXT").await, dir.join("A (2).TXT"));
+        assert_eq!(unique_target(&dir, "B.txt").await, dir.join("B.txt"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

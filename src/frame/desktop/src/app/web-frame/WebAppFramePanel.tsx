@@ -1,24 +1,37 @@
-import { useEffect, useMemo, useRef } from 'react'
-import { buckyos } from 'buckyos'
-import { AppFrameHost } from 'buckyos/app-frame'
-import { contentDescriptor, expandOpenPath, isOpenRequest, type OpenBinding, type OpenRequest } from 'buckyos/content'
-import { desktopUIStore, useDesktopRuntime } from '../../models/DesktopUIDataModel'
-import { useMobileBackHandler } from '../../desktop/windows/MobileNavContext'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { buckyos, getRuntimeEnvironment } from 'buckyos'
+import { appFrameName, AppFrameHost, HEADER_V2_CAPABILITY, HEADER_V3_CAPABILITY, TRANSFER_CAPABILITY, type HeaderState } from 'buckyos/app-frame'
+import { contentDescriptor, isOpenRequest, type OpenRequest } from 'buckyos/content'
+import { desktopUIStore, useDesktopRuntime, useFormFactor } from '../../models/DesktopUIDataModel'
+import { useZoneAccent } from '../../desktop/appearance/accent'
+import { useMobileBackHandler, useMobileHeader, useWindowChrome, useWindowChromeStore, useWindowMenu } from '../../desktop/windows/MobileNavContext'
 import type { AppContentLoaderProps } from '../types'
 import { appFrames, openContent } from '../content/open'
+import { webAppPath } from '../launchPath'
+import { openAppRequest } from '../openApp'
 import { requestOpenWith } from '../content/OpenWithSheet'
 import { openPreview } from '../preview/launch'
 import { isMockRuntime } from '../../runtime'
+import { useI18n } from '../../i18n/provider'
 import { useAppText } from '../../presentation/appText'
+import { currentZoneHost, useZonePresentation } from '../../presentation/zone'
 import { useAppLaunch } from './launch'
 import { AppLaunchStatus } from './AppLaunchStatus'
-export function WebAppFramePanel({ app, windowId, launch, themeMode, locale }: AppContentLoaderProps) {
+import { frameTransfer } from './transfer'
+import { APP_INSTALLER_DIALOG_PATH, SELECT_DIALOG_PATH, useSystemDialog, type SelectDialogParams } from '../../sysdlg'
+import { readAppInstallerEmbedParams, appInstallerEmbedResult } from '../../sysdlg/app_installer/embed'
+
+/** System dialogs an App may ask the shell to show over its window (`sysdlg.open`). */
+const APP_DIALOGS: ReadonlySet<string> = new Set([SELECT_DIALOG_PATH, APP_INSTALLER_DIALOG_PATH])
+export function WebAppFramePanel({ app, windowId, launch: requested, themeMode, locale }: AppContentLoaderProps) {
+  const [launch, setLaunch] = useState(requested)
   const iframe = useRef<HTMLIFrameElement>(null)
+  const { t } = useI18n()
   const title = useAppText()(app).title
   const host = useRef<AppFrameHost | undefined>(undefined)
   const nonce = useMemo(() => crypto.randomUUID(), [])
   const runtime = useDesktopRuntime()
-  const payload = launch?.payload as { kind?: string; handlerKey?: string; request?: OpenRequest; binding?: OpenBinding } | undefined
+  const payload = launch?.payload as { kind?: string; handlerKey?: string; request?: OpenRequest } | undefined
   const request = payload?.kind === 'app-open' && isOpenRequest(payload.request) ? payload.request : undefined
   const origin = useMemo(() => {
     const hostname = app.webHosts?.[0]
@@ -28,26 +41,61 @@ export function WebAppFramePanel({ app, windowId, launch, themeMode, locale }: A
   }, [app.webHosts])
   const src = useMemo(() => {
     if (!origin) return undefined
+    const path = webAppPath(launch) ?? (request ? undefined : '/')
+    if (!path) return undefined
     try {
-      const path = request && payload?.binding?.entry.type === 'web' ? expandOpenPath(payload.binding.entry.path, request, payload.binding.modes) : '/'
       const url = new URL(path, origin)
       if (url.origin !== origin) return undefined
-      url.hash = `bfp=${nonce}`; return url.href
+      // Older Apps read the nonce from the fragment when their entry has none of its own.
+      if (!url.href.includes('#')) url.hash = `bfp=${nonce}`
+      return url.href
     } catch { return undefined }
-  }, [origin, nonce, request, payload])
-  const appLaunch = useAppLaunch(app.appInstanceId ?? app.id, src)
+  }, [origin, nonce, request, launch])
+  const appLaunch = useAppLaunch(app.appInstanceId ?? app.id, src, `${nonce}/${launch?.requestId ?? ''}`)
   const frameUrl = appLaunch.outcome?.kind === 'ready' ? appLaunch.outcome.url : undefined
   const unopenable = !src || appLaunch.outcome?.kind === 'invalid_target'
-  const latest = useRef({ request, themeMode, locale })
-  useEffect(() => { latest.current = { request, themeMode, locale } }, [request, themeMode, locale])
+  const systemDialog = useSystemDialog()
+  const zoneDid = useZonePresentation().did
+  const accent = useZoneAccent()
+  const formFactor = useFormFactor()
+  // What the App sets with `frame.setHeader` goes to the shell's title row of this window, and the row's events back.
+  const [header, setHeader] = useState<HeaderState>({})
+  const { menu: appMenu, ...headerState } = header
+  useMobileHeader(formFactor === 'mobile' ? headerState : null, (event) => host.current?.headerEvent(event))
+  useWindowMenu(formFactor === 'mobile' ? appMenu ?? [] : [], (id) => host.current?.headerEvent({ kind: 'menu', id }))
+  const chromeStore = useWindowChromeStore()
+  const windowInsets = useWindowChrome(windowId).insets
+  const latest = useRef({ request, themeMode, accent, locale, title, systemDialog, t, zoneDid, formFactor, windowInsets })
+  useEffect(() => { latest.current = { request, themeMode, accent, locale, title, systemDialog, t, zoneDid, formFactor, windowInsets } }, [request, themeMode, accent, locale, title, systemDialog, t, zoneDid, formFactor, windowInsets])
+  // Another page in this window: the App is asked first, as when the window is closed.
   useEffect(() => {
-    if (unopenable && request) { desktopUIStore.setSnackbar(`Unable to open with ${title}`); openPreview({ source: request.source, session: request.session }) }
-  }, [unopenable, request, title])
+    if (requested === launch) return
+    let live = true
+    const leave = async () => {
+      if (!host.current?.ready) return true
+      try { return await host.current.beforeClose('user') === 'allow' }
+      catch { return window.confirm(latest.current.t('webFrame.forceClose')) }
+    }
+    void leave().then(allowed => { if (live && allowed) setLaunch(requested) })
+    return () => { live = false }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once for each launch the window is given
+  }, [requested])
+  useEffect(() => {
+    if (unopenable && request) openPreview({ source: request.source, session: request.session })
+  }, [unopenable, request])
   useEffect(() => {
     if (!origin || !windowId || !frameUrl) return
-    const { request, themeMode, locale } = latest.current
+    const { request, themeMode, accent, locale, formFactor, windowInsets } = latest.current
+    const zoneHost = currentZoneHost()
+    const mobile = formFactor === 'mobile'
+    const transfer = frameTransfer({ windowId, app: app.appInstanceId ?? app.id, frame: () => iframe.current })
     const frame = new AppFrameHost({ target: () => iframe.current?.contentWindow ?? null, origin,
-      init: { nonce, windowId, theme: { mode: themeMode }, locale, formFactor: matchMedia('(max-width: 900px)').matches ? 'mobile' : 'desktop', launch: request, shellCapabilities: ['content.open', 'beforeClose', 'back'] },
+      init: { nonce, windowId, theme: { mode: themeMode, accent }, locale, formFactor, launch: request, presentation: 'window', container: getRuntimeEnvironment().container,
+        ...(mobile ? { insets: windowInsets } : {}),
+        shellCapabilities: ['content.open', 'app.open', 'beforeClose', 'back', SELECT_DIALOG_PATH, APP_INSTALLER_DIALOG_PATH, TRANSFER_CAPABILITY, ...(mobile ? [HEADER_V2_CAPABILITY, HEADER_V3_CAPABILITY] : [])] },
+      ...transfer.callbacks,
+      onHeader: (next) => setHeader(next),
+      onScroll: (scroll) => chromeStore?.scrolled(windowId, scroll),
       onTitle: (title, dirty) => desktopUIStore.updateWindow(windowId, { title: `${dirty ? '● ' : ''}${title}` }),
       onRequestClose: () => desktopUIStore.closeWindow(windowId, true),
       onContentOpen: (next, target, { newWindow, hints }) => {
@@ -57,15 +105,38 @@ export function WebAppFramePanel({ app, windowId, launch, themeMode, locale }: A
         else if (target === 'chooser') requestOpenWith({ source: next.source, session: next.session, name: hints.name ?? contentDescriptor(next.source).name ?? '', mediaType: hints.mime, size: hints.size, exclude: requester, origin: req.origin })
         else void openContent(req, { name: hints.name, mime: hints.mime, size: hints.size })
       },
+      onAppOpen: ({ zone, ...open }) => {
+        const own = !zone || zone === latest.current.zoneDid || zone === zoneHost || zone === `did:web:${zoneHost}`
+        return own ? openAppRequest(open) : { ok: false, code: 'unsupported' }
+      },
+      // The App is untrusted: the path must be on the list, the parameters must pass the dialog's schema, and the
+      // name shown as the requester is the system's own. One dialog at a time per window is enforced by the host.
+      onSystemDialog: async (path, params) => {
+        if (!APP_DIALOGS.has(path)) return { ok: false, code: 'unsupported' }
+        if (path === APP_INSTALLER_DIALOG_PATH) {
+          // Installing is the system's: the App only names the package (a Zone file) and the kind it expects.
+          const launch = readAppInstallerEmbedParams(params)
+          if (!launch) return { ok: false, code: 'invalid_params' }
+          try { return { ok: true, result: appInstallerEmbedResult(await latest.current.systemDialog.open(APP_INSTALLER_DIALOG_PATH, launch)) } }
+          finally { iframe.current?.focus() }
+        }
+        let pending
+        try { pending = latest.current.systemDialog.open(SELECT_DIALOG_PATH, params as SelectDialogParams, { id: app.appInstanceId ?? app.id, name: latest.current.title }) }
+        catch { return { ok: false, code: 'invalid_params' } }
+        try { return { ok: true, result: await pending } }
+        finally { iframe.current?.focus() }
+      },
     })
+    transfer.bind(frame)
     host.current = frame; appFrames.set(windowId, { host: frame, handlerKey: payload?.handlerKey })
     const unregister = desktopUIStore.registerCloseGuard(windowId, async (reason = 'user') => {
       try { return await frame.beforeClose(reason) === 'allow' }
-      catch { return window.confirm(locale.startsWith('zh') ? '应用无响应，是否强制关闭？' : 'App is not responding. Force close?') }
+      catch { return window.confirm(latest.current.t('webFrame.forceClose')) }
     })
-    return () => { unregister(); appFrames.delete(windowId); frame.dispose(); host.current = undefined }
-  }, [origin, frameUrl, windowId, app.id, app.appInstanceId, nonce, payload?.handlerKey])
-  useEffect(() => { host.current?.update({ theme: { mode: themeMode }, locale }); host.current?.send('frame.themeChanged', { mode: themeMode }); host.current?.send('frame.localeChanged', { locale }) }, [themeMode, locale])
+    return () => { unregister(); appFrames.delete(windowId); frame.dispose(); transfer.dispose(); host.current = undefined; setHeader({}) }
+  }, [origin, frameUrl, windowId, app.id, app.appInstanceId, nonce, payload?.handlerKey, chromeStore])
+  useEffect(() => { if (formFactor === 'mobile') host.current?.setInsets(windowInsets) }, [formFactor, windowInsets])
+  useEffect(() => { host.current?.update({ theme: { mode: themeMode, accent }, locale }); host.current?.send('frame.themeChanged', { mode: themeMode, accent }); host.current?.send('frame.localeChanged', { locale }) }, [themeMode, accent, locale])
   // A click inside the (cross-origin) iframe never reaches the shell document, so the window
   // container's pointer handling cannot raise this window. What the shell does observe is that
   // its own window loses focus while the iframe element becomes the active element.
@@ -79,11 +150,10 @@ export function WebAppFramePanel({ app, windowId, launch, themeMode, locale }: A
     const top = [...runtime.windows].filter(w => w.state !== 'minimized').sort((a, b) => b.zIndex - a.zIndex)[0]
     host.current?.setFocused(top?.id === windowId)
   }, [runtime.windows, windowId, frameUrl])
-  useMobileBackHandler(() => {
+  useMobileBackHandler(header.back ? () => {
     void host.current?.back().then(handled => { if (!handled && windowId) desktopUIStore.closeWindow(windowId) }).catch(() => { if (windowId) desktopUIStore.closeWindow(windowId) })
-    return true
-  })
-  if (!src) return <p>Unable to open {title}</p>
-  if (!frameUrl) return <AppLaunchStatus outcome={appLaunch.outcome} title={title} onRetry={appLaunch.retry} />
-  return <iframe ref={iframe} className="block h-full w-full border-0" data-testid="web-app-frame" src={frameUrl} title={title} allow="clipboard-read; clipboard-write; fullscreen" onError={() => { if (request) { desktopUIStore.setSnackbar(`Unable to open with ${title}`); openPreview({ source: request.source, session: request.session }) } }} />
+  } : null)
+  if (!src) return <p>{t('webFrame.unableToOpen', undefined, { app: title })}</p>
+  if (!frameUrl) return <AppLaunchStatus outcome={appLaunch.outcome} title={title} app={app.appInstanceId ?? app.id} onRetry={appLaunch.retry} />
+  return <iframe ref={iframe} name={appFrameName(nonce)} className="block h-full w-full border-0" data-testid="web-app-frame" src={frameUrl} title={title} allow="clipboard-read; clipboard-write; fullscreen" onError={() => { if (request) openPreview({ source: request.source, session: request.session }) }} />
 }

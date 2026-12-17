@@ -124,6 +124,9 @@
 //   - root 记录在 `HKCU\Environment\BUCKYOS_ROOT`、`HKCU\Software\BuckyOS\InstallDir`、
 //     `HKCU\Software\BuckyOS\BuckyOSUserDir` 和 `HKCU\Software\BuckyOS\InstDir_buckyos`。
 //   - 安装/卸载会删除计划任务、删除 Run 启动项。
+//   - node_control 停服只停用计划任务（`schtasks /Change /DISABLE`），Run 启动项保留：
+//     它只在登录时启动，与 macOS `bootout` 后登录项仍在一致；start 先 `/ENABLE` 再 `/Run`，
+//     开机自启因此不会因为一次停服而丢失。停用的任务 `/Query` 仍查得到，检测仍是 ScheduledLauncher。
 //   - 如果能解析旧 root，优先执行 `<root>\bin\stop.ps1`；否则 fallback 到
 //     `taskkill /F /IM node_daemon.exe`。
 //
@@ -152,8 +155,8 @@
 //   升级/卸载仍需要显式黑盒进程/容器检查兜底。
 // - Linux systemd 若使用默认 control-group kill 语义，可能与“controller crash 不杀 run item”
 //   目标冲突；node_control 的 host_control check 应报告 unit policy 是否满足该目标。
-// - Windows ScheduledLauncher 会周期性拉起 node_daemon；黑盒停止前必须先删除计划任务和 Run 启动项，
-//   否则进程可能在 1 分钟窗口内被重新拉起。
+// - Windows ScheduledLauncher 会周期性拉起 node_daemon；黑盒停止前必须先停用计划任务，
+//   否则进程可能在 1 分钟窗口内被重新拉起。Run 启动项只在登录时生效，停服时保留。
 //
 // =============================================================================
 // 3. 共享模型
@@ -432,8 +435,8 @@
 // - Windows ScheduledLauncher:
 //   - 校验 root、`scripts/node_daemon_loader.vbs`、`scripts/node_daemon_loader.ps1` 和
 //     `bin/node-daemon/node_daemon.exe`。
-//   - 如果计划任务不存在，创建 `BuckyOSNodeDaemonKeepAlive`，`/SC MINUTE /MO 1`。
-//   - 写入 Run 启动项 `BuckyOSDaemon`。
+//   - 计划任务 `BuckyOSNodeDaemonKeepAlive` 与 Run 启动项 `BuckyOSDaemon` 由安装包注册；
+//     停服只停用任务，所以先 `schtasks /Change /TN BuckyOSNodeDaemonKeepAlive /ENABLE`。
 //   - 立即 `schtasks /Run /TN BuckyOSNodeDaemonKeepAlive`，不用等下一分钟。
 //   - 等待 node_daemon 进程和 3182/3180。
 //
@@ -514,7 +517,8 @@
 //    - macOS: `launchctl bootout gui/<uid>/com.buckyos.runtime`；旧版残留的
 //      `system/buckyos.service` 也一并 bootout。
 //    - Linux: `systemctl stop buckyos.service`。
-//    - Windows: 删除 `BuckyOSNodeDaemonKeepAlive` 计划任务和 `BuckyOSDaemon` Run 启动项。
+//    - Windows: 停用 `BuckyOSNodeDaemonKeepAlive` 计划任务（`schtasks /Change /DISABLE`）；
+//      `BuckyOSDaemon` Run 启动项保留（只在登录时启动，同 macOS 登录项），下次 start 再 `/ENABLE`。
 // 3. 如果 node_daemon 控制面可达，先请求 graceful stop local runtime。
 // 4. 等待默认 30 秒。
 // 5. 如果仍有相关进程、端口或容器残留，执行 BlackboxForce。
@@ -694,6 +698,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use crate::completed_install::{pre_release_data, PRE_RELEASE_DATA_HINT};
 use crate::process_util::{hide_background_child_console, hide_child_console};
 
 use serde::{Deserialize, Serialize};
@@ -994,6 +999,10 @@ pub struct NodeStopReport {
     pub stopped_processes: Vec<String>,
     pub stopped_containers: Vec<String>,
     pub host_service_actions: Vec<String>,
+    /// The host's automatic start could not be turned off (why): the processes
+    /// are stopped, but the service manager or keepalive task will start them
+    /// again. Callers that need BuckyOS to stay down must not go on.
+    pub autostart_left_on: Option<String>,
     pub remaining: Vec<String>,
     pub actions: Vec<String>,
 }
@@ -1024,6 +1033,8 @@ const PROCESS_KILL_BASELINE: &[&str] = &[
     "control-panel",
     "control_panel",
     "aicc",
+    "local-models",
+    "local_models",
     "task_manager",
     "task-manager",
     "kmsg",
@@ -1426,6 +1437,10 @@ pub fn lookup_os_user(name: &str) -> Option<OsUser> {
     passwd_entry(Some(name), 0)
 }
 
+pub fn lookup_os_user_by_uid(uid: u32) -> Option<OsUser> {
+    passwd_entry(None, uid)
+}
+
 /// The account of this process's effective uid.
 pub fn current_os_user() -> Option<OsUser> {
     passwd_entry(None, current_euid())
@@ -1601,8 +1616,8 @@ fn chown_tree(path: &Path, uid: u32, gid: u32, skip: Option<&Path>) -> std::io::
 }
 
 /// Installer-side (root) preparation of a root for its bound user: the user
-/// owns everything the Runtime writes, the bundle stays root-owned, and a
-/// ledger left by a root (A-system) node_daemon is set aside, not adopted.
+/// owns everything the Runtime writes and the bundle stays root-owned. A
+/// ledger left by a root (A-system) node_daemon is refused.
 #[cfg(unix)]
 fn prepare_macos_root_ownership(
     buckyos_root: &Path,
@@ -1620,16 +1635,10 @@ fn prepare_macos_root_ownership(
         .map(|m| m.uid() == 0)
         .unwrap_or(false)
     {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or_default();
-        let aside = ledger.with_file_name(format!("executor.legacy-root-{}", stamp));
-        std::fs::rename(&ledger, &aside)
-            .map_err(|e| format!("set aside {} failed: {}", ledger.display(), e))?;
-        actions.push(format!(
-            "set aside root executor ledger (not migrated): {}",
-            aside.display()
+        return Err(pre_release_data(
+            ledger.display(),
+            "a ledger owned by root",
+            format!("one owned by {}", user.name),
         ));
     }
     let bundle_module = buckyos_root.join("bin").join("node-daemon");
@@ -2180,7 +2189,7 @@ pub fn detect_host_control_state_at(buckyos_root: PathBuf) -> NodeHostControlSta
             let legacy = PathBuf::from(MACOS_LEGACY_DAEMON_PLIST);
             if legacy.is_file() {
                 evidence.push(format!(
-                    "legacy system LaunchDaemon still registered: {} (reinstall or uninstall removes it)",
+                    "legacy system LaunchDaemon still registered: {} (uninstalling BuckyOS removes it)",
                     legacy.display()
                 ));
                 legacy_service = Some(legacy);
@@ -2595,8 +2604,10 @@ fn macos_host_status(host: &NodeHostControlState) -> Option<(CheckStatus, String
     if host.legacy_service.is_some() {
         return Some((
             CheckStatus::Fail,
-            "A pre-LaunchAgent system service competes with this Runtime; reinstall or uninstall to remove it"
-                .to_string(),
+            format!(
+                "A pre-LaunchAgent system service competes with this Runtime. {}",
+                PRE_RELEASE_DATA_HINT
+            ),
         ));
     }
     if host.pending_user_binding {
@@ -2920,8 +2931,8 @@ pub fn node_start(req: NodeStartRequest) -> Result<NodeStartReport, String> {
     {
         if host.legacy_service.is_some() {
             return Err(format!(
-                "{} still registers the old system service; reinstall BuckyOS or remove it first",
-                MACOS_LEGACY_DAEMON_PLIST
+                "{} still registers the old system service. {}",
+                MACOS_LEGACY_DAEMON_PLIST, PRE_RELEASE_DATA_HINT
             ));
         }
         if host.launch_agent.is_none() {
@@ -3111,6 +3122,7 @@ fn start_via_scheduled_task(
         .scheduled_task_name
         .clone()
         .unwrap_or_else(|| "BuckyOSNodeDaemonKeepAlive".to_string());
+    run_must("schtasks", &["/Change", "/TN", &task, "/ENABLE"], actions)?;
     run_must("schtasks", &["/Run", "/TN", &task], actions)?;
     Ok(())
 }
@@ -3256,33 +3268,23 @@ fn stop_host_service(host: &NodeHostControlState, report: &mut NodeStopReport) {
                 .service_unit_name
                 .clone()
                 .unwrap_or_else(|| "buckyos.service".to_string());
-            run_quiet(
-                "systemctl",
-                &["stop", &unit],
-                &mut report.host_service_actions,
-            );
+            if let Err(e) = run_must("systemctl", &["stop", &unit], &mut report.host_service_actions) {
+                report.host_service_actions.push(format!("warn: {e}"));
+                report.autostart_left_on = Some(e);
+            }
         }
         (NodePlatform::Windows, NodeHostControlModel::ScheduledLauncher) => {
+            // An install whose task the user's own processes may not change
+            // (registered elevated without granting them) refuses here.
             if let Some(task) = &host.scheduled_task_name {
-                run_quiet(
+                if let Err(e) = run_must(
                     "schtasks",
-                    &["/Delete", "/TN", task, "/F"],
+                    &["/Change", "/TN", task, "/DISABLE"],
                     &mut report.host_service_actions,
-                );
-            }
-            // Run key
-            if let Some(run_key) = &host.run_key_name {
-                run_quiet(
-                    "reg",
-                    &[
-                        "delete",
-                        "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                        "/V",
-                        run_key,
-                        "/F",
-                    ],
-                    &mut report.host_service_actions,
-                );
+                ) {
+                    report.host_service_actions.push(format!("warn: {e}"));
+                    report.autostart_left_on = Some(e);
+                }
             }
         }
         _ => {
@@ -3400,6 +3402,7 @@ fn blackbox_stop(req: &NodeStopRequest, host: &NodeHostControlState, report: &mu
             }
         }
 
+        let mut refused = Vec::new();
         for target in targets {
             let mut command = Command::new("docker");
             command.args(["rm", "-f", &target]);
@@ -3408,15 +3411,18 @@ fn blackbox_stop(req: &NodeStopRequest, host: &NodeHostControlState, report: &mu
                 Ok(out) if out.status.success() => {
                     report.stopped_containers.push(target);
                 }
-                Ok(out) => report.actions.push(format!(
-                    "docker rm -f {} failed: {}",
+                Ok(out) => refused.push((
                     target,
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    String::from_utf8_lossy(&out.stderr).trim().to_string(),
                 )),
                 Err(e) => report
                     .actions
                     .push(format!("docker rm -f {} error: {}", target, e)),
             }
+        }
+        if !refused.is_empty() {
+            let states = wait_while_docker_removes(&refused);
+            record_refused_removals(refused, states.as_ref(), report);
         }
     }
 
@@ -3426,6 +3432,86 @@ fn blackbox_stop(req: &NodeStopRequest, host: &NodeHostControlState, report: &mu
             let _ = kill_process_by_name(alias);
         }
         let _ = host; // suppress unused on some configs
+    }
+}
+
+/// Docker refuses `rm -f` on a container it is already removing (a `--rm`
+/// worker whose program exited once the services were killed, or another rm):
+/// how long that removal may take before it counts as a failure.
+const CONTAINER_REMOVAL_WAIT: Duration = Duration::from_secs(30);
+
+/// States of all containers once Docker is no longer removing any refused
+/// target, or once `CONTAINER_REMOVAL_WAIT` is up; None when docker cannot
+/// list them.
+fn wait_while_docker_removes(refused: &[(String, String)]) -> Option<BTreeMap<String, String>> {
+    let deadline = std::time::Instant::now() + CONTAINER_REMOVAL_WAIT;
+    loop {
+        let raw = run_capture(
+            "docker",
+            &["ps", "-a", "--format", "{{.ID}} {{.Names}} {{.State}}"],
+        )?;
+        let states = parse_container_states(&raw);
+        let removing = refused
+            .iter()
+            .any(|(target, _)| states.get(target).map(String::as_str) == Some("removing"));
+        if !removing || std::time::Instant::now() >= deadline {
+            return Some(states);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// `docker ps -a --format '{{.ID}} {{.Names}} {{.State}}'` keyed by short ID
+/// and by each name, since a target is either.
+fn parse_container_states(raw: &str) -> BTreeMap<String, String> {
+    let mut states = BTreeMap::new();
+    for line in raw.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [id, names, rest @ ..] = fields.as_slice() else {
+            continue;
+        };
+        let state = rest.first().copied().unwrap_or("unknown").to_string();
+        for name in names.split(',') {
+            states.insert(name.to_string(), state.clone());
+        }
+        states.insert(id.to_string(), state);
+    }
+    states
+}
+
+/// Settles the targets `docker rm -f` refused by what is left of them, not
+/// by its exit code: one that is gone was removed (by Docker, already busy
+/// removing it).
+fn record_refused_removals(
+    refused: Vec<(String, String)>,
+    states: Option<&BTreeMap<String, String>>,
+    report: &mut NodeStopReport,
+) {
+    for (target, stderr) in refused {
+        let Some(states) = states else {
+            report
+                .actions
+                .push(format!("docker rm -f {} failed: {}", target, stderr));
+            continue;
+        };
+        match states.get(&target).map(String::as_str) {
+            None => {
+                report
+                    .actions
+                    .push(format!("docker was already removing {}", target));
+                report.stopped_containers.push(target);
+            }
+            Some("removing") => report.actions.push(format!(
+                "docker rm -f {} failed: {}; still being removed after {}s",
+                target,
+                stderr,
+                CONTAINER_REMOVAL_WAIT.as_secs()
+            )),
+            Some(state) => report.actions.push(format!(
+                "docker rm -f {} failed: {} (container is {})",
+                target, stderr, state
+            )),
+        }
     }
 }
 
@@ -3488,232 +3574,5 @@ pub fn kill_process_by_name(name: &str) -> Result<bool, String> {
 // -----------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn run_plist_path_is_per_root_on_macos() {
-        let root = Path::new("/opt/buckyos");
-        let path = run_plist_path(root);
-        if cfg!(target_os = "windows") {
-            assert!(path.ends_with("run.plist"));
-        } else if cfg!(target_os = "macos") {
-            assert_eq!(
-                path,
-                PathBuf::from("/opt/buckyos/local/node_daemon/run.plist")
-            );
-        } else {
-            assert_eq!(path, PathBuf::from("/tmp/buckyos/run.plist"));
-        }
-    }
-
-    fn binding(home: &str) -> DesktopRuntimeBinding {
-        DesktopRuntimeBinding {
-            user: "alice".into(),
-            uid: 501,
-            home: PathBuf::from(home),
-        }
-    }
-
-    #[test]
-    fn launch_agent_plist_escapes_paths_and_round_trips_the_root() {
-        let root = Path::new("/Volumes/My Disk/Bucky & <OS>");
-        let text = render_macos_launch_agent(root, &binding("/Users/a'b"));
-        assert!(text.contains("<string>com.buckyos.runtime</string>"));
-        assert!(text.contains("<string>Aqua</string>"));
-        assert!(text.contains("<string>--enable_active</string>"));
-        assert!(text.contains("<string>--desktop_daemon</string>"));
-        assert!(text.contains("/Volumes/My Disk/Bucky &amp; &lt;OS&gt;"));
-        assert!(!text.contains("Bucky & <OS>"));
-        assert!(text.contains("<string>/Users/a&apos;b</string>"));
-        assert_eq!(
-            plist_env_value(&text, "BUCKYOS_ROOT").as_deref(),
-            Some("/Volumes/My Disk/Bucky & <OS>")
-        );
-        assert_eq!(
-            plist_env_value(&text, "HOME").as_deref(),
-            Some("/Users/a'b")
-        );
-        if cfg!(target_os = "macos") {
-            assert!(text.contains(
-                "/Volumes/My Disk/Bucky &amp; &lt;OS&gt;/bin/node-daemon/BuckyOS Runtime.app/Contents/MacOS/node_daemon"
-            ));
-        }
-        assert!(text.contains("logs/node_daemon/launchd.err.log"));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn rendered_launch_agent_is_a_valid_plist() {
-        let dir = std::env::temp_dir().join(format!("nc-plist-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let plist = dir.join("agent.plist");
-        std::fs::write(
-            &plist,
-            render_macos_launch_agent(Path::new("/opt/bucky os"), &binding("/Users/alice")),
-        )
-        .unwrap();
-        let status = Command::new("plutil")
-            .arg("-lint")
-            .arg(&plist)
-            .status()
-            .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(status.success());
-    }
-
-    #[test]
-    fn ps_rows_keep_spaces_in_the_last_column() {
-        let raw =
-            "  101   501 /opt/b/bin/node-daemon/BuckyOS Runtime.app/Contents/MacOS/node_daemon\n\
-                   bad line\n\
-                   7 0 /sbin/launchd\n";
-        let rows = parse_ps_rows(raw, 1);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].0, 101);
-        assert_eq!(rows[0].1, vec!["501".to_string()]);
-        assert_eq!(
-            rows[0].2,
-            "/opt/b/bin/node-daemon/BuckyOS Runtime.app/Contents/MacOS/node_daemon"
-        );
-        assert_eq!(parse_ps_rows("42 /bin/sh -c x\n", 0)[0].2, "/bin/sh -c x");
-    }
-
-    #[test]
-    fn launchctl_output_parsing() {
-        let print = "gui/501/com.buckyos.runtime = {\n\tactive count = 1\n\tstate = running\n\tpid = 4242\n}";
-        assert_eq!(parse_launchctl_pid(print), Some(4242));
-        assert_eq!(parse_launchctl_pid("state = not running"), None);
-        let disabled =
-            "disabled services = {\n\t\"com.buckyos.runtime\" => disabled\n\t\"x\" => enabled\n}";
-        assert!(parse_launchctl_disabled(disabled, "com.buckyos.runtime"));
-        assert!(!parse_launchctl_disabled(disabled, "x"));
-        assert!(parse_launchctl_disabled(
-            "\"com.buckyos.runtime\" => true",
-            "com.buckyos.runtime"
-        ));
-        assert!(!parse_launchctl_disabled("", "com.buckyos.runtime"));
-    }
-
-    #[test]
-    fn instance_scope_matches_only_this_users_root() {
-        let scope = InstanceScope {
-            uid: 501,
-            roots: vec!["/opt/buckyos/".into()],
-        };
-        let process = |pid, uid, command: &str| ProcessInfo {
-            pid,
-            command: command.into(),
-            args: command.into(),
-            uid: Some(uid),
-        };
-        assert!(scope.contains(&process(10, 501, "/opt/buckyos/bin/scheduler/scheduler")));
-        assert!(!scope.contains(&process(11, 502, "/opt/buckyos/bin/scheduler/scheduler")));
-        assert!(!scope.contains(&process(12, 501, "/opt/buckyos2/bin/scheduler/scheduler")));
-        assert!(!scope.contains(&process(13, 501, "/usr/local/bin/scheduler")));
-        assert!(!scope.contains(&process(
-            std::process::id(),
-            501,
-            "/opt/buckyos/bin/node-daemon/BuckyOS Runtime.app/Contents/MacOS/node_daemon"
-        )));
-    }
-
-    #[test]
-    fn desktop_binding_round_trips_and_drives_detection() {
-        let root = std::env::temp_dir().join(format!("nc-binding-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("etc")).unwrap();
-        assert!(read_desktop_binding(&root).is_none());
-        let bound = DesktopRuntimeBinding {
-            user: "someone-else".into(),
-            uid: current_euid().wrapping_add(1),
-            home: root.join("home"),
-        };
-        std::fs::write(
-            desktop_binding_path(&root),
-            serde_json::to_vec(&bound).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(read_desktop_binding(&root), Some(bound.clone()));
-        let host = detect_host_control_state_at(root.clone());
-        if cfg!(target_os = "macos") {
-            let agent = host.launch_agent.clone().expect("bound agent");
-            assert_eq!(host.model, NodeHostControlModel::ServiceManager);
-            assert_eq!(agent.domain, format!("gui/{}", bound.uid));
-            assert!(!agent.autostart);
-            assert_eq!(
-                agent.plist_path,
-                root.join("local/node_daemon/com.buckyos.runtime.plist")
-            );
-            if current_euid() != 0 {
-                assert_eq!(agent.loaded, None);
-                assert!(ensure_agent_controllable(&agent).is_err());
-                assert!(node_start(NodeStartRequest {
-                    buckyos_root: Some(root.clone()),
-                    stop_conflicting: false,
-                    ..NodeStartRequest::default()
-                })
-                .is_err());
-            }
-        }
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn normalize_handles_underscore_and_exe() {
-        assert_eq!(normalize_name("Node_Daemon.exe"), "node-daemon");
-        assert_eq!(normalize_name("control-panel"), "control-panel");
-    }
-
-    #[test]
-    fn run_plist_parses_app_service_container_names() {
-        let raw = r#"{
-            "version": 1,
-            "updated_at": 1,
-            "items": {
-                "scheduler": {"item_name":"scheduler","item_kind":"kernel_service","target_state":"Running","observed_state":null,"run_state":"started","last_error":null,"updated_at":1},
-                "devtest#buckyos_jarvis": {"item_name":"devtest#buckyos_jarvis","item_kind":"app_service","target_state":"Running","observed_state":null,"run_state":"started","last_error":null,"updated_at":1}
-            }
-        }"#;
-        let parsed: RunPlistRaw = serde_json::from_str(raw).expect("parse");
-        let snapshot = RunPlistSnapshot {
-            path: PathBuf::from("/tmp/test"),
-            items: parsed
-                .items
-                .into_values()
-                .map(|i| RunPlistEntry {
-                    name: i.item_name,
-                    kind: i.item_kind,
-                    run_state: i.run_state,
-                })
-                .collect(),
-        };
-        assert_eq!(snapshot.kernel_service_aliases(), vec!["scheduler"]);
-        assert_eq!(
-            snapshot.app_service_container_names(),
-            vec!["devtest-buckyos_jarvis"]
-        );
-    }
-
-    #[test]
-    fn extract_pid_from_log_name_works() {
-        assert_eq!(
-            extract_pid_from_log_name("scheduler_12345.log").as_deref(),
-            Some("12345")
-        );
-        assert_eq!(
-            extract_pid_from_log_name("node-daemon-998.log").as_deref(),
-            Some("998")
-        );
-        assert!(extract_pid_from_log_name("scheduler.log").is_none());
-    }
-
-    #[test]
-    fn pick_start_model_refuse_when_unknown() {
-        let err = pick_start_model(
-            &NodeHostControlPolicy::RefuseIfUnknown,
-            NodeHostControlModel::Unknown,
-        );
-        assert!(err.is_err());
-    }
-}
+#[path = "node_control_tests.rs"]
+mod tests;

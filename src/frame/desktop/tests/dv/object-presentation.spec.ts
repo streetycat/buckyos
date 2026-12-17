@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test'
+import { pickLocal } from '../e2e/fixtures/selectDialog'
 
 /**
  * Zone display settings, profile pictures and their propagation on a running zone with the
@@ -60,7 +61,7 @@ async function loginThroughUi(page: Page) {
   await page.getByLabel('Username').fill(adminUser)
   await page.getByLabel('Password').fill(adminPassword)
   await page.getByRole('button', { name: 'Sign In', exact: true }).click()
-  await expect(page.getByRole('button', { name: 'BuckyOS' }).first()).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByRole('button', { name: 'BuckyOS', exact: true }).first()).toBeVisible({ timeout: 30_000 })
 }
 
 test.describe('object presentation on the DV zone', () => {
@@ -124,20 +125,22 @@ test.describe('object presentation on the DV zone', () => {
       await expect(page).toHaveTitle('我的家庭云')
       await expect.poll(() => favicon(page)).toBe(PNG)
 
-      const avatarButton = page.getByRole('button', { name: 'BuckyOS' }).first()
+      const avatarButton = page.getByRole('button', { name: 'BuckyOS', exact: true }).first()
       await avatarButton.hover()
       await page.getByTestId('taskbar-profile-card').getByRole('button', { name: 'Manage account' }).click()
       const win = page.getByTestId('window-users-agents')
       await win.getByRole('button', { name: 'Avatar' }).click()
       const dialog = page.getByRole('dialog', { name: 'Profile picture' })
-      await dialog.getByTestId('self-avatar-input').setInputFiles({ name: 'me.png', mimeType: 'image/png', buffer: PNG_FILE })
+      await dialog.getByTestId('self-avatar-choose').click()
+      await pickLocal(page, { name: 'me.png', mimeType: 'image/png', buffer: PNG_FILE })
+      await expect(dialog.getByText('Cropped to a square')).toBeVisible()
       await dialog.getByTestId('self-avatar-save').click()
       await expect(dialog).toHaveCount(0)
       await expect(avatarButton.locator('img')).toHaveAttribute('src', /^data:image\/jpeg;base64,/)
       await expect(win.locator('img[src^="data:image/jpeg"]').first()).toBeVisible()
 
       await page.reload()
-      await expect(page.getByRole('button', { name: 'BuckyOS' }).first().locator('img')).toHaveAttribute('src', /^data:image\/jpeg;base64,/, { timeout: 30_000 })
+      await expect(page.getByRole('button', { name: 'BuckyOS', exact: true }).first().locator('img')).toHaveAttribute('src', /^data:image\/jpeg;base64,/, { timeout: 30_000 })
 
       const hub = await page.context().newPage()
       await hub.goto('/messagehub')

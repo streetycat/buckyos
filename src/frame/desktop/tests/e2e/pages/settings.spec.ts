@@ -1,4 +1,6 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
+import { pickLocal, pickZone, putZoneFile, selectDialog } from '../fixtures/selectDialog'
+import { openFromAllApps } from '../fixtures/desktop'
 
 /** A landscape picture drawn in the page, as a file the picker can take. */
 async function landscapePicture(page: Page, name = 'sunset.jpg') {
@@ -25,7 +27,7 @@ const accountAppearance = (page: Page): Promise<any> =>
 
 async function openSettings(page: Page, item?: string) {
   await page.goto('/?scenario=normal')
-  await page.getByTestId('desktop-app-settings').click()
+  await openFromAllApps(page, 'settings')
   const win = page.getByTestId('window-settings')
   await expect(win.getByTestId('settings-general-page')).toBeVisible()
   if (item) await win.getByRole('button', { name: item, exact: true }).click()
@@ -81,7 +83,7 @@ test.describe('settings', () => {
 
     await win.getByTestId('settings-icon-size').selectOption('large')
     await page.reload()
-    await page.getByTestId('desktop-app-settings').click()
+    await openFromAllApps(page, 'settings')
     await page.getByTestId('window-settings').getByRole('button', { name: 'Appearance', exact: true }).click()
     await expect(page.getByTestId('settings-icon-size')).toHaveValue('large')
   })
@@ -94,7 +96,11 @@ test.describe('settings', () => {
     await expect(page.getByTestId('desktop-background')).not.toHaveAttribute('data-wallpaper-mode')
     await expect(page.locator('main[data-wallpaper]')).toHaveCount(0)
 
-    await win.getByTestId('settings-wallpaper-file').setInputFiles(await landscapePicture(page))
+    // From the Zone, the user's main file system: the picker shows pictures as a grid.
+    await putZoneFile(page, '/home/Pictures/sunset.jpg', (await landscapePicture(page)).buffer, 'image/jpeg')
+    await win.getByTestId('settings-wallpaper-choose').click()
+    await pickZone(selectDialog(page), '/home/Pictures/sunset.jpg')
+    await expect(selectDialog(page)).toHaveCount(0)
     await expect(section.getByTestId('settings-wallpaper-status')).toContainText('sunset.jpg · 1200 × 800')
     await expect(page.getByTestId('desktop-background')).toHaveAttribute('data-wallpaper-mode', 'fill')
     await expect(wallpaperLayer(page)).toHaveCSS('background-image', /^url\("blob:/)
@@ -130,7 +136,7 @@ test.describe('settings', () => {
     await expect(page.getByTestId('desktop-background')).toHaveAttribute('data-wallpaper-mode', 'tile')
     await expect(wallpaperLayer(page)).toHaveCSS('background-image', /^url\("blob:/)
 
-    await page.getByTestId('desktop-app-settings').click()
+    await openFromAllApps(page, 'settings')
     await page.getByTestId('window-settings').getByRole('button', { name: 'Appearance', exact: true }).click()
     await expect(page.getByTestId('settings-wallpaper-fit-tile')).toHaveAttribute('aria-checked', 'true')
     await page.getByTestId('settings-wallpaper-reset').click()
@@ -144,7 +150,9 @@ test.describe('settings', () => {
     const win = await openSettings(page, 'Appearance')
     await win.getByTestId('settings-theme').selectOption('dark')
     await win.getByTestId('settings-icon-size').selectOption('large')
-    await win.getByTestId('settings-wallpaper-file').setInputFiles(await landscapePicture(page))
+    // From this device, through the picker's "This device".
+    await win.getByTestId('settings-wallpaper-choose').click()
+    await pickLocal(page, await landscapePicture(page))
     await win.getByTestId('settings-wallpaper-fit-fit').click()
     await expect.poll(() => accountAppearance(page)).toMatchObject({ theme: 'dark', iconSize: 'large', wallpaper: { fit: 'fit', image: { name: 'sunset.jpg' } } })
 
@@ -158,7 +166,7 @@ test.describe('settings', () => {
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
     await expect(page.getByTestId('desktop-background')).toHaveAttribute('data-wallpaper-mode', 'fit')
     await expect(wallpaperLayer(page)).toHaveCSS('background-image', /^url\("blob:/)
-    await page.getByTestId('desktop-app-settings').click()
+    await openFromAllApps(page, 'settings')
     await page.getByTestId('window-settings').getByRole('button', { name: 'Appearance', exact: true }).click()
     await expect(page.getByTestId('settings-icon-size')).toHaveValue('large')
     await expect(page.getByTestId('settings-wallpaper-status')).toContainText('sunset.jpg')
@@ -169,13 +177,76 @@ test.describe('settings', () => {
     expect(Object.keys(await accountAppearance(page))).not.toContain('messagePreview')
   })
 
+  test('appearance: the Zone color and the mobile feed are saved to the account and come back on another device', async ({ page }) => {
+    const win = await openSettings(page, 'Appearance')
+    const preview = win.getByTestId('settings-accent-preview')
+    await expect(preview).toHaveAttribute('data-accent', '')
+    await expect(win.getByTestId('settings-accent-reset')).toHaveCount(0)
+    const pageAccent = () => page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--cp-accent'))
+    const base = await pageAccent()
+
+    await win.getByTestId('settings-accent-b8437f').click()
+    await expect(win.getByTestId('settings-accent-b8437f')).toHaveAttribute('aria-pressed', 'true')
+    await expect(preview).toHaveAttribute('data-accent', '#b8437f')
+    await expect(win.getByTestId('settings-accent-dot')).toHaveCSS('background-color', 'rgb(184, 67, 127)')
+    await win.getByTestId('settings-mobile-feed').selectOption('activity')
+    await expect.poll(() => accountAppearance(page)).toMatchObject({ accent: '#b8437f', mobileFeed: 'activity' })
+    // It marks the Zone; the theme's own colours do not change.
+    expect(await pageAccent()).toBe(base)
+
+    const code = win.getByTestId('settings-accent-code')
+    await code.fill('#33')
+    await expect(win.getByText('Enter a color such as #3366cc.')).toBeVisible()
+    expect((await accountAppearance(page)).accent).toBe('#b8437f')
+    await code.fill('3366CC')
+    await expect(preview).toHaveAttribute('data-accent', '#3366cc')
+    await expect.poll(async () => (await accountAppearance(page)).accent).toBe('#3366cc')
+
+    await page.evaluate(() => {
+      for (const key of Object.keys(localStorage)) {
+        if (!key.startsWith('buckyos.mock.')) localStorage.removeItem(key)
+      }
+    })
+    await page.reload()
+    await openFromAllApps(page, 'settings')
+    await page.getByTestId('window-settings').getByRole('button', { name: 'Appearance', exact: true }).click()
+    await expect(page.getByTestId('settings-accent-preview')).toHaveAttribute('data-accent', '#3366cc')
+    await expect(page.getByTestId('settings-mobile-feed')).toHaveValue('activity')
+
+    await page.getByTestId('settings-accent-reset').click()
+    await expect(page.getByTestId('settings-accent-preview')).toHaveAttribute('data-accent', '')
+    await expect.poll(async () => (await accountAppearance(page)).accent).toBeNull()
+  })
+
+  test('notifications: each app that declares them has a switch; a failed or undeclared one says so', async ({ page }) => {
+    const win = await openSettings(page, 'Notifications')
+    const notes = win.getByTestId('notify-app-notes.example.com@alice')
+    await expect(notes).toContainText('Last sent')
+    const toggle = notes.getByRole('switch', { name: 'Notifications from Notes' })
+    await expect(toggle).toBeChecked()
+    await toggle.click()
+    await expect(toggle).not.toBeChecked()
+    await expect(toggle).toBeEnabled()
+    await win.getByRole('button', { name: 'Appearance', exact: true }).click()
+    await win.getByRole('button', { name: 'Notifications', exact: true }).click()
+    await expect(toggle).not.toBeChecked()
+
+    const legacy = win.getByTestId('notify-app-legacy.example.com@alice')
+    await expect(legacy).toContainText('does not declare notifications')
+    await expect(legacy.getByRole('switch')).toBeDisabled()
+    const gone = win.getByTestId('notify-app-weather.example.com@alice')
+    await expect(gone).toContainText('Uninstalled')
+    await expect(gone.getByRole('switch')).toHaveCount(0)
+    await expect(win.getByRole('switch', { name: 'Show message content in the status bar' })).toBeVisible()
+  })
+
   test('appearance: a file that is not a picture is refused and the background is kept', async ({ page }) => {
     const win = await openSettings(page, 'Appearance')
-    await win.getByTestId('settings-wallpaper-file').setInputFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') })
-    await expect(win.getByTestId('settings-wallpaper').getByRole('alert')).toContainText('Choose a picture file')
-    await expect(page.getByTestId('desktop-background')).not.toHaveAttribute('data-wallpaper-mode')
-
-    await win.getByTestId('settings-wallpaper-file').setInputFiles({ name: 'broken.png', mimeType: 'image/png', buffer: Buffer.from('not a png') })
+    // The picker only takes pictures: a text file is refused there and the picker stays open.
+    await win.getByTestId('settings-wallpaper-choose').click()
+    await pickLocal(page, { name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') })
+    await expect(selectDialog(page).getByTestId('select-notice')).toContainText('notes.txt')
+    await pickLocal(page, { name: 'broken.png', mimeType: 'image/png', buffer: Buffer.from('not a png') })
     await expect(win.getByTestId('settings-wallpaper').getByRole('alert')).toContainText('could not be read')
     await expect(page.getByTestId('desktop-background')).not.toHaveAttribute('data-wallpaper-mode')
   })
@@ -198,7 +269,131 @@ test.describe('settings', () => {
     await expect(storage.getByTestId('settings-storage-bucket-user/notes.alice.bns.did/alice/index')).toBeVisible()
   })
 
-  test('cluster: devices with their hardware, Linux device creation, certificates', async ({ page }) => {
+  test('storage: an admin sees what the Zone’s services keep for everyone, apart from any user', async ({ page }) => {
+    const win = await openSettings(page, 'Storage')
+    const zone = win.getByTestId('settings-storage-zone')
+    // Empty buckets say nothing (workflow's scratch); an undeclared one is flagged.
+    await expect(zone.getByTestId('settings-storage-zone-total')).toContainText('kept by 4 services')
+    const messages = zone.getByTestId('settings-storage-zone-service-msg-center')
+    await expect(messages.getByTestId('settings-storage-bucket-zone/msg-center/_/messages')).toContainText('381 items')
+    await expect(messages.getByTestId('settings-storage-bucket-zone/msg-center/_/attachments')).toContainText('App data')
+    await expect(zone.getByTestId('settings-storage-zone-service-workflow')).toHaveCount(0)
+    await expect(zone.getByTestId('settings-storage-zone-service-homestation')).toContainText('No longer used by the app')
+    // Nothing here is the viewer's to delete.
+    await expect(zone.getByRole('button', { name: 'Delete' })).toHaveCount(0)
+    // The user's own section still counts only the user's buckets.
+    await expect(win.getByTestId('settings-storage').getByTestId('settings-storage-bucket-zone/msg-center/_/messages')).toHaveCount(0)
+  })
+
+  test('storage: an admin runs the content store cleanup by hand', async ({ page }) => {
+    const win = await openSettings(page, 'Storage')
+    const gc = win.getByTestId('settings-storage-gc')
+    // What the background GC did lately, so that it can be seen running.
+    await expect(gc).toContainText(/last run 1\d seconds ago/)
+    const records = gc.getByTestId('settings-storage-gc-record')
+    await expect(records).toHaveCount(2)
+    await expect(records.first()).toContainText('Background')
+    await expect(records.first()).toContainText('Freed 12 MB (23 items)')
+    await expect(records.nth(1)).toContainText('2 expired holds released')
+
+    await gc.getByTestId('settings-storage-gc-run').click()
+    await expect(records).toHaveCount(3)
+    await expect(records.first()).toContainText('Manual')
+    await expect(records.first()).toContainText('Freed 184 MB (89 items)')
+    await gc.getByTestId('settings-storage-gc-run').click()
+    await expect(records.first()).toContainText('Nothing to clean up')
+    await expect(records).toHaveCount(3)
+  })
+
+  test('agent runtimes: node policy, device issue and assignment, one Agent per device, revoke', async ({ page }) => {
+    const win = await openSettings(page, 'Agent Runtimes')
+    const runtimes = win.getByTestId('settings-agent-runtimes')
+    const host = runtimes.getByTestId('settings-runtime-host')
+    await expect(host).toContainText('Alice’s computer')
+    await expect(host).toContainText('Open')
+    await expect(host).toContainText('/home/alice · Read and write · ComputerUse: Screenshots and input')
+    await expect(host).toContainText('Runs as the OS account chosen when the node was activated')
+
+    // A second Agent of the same owner, to contend for the device.
+    await page.evaluate(() => {
+      const key = 'buckyos.mock.control-panel.v1'
+      const state = JSON.parse(window.localStorage.getItem(key) ?? '{}')
+      const coder = JSON.parse(JSON.stringify(state.agents[0]))
+      Object.assign(coder, { agent_id: 'coder.alice', agent_did: 'did:bns:coder.alice', name: 'coder', profile: { display_name: 'Coder' }, idempotency_key: 'seed-coder' })
+      Object.assign(coder.install, { agent_id: 'coder.alice', agent_did: 'did:bns:coder.alice' })
+      state.agents.push(coder)
+      window.localStorage.setItem(key, JSON.stringify(state))
+    })
+
+    await host.getByRole('button', { name: 'Edit', exact: true }).click()
+    const edit = page.getByTestId('settings-runtime-edit')
+    await expect(edit).toContainText('It cannot be changed here')
+    await edit.getByLabel('Allowed working directories').fill('/home/alice\n/srv/data')
+    await edit.getByRole('button', { name: 'Save', exact: true }).click()
+    await expect(host).toContainText('/home/alice, /srv/data · Read and write · ComputerUse: Screenshots and input')
+
+    await runtimes.getByTestId('settings-add-device').click()
+    const addDevice = page.getByRole('dialog', { name: 'Add device' })
+    await expect(addDevice.getByRole('button', { name: 'Generate URL' })).toBeDisabled()
+    await expect(addDevice).toContainText('Shell commands retain the current OS user')
+    await addDevice.getByLabel('Device name').fill('Agent laptop')
+    await addDevice.getByLabel('Allowed working directories').fill('/home/alice/work')
+    await addDevice.getByLabel('Permissions').click()
+    await page.getByRole('option', { name: 'Read files only' }).click()
+    await addDevice.getByLabel('Assign to Agent (optional)').click()
+    await page.getByRole('option', { name: 'BuckyOS Assistant' }).click()
+    await addDevice.getByRole('button', { name: 'Generate URL' }).click()
+    const issued = page.getByRole('dialog', { name: 'Start your device' })
+    await expect(issued.getByLabel('Startup command')).toHaveValue(/start-buckyos-agent-daemon.sh/)
+    await issued.getByRole('button', { name: 'Close', exact: true }).click()
+
+    const devices = runtimes.getByTestId('settings-runtime-devices')
+    const device = devices.locator('[data-testid^="settings-runtime-exec-"]')
+    await expect(device).toContainText('Agent laptop')
+    await expect(device).toContainText('/home/alice/work · Read only · ComputerUse: Disabled')
+    await expect(device.getByTestId('settings-runtime-assignment-assistant.alice')).toContainText('On')
+    const stored = await page.evaluate(() => JSON.parse(window.localStorage.getItem('buckyos.mock.control-panel.v1') ?? '{}'))
+    expect(stored.executor_devices[0].profiles.default).toEqual({ workdir_roots: ['/home/alice/work'], ops: ['open_stream', 'describe', 'read', 'stat', 'query', 'cancel'] })
+    const runtimeId = `exec-${stored.executor_devices[0].executor_id}`
+    expect(stored.agents[0].settings.runtimes[runtimeId]).toEqual({ enabled: true, target: { kind: 'executor', executor_id: stored.executor_devices[0].executor_id } })
+
+    // The device is in use by the first Agent: the server refuses, the owner switches it over.
+    await device.getByRole('button', { name: 'Assign to Agent', exact: true }).click()
+    const assign = page.getByTestId('settings-runtime-assign')
+    await assign.getByLabel('Agent', { exact: true }).click()
+    await page.getByRole('option', { name: 'Coder' }).click()
+    await assign.getByTestId('settings-runtime-assign-ok').click()
+    await expect(assign).toContainText('This device is in use by BuckyOS Assistant')
+    await assign.getByTestId('settings-runtime-assign-switch').click()
+    await expect(assign).toHaveCount(0)
+    await expect(device.getByTestId('settings-runtime-assignment-assistant.alice')).toContainText('Off')
+    await expect(device.getByTestId('settings-runtime-assignment-coder.alice')).toContainText('On')
+
+    await device.getByRole('button', { name: 'Unassign from BuckyOS Assistant' }).click()
+    await page.getByTestId('settings-runtime-unassign-ok').click()
+    await expect(device.getByTestId('settings-runtime-assignment-assistant.alice')).toHaveCount(0)
+
+    await device.getByRole('button', { name: 'Revoke', exact: true }).click()
+    const remove = page.getByTestId('settings-runtime-remove')
+    await expect(remove).toContainText('It will be taken away from these Agents')
+    await expect(remove).toContainText('Coder · using it now')
+    await remove.getByTestId('settings-runtime-remove-ok').click()
+    await expect(device).toContainText('Access revoked')
+    await expect(device).toContainText('no Agent')
+    await expect(device.getByRole('button', { name: 'Assign to Agent', exact: true })).toHaveCount(0)
+    await device.getByRole('button', { name: 'Delete', exact: true }).click()
+    await expect(page.getByTestId('settings-runtime-remove')).toContainText('No Agent is assigned to it')
+    await page.getByTestId('settings-runtime-remove-ok').click()
+    await expect(devices).toContainText('No device has been added yet')
+
+    await host.getByRole('button', { name: 'Edit', exact: true }).click()
+    await edit.getByRole('switch').click()
+    await edit.getByRole('button', { name: 'Save', exact: true }).click()
+    await expect(host).toContainText('Closed')
+    await expect(host.getByRole('button', { name: 'Assign to Agent', exact: true })).toHaveCount(0)
+  })
+
+  test('cluster: devices with their hardware, certificates', async ({ page }) => {
     const win = await openSettings(page, 'Cluster Manager')
     const devices = win.getByTestId('settings-cluster-devices')
     await expect(devices.getByTestId('settings-device-ood1')).toContainText('This node')
@@ -211,26 +406,7 @@ test.describe('settings', () => {
     await expect(detail).toContainText('Ubuntu 24.04.1 LTS')
     await expect(detail).toContainText('32 GB')
 
-    await devices.getByTestId('settings-add-device').click()
-    const addDevice = page.getByRole('dialog', { name: 'Add device' })
-    await expect(addDevice.getByLabel('Device name')).toBeVisible()
-    await expect(addDevice.getByLabel('Allowed Agent')).toBeVisible()
-    await expect(addDevice.getByRole('button', { name: 'Generate URL' })).toBeDisabled()
-    await expect(addDevice).toContainText('Shell commands retain the current OS user')
-    await addDevice.getByLabel('Device name').fill('Agent laptop')
-    await addDevice.getByLabel('Allowed Agent').click()
-    await page.getByRole('option').first().click()
-    await addDevice.getByLabel('Allowed working directories').fill('/home/alice/work')
-    await addDevice.getByRole('button', { name: 'Generate URL' }).click()
-    const issued = page.getByRole('dialog', { name: 'Start your device' })
-    await expect(issued.getByLabel('Startup command')).toHaveValue(/start-buckyos-agent-daemon.sh/)
-    await issued.getByRole('button', { name: 'Close', exact: true }).click()
-    await expect(devices).toContainText('Agent laptop')
-    await expect(devices).toContainText('UI unsupported')
-    await devices.getByRole('button', { name: 'Revoke', exact: true }).click()
-    await expect(devices).toContainText('Access revoked')
-    await devices.getByRole('button', { name: 'Delete', exact: true }).click()
-    await expect(devices).not.toContainText('Agent laptop')
+    await expect(devices.getByTestId('settings-add-device')).toHaveCount(0)
 
     await expect(win.getByTestId('settings-cluster-certificates')).toContainText('*.alice.web3.buckyos.ai')
     await expect(win.getByTestId('settings-cluster-certificates')).toContainText('ACME')
@@ -269,16 +445,13 @@ test.describe('settings on a phone', () => {
 
   test('appearance: the picture covers the home screen and its labels turn light', async ({ page }) => {
     await page.goto('/?scenario=normal')
-    // Launcher tiles open on a touch pointer release (see mobile.spec.ts).
-    const settings = page.getByRole('button', { name: 'Settings' })
-    const box = (await settings.boundingBox())!
-    const at = { clientX: box.x + box.width / 2, clientY: box.y + box.height / 2, pointerId: 1, pointerType: 'touch', bubbles: true }
-    await settings.dispatchEvent('pointerdown', at)
-    await page.locator('body').dispatchEvent('pointerup', at)
+    await openFromAllApps(page, 'settings')
     await page.getByRole('button', { name: 'Appearance' }).first().click()
 
     await expect(page.getByTestId('settings-wallpaper-preview-phone').locator('xpath=..')).toContainText('Phone · this screen')
-    await page.getByTestId('settings-wallpaper-file').setInputFiles(await landscapePicture(page))
+    await putZoneFile(page, '/home/Pictures/sunset.jpg', (await landscapePicture(page)).buffer, 'image/jpeg')
+    await page.getByTestId('settings-wallpaper-choose').tap()
+    await pickZone(selectDialog(page), '/home/Pictures/sunset.jpg', true)
     await expect(page.getByTestId('settings-wallpaper-status')).toContainText('1200 × 800')
     await page.getByTestId('settings-wallpaper-fit-panorama').click()
     await page.getByRole('button', { name: 'Minimize' }).tap()
@@ -286,5 +459,53 @@ test.describe('settings on a phone', () => {
     await expect(page.getByTestId('desktop-background')).toHaveAttribute('data-wallpaper-mode', 'panorama')
     await expect(wallpaperLayer(page)).toHaveCSS('background-image', /^url\("blob:/)
     await expect(page.locator('.desktop-icon-label').first()).toHaveCSS('color', 'rgb(255, 255, 255)')
+  })
+})
+
+/** The phone's one title row is the shell's: nothing of the App's own above its content, which starts below the row. */
+async function expectOneTitleRow(page: Page, first: Locator) {
+  const header = page.getByTestId('mobile-app-header')
+  await expect(header).toHaveCount(1)
+  await expect(header).toHaveAttribute('data-kind', 'immersive')
+  await expect(page.locator('[data-window-content]').locator('header, [role=banner]')).toHaveCount(0)
+  await expect(first).toBeVisible()
+  await expect.poll(async () => {
+    const row = (await header.boundingBox())!
+    return (await first.boundingBox())!.y - (row.y + row.height)
+  }).toBeGreaterThanOrEqual(0)
+}
+
+test.describe('settings: the phone title row', () => {
+  test.use({ viewport: { width: 375, height: 812 } })
+
+  test('the list’s search and a page’s name are the row’s; the content starts below it', async ({ page }) => {
+    await page.goto('/?scenario=normal')
+    await openFromAllApps(page, 'settings')
+    const content = page.locator('[data-window-content]')
+    const title = page.getByTestId('mobile-header-title')
+    await expect(title).toHaveText('Settings')
+    await expect(page.getByTestId('mobile-header-avatar')).toBeVisible()
+    // The list has no search box of its own.
+    await expect(content.getByRole('searchbox')).toHaveCount(0)
+    await expectOneTitleRow(page, content.getByRole('button', { name: 'General', exact: true }))
+
+    await page.getByTestId('mobile-header-search-button').click()
+    const search = page.getByRole('searchbox', { name: 'Search settings' })
+    await search.fill('theme')
+    const appearance = content.getByRole('button', { name: /^Appearance/ })
+    await expect(appearance).toContainText('Theme & Language')
+    await expect(content.getByRole('button', { name: 'General', exact: true })).toHaveCount(0)
+
+    // A page: its name and Back are the row's.
+    await appearance.click()
+    await expect(title).toHaveText('Appearance')
+    await expectOneTitleRow(page, content.locator('section').first())
+    await page.getByTestId('mobile-header-back').click()
+    // The search is still what was typed.
+    await expect(search).toHaveValue('theme')
+    await expect(appearance).toBeVisible()
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await expect(title).toHaveText('Settings')
+    await expect(content.getByRole('button', { name: 'General', exact: true })).toBeVisible()
   })
 })

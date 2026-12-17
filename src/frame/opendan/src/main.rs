@@ -28,7 +28,7 @@ use opendan::records::{self, AgentRecords, LocalRecords, ZoneRecords};
 use opendan::service::Access;
 use opendan::objects::NamedStoreObjects;
 use opendan::tasks::ZoneTaskService;
-use opendan::ui::ZoneMailService;
+use opendan::ui::{ZoneMailService, ZoneSpeechService};
 
 const USAGE: &str = "\
 opendan — Agent Loader
@@ -39,6 +39,9 @@ opendan — Agent Loader
           [--owner-did <did>] [--records <dir>] [--who <principal>] [--agent-bin <package dir>] [--port <n>]
           [--web <dir>] [--poll-ms <n>]
           --records: settings.json / profile.json / info.json of the agent (default: defaults, in memory)
+  opendan check-package <agent package dir>      the Loader's checks of agent.toml and behaviors, as JSON
+  opendan rootfs-plan --agent-root <dir> --package <dir> [--skills-package <dir>]
+          what a sync from these packages would do to the AgentRoot, as JSON
 
 environment: BUCKYOS_APP_ID, BUCKYOS_SERVICE_PORT | OPENDAN_SERVICE_PORT, BUCKYOS_PKG_DIR | BUCKYOS_PKG_SOURCE_DIR,
              app_instance_config (the version of the agent package)
@@ -299,9 +302,9 @@ async fn zone_env(args: &Args) -> Result<LoaderEnv> {
             None
         }
     };
-    // Long `shell` commands become tasks of the zone's TaskMgr (under the
-    // Turn they belong to), not of this process.
-    let xllm = opendan::tasks::zone_xllm_deps(&spec.agent_did.to_string(), Some(owner.clone()));
+    // Long `shell` commands stay tasks of this process; TaskMgr tasks of
+    // krpc tools (`ask_user`) are read from the zone.
+    let xllm = opendan::tasks::zone_xllm_deps();
     let share: Arc<dyn libopendan::share::ShareHost> = Arc::new(libopendan::share::ZoneShare {
         switch: Arc::new(records::RecordsShareSwitch(records.clone())),
     });
@@ -332,6 +335,7 @@ async fn zone_env(args: &Args) -> Result<LoaderEnv> {
         },
         kevent,
         mail: Some(Arc::new(ZoneMailService)),
+        speech: Some(Arc::new(ZoneSpeechService)),
         tasks: Some(Arc::new(ZoneTaskService)),
         objects: Some(Arc::new(NamedStoreObjects)),
         notify: Some(Arc::new(opendan::notify::ZoneNotify {
@@ -353,6 +357,9 @@ async fn zone_env(args: &Args) -> Result<LoaderEnv> {
         session_helpers: libopendan::runtime::bin_overlay::standard_helpers(
             std::env::current_exe().ok().as_deref().and_then(std::path::Path::parent),
         ),
+        context_windows: Some(Arc::new(libopendan::runner::CachedContextWindows::new(
+            Arc::new(libopendan::runner::AiccContextWindows),
+        ))),
         options: options_of(args),
     })
 }
@@ -409,6 +416,7 @@ async fn dev_env(args: &Args) -> Result<LoaderEnv> {
         waker: Arc::new(PollWaker),
         kevent: None,
         mail: None,
+        speech: None,
         tasks: None,
         objects: None,
         notify: Some(notify),
@@ -421,6 +429,7 @@ async fn dev_env(args: &Args) -> Result<LoaderEnv> {
         session_helpers: libopendan::runtime::bin_overlay::standard_helpers(
             std::env::current_exe().ok().as_deref().and_then(std::path::Path::parent),
         ),
+        context_windows: None,
         options: options_of(args),
     })
 }
@@ -546,6 +555,17 @@ fn main() {
     }
     if args.first().and_then(|a| a.to_str()) == Some("install-agent-tools") {
         install_agent_tools(args.get(1).cloned());
+    }
+    if let Some(command @ ("check-package" | "rootfs-plan")) = args.first().and_then(|a| a.to_str()) {
+        let rest: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().to_string()).collect();
+        std::process::exit(match command {
+            "check-package" => opendan::loader::check_package_main(&rest),
+            _ => opendan::rootfs::plan_main(&rest),
+        });
+    }
+    if args.first().and_then(|a| a.to_str()) == Some("ext-tools") {
+        let rest: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().to_string()).collect();
+        std::process::exit(buckyos_api::ext_tools_install::ext_tools_cli_main(&rest));
     }
     init_logging("opendan", true);
     pin_host_identity();

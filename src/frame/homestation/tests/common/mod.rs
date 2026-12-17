@@ -13,7 +13,6 @@ use homestation::settings::{CollectorRef, UserSettings};
 use homestation::standalone::{build, StandaloneConfig};
 use homestation::Station;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -41,6 +40,19 @@ pub struct Node {
 }
 
 impl Node {
+    /// Who holds `obj_id` on this zone's nfs-server (`<user>|<app>`): what `bucket.grant_holdings` recorded.
+    pub fn nfs_holders(&self, obj_id: &str) -> Vec<String> {
+        let db = self._dir.as_ref().unwrap().path().join("nfs/fsdb/filedb.sqlite");
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let mut stmt = conn.prepare("SELECT principal FROM ndm_holdings WHERE obj_id=?1 ORDER BY principal").unwrap();
+        stmt.query_map([obj_id], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    }
+
+    /// The zone's folder: `hs/` holds the HomeStation database, `nfs/` its nfs-server.
+    pub fn dir(&self) -> &std::path::Path {
+        self._dir.as_ref().unwrap().path()
+    }
+
     /// Take the node offline (its listener closes) and bring it back on the same port.
     pub fn stop(&self) {
         if let Some(h) = self.handle.lock().unwrap().take() {
@@ -280,12 +292,23 @@ impl Net {
         (status, response.text().await.unwrap(), headers)
     }
 
-    /// A reader proof as `reader` for `target`'s zone.
-    pub fn proof(&self, reader: &str, target: &str) -> String {
+    /// `Authorization` of `reader` at `target`'s zone: its zone's key signs it in there by a
+    /// cross-zone assertion (跨Zone登录断言契约), as the reader's own station would.
+    pub async fn proof(&self, reader: &str, target: &str) -> String {
         let node = self.n(reader);
         let signer = homestation::sign::Signer::from_pem(node.pem.as_bytes(), format!("{}#main_key", node.signer)).unwrap();
-        let proof = homestation::auth::make_reader_proof(&signer, &did_of(reader), &self.n(target).zone).unwrap();
-        format!("DID {proof}")
+        let zone = &self.n(target).zone;
+        let assertion = buckyos_api::sign_cross_zone_assertion(
+            &signer.device_signer().unwrap(),
+            &name_lib::DID::from_str(&did_of(reader)).unwrap(),
+            &name_lib::DID::new("web", zone),
+            &buckyos_api::AuthTarget::from_canonical_key("system:homestation").unwrap(),
+            None,
+        )
+        .unwrap();
+        let body = json!({ "method": buckyos_api::CROSS_ZONE_LOGIN_METHOD, "params": { "assertion": assertion }, "sys": [1] });
+        let answer: Value = self.http.post(format!("{}/kapi/verify-hub", self.n(target).base)).json(&body).send().await.unwrap().json().await.unwrap();
+        format!("Bearer {}", answer["result"]["session_token"].as_str().unwrap_or("refused"))
     }
 }
 
@@ -301,8 +324,4 @@ pub async fn publish(net: &Net, name: &str, key: &str, input: Value) -> Value {
     let task = net.rpc(name, "publish.create", json!({ "key": key, "input": input })).await;
     assert_eq!(task["stage"], "published", "{task}");
     task
-}
-
-pub fn map_of(value: &Value) -> HashMap<String, Value> {
-    serde_json::from_value(value.clone()).unwrap_or_default()
 }

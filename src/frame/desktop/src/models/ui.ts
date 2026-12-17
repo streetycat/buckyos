@@ -1,17 +1,9 @@
+import type { WorkspaceTarget } from '../shared/workspaceApps'
 import { z } from 'zod'
+import type { AppWindowDeclaration } from 'buckyos/open-app'
+import { supportedLocales } from '../../../../apps/shared/locale'
+export { matchSupportedLocale, supportedLocales, type SupportedLocale } from '../../../../apps/shared/locale'
 
-export const supportedLocales = [
-  'en',
-  'zh-CN',
-  'ja',
-  'ko',
-  'fr',
-  'de',
-  'es',
-  'ar',
-] as const
-
-export type SupportedLocale = (typeof supportedLocales)[number]
 export type ThemeMode = 'light' | 'dark'
 export type RuntimeContainer = 'browser' | 'desktop-app' | 'mobile-app'
 export type FormFactor = 'desktop' | 'mobile'
@@ -36,7 +28,8 @@ export type DisplayMode = 'windowed' | 'maximized' | 'fullscreen'
 export type WindowState = 'windowed' | 'maximized' | 'minimized'
 export type LoadingState = 'idle' | 'loading' | 'success' | 'error'
 export type IntegrationTier = 'system' | 'sdk' | 'external'
-export type MobileStatusBarMode = 'compact' | 'standard'
+/** The phone title row: `immersive` (全面屏) floats over the App's content, `standard` sits on its own ground. */
+export type MobileStatusBarMode = 'immersive' | 'standard'
 
 export interface DeadZone {
   top: number
@@ -133,30 +126,35 @@ export const windowAppearancePreferencesSchema = z.object({
 })
 
 export interface DesktopWindowSizing {
-  width: number
-  height: number
+  width?: number
+  height?: number
   minWidth?: number
   minHeight?: number
 }
 
 export interface WindowManifest {
   defaultMode: DisplayMode
+  /** One window (the default) or several. */
+  instance?: 'single' | 'multi'
+  /** False fixes the size; the default is resizable. */
+  resizable?: boolean
   allowMinimize: boolean
   allowMaximize: boolean
   allowClose: boolean
   allowFullscreen: boolean
-  mobileFullscreenBehavior: 'cover_dead_zone' | 'keep_dead_zone'
   mobileStatusBarMode: MobileStatusBarMode
+  mobileBrowserOpen?: AppWindowDeclaration['mobile_browser_open']
   titleBarMode: 'system' | 'custom'
   placement: 'inplace' | 'new-container'
   contentPadding?: 'default' | 'none'
-  mobileRedirectPath?: string
   desktopWindow?: DesktopWindowSizing
   supportedFormFactors?: FormFactor[]
   showInLauncher?: boolean
 }
 
 export interface AppDefinition {
+  workspace?: WorkspaceTarget & { title?: string }
+  workspaceRevoked?: boolean
   id: string
   /** Logical app id; `id` is the instance id for backend-provided apps. */
   logicalAppId?: string
@@ -231,7 +229,6 @@ export interface TaskbarAppItem {
 export const systemPreferencesInputSchema = z.object({
   locale: z.enum(supportedLocales),
   theme: z.enum(['light', 'dark']),
-  runtimeContainer: z.enum(['browser', 'desktop-app', 'mobile-app']),
   deadZoneTop: z.coerce.number().int().min(0).max(96),
   deadZoneBottom: z.coerce.number().int().min(0).max(120),
   deadZoneLeft: z.coerce.number().int().min(0).max(72),
@@ -241,19 +238,6 @@ export const systemPreferencesInputSchema = z.object({
 })
 
 export type SystemPreferencesInput = z.infer<typeof systemPreferencesInputSchema>
-
-/** A note widget's text is a small file in the Desktop folder; this keeps it a note. */
-export const NOTE_MAX_LENGTH = 2000
-
-export const noteInputSchema = z.object({
-  content: z
-    .string()
-    .trim()
-    .min(1)
-    .max(NOTE_MAX_LENGTH),
-})
-
-export type NoteInput = z.infer<typeof noteInputSchema>
 
 /**
  * Launch request carried by a window (multi-instance apps such as Preview).
@@ -275,8 +259,12 @@ export interface WindowRecord {
   titleKey: string
   /** Literal title (e.g. the open file name); falls back to `titleKey`. */
   title?: string
-  /** Distinguishes multiple windows of one app; undefined = the app's singleton. */
-  instanceKey?: string
+  /** The window path the app names its windows by; empty for its main window. */
+  windowPath: string
+  /** The page shown, as the app reports it (app/pathContext.ts); unknown for an embedded App. */
+  path?: string
+  /** Order of use among the open windows; the highest was used last. */
+  lastActive: number
   launch?: WindowLaunch
   x: number
   y: number
@@ -297,7 +285,7 @@ export interface WindowRecord {
  * - 本分组收集其余外观相关的持久化设置
  */
 export interface AppearanceSettings {
-  /** 运行容器类型（影响连接状态显示等） */
+  /** 运行容器类型（SDK 识别得到；影响连接状态显示等） */
   runtimeContainer: RuntimeContainer
   /** 桌面壁纸配置 */
   wallpaper: DesktopWallpaper

@@ -22,6 +22,7 @@ class BuckyosBuildEntrypointTests(unittest.TestCase):
         module = _load_build_script()
         with (
             patch.object(module, "_find_command", return_value="/runtime/buckyos-build"),
+            patch.object(module, "_prepare_license_materials", return_value=0),
             patch.object(module, "_prepare_sdk_tool_distribution") as sdk,
             patch.object(module.subprocess, "run", return_value=module.subprocess.CompletedProcess([], 0)) as run,
         ):
@@ -40,8 +41,10 @@ class BuckyosBuildEntrypointTests(unittest.TestCase):
 
         with (
             patch.object(module, "_find_command", return_value="/runtime/buckyos-build"),
+            patch.object(module, "_prepare_license_materials", return_value=0),
             patch.object(module, "_prepare_sdk_tool_distribution", return_value=0),
             patch.object(module, "_prepare_agent_tools", return_value=0) as agent_tools,
+            patch.object(module, "_prepare_ext_tools", return_value=1),
             patch.object(module.subprocess, "run", return_value=completed) as run,
         ):
             result = module.main(["--skip-web", "-s", "scheduler"])
@@ -59,8 +62,10 @@ class BuckyosBuildEntrypointTests(unittest.TestCase):
         module = _load_build_script()
         with (
             patch.object(module, "_find_command", return_value="/runtime/buckyos-build"),
+            patch.object(module, "_prepare_license_materials", return_value=0),
             patch.object(module, "_prepare_sdk_tool_distribution", return_value=0),
             patch.object(module, "_prepare_agent_tools", return_value=0),
+            patch.object(module, "_prepare_ext_tools", return_value=0),
             patch.object(module.subprocess, "run", return_value=module.subprocess.CompletedProcess([], 0)) as run,
         ):
             self.assertEqual(module.main(["-s", "node_daemon"]), 0)
@@ -79,13 +84,21 @@ class BuckyosBuildEntrypointTests(unittest.TestCase):
             (source / "commands").mkdir(parents=True)
             (source / "aicc-tool.ts").write_text("// entry\n", encoding="utf-8")
             (source / "commands" / "gen_image.ts").write_text("// cmd\n", encoding="utf-8")
-            (source / "deno.json").write_text('{"imports": {"buckyos": "../../rootfs/x.mjs"}}', encoding="utf-8")
+            (source / "deno.json").write_text('{"imports": {"buckyos": "../../rootfs/x.mjs", "@table/": "../../frame/aiworkspace/import-table/"}}', encoding="utf-8")
+            src_root = Path(temporary) / "tree"
+            (src_root / "frame" / "aiworkspace" / "import-table").mkdir(parents=True)
+            (src_root / "frame" / "aiworkspace" / "import-table" / "mod.ts").write_text("// shared\n", encoding="utf-8")
+            (src_root / "frame" / "aiworkspace" / "import-table" / "mod_test.ts").write_text("// test\n", encoding="utf-8")
             target = Path(temporary) / "rootfs" / "libexec" / "buckyos-agent"
             target.mkdir(parents=True)
             (target / "stale.ts").write_text("old", encoding="utf-8")
-            self.assertEqual(module._prepare_agent_tools(source, target), 0)
+            self.assertEqual(module._prepare_agent_tools(source, target, src_root), 0)
             config = module.json.loads((target / "deno.json").read_text(encoding="utf-8"))
             self.assertEqual(config["imports"]["buckyos"], "../buckyos-tool/dist/node.mjs")
+            # shared modules travel beside the commands, tests left out
+            self.assertEqual(config["imports"]["@table/"], "./vendor/frame/aiworkspace/import-table/")
+            self.assertTrue((target / "vendor" / "frame" / "aiworkspace" / "import-table" / "mod.ts").is_file())
+            self.assertFalse((target / "vendor" / "frame" / "aiworkspace" / "import-table" / "mod_test.ts").exists())
             self.assertTrue((target / "commands" / "gen_image.ts").is_file())
             self.assertFalse((target / "stale.ts").exists())
             self.assertEqual(module._prepare_agent_tools(Path(temporary) / "missing", target), 2)
@@ -196,6 +209,7 @@ class BuckyosBuildEntrypointTests(unittest.TestCase):
         module = _load_build_script()
         with (
             patch.object(module, "_find_command", return_value="/runtime/buckyos-build"),
+            patch.object(module, "_prepare_license_materials", return_value=0),
             patch.object(module, "_prepare_sdk_tool_distribution", return_value=17),
             patch.object(module.subprocess, "run") as run,
         ):
@@ -235,6 +249,53 @@ class BuckyosBuildEntrypointTests(unittest.TestCase):
             result = module.main([])
 
         self.assertEqual(result, 127)
+
+    def test_a_release_build_does_not_fetch_the_ext_core_seed(self) -> None:
+        module = _load_build_script()
+        with patch.object(module.subprocess, "run") as run:
+            self.assertEqual(module._prepare_ext_tools({"BUCKYOS_EXT_TOOLS_SKIP": "1"}), 0)
+            run.assert_not_called()
+            module._prepare_ext_tools({})
+            run.assert_called_once()
+
+    def test_rebuilt_desktop_preserves_manually_maintained_inventory(self) -> None:
+        module = _load_build_script()
+        for args in ([], ["--select"], ["-s", "desktop"]):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as temporary:
+                script = Path(temporary) / "src" / "buckyos-build.py"
+                desktop = script.parent / "frame" / "desktop"
+                index = desktop / "dist" / "index.html"
+                index.parent.mkdir(parents=True)
+                index.write_text("old", encoding="utf-8")
+                inventory = desktop / "public" / "open-source"
+                (inventory / "licenses").mkdir(parents=True)
+                reviewed = {
+                    "index.json": '{"packages": [], "notices": ["Reviewed catalog"]}',
+                    "licenses/a.json": '{"a": [{"name": "LICENSE", "text": "Reviewed text"}]}',
+                }
+                for name, content in reviewed.items():
+                    (inventory / name).write_text(content, encoding="utf-8")
+
+                def build(command, **kwargs):
+                    self.assertEqual(command, ["/runtime/buckyos-build", *args])
+                    index.write_text("fresh desktop", encoding="utf-8")
+                    return module.subprocess.CompletedProcess(command, 0)
+
+                with (
+                    patch.object(module, "__file__", str(script)),
+                    patch.object(module, "_find_command", return_value="/runtime/buckyos-build"),
+                    patch.object(module, "_prepare_license_materials", return_value=0),
+                    patch.object(module, "_prepare_sdk_tool_distribution", return_value=0),
+                    patch.object(module, "_prepare_agent_tools", return_value=0),
+                    patch.object(module, "_prepare_ext_tools", return_value=0),
+                    patch.object(module.subprocess, "run", side_effect=build) as run,
+                    patch.object(module, "_assemble_macos_runtime", return_value=0) as assemble,
+                ):
+                    self.assertEqual(module.main(args), 0)
+                run.assert_called_once()
+                assemble.assert_called_once()
+                for name, content in reviewed.items():
+                    self.assertEqual((inventory / name).read_text(encoding="utf-8"), content)
 
 
 if __name__ == "__main__":

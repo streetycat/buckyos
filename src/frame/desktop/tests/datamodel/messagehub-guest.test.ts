@@ -1,12 +1,12 @@
-import { buckyos, RPCError, type CurrentIdentity } from 'buckyos'
+import { buckyos, ndn, RPCError, type CurrentIdentity } from 'buckyos'
 import { objectUrl, ObjectRouteError } from '../../src/app/messagehub/api/objects.ts'
-import { objectContextOf } from '../../src/app/messagehub/conversation/media/source.ts'
-import { displayContext } from '../../src/app/messagehub/conversation/history/objectAccess.ts'
-import { foldMessageRelations } from '../../src/app/messagehub/conversation/history/relations.ts'
+import { objectContextOf } from '../../src/components/conversation/media/source.ts'
+import { displayContext } from '../../src/components/conversation/history/objectAccess.ts'
+import { foldMessageRelations } from '../../src/components/conversation/history/relations.ts'
 import { GuestHub } from '../../src/app/messagehub/guest/hub.ts'
 import type { GuestApi, GuestMessagePage } from '../../src/app/messagehub/guest/api.ts'
-import { decodeNamedObject, guestEntryAllows, guestEntryPath, guestPagePath, guestSessions, guestTimeline, guestTimelineMessage, isCustomerUserId, isGroupDid, suggestCustomerUserId } from '../../src/app/messagehub/guest/model.ts'
-import type { MessageObject, MsgObject } from '../../src/app/messagehub/protocol/msgobj.ts'
+import { guestEntryAllows, guestPagePath, guestSessions, guestTimeline, guestTimelineMessage, isCustomerUserId, isGroupDid, suggestCustomerUserId } from '../../src/app/messagehub/guest/model.ts'
+import type { MessageObject } from '../../src/components/conversation/model/msgobj.ts'
 
 function equal(actual: unknown, expected: unknown) { if (JSON.stringify(actual) !== JSON.stringify(expected)) throw Error(`Expected ${JSON.stringify(expected)}, received ${JSON.stringify(actual)}`) }
 
@@ -14,7 +14,7 @@ const GROUP = 'did:bns:support.test'
 const ADDRESS = `${GROUP}/t-123`
 const ME = 'did:bns:acme-c1', STAFF = 'did:bns:bob'
 const denial = (method: string) => new RPCError('access denied: resource_grant_missing', 'access_denied', { reason: 'resource_grant_missing', adjust: { party: 'sharer', location: 'share_panel' }, service: 'msg-center', method })
-const message = (from: string, content: string, extra: Partial<MsgObject> = {}): MsgObject => ({ from, to: [GROUP], kind: 'group_msg', to_session: 't-123', created_at_ms: 1, content: { format: 'text/plain', content }, ...extra })
+const message = (from: string, content: string, extra: Partial<ndn.MsgObject> = {}): ndn.MsgObject => ({ from, to: [GROUP], kind: 'group_msg', to_session: 't-123', created_at_ms: 1, content: { format: 'text/plain', content }, ...extra })
 
 Deno.test('attachments are read with the context_path of the message that carries them', () => {
   const getZoneServiceURL = buckyos.getZoneServiceURL
@@ -41,7 +41,6 @@ Deno.test('attachments are read with the context_path of the message that carrie
 
 Deno.test('the guest page model: paths, sessions, named objects and the timeline', () => {
   equal(guestPagePath(GROUP, 't 1'), '/messagehub/guest?group=did%3Abns%3Asupport.test&session=t+1')
-  equal(guestEntryPath(GROUP), '/sso/entry?service=msg-center&entry=did%3Abns%3Asupport.test')
   equal([isGroupDid(GROUP), isGroupDid('support'), isGroupDid('did:bns:a/b'), isGroupDid(null)], [true, false, false, false])
   equal(guestSessions(GROUP, [
     { session_id: null, session: GROUP, lifecycle: 'active', revision: 'r0', has_guests: false },
@@ -50,8 +49,8 @@ Deno.test('the guest page model: paths, sessions, named objects and the timeline
 
   const body = message(STAFF, 'hi', { agent_task: { task_id: 'task-1' } })
   const payload = btoa(JSON.stringify(body)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-  equal(decodeNamedObject('application/cyfs-named-object+jwt', `eyJhbGciOiJFZERTQSJ9.${payload}.sig`), body)
-  equal(decodeNamedObject('application/cyfs-named-object+json', JSON.stringify(body)), body)
+  equal(ndn.loadNamedObjectFromObjStr(`eyJhbGciOiJFZERTQSJ9.${payload}.sig`), body)
+  equal(ndn.loadNamedObjectFromObjStr(JSON.stringify(body)), body)
 
   const stored = guestTimelineMessage(body, { seq: 2, objId: 'cymsg:2' }, ADDRESS)
   equal([stored.agent_task, stored.ui_message_id, stored.ui_group_session, stored.ui_seq], [undefined, 'cymsg:2', ADDRESS, 2])
@@ -69,9 +68,9 @@ Deno.test('the guest page model: paths, sessions, named objects and the timeline
 
 interface FakeHost {
   state: 'invited' | 'included' | 'removed' | 'none'
-  stored: Array<{ seq: number; objId: string; msg: MsgObject }>
+  stored: Array<{ seq: number; objId: string; msg: ndn.MsgObject }>
   accepts: string[]
-  sends: Array<{ key: string; message: MsgObject }>
+  sends: Array<{ key: string; message: ndn.MsgObject }>
   failFirstAcceptAnswer?: boolean
   objectErrors?: Record<string, unknown>
 }
@@ -85,6 +84,7 @@ function fakeApi(host: FakeHost, identity: CurrentIdentity): GuestApi {
     identity: () => Promise.resolve(identity),
     groupName: () => Promise.resolve('Acme Support'),
     entry: () => Promise.resolve(null),
+    invitationUrl: () => Promise.resolve(null),
     sessions: async () => { requireIncluded('group.list_sessions'); return [{ sessionId: 't-123', address: ADDRESS, title: 'Order', lifecycle: 'active' }] },
     invited: async () => host.state === 'invited',
     members: async () => { requireIncluded('group.list_session_members'); return [{ member_did: STAFF, kind: 'group_member', role: 'admin', entity_kind: 'user', state: 'included' }] },

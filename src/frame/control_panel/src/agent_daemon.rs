@@ -10,7 +10,6 @@ use http_body_util::combinators::BoxBody;
 use hyper_util::rt::TokioIo;
 use kRPC::{RPCErrors, RPCRequest, RPCResponse, RPCResult};
 use rand::{rngs::OsRng, RngCore};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch, Mutex, OwnedSemaphorePermit, Semaphore};
@@ -24,7 +23,6 @@ use tokio_tungstenite::{
 
 use crate::{ControlPanelServer, RpcAuthPrincipal};
 
-const RECORD_ROOT: &str = "services/control_panel/agent_executors";
 type Socket = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
 
 fn now_ms() -> u64 {
@@ -49,6 +47,12 @@ fn start_command(access_url: &str) -> String {
         access_url.replace('\'', "'\\''")
     )
 }
+fn windows_start_command(access_url: &str) -> String {
+    format!(
+        "'{}' | .\\buckyos_agent_daemon.exe run --url-stdin",
+        access_url.replace('\'', "''")
+    )
+}
 fn failure(message: impl ToString) -> RPCErrors {
     RPCErrors::ReasonError(message.to_string())
 }
@@ -62,21 +66,7 @@ fn record_key(id: &str) -> Result<String, RPCErrors> {
     if id.len() != 36 || uuid::Uuid::parse_str(id).is_err() {
         return Err(invalid("invalid executor_id"));
     }
-    Ok(format!("{RECORD_ROOT}/{id}"))
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Record {
-    device: AgentDaemonDevice,
-    credential_sha256: String,
-}
-
-impl Record {
-    fn active(&self, now: u64) -> bool {
-        self.device.enabled
-            && !self.credential_sha256.is_empty()
-            && self.device.expires_at_ms.is_none_or(|expiry| now < expiry)
-    }
+    Ok(format!("{AGENT_EXECUTOR_RECORDS_KEY}/{id}"))
 }
 
 struct Connection {
@@ -105,7 +95,7 @@ impl Connection {
             && self.ready
             && self.last_heartbeat.elapsed() < Duration::from_millis(AGENT_DAEMON_LEASE_MS)
     }
-    fn target(&self, record: &Record, profiles: Vec<String>) -> AgentDaemonOnlineTarget {
+    fn target(&self, record: &AgentExecutorRecord, profiles: Vec<String>) -> AgentDaemonOnlineTarget {
         AgentDaemonOnlineTarget {
             executor_id: record.device.executor_id.clone(),
             name: record.device.name.clone(),
@@ -142,7 +132,7 @@ async fn config_client() -> Result<Arc<SystemConfigClient>, RPCErrors> {
     get_buckyos_api_runtime()?.get_system_config_client().await
 }
 
-async fn load_record(id: &str) -> Result<Record, RPCErrors> {
+async fn load_record(id: &str) -> Result<AgentExecutorRecord, RPCErrors> {
     let raw = config_client()
         .await?
         .get(&record_key(id)?)
@@ -151,7 +141,7 @@ async fn load_record(id: &str) -> Result<Record, RPCErrors> {
     serde_json::from_str(&raw.value).map_err(failure)
 }
 
-async fn save_record(record: &Record) -> Result<(), RPCErrors> {
+async fn save_record(record: &AgentExecutorRecord) -> Result<(), RPCErrors> {
     config_client()
         .await?
         .set(
@@ -163,17 +153,55 @@ async fn save_record(record: &Record) -> Result<(), RPCErrors> {
     Ok(())
 }
 
-async fn records() -> Result<Vec<Record>, RPCErrors> {
+async fn records() -> Result<Vec<AgentExecutorRecord>, RPCErrors> {
     let client = config_client().await?;
     let mut result = Vec::new();
-    for id in client.list(RECORD_ROOT).await.map_err(failure)? {
+    for id in client.list(AGENT_EXECUTOR_RECORDS_KEY).await.map_err(failure)? {
         result.push(load_record(&id).await?);
     }
     Ok(result)
 }
 
+/// The principal of a device nobody uses now: no Agent has this DID, so
+/// nothing can log in.
+const UNASSIGNED_PRINCIPAL: &str = "did:unassigned";
+
+/// The devices `owner` issued a daemon URL for, each with whether it can be
+/// used now (not revoked, not expired).
+pub(crate) async fn owner_devices(
+    kv: &dyn crate::agent_mgr::AgentKv,
+    owner: &str,
+) -> Result<Vec<(AgentDaemonDevice, bool)>, RPCErrors> {
+    let mut devices = Vec::new();
+    for id in kv.list(AGENT_EXECUTOR_RECORDS_KEY).await.unwrap_or_default() {
+        let key = format!("{AGENT_EXECUTOR_RECORDS_KEY}/{id}");
+        let Some(record) = crate::agent_mgr::get_typed::<AgentExecutorRecord>(kv, &key).await? else {
+            continue;
+        };
+        if record.device.owner_user_id == owner {
+            let active = record.active(now_ms());
+            devices.push((record.device, active));
+        }
+    }
+    devices.sort_by(|a, b| (a.0.created_at_ms, &a.0.executor_id).cmp(&(b.0.created_at_ms, &b.0.executor_id)));
+    Ok(devices)
+}
+
+/// What the daemon of a device enforces: its record, with the one Agent it
+/// is assigned to and switched on for as the principal of its profiles
+/// (`AgentSettings.runtimes`; a device is used by one Agent at a time). The
+/// snapshot is rebuilt every heartbeat, so a changed assignment reaches the
+/// daemon without a new URL.
+fn config_generation(previous: Option<&ExecutorConfig>, revision: &str, issued: u64, now: u64) -> u64 {
+    match previous {
+        Some(config) if config.revision == revision => config.generation,
+        Some(config) => config.generation.saturating_add(1),
+        None => issued.max(now),
+    }
+}
+
 async fn snapshot(
-    record: &Record,
+    record: &AgentExecutorRecord,
     previous: Option<&ExecutorConfig>,
 ) -> Result<ExecutorConfig, RPCErrors> {
     let client = config_client().await?;
@@ -198,14 +226,25 @@ async fn snapshot(
         specs.push(spec);
     }
     let mut bindings = BTreeMap::new();
+    let mut user: Option<String> = None;
     for spec in &specs {
         let did = spec.agent_did.to_string();
-        if !record
-            .device
-            .profiles
-            .values()
-            .any(|profile| profile.principals.contains(&did))
-        {
+        let settings = match client.get(&agent_settings_key(owner, &spec.agent_id)).await {
+            Ok(raw) => Some(AgentSettings::decode(&raw.value).map_err(failure)?),
+            Err(SystemConfigError::KeyNotFound(_)) => None,
+            Err(error) => return Err(failure(error)),
+        };
+        let uses = settings.as_ref().is_some_and(|settings| {
+            settings.runtimes.values().any(|runtime| {
+                runtime.enabled
+                    && matches!(&runtime.target, AgentRuntimeTarget::Executor { executor_id, .. } if executor_id == &record.device.executor_id)
+            })
+        });
+        if !uses {
+            continue;
+        }
+        if user.is_some() {
+            log::warn!("device {} is switched on for more than one Agent; {did} is left out", record.device.executor_id);
             continue;
         }
         let instance = &spec.binding.target_app_instance_id;
@@ -218,15 +257,7 @@ async fn snapshot(
         {
             continue;
         }
-        let enabled = match client.get(&agent_settings_key(owner, &spec.agent_id)).await {
-            Ok(raw) => {
-                serde_json::from_str::<AgentSettings>(&raw.value)
-                    .map_err(failure)?
-                    .enabled
-            }
-            Err(SystemConfigError::KeyNotFound(_)) => true,
-            Err(error) => return Err(failure(error)),
-        };
+        let enabled = settings.is_none_or(|settings| settings.enabled);
         let installed = match client
             .get(&user_app_spec_key(owner, instance.app_id()))
             .await
@@ -239,7 +270,7 @@ async fn snapshot(
             Err(error) => return Err(failure(error)),
         };
         bindings.insert(
-            did,
+            did.clone(),
             ExecutorPrincipalBinding {
                 app_instance_id: instance.clone(),
                 agent_generation: spec.generation,
@@ -249,17 +280,14 @@ async fn snapshot(
                 permission_mode: spec.permission_mode,
             },
         );
+        user = Some(did);
     }
-    let revision = executor_revision(&(record.device.clone(), &bindings));
-    let generation = previous
-        .map(|config| {
-            if config.revision == revision {
-                config.generation
-            } else {
-                config.generation.saturating_add(1)
-            }
-        })
-        .unwrap_or(record.device.generation);
+    let mut device = record.device.clone();
+    for profile in device.profiles.values_mut() {
+        profile.principals = vec![user.clone().unwrap_or_else(|| UNASSIGNED_PRINCIPAL.to_string())];
+    }
+    let revision = executor_revision(&(device.clone(), &bindings));
+    let generation = config_generation(previous, &revision, record.device.generation, now_ms());
     let deadline = now_ms()
         .saturating_add(AGENT_DAEMON_LEASE_MS)
         .min(record.device.expires_at_ms.unwrap_or(u64::MAX));
@@ -270,8 +298,8 @@ async fn snapshot(
         auth_valid_until_ms: deadline,
         allowed_devices: Vec::new(),
         principal_bindings: bindings,
-        profiles: record.device.profiles.clone(),
-        limits: record.device.limits.clone(),
+        profiles: device.profiles,
+        limits: device.limits,
     })
 }
 
@@ -327,6 +355,17 @@ async fn verified_session(token: &str) -> Result<AgentDaemonSession, RPCErrors> 
 }
 
 impl AgentDaemonHub {
+    /// The devices whose daemon is connected and ready now.
+    pub(crate) async fn online_ids(&self) -> std::collections::HashSet<String> {
+        self.connections
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, connection)| connection.live())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     async fn disconnect(&self, id: &str, generation: u64) {
         if let Some(connection) = self.connections.lock().await.get_mut(id) {
             if connection.generation == generation {
@@ -447,7 +486,7 @@ impl ControlPanelServer {
                         if name.is_empty() || name.len() > 128 {
                             return Err(invalid("device name must be 1..128 bytes"));
                         }
-                        let profiles: BTreeMap<String, ExecutorProfile> = serde_json::from_value(
+                        let mut profiles: BTreeMap<String, ExecutorProfile> = serde_json::from_value(
                             req.params
                                 .get("profiles")
                                 .cloned()
@@ -457,8 +496,13 @@ impl ControlPanelServer {
                         if profiles.is_empty() || profiles.len() > 32 {
                             return Err(invalid("1..32 profiles are required"));
                         }
-                        for (id, profile) in &profiles {
+                        // What the device allows is fixed here; who uses it
+                        // is an assignment (`agent.update`), never part of
+                        // the issued profile.
+                        for (id, profile) in &mut profiles {
+                            profile.principals = vec![UNASSIGNED_PRINCIPAL.to_string()];
                             profile.validate(id).map_err(invalid)?;
+                            profile.principals.clear();
                             if profile.run_as.is_some() {
                                 return Err(invalid(
                                     "lightweight executors run as the current OS user",
@@ -472,7 +516,7 @@ impl ControlPanelServer {
                         limits.validate().map_err(invalid)?;
                         let expires_at_ms = expiry(&req)?;
                         let credential = secret();
-                        let record = Record {
+                        let record = AgentExecutorRecord {
                             device: AgentDaemonDevice {
                                 executor_id: uuid::Uuid::new_v4().to_string(),
                                 name,
@@ -486,21 +530,6 @@ impl ControlPanelServer {
                             },
                             credential_sha256: digest(&credential),
                         };
-                        let config = snapshot(&record, None).await?;
-                        if record
-                            .device
-                            .profiles
-                            .values()
-                            .flat_map(|profile| &profile.principals)
-                            .any(|did| {
-                                !config
-                                    .principal_bindings
-                                    .get(did)
-                                    .is_some_and(|binding| binding.enabled && binding.app_installed)
-                            })
-                        {
-                            return Err(invalid("all principals must identify enabled, installed Agents owned by the caller"));
-                        }
                         let output = self.executor_issued(&record, &credential)?;
                         save_record(&record).await?;
                         output
@@ -513,6 +542,16 @@ impl ControlPanelServer {
                         if record.device.owner_user_id != principal.owner_user_id {
                             return Err(forbidden());
                         }
+                        // A device taken back is taken away from its Agents:
+                        // their records of it stay as history.
+                        let unassign = req.method != "executor.device.issue";
+                        let unassigned = if unassign {
+                            let kv = crate::agent_mgr::ZoneKv::connect().await?;
+                            crate::agent_runtimes::unassign_device(&kv, &record.device.owner_user_id, &id).await?
+                        } else {
+                            Vec::new()
+                        };
+                        let unassigned: Vec<String> = unassigned.iter().map(ToString::to_string).collect();
                         if req.method == "executor.device.delete" {
                             config_client()
                                 .await?
@@ -520,7 +559,7 @@ impl ControlPanelServer {
                                 .await
                                 .map_err(failure)?;
                             self.agent_daemon.revoke(&id).await;
-                            json!({})
+                            json!({ "unassigned": unassigned })
                         } else {
                             record.device.generation += 1;
                             let credential = secret();
@@ -535,7 +574,7 @@ impl ControlPanelServer {
                             let output = if record.device.enabled {
                                 self.executor_issued(&record, &credential)?
                             } else {
-                                json!({})
+                                json!({ "unassigned": unassigned })
                             };
                             save_record(&record).await?;
                             self.agent_daemon.revoke(&id).await;
@@ -549,15 +588,18 @@ impl ControlPanelServer {
         Ok(RPCResponse::new(RPCResult::Success(result), req.seq))
     }
 
-    fn executor_issued(&self, record: &Record, credential: &str) -> Result<Value, RPCErrors> {
+    fn executor_issued(&self, record: &AgentExecutorRecord, credential: &str) -> Result<Value, RPCErrors> {
         let mut url = self.executor_public_base()?;
         url.set_path(AGENT_DAEMON_MANAGE_PATH);
         url.query_pairs_mut()
             .append_pair("executor_id", &record.device.executor_id);
         url.set_fragment(Some(credential));
-        Ok(
-            json!({"device": record.device, "access_url": url.as_str(), "start_command": start_command(url.as_str())}),
-        )
+        Ok(json!({
+            "device": record.device,
+            "access_url": url.as_str(),
+            "start_command": start_command(url.as_str()),
+            "windows_start_command": windows_start_command(url.as_str()),
+        }))
     }
 
     async fn open_executor_stream(&self, req: &RPCRequest) -> Result<Value, RPCErrors> {
@@ -892,7 +934,7 @@ impl ControlPanelServer {
                             let config = snapshot(&record, previous.as_ref()).await?;
                             Ok((record, config))
                         }.await;
-                        let Ok((record, config)): Result<(Record, ExecutorConfig), RPCErrors> = refreshed_config else { close_reason = "authorization_unavailable"; break; };
+                        let Ok((record, config)): Result<(AgentExecutorRecord, ExecutorConfig), RPCErrors> = refreshed_config else { close_reason = "authorization_unavailable"; break; };
                         if let Some(connection) = self.agent_daemon.connections.lock().await.get_mut(&id).filter(|connection| connection.generation == generation) { connection.config = config.clone(); }
                         let update = AgentDaemonServerMessage::Snapshot { generation, server_time_ms: now_ms(), expires_at_ms: record.device.expires_at_ms, config };
                         if send_control(&mut socket, &update).await.is_err() { break; }
@@ -1073,6 +1115,7 @@ mod tests {
             profiles: BTreeMap::from([(
                 "default".into(),
                 ExecutorProfile {
+                    baseline: None,
                     run_as: None,
                     workdir_roots: vec!["/tmp".into()],
                     env: BTreeMap::new(),
@@ -1082,6 +1125,17 @@ mod tests {
             )]),
             limits: ExecutorLimits::default(),
         }
+    }
+
+    #[test]
+    fn a_restarted_control_panel_never_sends_an_older_generation() {
+        let mut sent = configuration();
+        sent.generation = 1_000_000;
+        assert_eq!(config_generation(Some(&sent), "sha256:test", 1, 5), 1_000_000);
+        assert_eq!(config_generation(Some(&sent), "sha256:assigned", 1, 5), 1_000_001);
+        let after_restart = config_generation(None, "sha256:assigned", 1, now_ms());
+        assert!(after_restart > 1_000_001);
+        assert_eq!(config_generation(None, "sha256:test", u64::MAX, 5), u64::MAX);
     }
 
     fn connection(generation: u64) -> Connection {
@@ -1122,6 +1176,39 @@ mod tests {
             assert_eq!(output.stdout, format!("{url}\n").as_bytes());
             assert!(output.stderr.is_empty());
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_start_command_passes_the_literal_url_through_stdin() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let received = std::env::temp_dir().join(format!("executor-url-{}", uuid::Uuid::new_v4()));
+        for url in [
+            "wss://zone.example/kapi/agent-daemon/manage?executor_id=test#credential",
+            "wss://zone.example/#quote''$(echo injected)`$env:PATH\"%PATH%;echo injected\n",
+        ] {
+            let command = windows_start_command(url);
+            let producer = command
+                .strip_suffix(" | .\\buckyos_agent_daemon.exe run --url-stdin")
+                .unwrap();
+            let script = format!(
+                "{producer} | powershell.exe -NoProfile -NonInteractive -Command '[IO.File]::WriteAllText($env:RECEIVED,[Console]::In.ReadToEnd())'"
+            );
+            let script: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let output = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
+                .arg(STANDARD.encode(script))
+                .env("RECEIVED", &received)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let input = std::fs::read_to_string(&received).unwrap();
+            let line = input
+                .strip_suffix('\n')
+                .map(|line| line.strip_suffix('\r').unwrap_or(line));
+            assert_eq!(line, Some(url));
+        }
+        let _ = std::fs::remove_file(received);
     }
 
     #[test]

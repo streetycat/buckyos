@@ -1,7 +1,7 @@
 //! Every on-disk / on-queue structure of the Agent Session protocol.
 //!
 //! These types are the source for the reverse-written Spec and JSON Schemas
-//! (L6, `doc/opendan/protocol/`). Within one schema version keep field names
+//! (L6, `design/opendan/protocol/`). Within one schema version keep field names
 //! stable and add fields only with `#[serde(default)]`; a rename or a change
 //! of meaning bumps the schema version (beta 2.2: older versions are refused,
 //! no aliases).
@@ -82,9 +82,6 @@ pub fn json_schemas() -> Vec<(&'static str, serde_json::Value)> {
         ("workspace_record", s::<workspace::WorkspaceRecord>()),
         ("runtime_descriptor", s::<runtime::RuntimeDescriptor>()),
         ("runtime_record", s::<runtime::RuntimeRecord>()),
-        ("user_input_request", s::<input::UserInputRequest>()),
-        ("user_input_answer", s::<input::UserInputAnswer>()),
-        ("ask_notify", s::<input::AskNotify>()),
         ("goal", s::<goal::GoalDefinition>()),
         ("goal_change", s::<goal::GoalChange>()),
         ("goal_state", s::<goal::GoalState>()),
@@ -92,5 +89,8 @@ pub fn json_schemas() -> Vec<(&'static str, serde_json::Value)> {
         ("goal_schedule", s::<goal::GoalSchedule>()),
         ("goal_result", s::<goal::GoalResult>()),
         ("goal_opendan_extension", s::<goal::OpendanGoalExtension>()),
+        ("goal_job", s::<crate::goal_jobs::GoalJob>()),
+        ("goal_job_run", s::<crate::goal_jobs::JobRun>()),
+        ("goal_job_schedule", s::<crate::goal_jobs::JobSchedule>()),
     ]
 }

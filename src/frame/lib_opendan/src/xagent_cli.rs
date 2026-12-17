@@ -2,7 +2,7 @@
 //!
 //! The layer above xllm: xllm advances one LLMContext run to an outcome,
 //! xagent loads (or creates) an Agent Session and advances it until a Turn
-//! closes, or serves it. Design: `doc/opendan/xAgent.md`.
+//! closes, or serves it. Design: `design/opendan/xAgent.md`.
 //!
 //! The same executable is wrapped as `agent-session` in every session's
 //! `.runtime/bin`: commands run by `shell` use it to reach their session
@@ -17,7 +17,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_tool::xllm::XllmDeps;
-use agent_tool::{AgentToolResult, AgentToolStatus};
 use buckyos_api::msg_queue::MsgQueueClient;
 use crate::api::{create_session, create_sub_session, SubSessionSpec, SubWorkspace};
 use crate::bridge::{EventBridge, KEventBridge, TimerBridge};
@@ -26,7 +25,7 @@ use crate::host::goals::{GoalHost, GoalHostOptions};
 use crate::host::{run_session, serve, HostDeps, Supervisor};
 use crate::protocol::*;
 use crate::runner::{
-    BehaviorAssembler, DriveResult, RunnerOptions, StopSignal, StopWhen, SESSION_TASK_PREFIX,
+    BehaviorAssembler, DriveResult, RunnerOptions, StopSignal, StopWhen,
 };
 use crate::state::{
     connect, ActivationQuery, AgentStateClient, ConnectOptions, GoalCaller, GoalCreate,
@@ -38,7 +37,7 @@ use serde_json::{json, Value};
 const USAGE: &str = "\
 xagent — drive an Agent Session for one Turn (or keep driving it)
 
-  xagent new    --agent <did> --objective <text> [--class work|ui|self_check] [--parent <dir>]
+  xagent new    --agent <did> --objective <text> [--class work|ui] [--parent <dir>]
                 [--behavior <name>] [--cmd-skill <name>]... [--llm-context <json|@file>] [--runtime <id>] [--workspace <id>]
                 [--subscribe <spec>]... [--msg <text>] [--key <idem>]
                 [--until turn|finished|idle|outcomes:<n>] [--no-run]
@@ -47,7 +46,7 @@ xagent — drive an Agent Session for one Turn (or keep driving it)
                 [--no-bridge] [--detach-children]
   xagent serve  <session_dir|sid>... [--idle-unload <secs>] [--no-bridge]
   xagent post   <sid> (--msg <text> [--from <did>] [--attach <obj_id>[=<name>]]... [--reply-to <obj_id>] | --json <file | ->)
-  xagent ctl    <sid> (stop | decide accept|discard [--note <t>] | subscribe <spec> | unsubscribe <id>
+  xagent ctl    <sid> (stop [--scope session|turn|archive] | pause | resume [--reason <t>] | decide accept|discard [--note <t>] | subscribe <spec> | unsubscribe <id>
                        | activity [--summary <t>] [--touch <ref>]... [--clear] | perceive <text>)
   xagent status <sid> [--worklog <n>] [--report] [--run] [--events]
   xagent list   --agent <did> [--active]
@@ -56,59 +55,121 @@ xagent — drive an Agent Session for one Turn (or keep driving it)
   xagent workspace list|get|create|import|discover|check|archive|restore|unregister|set-url|runtime-impact|set-runtime ...
         (list: [--active] [--runtime <id>] [--text <text>] [--json])
         (create/import: --runtime <id> --directory <abs path on that runtime> [--url <https://project>])
-  xagent runtime list [--available] [--json] | get <id> | check <id> | baseline [--json] [--check [--overlay]]
-                 | register <id> --kind container|host_native|remote_ssh --name <n> [--description <t>] [--exec <json>] [--root <dir>]...
-                   [--baseline standard|extended]
+  xagent runtime list [--available] [--json] | get <id> | check <id> [--commands <a,b>] [--full] | ext-tools status <id> [--json]
+                   (check: reachability and platform, written to the record; --commands looks for those commands there now,
+                    --full also runs them for their versions: only printed, never kept)
+                 | register <id> --connector ssh --host <h> [--user <u>] [--port <p>] [--identity-file <f>] --name <n> [--desc <t>]
+                   --root <dir>... [--expires-at-ms <t>]   (development; owners add runtimes in the directory)
+                 | update <id> --expected-revision <n> [--name <n>] [--desc <t>] [--root <dir>]... | unregister <id> --expected-revision <n>
+                 | op <op_id>   (the record of an earlier `run`)
                  | update <id> --expected-revision <n> [--name <n>] [--description <t>] [--root <dir>]...
                  | unregister <id> --expected-revision <n>
   xagent goal   create --objective <text> [--title <t>] [--lifecycle achieve|maintain] [--achieved-when <t>]
                        [--healthy-state <t>] [--distance <t>] [--constraint <t>]... [--skill <name>[=<ref>]]...
-                       [--workspace <id>] [--path <p>]... [--object <o>]... [--every <secs>] [--min-interval <secs>]
+                       [--workspace <id>] [--path <p>]... [--object <o>]... [--every <secs> | --cron <expr> [--timezone <iana>]]
+                       [--check <script.ts>] [--min-interval <secs>] [--guarantee <secs ≥ 3600, 0 = off>]
                        [--start] [--behavior <b>] [--budget <json|@file>] [--key <idem>] [--json <request|@file>]
   xagent goal   list | show [<id>] [--state] [--activations <n>] [--changes <n>] [--revisions] [--epochs] [--schedule]
-  xagent goal   revise <id> --expected-revision <n> [--objective ..] [--title ..] [--every ..] [--budget <json>]
-                       [--json <patch|@file>] [--reason <t>]
+  xagent goal   revise <id> --expected-revision <n> [--objective ..] [--title ..] [--lifecycle ..] [--achieved-when ..]
+                       [--healthy-state ..] [--distance ..] [--constraint <t>]... (the new list) [--skill <name>[=<ref>]]... (added)
+                       [--workspace <id>|none] [--path <p>]... [--object <o>]... [--every ..|--cron ..] [--timezone ..]
+                       [--min-interval <secs>] [--guarantee <secs>] [--budget <json>] [--json <patch|@file>] [--reason <t>]
+  xagent goal   check show [<id>] [--version <n>] | run [<id>] [--script <file.ts>]
+                | run --script <file.ts> [--every <secs> | --cron <expr>] [--timezone <iana>] [--workspace <id>] [--path <p>]...
+                       (a script tried out before its goal exists)
+                | set [<id>] [--script <file.ts> | --restore | --clear] [--every <secs> | --cron <expr>] [--timezone <iana>]
+                       [--context fresh|carry] [--reason <t>]   (the check script, its timetable, what an activation reads of
+                       the earlier ones; a goal session changes its own)
+  xagent goal   stats [<id>] [--periods <n, default 7>]   (what it did and spent, period by period)
+  xagent goal   job put <job_id> --dir <program dir> --command '<program> <args>' (--every <secs ≥ 300> | --cron <expr> [--timezone <iana>])
+                       [--timeout <secs ≤ 600, default 300>] [--title <t>]
+                | list | show <job_id> [--runs <n>] | run <job_id> [--wait [<secs>]] | log <job_id> [--run <run_id>]
+                | enable <job_id> | disable <job_id> | rollback <job_id> [--to <version>] | rm <job_id>      [--goal <id>]
+                       (programs the host runs on a timetable for the goal, as the agent, without an inference)
   xagent goal   pause|resume|archive [<id>] [--reason <t>] | achieved [<id>] --evidence <t>
   xagent goal   reopen <id> --reason <t> [--fresh-state] | restart <id> --reason <t> [--carry-state]
   xagent goal   activate <id> [--reason <t>] | post <id> --msg <t>
-  xagent goal   skills add <name>[=<ref>] [--note <t>] | skills remove <name>     (inside a goal session)
+  xagent goal   skills add <name>[=<ref>] [--note <t>] | skills remove <name>     (inside a goal session; a name without
+                       a ref takes the installed goal skill of that name, `skill list --kind goal`)
   xagent goal   serve [--llm-context <json|@file>] [--idle-unload <secs>]      (host the agent's goals and sessions)
   xagent schema <dir>
 
   <spec> = active|semi:object:<id>[#<event>] | semi:session:<sid>[:watch=f1,f2] | active|semi:timer:<name>
 
   inside a session's shell (as `agent-session`; the session comes from the environment):
-  ctl activity ... | ctl perceive <text> | recall <tag>... | note <text> | sessions [--active] [--children] [--json]
-  read-session <sid> [--report] [--worklog <n>] | artifact head <aid> | artifact list
-  create-worksession --objective <t> [--msg <t>]... [--attach <obj_id>[=<name>]]... [--context recent:<n>|none]
+  ctl activity ... | ctl perceive <text> | sessions [--active | --finished <n>] [--children] [--json]
+  recall <word|tag>... [--object <path>]... [--alias <name>]... [--limit <n>] [--json] | recall --read <ref> [--json]
+  read-session <sid> [--report] [--worklog <n>] | read-session <sid> [--turn <n>] [--after|--before <cursor>] [--limit <n>] | artifact head <aid> | artifact list
+  create-worksession --title <t> --objective <t|@file> [--msg <t|@file>]... [--attach <obj_id>[=<name>]]... [--context recent:<n>|none]
         [--class <c>] [--behavior <b>] [--cmd-skill <name>]... [--workspace inherit|none|<id>] [--runtime inherit|<id>]
-        [--report final|progress|none] [--interactive] [--wait [--wait-ms <ms>]]
-        (--cmd-skill: up to 8 manuals from `skill list`, fixed for the session's life; none given: a work
-         session inherits its parent work's, a conversation's or a goal's are not inherited)
-  skill list [--kind cmd|goal] [--json] | skill install <x.pikg | dir> [--replace] | skill remove <name> [--kind cmd|goal]
-  wait <sid> [--wait-ms <ms>] | post <sid> --msg <t>
+        [--model <llm usecase>] [--report final|progress|none] [--interactive]
+        (--title: a short name of the work, at most 60 chars, shown where the work is listed;
+         --cmd-skill: up to 8 manuals from `skill list`, fixed for the session's life; none given: a work
+         session inherits its parent work's, a conversation's or a goal's are not inherited;
+         --model: the LLM usecase it runs on (llm.code, llm.write, …; `buckyos ai routing`), never inherited;
+         none given: its behavior's; a plan keeps llm.plan and chooses its Todos'; its end comes back as input)
+  skill list [--kind work|plan|goal] [--scope ui|work] [--all] [--stats] [--json]   (a skill package the owner asks for: `buckyos skill install|uninstall`; disabling, drafts, a high-risk package: the owner's — Skills page or `buckyos skill`)
+  skill revise <name> --file <new SKILL.md> --reason <why> [--kind work|plan|goal]   rewrite the text of a manual that is not a package's; the old text is kept
+  skill add <name> --file <SKILL.md> --reason <why>   a new work manual of the agent's own (the self improvement goal and the work it sends)
+  skill status [--json]   each work manual: scope, platforms, off, and the extension package each of its commands comes from (installed or not)
+  sync list | get <task_id> | enable|disable|delete <task_id>
+  sync put <task_id> --title <t> --program <file.ts> --every <secs ≥ 900> [--hosts <h1,h2>] [--inputs <json|@file>] [--secret <NAME>]...
+  sync try <task_id> [--program <file.ts>] [--hosts <h1,h2>] [--inputs <json|@file>] [--secret <NAME>]...
+  sync run <task_id> [--wait <secs ≤ 120, default 120>]
+        the agent's sync tasks, the programs behind AI Workspace data sources (manual aiworkspace_sync): `put` installs or
+        changes one (a changed program raises its version; it then runs every --every seconds); `try` runs the task, or
+        the draft given, once and writes nothing; `run` syncs now. Credentials are entered by the owner, never here.
+        (run / try exit 0 succeeded, 1 failed, 3 still running)
+  post <sid> --msg <t>
   todo add <title> (--content <t> | --content - | --content-file <path>) [--accept <criterion>]... [--scope <t>] [--evidence <t>]... [--skill <cmd_skill>]...
-           [--after <todo_id>]... [--batch <b>] [--runtime <id>] [--workspace inherit|none|<id>] [--behavior <b>]
-           (a serial Todo: PLAN/DO's next_behavior = do runs it, in its own work session when it names another runtime or
-            workspace; `todo dispatch` starts it as a work session of its own (default behavior work_simple), in order)
-  todo explore <title> --content <t> [same options] [--class <c>]  (add + dispatch at once as an exploration sub session)
-  todo dispatch <todo_id> [--behavior <b>] [--class <c>]  (keeps the Todo's mode: a serial Todo starts only when no other
-           serial Todo runs, every result is reviewed and its --after Todos are accepted; an exploration starts at once;
-           the behavior is kept for later attempts) | todo list [--json] | todo show <todo_id> [--report]
-  todo review <todo_id> (--accept | --reject | --need-evidence) --reason <t> [--followup <todo_id>]...
+           [--after <todo_id>|none]... [--batch <b>] [--runtime <id>] [--workspace inherit|none|<id>] [--model <llm usecase>] [--behavior <b>]
+           (work in a work session of its own, default behavior work_simple; without --after it runs after the latest
+            Todo that is not cancelled; it starts by itself as soon as every Todo it runs after completed)
+  todo explore <title> --content <t> [same options]  (a read-only investigation, behavior explore; no prerequisite unless --after)
+  todo update <todo_id> --reason <t> [--title <t>] [--content <t> | --content -] [--accept <c>]... [--clear-accept] [--scope <t>]
+           [--evidence <t>]... [--after <todo_id>|none]... [--runtime <id>] [--workspace inherit|none|<id>] [--model <usecase>|default] [--skill <s>]...
+           (a running Todo's work session gets the update as its next input; --after / --runtime / --workspace / --model /
+            --skill only while no attempt runs)
+  todo pause|resume|stop <todo_id> --reason <t>   (its work session: no more inference / on from its checkpoint / stopped)
+  todo list [--json] | todo show <todo_id> [--report]
   todo cancel <todo_id> --reason <t> | todo clean --reason <t> | todo retry <todo_id> --reason <t>
-  ask-user <question> [--option <id>=<label>]... [--allow-text]   (ui sessions: the result is the user's next message)
   copy --from <end> --to <end> [--replace] | copy status|cancel <transfer_id> | copy list
         <end> = session:<path> | workspace:<path> | <runtime_id>:<absolute path>; one regular file between the session's
         runtimes, verified by hash and committed by rename; an existing target only with --replace
         (exit 0 committed, 1 failed, 4 cancelled)
-  task state|wait|cancel <task_id> [--wait-ms <ms>]   (a shell command that continued as a task, in the run that started it;
-        wait: default 25s, max 30 min — give the shell call a larger wait_ms; exit 0 running/finished, 1 failed, 2 unknown)
-  runtime list [--available] [--json] | get <id> | check <id> | baseline [--json] | workspace ...
+  run --runtime <runtime_id|workspace> [--cwd <abs dir on it>] [--timeout <secs>] -- <command...>
+        one command on another runtime of this agent (only from a session whose working runtime is the private one);
+        `workspace` runs in the session's workspace directory, a runtime id needs --cwd inside its granted roots;
+        several words are a command and its arguments (-- sh -c 'a; b'), one word is a line for that shell (-- 'a | b');
+        the target's own PATH and shell; output and exit code come back as they are (exit 124: timed out)
+  task state|cancel <task_id>   (a task of the run this command runs in, e.g. a shell command that continued as a task;
+        its end comes back to the session as input on its own — nothing waits for it; exit 0 running/finished, 1 failed, 2 unknown)
+  runtime list [--available] [--json] | get <id> | check <id> | workspace ...
         (workspace list, runtime list and sessions: readable text by default; --json for structured output)
-  goal ... (ui sessions: create / show / post / pause / resume / archive / reopen / restart / activate;
-            goal sessions: show / skills add|remove / achieved --evidence / archive --reason)
-  notify send --title <t> [--message <text>] [--level quiet|normal|timely|urgent] [--expires-in <dur>] [--key <k>]
+  goal ... (ui sessions, and the work a ui session started itself: create / revise / check set / show / post / pause / resume /
+            archive / reopen / restart / activate; the owner's own conversations revise any goal that is not built in;
+            goal sessions: show / stats / skills add|remove / check show|run|set / achieved --evidence / archive --reason)
+  goal job put <job_id> --dir <dir> --command '<program> <args>' (--every <secs ≥ 300> | --cron <expr> [--timezone <iana>])
+        [--timeout <secs ≤ 600>] [--title <t>] [--goal <id>]   install a program the host runs for a goal, with no inference: the
+        directory is copied, every put is a new version, a new version runs at once. In the command `{dir}` is the installed
+        directory (a program in it goes by its name); the working directory is the job's own `data`, which upgrades leave alone.
+        Exit 0 is ok; the last line of stdout may be JSON {summary, kind: transient|auth|program|budget, metrics}.
+  goal job list | show <job_id> | run <job_id> [--wait [<secs>]] | log <job_id> [--run <run_id>] | enable | disable <job_id>
+        | rollback <job_id> [--to <n>] | rm <job_id>   [--goal <id>; default: the calling goal session's]
+  goal stats [--periods <n>]   per statistics period: activations and their decisions, tokens (yours, your work's, per
+        activation), checks true / false / error, what the gate skipped
+  goal check run [--script <file.ts>]   run the check script (or a draft) the way the host does: same Deno, read and
+        network only, same ctx and state; nothing is recorded. Test a script with it before `goal check set`.
+        Without a goal (a work that will create one): --script with --every | --cron, --timezone, --workspace, --path.
+  goal check set [--script <file.ts> | --restore | --clear] [--every <secs ≥ 60> | --cron <expr>] [--timezone <iana>]
+        [--context fresh|carry] --reason <t>
+        the script each scheduled check runs (`export default async function check(ctx, state)` returning
+        {run, reason?, state?, notify?: {title, message?, url?, level?}}; the host sends `notify` without an
+        inference) and how often; `--restore` goes back to the package's script of a built-in goal;
+        `--context`: whether your next activations start with their header alone (fresh) or with the history of the earlier ones (carry)
+  notify send --title <t> [--message <text>] [--url <link>] [--level quiet|normal|timely|urgent] [--expires-in <dur>] [--key <k>]
+         (tell the user something; the system picks the channel. --url: where opening it lands, e.g. a page or
+          app made for this; something the user must answer goes in a goal's `questions`, not here)
   notify list [--open] [--any-source] [--session <sid>] [--goal <id>] | show <notify_id>
   notify answer <notify_id> (--option <value> | --text <t>) | ack <notify_id> | cancel <notify_id> [--reason <r>]
          (answer / ack: on the user's behalf, for a notification the user answered in this conversation;
@@ -164,8 +225,7 @@ impl From<OpenDanError> for Fail {
             | OpenDanError::Unregistered(_)
             | OpenDanError::Bind(_)
             | OpenDanError::RuntimeMismatch { .. }
-            | OpenDanError::RecoveryBlocked(_)
-            | OpenDanError::SessionReadonly { .. } => 6,
+            | OpenDanError::RecoveryBlocked(_) => 6,
             _ => 1,
         };
         Fail {
@@ -468,7 +528,7 @@ fn parse_subscription(spec: &str) -> R<Subscription> {
         }
         "object" => {
             let (object, event) = rest.split_once('#').unwrap_or((rest, ""));
-            // Events of an object are its kevents in this Zone (doc/key url.md §7): an `obj://` URL, kept in its
+            // Events of an object are its kevents in this Zone (design/key url.md §7): an `obj://` URL, kept in its
             // canonical form; another Zone's objects have no event channel here yet.
             let object = buckyos_api::parse_object_url(object)
                 .map_err(|e| bad(format!("`{spec}`: {e}")))?
@@ -597,6 +657,7 @@ fn host(c: &Ctx, a: &Args) -> R<HostDeps> {
             std::env::current_exe().ok().as_deref().and_then(std::path::Path::parent),
         ),
         app_tools: Vec::new(),
+        context_windows: None,
         options,
         max_child_concurrency: max_children,
         bridges,
@@ -606,6 +667,7 @@ fn host(c: &Ctx, a: &Args) -> R<HostDeps> {
         notify: crate::notify::StateNotify::of(c.agent.clone()),
         share: None,
         runtime_id: a.get("runtime"),
+        notifier: None,
     })
 }
 
@@ -633,7 +695,7 @@ fn exit_code(r: &DriveResult) -> i32 {
         DriveResult::Error { error, .. } => {
             match error.get("kind").and_then(Value::as_str).unwrap_or_default() {
                 "invalid_argument" | "channel" | "json" => 2,
-                "session_readonly" | "runtime_mismatch" | "bind_failed" | "recovery_blocked" => 6,
+                "runtime_mismatch" | "bind_failed" | "recovery_blocked" => 6,
                 "input_full" | "queue_missing" => 3,
                 _ => 1,
             }
@@ -796,21 +858,27 @@ async fn cmd_serve(mut a: Args) -> R<i32> {
     Ok(code)
 }
 
-/// `agent-session task state|wait|cancel <task_id>`: the task tools of the
-/// run this shell command belongs to, through its task bridge.
+/// `agent-session task state|cancel <task_id>`: the task tools of the run
+/// this shell command belongs to, through its task bridge. There is no
+/// `wait`: the session follows the task and brings its end back as input
+/// (simple Work Session TODO §3.10).
+fn task_op(word: &str) -> R<agent_tool::task_bridge::TaskOp> {
+    use agent_tool::task_bridge::TaskOp;
+    match word {
+        "state" => Ok(TaskOp::State),
+        "cancel" => Ok(TaskOp::Cancel),
+        "wait" => Err(bad(
+            "there is no `task wait`: the task's end comes back to you as input with its full result; reply or go on with other work meanwhile (`task state <task_id>` checks it now)",
+        )),
+        other => Err(bad(format!("task takes state | cancel, not `{other}`"))),
+    }
+}
+
 async fn cmd_task(mut a: Args) -> R<i32> {
-    use agent_tool::task_bridge::{call, TaskBridgeRequest, TaskOp, ENV_TASK_ENDPOINT};
-    let op = match a.next("state | wait | cancel")?.as_str() {
-        "state" => TaskOp::State,
-        "wait" => TaskOp::Wait,
-        "cancel" => TaskOp::Cancel,
-        other => return Err(bad(format!("task takes state | wait | cancel, not `{other}`"))),
-    };
+    use agent_tool::task_bridge::{call, TaskBridgeRequest, ENV_TASK_ENDPOINT};
+    let op = task_op(&a.next("state | cancel")?)?;
     let task_id = a.next("<task_id>")?;
-    let wait_ms = a
-        .get("wait-ms")
-        .map(|v| v.parse::<u64>().map_err(|_| bad("--wait-ms takes milliseconds")))
-        .transpose()?;
+    let wait_ms = None;
     let endpoint = std::env::var(ENV_TASK_ENDPOINT)
         .ok()
         .filter(|e| !e.is_empty())
@@ -852,7 +920,10 @@ async fn cmd_post(mut a: Args) -> R<i32> {
     Ok(0)
 }
 
-const CTL_COMMANDS: &[&str] = &["stop", "decide", "subscribe", "unsubscribe", "activity", "perceive"];
+const CTL_COMMANDS: &[&str] = &[
+    "stop", "pause", "resume", "decide", "subscribe", "unsubscribe", "activity", "perceive",
+    "reply-mode",
+];
 
 async fn cmd_ctl(mut a: Args) -> R<i32> {
     let first = a.next("<sid> | <command>")?;
@@ -862,7 +933,7 @@ async fn cmd_ctl(mut a: Args) -> R<i32> {
             first,
         )
     } else {
-        (first, a.next("stop | decide | subscribe | unsubscribe | activity | perceive")?)
+        (first, a.next("stop | pause | resume | decide | subscribe | unsubscribe | activity | perceive | reply-mode")?)
     };
     let c = ctx(&a, None, true).await?;
     let given_key = a.get("key");
@@ -872,7 +943,17 @@ async fn cmd_ctl(mut a: Args) -> R<i32> {
             .unwrap_or_else(|| format!("{prefix}-{}", uuid::Uuid::new_v4().simple()))
     };
     let (key, command) = match cmd.as_str() {
-        "stop" => (key("stop"), ControlCommand::stop(a.get("reason"))),
+        "stop" => {
+            let scope = match a.get("scope").as_deref() {
+                None | Some("session") => StopScope::Session,
+                Some("turn") => StopScope::Turn,
+                Some("archive") => StopScope::Archive,
+                Some(s) => return Err(bad(format!("bad --scope {s} (session | turn | archive)"))),
+            };
+            (key("stop"), ControlCommand::Stop { reason: a.get("reason"), scope })
+        }
+        "pause" => (key("pause"), ControlCommand::Pause { reason: a.get("reason") }),
+        "resume" => (key("resume"), ControlCommand::Resume { reason: a.get("reason") }),
         "decide" => {
             let decision = a.next("accept|discard")?;
             if !matches!(decision.as_str(), "accept" | "discard") {
@@ -953,6 +1034,14 @@ async fn cmd_ctl(mut a: Args) -> R<i32> {
                 mentions: a.all("mention"),
             },
         ),
+        "reply-mode" => {
+            let mode = match a.next("compat | schema")?.as_str() {
+                "compat" => ReplyMode::Compat,
+                "schema" => ReplyMode::Schema,
+                other => return Err(bad(format!("reply-mode takes compat | schema, not `{other}`"))),
+            };
+            (key("reply-mode"), ControlCommand::ReplyMode { mode })
+        }
         other => return Err(bad(format!("unknown control `{other}`"))),
     };
     let input = PostedInput::control(&c.who, key, command);
@@ -985,7 +1074,8 @@ async fn cmd_status(mut a: Args) -> R<i32> {
                 .map(|r| json!({
                     "run_id": r.run_id, "status": r.status, "handover": r.handover,
                     "host_commit_pending": r.host_commit_pending, "usage": r.usage,
-                    "inflight": r.inflight.len(), "live": state.live_run.is_some(),
+                    "in_flight": sd.runs().in_flight(&id).ok().flatten().map(|c| c.call_id),
+                    "live": state.live_run.is_some(),
                 }))
                 .unwrap_or(Value::Null),
             None => Value::Null,
@@ -1091,35 +1181,153 @@ fn cmd_schema(mut a: Args) -> R<i32> {
 
 // ---- commands of a session's own shell (layer ② session tools) ----
 
+/// `recall <words>... [--object <path>]... [--alias <name>]... [--limit <n>]
+/// [--json]` and `recall --read <ref> [--json]`: the session's active Memory
+/// query (§6.3). Who asks is the session the shell belongs to (its host
+/// binds it), never an argument: what it may see is that session's.
 async fn cmd_recall(a: Args) -> R<i32> {
+    let sid = env_sid().ok_or_else(|| {
+        bad("recall runs in a session's shell ($OPENDAN_SESSION_ID): what it may see is that session's")
+    })?;
     let c = ctx(&a, None, false).await?;
-    let hints = c
-        .agent
-        .cognition()
-        .recall_hints(&crate::state::RecallQuery {
-            tags: a.pos.iter().cloned().collect(),
-            max_hints: a.num("max")?.unwrap_or(5),
-        })
-        .await?;
-    print(&hints);
+    if let Some(reference) = a.get("read") {
+        let v = c.agent.cognition().read(&sid, &reference).await?;
+        if a.has("json") {
+            print(&v);
+        } else {
+            print!("{}", render_memory_read(&v));
+        }
+        return Ok(0);
+    }
+    let words: Vec<String> = a.pos.iter().map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect();
+    // Every word is a tag too; one a tag cannot be is only text.
+    let tags: Vec<String> = words
+        .iter()
+        .filter(|w| agent_tool::agent_memory::normalize_tags(std::slice::from_ref(*w)).is_ok())
+        .cloned()
+        .collect();
+    let q = crate::memory::MemoryQuery {
+        text: Some(words.join(" ")).filter(|t| !t.is_empty()),
+        tags,
+        objects: a.all("object"),
+        aliases: a.all("alias"),
+        // Notes not yet consolidated come back too, apart (§6.3.1).
+        include_recent_perceptions: true,
+        limit: a.num("limit")?.unwrap_or(10),
+        ..Default::default()
+    };
+    let r = c.agent.cognition().query(&sid, &q).await?;
+    if a.has("json") {
+        print(&r);
+    } else {
+        print!("{}", render_query(&r));
+    }
     Ok(0)
 }
 
-async fn cmd_note(mut a: Args) -> R<i32> {
-    let text = a.next("<text>")?;
-    let c = ctx(&a, None, false).await?;
-    let note = crate::state::NotebookNote {
-        notebook_id: a.get("notebook").unwrap_or_else(|| "default".into()),
-        title: a
-            .get("title")
-            .unwrap_or_else(|| text.lines().next().unwrap_or_default().chars().take(80).collect()),
-        content: text,
-        tags: a.all("tag"),
-        session_id: env_sid(),
+/// The answer of `recall`, in the lines a batch's background uses.
+fn render_query(r: &crate::memory::QueryResult) -> String {
+    use crate::memory::{Change, ChangeKind, RecallStatus};
+    use crate::runner::memory_batch::line;
+    if let Some(note) = &r.note {
+        return format!("nothing found: {note}\n");
+    }
+    if r.status == RecallStatus::NotTriggered {
+        return "nothing to look up by: give words, tags, --object or --alias\n".into();
+    }
+    let corrections: std::collections::BTreeMap<String, String> = r
+        .corrections
+        .iter()
+        .map(|h| (h.reference.clone(), h.summary.clone()))
+        .collect();
+    let lines = |hints: &[crate::memory::Hint]| -> String {
+        hints
+            .iter()
+            .map(|h| {
+                let c = Change { kind: ChangeKind::Recalled, hint: h.clone() };
+                format!("- {}\n", line(&c, &corrections).text)
+            })
+            .collect()
     };
-    c.agent.cognition().notebook_append(&note, &c.who).await?;
-    print(&json!({ "noted": note.title }));
-    Ok(0)
+    let mut out = String::new();
+    out.push_str(&format!("cognitions ({}{}):\n", r.cognitions.len(), if r.next_cursor.is_some() { ", more with a larger --limit" } else { "" }));
+    out.push_str(&lines(&r.cognitions));
+    if r.cognitions.is_empty() {
+        out.push_str("- none found (that is not \"never said\": try other words, or --object)\n");
+    }
+    out.push_str(&format!(
+        "noted, not yet consolidated ({}; not conclusions, the consolidation may still change or drop them):\n",
+        r.recent_perceptions.len()
+    ));
+    out.push_str(&lines(&r.recent_perceptions));
+    let more = r.pending_in_scope.saturating_sub(r.recent_perceptions.len());
+    if more > 0 {
+        out.push_str(&format!("({more} more notes in range wait for consolidation and did not match)\n"));
+    }
+    for a in &r.ambiguous_aliases {
+        out.push_str(&format!(
+            "ambiguous: `{}` could be {} — ask, or pass --object\n",
+            a.alias,
+            a.candidates
+                .iter()
+                .map(|c| format!("{} ({})", c.canonical_name, c.object_id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if let Some(t) = &r.last_consolidated_at {
+        out.push_str(&format!("last consolidation: {t}\n"));
+    }
+    out.push_str("Read one in full (where it comes from, its revisions): recall --read <ref>\n");
+    out
+}
+
+/// `recall --read <ref>`: a cognition with its evidence and revisions, or a
+/// note with its state.
+fn render_memory_read(v: &crate::memory::MemoryRead) -> String {
+    use crate::memory::{Change, ChangeKind, MemoryRead};
+    use crate::runner::memory_batch::line;
+    let mut out = String::new();
+    match v {
+        MemoryRead::Cognition { cognition, provenance } => {
+            let corrections: std::collections::BTreeMap<String, String> = cognition
+                .corrections
+                .iter()
+                .map(|h| (h.reference.clone(), h.summary.clone()))
+                .collect();
+            let c = Change { kind: ChangeKind::Recalled, hint: cognition.hint.clone() };
+            out.push_str(&format!("{}\n", line(&c, &corrections).text));
+            out.push_str(&format!(
+                "status: {} (current revision {}, {})\n",
+                cognition.item.status, cognition.current_revision, cognition.current_status
+            ));
+            if !provenance.current_basis.is_empty() {
+                out.push_str("evidence:\n");
+                for b in &provenance.current_basis {
+                    out.push_str(&format!(
+                        "- {}{}{}\n",
+                        b.content,
+                        b.occurred_at.as_ref().map(|t| format!(" ({t})")).unwrap_or_default(),
+                        b.event_ref.as_ref().map(|e| format!(" [source {e}]")).unwrap_or_default()
+                    ));
+                }
+            }
+            if provenance.revisions.len() > 1 {
+                out.push_str("revisions:\n");
+                for r in &provenance.revisions {
+                    out.push_str(&format!("- @{} {} {}: {}\n", r.revision, r.status, r.noticed_at, r.statement));
+                }
+            }
+            if !provenance.absorbed.is_empty() {
+                out.push_str(&format!("consolidated from notes: {}\n", provenance.absorbed.join(", ")));
+            }
+        }
+        MemoryRead::Perception { perception } => {
+            let c = Change { kind: ChangeKind::Recalled, hint: perception.hint.clone() };
+            out.push_str(&format!("{}\n", line(&c, &Default::default()).text));
+        }
+    }
+    out
 }
 
 fn brief(e: &RegistryEntry) -> Value {
@@ -1127,9 +1335,16 @@ fn brief(e: &RegistryEntry) -> Value {
         "session_id": e.session_id, "class": e.class, "objective": e.objective,
         "run_state": e.status.run_state, "outcome": e.status.outcome,
         "acceptance": e.status.acceptance, "one_line_status": e.status.one_line_status,
-        "waiting_for": e.status.waiting_for, "pending_decision": e.status.pending_decision,
+        "needs_input": e.status.needs_input, "paused": e.status.paused,
+        "pending_decision": e.status.pending_decision,
         "parent": e.origin.as_ref().and_then(|o| o.parent_session.clone()),
     });
+    if let Some(w) = &e.workspace {
+        v["workspace"] = json!(w.workspace_id);
+    }
+    if e.status.run_state == RunState::Finished {
+        v["ended_at_ms"] = json!(e.status.updated_at_ms);
+    }
     // A UI session's objective is its design intent: whose conversation it
     // is shows in its route key, what it is about in its topic.
     if let Some(route) = &e.route_key {
@@ -1141,6 +1356,9 @@ fn brief(e: &RegistryEntry) -> Value {
     v
 }
 
+/// `sessions --finished <n>`: at most this many.
+const MAX_FINISHED: usize = 20;
+
 async fn cmd_sessions(a: Args) -> R<i32> {
     let c = ctx(&a, None, false).await?;
     let mut entries = if a.has("children") {
@@ -1151,6 +1369,18 @@ async fn cmd_sessions(a: Args) -> R<i32> {
     } else {
         c.agent.sessions().query(&RegistryQuery::default()).await?
     };
+    let finished: Option<usize> = a.num("finished")?;
+    if a.has("finished") {
+        if a.has("active") {
+            return Err(bad("--finished and --active exclude each other"));
+        }
+        let n = finished
+            .filter(|n| (1..=MAX_FINISHED).contains(n))
+            .ok_or_else(|| bad(format!("--finished takes how many (1-{MAX_FINISHED})")))?;
+        entries.retain(|e| e.status.run_state == RunState::Finished);
+        entries.sort_by_key(|e| std::cmp::Reverse(e.status.updated_at_ms));
+        entries.truncate(n);
+    }
     if a.has("active") {
         entries.retain(|e| e.status.run_state != RunState::Finished);
     }
@@ -1167,17 +1397,27 @@ async fn cmd_sessions(a: Args) -> R<i32> {
             if !e.status.one_line_status.trim().is_empty() {
                 println!("  Status: {}", inline_text(&e.status.one_line_status));
             }
+            if finished.is_some() {
+                let (at, _) = crate::runner::background::local_time(e.status.updated_at_ms, None);
+                println!("  Ended: {at}");
+            }
             if let Some(topic) = &e.status.topic {
                 println!("  Topic: {}", inline_text(&topic.title));
             }
-            if let Some(waiting) = e.status.waiting_for {
-                println!("  Waiting for: {}", list_label(waiting));
+            if e.status.needs_input {
+                println!("  Needs input: agent-session post {} --msg <text>", e.session_id);
+            }
+            if let Some(source) = e.status.paused {
+                println!("  Paused ({})", source.as_str());
             }
             if e.status.acceptance != Acceptance::NotApplicable {
                 println!("  Acceptance: {}", list_label(e.status.acceptance));
             }
             if e.status.pending_decision.is_some() {
                 println!("  Decision needed: agent-session read-session {}", e.session_id);
+            }
+            if let Some(workspace) = &e.workspace {
+                println!("  Workspace: {}", workspace.workspace_id);
             }
             if let Some(parent) = e.origin.as_ref().and_then(|o| o.parent_session.as_deref()) {
                 println!("  Parent: {parent}");
@@ -1190,6 +1430,19 @@ async fn cmd_sessions(a: Args) -> R<i32> {
 async fn cmd_read_session(mut a: Args) -> R<i32> {
     let sid = a.next("<sid>")?;
     let c = ctx(&a, None, false).await?;
+    if a.has("turn") || a.has("after") || a.has("before") {
+        let range = crate::api::RecordRange {
+            turn: a.num("turn")?,
+            after: a.num("after")?,
+            before: a.num("before")?,
+            limit: a.num("limit")?.unwrap_or(20),
+        };
+        if range.turn == Some(0) || (range.after.is_some() && range.before.is_some()) {
+            return Err(bad("read-session takes --turn <n ≥ 1> and one of --after / --before"));
+        }
+        print(&crate::api::read_session_records(c.agent.as_ref(), &sid, &range).await?);
+        return Ok(0);
+    }
     let n: usize = a.num("worklog")?.unwrap_or(0);
     // The agent's own side: `agent_access = status_only` is honoured.
     print(&crate::read_session(c.agent.as_ref(), &sid, true, a.has("report"), n).await?);
@@ -1208,64 +1461,19 @@ async fn cmd_artifact(mut a: Args) -> R<i32> {
     Ok(0)
 }
 
-/// A tool result the `shell` tool forwards as the call's own result:
-/// `Pending` with the task id of the sub session being waited for.
-fn pending_on_session(tool: &str, sid: &str, wait_ms: Option<u64>) -> AgentToolResult {
-    let mut details = json!({ "session_id": sid, "status": "waiting" });
-    if let Some(ms) = wait_ms {
-        details["until_ms"] = json!(crate::now_ms() + ms);
+/// A simple work a conversation starts takes the user's additions while it
+/// runs.
+async fn simple_of_a_conversation(c: &Ctx, a: &Args, parent: &str) -> R<bool> {
+    if a.get("behavior").as_deref() != Some(crate::todos::WORK_BEHAVIOR)
+        || c.channels.queue_client().is_none()
+    {
+        return Ok(false);
     }
-    let mut r = AgentToolResult::from_details(details)
-        .with_tool(tool)
-        .with_status(AgentToolStatus::Pending);
-    // The deadline the session's run waits until (whole seconds).
-    r.check_after = wait_ms.map(|ms| ms.div_ceil(1000).max(1));
-    r.task_id = Some(format!("{SESSION_TASK_PREFIX}{sid}"));
-    r.summary = format!("waiting for sub session {sid}");
-    r
-}
-
-/// `ask-user`: a question to the user. The result is `Pending` on
-/// `userinput:<call_id>`; the session sends the question and fills the
-/// call with the user's next message.
-fn cmd_ask_user(mut a: Args) -> R<i32> {
-    if env_sid().is_none() {
-        return Err(bad("ask-user runs inside a session ($OPENDAN_SESSION_ID)"));
-    }
-    let call_id = env_call_id()
-        .ok_or_else(|| bad("ask-user is a tool call of the session's run ($XLLM_CALL_ID); run it as a shell command of the run"))?;
-    let question = a.next("the question")?;
-    let options = a
-        .all("option")
-        .into_iter()
-        .map(|o| match o.split_once('=') {
-            Some((id, label)) => Ok(UserInputOption {
-                id: id.trim().to_string(),
-                label: label.trim().to_string(),
-            }),
-            None => Err(bad(format!("bad --option {o} (<id>=<label>)"))),
-        })
-        .collect::<R<Vec<_>>>()?;
-    let request = UserInputRequest {
-        question,
-        input: UserInputSpec {
-            kind: if options.is_empty() {
-                UserInputKind::Text
-            } else {
-                UserInputKind::Choice
-            },
-            options,
-            allow_text: a.has("allow-text"),
-        },
-    };
-    request.validate().map_err(bad)?;
-    let mut r = AgentToolResult::from_details(serde_json::to_value(&request)?)
-        .with_tool("ask-user")
-        .with_status(AgentToolStatus::Pending);
-    r.task_id = Some(format!("{USER_INPUT_TASK_PREFIX}{call_id}"));
-    r.summary = "waiting for the user's answer".into();
-    print(&r);
-    Ok(0)
+    Ok(c.agent
+        .sessions()
+        .lookup(parent)
+        .await?
+        .is_some_and(|e| e.kind == SessionKind::Ui))
 }
 
 async fn cmd_create_worksession(a: Args) -> R<i32> {
@@ -1302,14 +1510,34 @@ async fn cmd_create_worksession(a: Args) -> R<i32> {
         Some("none") => ReportMode::None,
         Some(s) => return Err(bad(format!("bad --report {s} (final | progress | none)"))),
     };
-    let wait = a.has("wait");
-    if wait && report == ReportMode::None {
-        // Waiting is hearing the end.
-        return Err(bad("--wait waits for the sub session's end; it cannot be combined with --report none"));
+    if a.has("wait") {
+        return Err(bad(
+            "there is no --wait: the sub session's end (or what it needs) comes back to you as input; reply without tool calls to end this Turn meanwhile",
+        ));
     }
+    let title = a
+        .get("title")
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| bad("missing --title (a short name of the work)"))?;
+    // A long text is written to a file first and passed as `@<path>` (prompt
+    // review TODO P1-5): a shell argument invites telegram style.
+    let text_arg = |flag: &str, v: &str| -> R<String> {
+        match v.strip_prefix('@') {
+            Some(path) => std::fs::read_to_string(path).map_err(|e| {
+                bad(format!("--{flag} @{path}: cannot read {path}: {e} (a value starting with @ names a file)"))
+            }),
+            None => Ok(v.to_string()),
+        }
+    };
+    let objective = text_arg("objective", &a.get("objective").ok_or_else(|| bad("missing --objective"))?)?;
+    if objective.trim().is_empty() {
+        return Err(bad("--objective is empty"));
+    }
+    let msgs = a.all("msg").iter().map(|m| text_arg("msg", m)).collect::<R<Vec<_>>>()?;
     let sub = SubSessionSpec {
-        objective: a.get("objective").ok_or_else(|| bad("missing --objective"))?,
-        msgs: a.all("msg"),
+        objective,
+        title: Some(title),
+        msgs,
         attachments: a
             .all("attach")
             .into_iter()
@@ -1328,17 +1556,17 @@ async fn cmd_create_worksession(a: Args) -> R<i32> {
             Some(id) => SubWorkspace::Id(id.to_string()),
         },
         runtime_id: a.get("runtime").filter(|r| r != "inherit"),
+        model: a.get("model"),
         report,
         interactive: a.has("interactive"),
+        queued: false,
+        reads_messages: simple_of_a_conversation(&c, &a, &parent).await?,
         call,
         key: a.get("key"),
     };
     let sd = create_sub_session(c.agent.as_ref(), &c.who, &parent, sub, c.channels.as_ref()).await?;
-    if wait {
-        print(&pending_on_session("create-worksession", sd.sid(), a.num("wait-ms")?));
-    } else {
-        print(&json!({ "session_id": sd.sid(), "status": "created", "path": sd.path() }));
-    }
+    let model = sd.config()?.session.model;
+    print(&json!({ "session_id": sd.sid(), "status": "created", "path": sd.path(), "model": model }));
     Ok(0)
 }
 
@@ -1408,70 +1636,259 @@ fn cmd_skills_arg(a: &Args, flag: &str) -> Option<Vec<String>> {
 fn skill_kind(a: &Args) -> R<Option<SkillKind>> {
     match a.get("kind").as_deref() {
         None => Ok(None),
-        Some("cmd") => Ok(Some(SkillKind::Cmd)),
-        Some("goal") => Ok(Some(SkillKind::Goal)),
-        Some(k) => Err(bad(format!("bad --kind {k} (cmd | goal)"))),
+        Some(k) => SkillKind::parse(k).map(Some).ok_or_else(|| bad(format!("bad --kind {k} (work | plan | goal)"))),
     }
 }
 
-/// `skill list [--kind cmd|goal] [--json]` / `skill install <x.pikg | dir> [--replace]`
-/// / `skill remove <name> [--kind cmd|goal]`: the agent's skills. A new
-/// session takes the manuals installed when it is created; running sessions
-/// keep theirs.
+/// `skill list [--kind work|plan|goal] [--scope ui|work] [--all] [--stats] [--json]` / `skill status` /
+/// `skill revise` / `skill add`: the agent's skills. Installing, removing, disabling and the UI set are the owner's (the Skills page,
+/// `buckyos skill …`). A new session takes the manuals as they are when it is created; running sessions keep theirs.
+async fn cmd_skill_status(c: &Ctx, a: &Args) -> R<i32> {
+    let report = c.agent.behaviors().skills_status().await?;
+    if a.has("json") {
+        print(&report);
+        return Ok(0);
+    }
+    for skill in report["skills"].as_array().cloned().unwrap_or_default() {
+        println!("{}", skill_status_line(&skill));
+    }
+    Ok(0)
+}
+
+/// One skill of `skill status`: scope, platforms (when declared), off, and where each command comes from.
+fn skill_status_line(skill: &serde_json::Value) -> String {
+    let mut line = format!("{:<24} [{}]", skill["name"].as_str().unwrap_or(""), skill["scope"].as_str().unwrap_or("work"));
+    let platforms: Vec<&str> = skill["platforms"].as_array().map(|p| p.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+    if !platforms.is_empty() {
+        line.push_str(&format!(" platforms: {}", platforms.join(", ")));
+    }
+    if let Some(why) = skill["off"].as_str() {
+        line.push_str(&format!(" — OFF: {why}"));
+    }
+    let commands: Vec<String> = skill["commands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            let name = c["command"].as_str().unwrap_or("");
+            match c["package"].as_str() {
+                Some(package) if c["installed"] == true => format!("{name} ({package})"),
+                Some(package) => format!("{name} ({package}, not installed)"),
+                None => format!("{name} (no extension package provides it)"),
+            }
+        })
+        .collect();
+    if !commands.is_empty() {
+        line.push_str(&format!(" — commands: {}", commands.join(", ")));
+    }
+    line
+}
+
 async fn cmd_skill(mut a: Args) -> R<i32> {
-    let sub = a.next("list | install | remove")?;
+    let sub = a.next("list | status | revise | add")?;
     let c = ctx(&a, None, false).await?;
     match sub.as_str() {
+        "status" => return cmd_skill_status(&c, &a).await,
         "list" => {
-            let skills = c.agent.behaviors().skills(skill_kind(&a)?).await?;
+            let scope = match a.get("scope").as_deref() {
+                None => None,
+                Some("ui") => Some(true),
+                Some("work") => Some(false),
+                Some(s) => return Err(bad(format!("bad --scope {s} (ui | work)"))),
+            };
+            let skills: Vec<SkillMeta> = c
+                .agent
+                .behaviors()
+                .skills(skill_kind(&a)?)
+                .await?
+                .into_iter()
+                .filter(|s| a.has("all") || s.enabled)
+                .filter(|s| match scope {
+                    None => true,
+                    Some(ui) => s.kind == SkillKind::Work && if ui { s.scope.ui() } else { s.scope.work() },
+                })
+                .collect();
             if a.has("json") {
                 print(&skills);
                 return Ok(0);
             }
             if skills.is_empty() {
-                println!("no skills installed");
+                println!("no skills");
             }
             for s in &skills {
-                let mut line = format!("{}  [{}] {}", s.name, s.kind.as_str(), s.description);
-                if s.baseline != buckyos_api::RuntimeBaseline::Standard || !s.platforms.is_empty() {
-                    line.push_str(&format!(" — needs: {} environment", s.baseline.as_str()));
-                    if !s.platforms.is_empty() {
-                        line.push_str(&format!(" on {}", s.platforms.join(", ")));
-                    }
-                }
-                if !s.requires.is_empty() {
-                    line.push_str(&format!(" — requires: {}", s.requires));
-                }
-                if !s.tools.is_empty() {
-                    line.push_str(&format!(" — commands: {}", s.tools.join(", ")));
-                }
-                if let Some(i) = &s.install {
-                    line.push_str(&format!(" — from {} {}", i.package, i.version));
-                }
-                println!("{line}");
+                println!("{}", skill_line(s, a.has("stats")));
             }
             Ok(0)
         }
-        "install" => {
-            let path = PathBuf::from(a.next("<skill package: .pikg file or directory>")?);
-            let pkg = crate::skills::read_source(&path)?;
-            let r = c.agent.behaviors().install_skills(&pkg, a.has("replace"), &c.who).await?;
-            print(&r);
-            Ok(0)
-        }
-        "remove" => {
+        "revise" => {
             let name = a.next("<name>")?;
-            let kind = skill_kind(&a)?.unwrap_or(SkillKind::Cmd);
-            let m = c.agent.behaviors().remove_skill(kind, &name, &c.who).await?;
-            print(&json!({ "removed": m }));
+            let kind = skill_kind(&a)?.unwrap_or(SkillKind::Work);
+            let path = a.get("file").ok_or_else(|| bad("skill revise <name> --file <new SKILL.md> --reason <why>"))?;
+            let reason = a.get("reason").filter(|r| !r.trim().is_empty()).ok_or_else(|| bad("--reason says what the sessions that used the manual showed"))?;
+            let text = std::fs::read_to_string(&path).map_err(|e| bad(format!("{path}: {e}")))?;
+            let who = env_sid().map(|sid| format!("session:{sid}")).unwrap_or_else(|| c.who.clone());
+            let m = c.agent.behaviors().revise_skill(kind, &name, &text, &reason, &who).await?;
+            print(&json!({ "revised": m }));
             Ok(0)
         }
-        other => Err(bad(format!("unknown skill command `{other}` (list | install | remove)"))),
+        "add" => {
+            let name = a.next("<name>")?;
+            let path = a.get("file").ok_or_else(|| bad("skill add <name> --file <SKILL.md> --reason <why>"))?;
+            let reason = a.get("reason").filter(|r| !r.trim().is_empty()).ok_or_else(|| bad("--reason says which work lacked it"))?;
+            let sid = env_sid().ok_or_else(|| bad("skill add runs inside the self improvement goal's session, or work it sent"))?;
+            if !crate::goal::session_of_builtin(c.agent.as_ref(), &sid, BUILTIN_SELF_IMPROVE).await? {
+                return Err(OpenDanError::Forbidden(format!(
+                    "session {sid} may not add a manual: only the self improvement goal does; write a draft under skills_drafts/ for the owner"
+                ))
+                .into());
+            }
+            let root = c.agent.agent_root().ok_or_else(|| bad("skill add needs the AgentRoot"))?;
+            let text = std::fs::read_to_string(&path).map_err(|e| bad(format!("{path}: {e}")))?;
+            let m = crate::skills::add_local(root, &name, &text, &reason, &format!("session:{sid}"))?;
+            print(&json!({ "added": m }));
+            Ok(0)
+        }
+        "install" | "remove" => Err(bad(format!(
+            "skill {sub} is not an agent-session command: a skill package (.pikg) the owner asks for, run `buckyos --yes skill {} … --agent <agent id>` (it refuses what is the owner's: a high-risk package, a directory, a draft — tell the user to open the agent's Skills page, or to run that command themselves)",
+            if sub == "remove" { "uninstall" } else { "install" }
+        ))),
+        "disable" | "enable" | "ui" | "ui-add" | "ui-remove" => Err(bad(format!(
+            "skill {sub} is the owner's: tell the user to open the agent's Skills page, or to run `buckyos skill {} … --agent <agent id>`",
+            if sub == "ui" { "ui-add" } else { sub.as_str() }
+        ))),
+        other => Err(bad(format!("unknown skill command `{other}` (list | status | revise | add)"))),
     }
 }
 
+// ----------------------------------------------------------------------
+// sync — the agent's sync tasks (`sync.*` of its own service)
+// ----------------------------------------------------------------------
+
+/// The agent's own service: `--state-url` / `$OPENDAN_AGENT_STATE_URL` (a
+/// development host), else the zone's route to it (`/kapi/<agent_id>`) as
+/// the agent's app, with the session token its host hands the session.
+async fn agent_service(a: &Args) -> R<::kRPC::kRPC> {
+    let timeout = Duration::from_millis(crate::sync::WAIT_MAX_MS + 30_000);
+    if let Some(url) = a.env_or("state-url", crate::state::ENV_AGENT_STATE_URL) {
+        return Ok(::kRPC::kRPC::new_with_timeout(&url, None, timeout));
+    }
+    let unreachable = |why: String| Fail { code: 1, msg: format!("the agent's service is not reachable from here: {why}") };
+    crate::notify::ZoneNotify::for_session_process().await.map_err(unreachable)?;
+    let agent_id = std::env::var("BUCKYOS_APP_ID").map_err(|_| unreachable("the session token names no app".into()))?;
+    let runtime = buckyos_api::get_buckyos_api_runtime().map_err(|e| unreachable(e.to_string()))?;
+    runtime
+        .get_zone_service_krpc_client_with_default_timeout(&agent_id, Some(timeout.as_secs()))
+        .await
+        .map_err(|e| unreachable(e.to_string()))
+}
+
+/// `--program <file.ts>` (or `@file.ts`; a session on another runtime sends the text itself).
+fn program_arg(a: &Args) -> R<Option<String>> {
+    a.get("program")
+        .map(|v| match v.strip_prefix('@') {
+            Some(_) => file_or_inline(&v),
+            None if Path::new(&v).is_file() => Ok(std::fs::read_to_string(&v)?),
+            None => Ok(v),
+        })
+        .transpose()
+}
+
+/// `sync list | get | put | try | run | enable | disable | delete`: the
+/// agent's sync tasks, through its own service (which runs them).
+async fn cmd_sync(mut a: Args) -> R<i32> {
+    let sub = a.next("sync command (list | get | put | try | run | enable | disable | delete)")?;
+    let inputs = a.get("inputs").map(|v| json_arg::<Value>(&v)).transpose()?;
+    let secrets = a.has("secret").then(|| a.all("secret"));
+    let (method, params) = match sub.as_str() {
+        "list" => ("sync.list", json!({})),
+        "get" | "delete" => (if sub == "get" { "sync.get" } else { "sync.delete" }, json!({ "task_id": a.next("<task_id>")? })),
+        "enable" | "disable" => ("sync.set_enabled", json!({ "task_id": a.next("<task_id>")?, "enabled": sub == "enable" })),
+        "put" => {
+            let task_id = a.next("<task_id>")?;
+            let usage = "sync put <task_id> --title <t> --program <file.ts> --every <secs> [--hosts <h1,h2>] [--inputs <json>] [--secret <NAME>]...";
+            ("sync.put", json!({
+                "task_id": task_id,
+                "title": a.get("title").ok_or_else(|| bad(usage))?,
+                "program": program_arg(&a)?.ok_or_else(|| bad(usage))?,
+                "hosts": comma_list(&a, "hosts"),
+                "schedule": { "every_secs": a.num::<u64>("every")?.ok_or_else(|| bad(usage))? },
+                "inputs": inputs,
+                "secrets": secrets,
+            }))
+        }
+        "try" => {
+            let task_id = a.next("<task_id>")?;
+            ("sync.try", json!({
+                "task_id": task_id,
+                "program": program_arg(&a)?,
+                "hosts": a.has("hosts").then(|| comma_list(&a, "hosts")),
+                "inputs": inputs,
+                "secrets": secrets,
+            }))
+        }
+        "run" => {
+            let task_id = a.next("<task_id>")?;
+            let wait = a.num::<u64>("wait")?.unwrap_or(120).saturating_mul(1000).min(crate::sync::WAIT_MAX_MS);
+            ("sync.run", json!({ "task_id": task_id, "wait_ms": wait }))
+        }
+        other => return Err(bad(format!("unknown sync command `{other}` (list | get | put | try | run | enable | disable | delete)"))),
+    };
+    let client = agent_service(&a).await?;
+    let v = client.call(method, params).await.map_err(|e| match e {
+        ::kRPC::RPCErrors::ReasonError(text) => Fail::from(crate::state::krpc::error_from_wire(&text)),
+        other => Fail { code: 1, msg: format!("{method}: {other}") },
+    })?;
+    print(&v);
+    let status = match sub.as_str() {
+        "run" => v["run"]["status"].as_str(),
+        "try" => v["run"]["status"].as_str(),
+        _ => None,
+    };
+    Ok(match status {
+        Some("failed") => 1,
+        Some("running") => 3,
+        _ => 0,
+    })
+}
+
+/// One skill as `skill list` prints it.
+fn skill_line(s: &SkillMeta, stats: bool) -> String {
+    let kind = match (s.kind, s.scope) {
+        (SkillKind::Work, SkillScope::Ui) => "ui".to_string(),
+        (SkillKind::Work, SkillScope::UiWork) => "ui,work".to_string(),
+        (kind, _) => kind.as_str().to_string(),
+    };
+    let mut line = format!("{}  [{kind}] {}", s.name, s.description);
+    if !s.platforms.is_empty() {
+        line.push_str(&format!(" — platforms: {}", s.platforms.join(", ")));
+    }
+    if !s.requires.is_empty() {
+        line.push_str(&format!(" — requires: {}", s.requires));
+    }
+    if !s.references.is_empty() {
+        line.push_str(&format!(" — references: {}/{}/{}/ ({})", s.kind.dir(), s.name, SKILL_REFERENCES, s.references.len()));
+    }
+    if s.kind != SkillKind::Work {
+        line.push_str(&format!(" — read: $OPENDAN_AGENT_ROOT/{}", s.kind.manual(&s.name)));
+    }
+    if let Some(i) = &s.install {
+        line.push_str(&format!(" — from {} {}", i.package, i.version));
+    }
+    line.push_str(&format!(" — {} bytes", s.size));
+    if let Some(why) = s.why_off() {
+        line.push_str(&format!(" — OFF: {why}"));
+    }
+    if stats {
+        match &s.usage {
+            Some(u) => line.push_str(&format!(" — frozen {} times, last {}", u.frozen, u.last_ms)),
+            None => line.push_str(" — never frozen"),
+        }
+    }
+    line
+}
+
 // ---------------------------------------------------------------------------
-// todo — the session's TodoList (doc/opendan/Agent TodoList.md)
+// todo — the session's TodoList (design/opendan/Agent TodoList.md)
 // ---------------------------------------------------------------------------
 
 fn todo_fail(e: agent_tool::AgentToolError) -> Fail {
@@ -1497,7 +1914,35 @@ fn todo_content(a: &Args) -> R<String> {
     }
 }
 
+fn comma_list(a: &Args, name: &str) -> Vec<String> {
+    a.all(name)
+        .iter()
+        .flat_map(|v| v.split(',').map(|x| x.trim().to_string()))
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+
+/// `--after <id>...`: `None` when not given, `Some(vec![])` for `--after none`.
+fn after_arg(a: &Args) -> R<Option<Vec<String>>> {
+    let ids = comma_list(a, "after");
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    if ids.iter().any(|i| i == "none") {
+        if ids.len() > 1 {
+            return Err(bad("--after none means no prerequisite; it is not combined with todo ids"));
+        }
+        return Ok(Some(Vec::new()));
+    }
+    Ok(Some(ids))
+}
+
 fn new_todo(a: &mut Args, mode: crate::todos::TodoMode) -> R<crate::todos::NewTodo> {
+    let after = match (after_arg(a)?, mode) {
+        // An exploration runs at once unless told otherwise.
+        (None, crate::todos::TodoMode::Explore) => Some(Vec::new()),
+        (after, _) => after,
+    };
     Ok(crate::todos::NewTodo {
         title: a.next("<title>")?,
         content: todo_content(a)?,
@@ -1505,131 +1950,98 @@ fn new_todo(a: &mut Args, mode: crate::todos::TodoMode) -> R<crate::todos::NewTo
         accept: a.all("accept"),
         scope: a.get("scope"),
         evidence: a.all("evidence"),
-        skills: a
-            .all("skill")
-            .iter()
-            .flat_map(|v| v.split(',').map(|x| x.trim().to_string()))
-            .filter(|x| !x.is_empty())
-            .collect(),
-        after: a
-            .all("after")
-            .iter()
-            .flat_map(|v| v.split(',').map(|x| x.trim().to_string()))
-            .filter(|x| !x.is_empty())
-            .collect(),
+        skills: comma_list(a, "skill"),
+        after,
         batch: a.get("batch"),
         runtime_id: a.get("runtime"),
         workspace: a.get("workspace"),
+        model: a.get("model"),
         behavior: a.get("behavior"),
     })
 }
 
-/// The Todo executor the session's current context hands serial Todos
-/// over to (`next_behavior`): a behavior loop with an `[entry] todo`
-/// behavior. `None`: Todos are dispatched as sub sessions of their own and
-/// waited for with `agent-session wait` (function call loop).
-fn todo_executor(sd: &SessionDir) -> Option<String> {
-    let cfg = sd.config().ok()?;
-    let current = sd
-        .state()
-        .ok()
-        .and_then(|s| s.current_behavior)
-        .or_else(|| cfg.prompt.behavior.clone())?;
-    let behaviors = cfg.behaviors().ok()?;
-    let loop_model = behaviors
-        .get(&current)
-        .and_then(|e| e.llm_context.get("loop_model").cloned())
-        .or_else(|| cfg.prompt.llm_context.get("loop_model").cloned());
-    if loop_model.as_ref().and_then(Value::as_str) != Some("behavior") {
-        return None;
-    }
-    behaviors.into_iter().find(|(_, e)| e.todo).map(|(name, _)| name)
-}
-
-/// A Todo's `--skill` names are cmd_skills the agent has: the sub session
+/// A Todo's `--skill` names are cmd_skills the agent has: the work session
 /// that executes it takes them.
 async fn check_todo_skills(c: &Ctx, names: &[String]) -> R<()> {
     if names.is_empty() {
         return Ok(());
     }
-    crate::state::check_cmd_skill_names(names)?;
-    let installed: Vec<String> = c
-        .agent
-        .behaviors()
-        .skills(Some(SkillKind::Cmd))
-        .await?
-        .into_iter()
-        .map(|m| m.name)
-        .collect();
-    for n in names {
-        if !installed.contains(n) {
-            return Err(bad(format!(
-                "--skill {n}: the agent has no such cmd_skill (installed: {}; see `agent-session skill list`)",
-                installed.join(", ")
-            )));
-        }
+    crate::state::check_named_skills(c.agent.behaviors(), names).await.map_err(|e| bad(format!("--skill: {e}")))?;
+    Ok(())
+}
+
+/// A Todo's `--model` is an LLM usecase the Zone has a model for (checked
+/// again when its work session is created).
+async fn check_todo_model(model: Option<&str>) -> R<()> {
+    let model = crate::todos::work_model_arg(model.map(str::to_string)).map_err(|e| bad(e.to_string()))?;
+    if let Some(m) = model {
+        crate::api::check_zone_usecase(&m).await?;
     }
     Ok(())
 }
 
-fn explore_options(a: &Args) -> crate::todos::ExploreOptions {
-    let mut o = crate::todos::ExploreOptions::from_env();
-    o.behavior = a.get("behavior");
-    o.class = a.get("class");
-    o
+/// A scheduling point of a command that changed the list: every Todo that
+/// is ready now starts. What happened, for the command's output.
+async fn todo_schedule(c: &Ctx, sd: &SessionDir) -> R<Value> {
+    let mut opts = crate::todos::DispatchOptions::from_env();
+    opts.class = None;
+    let out = crate::todos::schedule(c.agent.as_ref(), &c.who, c.channels.as_ref(), sd, &opts).await?;
+    Ok(json!(out))
 }
 
-/// Dispatch with an observable result: a refusal leaves the Todo pending
-/// and says why (exit 3, the caller may wait and dispatch again).
-/// A serial Todo keeps its mode: it starts in order as a work session of
-/// its own (`dispatch_serial`); an exploration starts as one at once.
-async fn todo_dispatch(c: &Ctx, sd: &SessionDir, todo_id: &str, a: &Args) -> R<i32> {
-    use crate::todos::{store_of, TodoMode};
-    let mode = store_of(sd)
-        .load()
-        .map_err(todo_fail)?
-        .get(todo_id)
-        .map(|t| t.mode)
-        .ok_or_else(|| bad(format!("todo {todo_id}: no such todo")))?;
-    let opts = explore_options(a);
-    let dispatched = match mode {
-        TodoMode::Serial => {
-            crate::todos::dispatch_serial(c.agent.as_ref(), &c.who, c.channels.as_ref(), sd, todo_id, &opts).await
-        }
-        TodoMode::Explore => {
-            crate::todos::dispatch(c.agent.as_ref(), &c.who, c.channels.as_ref(), sd, todo_id, &opts).await
-        }
-    };
-    match dispatched {
-        Ok(d) => {
-            let note = match todo_executor(sd) {
-                Some(_) => "the sub session reports back when it finishes; end your step with a progress report to wait for it".to_string(),
-                None => format!(
-                    "wait for it with `agent-session wait {}` as a shell call of its own, then read its report with `agent-session todo show {} --report` and review it",
-                    d.child_sid, d.todo_id
-                ),
-            };
-            print(&json!({
-                "todo_id": d.todo_id, "attempt": d.attempt, "child_sid": d.child_sid,
-                "mode": mode.as_str(), "status": "running", "dispatched": true, "note": note,
-            }));
-            Ok(0)
-        }
-        Err(OpenDanError::InvalidArgument(reason)) => {
-            print(&json!({ "todo_id": todo_id, "status": "pending", "dispatched": false, "reason": reason }));
-            Ok(3)
-        }
-        Err(e) => Err(e.into()),
+/// The Todo as the command leaves it, with what this scheduling point did.
+fn todo_brief(sd: &SessionDir, id: &str, scheduled: Value) -> R<Value> {
+    let list = crate::todos::store_of(sd).load().map_err(todo_fail)?;
+    let t = list.get(id).ok_or_else(|| bad(format!("todo {id}: no such todo")))?;
+    let mut v = json!({
+        "todo_id": id, "status": t.status.as_str(), "mode": t.mode.as_str(), "after": t.after,
+        "rev": list.rev, "scheduled": scheduled,
+    });
+    if let Some(a) = t.running() {
+        v["attempt"] = json!(a.attempt);
+        v["child_sid"] = json!(a.child_sid);
     }
+    if !t.blocked_by.is_empty() {
+        v["blocked_by"] = json!(t.blocked_by);
+    }
+    if let Some(r) = &t.block_reason {
+        v["block_reason"] = json!(r);
+    }
+    Ok(v)
 }
 
-const TODO_COMMANDS: &str = "add | explore | dispatch | list | show | review | cancel | clean | retry";
+fn todo_patch(a: &Args) -> R<crate::todos::TodoPatch> {
+    let content = if a.get("content").is_some() || a.get("content-file").is_some() {
+        Some(todo_content(a)?)
+    } else {
+        None
+    };
+    let skills = comma_list(a, "skill");
+    Ok(crate::todos::TodoPatch {
+        title: a.get("title"),
+        content,
+        accept: a.all("accept"),
+        clear_accept: a.has("clear-accept"),
+        scope: a.get("scope"),
+        evidence: a.all("evidence"),
+        after: after_arg(a)?,
+        runtime_id: a.get("runtime"),
+        workspace: a.get("workspace"),
+        model: a.get("model"),
+        skills: (!skills.is_empty()).then_some(skills),
+    })
+}
+
+const TODO_COMMANDS: &str =
+    "add | explore | update | list | show | retry | cancel | clean | pause | resume | stop";
 
 /// `todo …`. Inside a session (`agent-session todo …`, $OPENDAN_SESSION_ID)
 /// every command works on that session's list — the session's tool layer is
-/// the list's writer. From outside only `list` and `show` read a list.
+/// the list's writer, and every change is a scheduling point: what is ready
+/// starts before the command returns. From outside only `list` and `show`
+/// read a list.
 async fn cmd_todo(mut a: Args) -> R<i32> {
-    use crate::todos::{store_of, ReviewVerdict, TodoMode};
+    use crate::todos::{store_of, TodoMode};
     let sub = a.next(TODO_COMMANDS)?;
     let inside = env_sid();
     let target = match (sub.as_str(), a.get("session")) {
@@ -1645,34 +2057,30 @@ async fn cmd_todo(mut a: Args) -> R<i32> {
             "todo {sub} changes a session's list: only its own runs can (inside session {target})"
         )));
     }
-    let (c, sd) = locate(&a, &target, sub == "explore" || sub == "dispatch" || sub == "retry").await?;
+    let (c, sd) = locate(&a, &target, writes).await?;
     let store = store_of(&sd);
     let now = crate::now_ms();
     match sub.as_str() {
-        "add" => {
-            let new = new_todo(&mut a, TodoMode::Serial)?;
+        "add" | "explore" => {
+            let mode = if sub == "add" { TodoMode::Serial } else { TodoMode::Explore };
+            let new = new_todo(&mut a, mode)?;
             check_todo_skills(&c, &new.skills).await?;
+            check_todo_model(new.model.as_deref()).await?;
+            let unchecked = mode == TodoMode::Serial && new.accept.is_empty();
             let id = store.update(|l| l.add(new, now)).map_err(todo_fail)?;
-            let list = store.load().map_err(todo_fail)?;
-            let note = match todo_executor(&sd) {
-                Some(executor) => format!("next_behavior = {executor} executes the next ready serial todo"),
-                None => format!(
-                    "start it with `agent-session todo dispatch {id}` once it is ready: a work session of its own; serial todos run one at a time, after the todos they run after are accepted"
-                ),
-            };
-            print(&json!({ "todo_id": id, "status": "pending", "mode": "serial", "rev": list.rev, "note": note }));
+            let scheduled = todo_schedule(&c, &sd).await?;
+            let mut brief = todo_brief(&sd, &id, scheduled)?;
+            if unchecked {
+                brief["note"] = json!(format!(
+                    "{id} has no acceptance criteria (--accept): fine when a later Todo checks its result; otherwise `todo update {id} --accept \"<criterion>\"` says what its work session must show"
+                ));
+            }
+            print(&brief);
             Ok(0)
         }
-        "explore" => {
-            let new = new_todo(&mut a, TodoMode::Explore)?;
-            check_todo_skills(&c, &new.skills).await?;
-            let id = store.update(|l| l.add(new, now)).map_err(todo_fail)?;
-            todo_dispatch(&c, &sd, &id, &a).await
-        }
-        "dispatch" => {
-            let id = a.next("<todo_id>")?;
-            todo_dispatch(&c, &sd, &id, &a).await
-        }
+        "dispatch" | "review" => Err(bad(format!(
+            "there is no `todo {sub}`: a Todo starts by itself as soon as the Todos it runs after completed, and a result is judged by a Todo of its own (`todo explore \"verify …\" --after <id>`)"
+        ))),
         "list" => {
             let list = store.load().map_err(todo_fail)?;
             if a.has("json") {
@@ -1686,11 +2094,11 @@ async fn cmd_todo(mut a: Args) -> R<i32> {
             let id = a.next("<todo_id>")?;
             let list = store.load().map_err(todo_fail)?;
             let t = list.get(&id).ok_or_else(|| bad(format!("todo {id}: no such todo")))?;
-            let mut v = json!({ "todo": t, "review": t.review_state() });
+            let mut v = json!({ "todo": t });
             if a.has("report") {
                 v["report"] = match t.latest() {
                     Some(attempt) => serde_json::to_value(
-                        crate::todos::read_report(c.agent.as_ref(), &sd, attempt).await?,
+                        crate::todos::read_report(c.agent.as_ref(), attempt).await?,
                     )?,
                     None => Value::Null,
                 };
@@ -1698,52 +2106,39 @@ async fn cmd_todo(mut a: Args) -> R<i32> {
             print(&v);
             Ok(0)
         }
-        "review" => {
+        "update" => {
             let id = a.next("<todo_id>")?;
-            let verdict = match (a.has("accept"), a.has("reject"), a.has("need-evidence")) {
-                (true, false, false) => ReviewVerdict::Accept,
-                (false, true, false) => ReviewVerdict::Reject,
-                (false, false, true) => ReviewVerdict::NeedEvidence,
-                _ => return Err(bad("todo review takes exactly one of --accept | --reject | --need-evidence")),
-            };
-            let reason = a.get("reason").ok_or_else(|| bad("missing --reason <what the report shows and why>"))?;
-            let (attempt, recorded) = store
-                .update(|l| l.review(&id, verdict, &reason, a.all("followup"), Some(c.who.clone()), now))
+            let reason = a.get("reason").ok_or_else(|| bad("missing --reason <why the todo changes>"))?;
+            let patch = todo_patch(&a)?;
+            check_todo_model(patch.model.as_deref()).await?;
+            let out = store
+                .update(|l| l.update(&id, patch, &reason, Some(c.who.clone()), now))
                 .map_err(todo_fail)?;
-            let list = store.load().map_err(todo_fail)?;
-            let child = list
-                .get(&id)
-                .and_then(|t| t.attempt(attempt))
-                .and_then(|x| x.child_sid.clone());
-            // An exploration's acceptance is its sub session's too.
-            let mut out = json!({ "todo_id": id, "attempt": attempt, "verdict": verdict, "recorded": recorded });
-            if let Some(child) = child {
-                let decision = match verdict {
-                    ReviewVerdict::Accept => Some("accept"),
-                    ReviewVerdict::Reject => Some("discard"),
-                    ReviewVerdict::NeedEvidence => None,
-                };
-                if let Some(decision) = decision {
-                    match crate::api::decide_unqueued(c.agent.as_ref(), &c.who, &child, decision, Some(&reason)).await {
-                        Ok(acc) => out["acceptance"] = json!({ "session_id": child, "acceptance": acc }),
-                        Err(e) => {
-                            out["acceptance_error"] = json!(format!(
-                                "the review is recorded; the acceptance of {child} was not written ({e}): run the same review again"
-                            ));
-                            print(&out);
-                            return Ok(5);
-                        }
-                    }
+            let mut told = Value::Null;
+            if let Some((attempt, child)) = &out.running {
+                let list = store.load().map_err(todo_fail)?;
+                if let Some(t) = list.get(&id) {
+                    crate::todos::post_update(c.agent.as_ref(), &c.who, &sd, t, child, *attempt, &out, &reason)
+                        .await?;
+                    told = json!(child);
                 }
             }
-            print(&out);
+            let scheduled = todo_schedule(&c, &sd).await?;
+            let mut v = todo_brief(&sd, &id, scheduled)?;
+            v["changed"] = json!(out.changed);
+            if !told.is_null() {
+                v["told"] = told;
+                v["note"] = json!("its work session takes the update in as its next input");
+            }
+            print(&v);
             Ok(0)
         }
         "cancel" => {
             let id = a.next("<todo_id>")?;
             let reason = a.get("reason").ok_or_else(|| bad("missing --reason"))?;
             store.update(|l| l.cancel(&id, &reason, now)).map_err(todo_fail)?;
-            print(&json!({ "todo_id": id, "status": "cancelled" }));
+            let scheduled = todo_schedule(&c, &sd).await?;
+            print(&todo_brief(&sd, &id, scheduled)?);
             Ok(0)
         }
         "clean" => {
@@ -1756,29 +2151,57 @@ async fn cmd_todo(mut a: Args) -> R<i32> {
             let id = a.next("<todo_id>")?;
             let reason = a.get("reason").ok_or_else(|| bad("missing --reason <what the new attempt must do differently>"))?;
             store.update(|l| l.retry(&id, &reason, now)).map_err(todo_fail)?;
-            let mode = store.load().map_err(todo_fail)?.get(&id).map(|t| t.mode);
-            if mode == Some(TodoMode::Explore) {
-                return todo_dispatch(&c, &sd, &id, &a).await;
-            }
-            let note = match todo_executor(&sd) {
-                Some(executor) => format!("next_behavior = {executor} runs it again as a new attempt"),
-                None => format!("start the new attempt with `agent-session todo dispatch {id}`"),
+            let scheduled = todo_schedule(&c, &sd).await?;
+            print(&todo_brief(&sd, &id, scheduled)?);
+            Ok(0)
+        }
+        "pause" | "resume" | "stop" => {
+            let id = a.next("<todo_id>")?;
+            let reason = a.get("reason").ok_or_else(|| bad(format!("missing --reason <why {sub}>")))?;
+            let (attempt, child) = match sub.as_str() {
+                "stop" => {
+                    let list = store.load().map_err(todo_fail)?;
+                    let t = list.get(&id).ok_or_else(|| bad(format!("todo {id}: no such todo")))?;
+                    let a = t.running().filter(|a| a.child_sid.is_some()).ok_or_else(|| {
+                        bad(format!("todo {id} is {}: only a running todo is stopped", t.status.as_str()))
+                    })?;
+                    (a.attempt, a.child_sid.clone().unwrap_or_default())
+                }
+                _ => match store
+                    .update(|l| l.mark_paused(&id, sub == "pause", now))
+                    .map_err(todo_fail)?
+                {
+                    Some(found) => found,
+                    None => {
+                        print(&json!({ "todo_id": id, "unchanged": format!("already {sub}d") }));
+                        return Ok(0);
+                    }
+                },
             };
-            print(&json!({ "todo_id": id, "status": "pending", "note": note }));
+            let command = match sub.as_str() {
+                "pause" => ControlCommand::Pause { reason: Some(reason.clone()) },
+                "resume" => ControlCommand::Resume { reason: Some(reason.clone()) },
+                _ => ControlCommand::stop(Some(reason.clone())),
+            };
+            let key = format!("todo-{sub}:{}:{id}:{attempt}:{now}", sd.sid());
+            crate::todos::control_child(c.agent.as_ref(), &c.who, &child, key, command).await?;
+            let note = match sub.as_str() {
+                "pause" => "its work session infers no more after the call in flight; its tasks run on",
+                "resume" => "its work session goes on where it stopped",
+                _ => "its work session stops; the attempt ends as stopped (`todo retry` starts a new one)",
+            };
+            print(&json!({ "todo_id": id, "attempt": attempt, "child_sid": child, "sent": sub, "note": note }));
             Ok(0)
         }
         other => Err(bad(format!("unknown todo command `{other}` ({TODO_COMMANDS})"))),
     }
 }
 
-async fn cmd_wait(mut a: Args) -> R<i32> {
-    let sid = a.next("<sid>")?;
-    let c = ctx(&a, None, false).await?;
-    if c.agent.sessions().lookup(&sid).await?.is_none() {
-        return Err(bad(format!("session {sid} is not registered")));
-    }
-    print(&pending_on_session("wait", &sid, a.num("wait-ms")?));
-    Ok(0)
+/// There is no waiting for a sub session: its end comes back as input.
+async fn cmd_wait(_a: Args) -> R<i32> {
+    Err(bad(
+        "there is no `wait`: the end of a sub session (or what it needs) comes back to you as input; reply without tool calls to end this Turn meanwhile",
+    ))
 }
 
 async fn cmd_workspace(mut a: Args) -> R<i32> {
@@ -1794,7 +2217,7 @@ async fn cmd_workspace(mut a: Args) -> R<i32> {
         Ok(WorkspaceLocation {
             runtime_id: a
                 .get("runtime")
-                .unwrap_or_else(|| CONTAINER_RUNTIME.into()),
+                .unwrap_or_else(|| PRIVATE_RUNTIME.into()),
             directory,
         })
     };
@@ -1961,74 +2384,24 @@ async fn cmd_workspace(mut a: Args) -> R<i32> {
     Ok(0)
 }
 
-/// `runtime baseline [--json] [--check [--overlay]]`: the standard
-/// environment's commands; `--check` looks for them on this machine's PATH
-/// (`--overlay`: session helpers come from a session bin overlay, so their
-/// providing executables are looked for instead). Exit 1 when any is
-/// missing.
-fn cmd_runtime_baseline(a: &Args) -> R<i32> {
-    use crate::baseline::{missing_locally, required_commands, STANDARD_TOOLS};
-    if a.has("check") {
-        let names = required_commands(a.has("overlay"));
-        let missing = missing_locally(&names, None, &[]);
-        print(&json!({ "baseline": "standard", "checked": names, "missing": missing, "ok": missing.is_empty() }));
-        return Ok(if missing.is_empty() { 0 } else { 1 });
-    }
-    if a.has("json") {
-        print(&STANDARD_TOOLS);
-    } else {
-        for t in STANDARD_TOOLS {
-            println!("{:<22} {:<16} {}", t.name, serde_json::to_value(t.category).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(), t.source);
-        }
-    }
-    Ok(0)
-}
-
 async fn cmd_runtime(mut a: Args) -> R<i32> {
     let command = a.next("runtime command")?;
-    if command == "baseline" {
-        return cmd_runtime_baseline(&a);
-    }
     let c = ctx(&a, None, false).await?;
     let registry = c.agent.runtimes();
     match command.as_str() {
         "list" => {
             let mut all = registry.list().await?;
             if a.has("available") {
-                all.retain(|r| r.availability == RuntimeAvailability::Available);
+                all.retain(|r| r.usable());
             }
             if a.has("json") {
                 print(&all);
             } else {
                 list_heading("Runtimes", all.len());
                 for r in &all {
-                    let platform = [&r.platform.os, &r.platform.arch, &r.platform.shell]
-                        .into_iter()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|s| inline_text(s))
-                        .collect::<Vec<_>>();
-                    println!(
-                        "- {}: {} — {}; {}; {}{}; computer: {}",
-                        r.runtime_id, inline_text(&r.name),
-                        if platform.is_empty() { "platform unknown".into() } else { platform.join(" / ") },
-                        r.baseline.as_str(), list_label(r.availability),
-                        if r.default { "; default" } else { "" }, r.computer.as_str(),
-                    );
-                    if !r.roots.is_empty() {
-                        println!("  Workspace roots: {}", r.roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
-                    }
-                    match &r.baseline_check {
-                        Some(check) => {
-                            if !check.missing.is_empty() {
-                                println!("  Tool check: missing {}", check.missing.join(", "));
-                            } else {
-                                println!("  Tool check: {}", if check.ok { "ok" } else { "failed" });
-                            }
-                            if let Some(error) = &check.error {
-                                println!("  Tool check error: {}", inline_text(error));
-                            }
-                        }
-                        None => println!("  Tool check: not checked"),
+                    println!("{}", crate::runtime::runtime_line(r));
+                    if r.usage.sessions_total > 0 || r.usage.workspaces > 0 {
+                        println!("  Used by {} sessions, {} workspaces{}", r.usage.sessions_total, r.usage.workspaces, r.usage.last_session_id.as_ref().map(|s| format!("; last {s}")).unwrap_or_default());
                     }
                     if let Some(error) = &r.last_error {
                         println!("  Error: {}", inline_text(error));
@@ -2045,36 +2418,79 @@ async fn cmd_runtime(mut a: Args) -> R<i32> {
                     .ok_or_else(|| bad(format!("runtime {id} is not registered")))?,
             );
         }
-        "check" => print(&registry.check(&a.next("runtime id")?).await?),
+        "check" => {
+            let id = a.next("runtime id")?;
+            let commands: Vec<String> = a
+                .all("commands")
+                .iter()
+                .flat_map(|v| v.split(',').map(|x| x.trim().to_string()))
+                .filter(|x| !x.is_empty())
+                .collect();
+            let record = registry.check(&id).await?;
+            if commands.is_empty() {
+                print(&record);
+            } else {
+                print(&json!({ "runtime": record, "commands": registry.check_commands(&id, &commands, a.has("full")).await? }));
+            }
+        }
+        "ext-tools" => {
+            let verb = a.next("ext-tools command")?;
+            if verb != "status" {
+                return Err(bad(format!("ext-tools takes status, not `{verb}`")));
+            }
+            let id = a.next("runtime id")?;
+            let report = registry.ext_tools(&id).await?;
+            if a.has("json") {
+                print(&report);
+                return Ok(0);
+            }
+            println!("{} ({}, {})", report["runtime_id"].as_str().unwrap_or(&id), report["tools_root"].as_str().unwrap_or(""), report["managed_by"].as_str().unwrap_or(""));
+            let packages = report["packages"].as_object().cloned().unwrap_or_default();
+            if packages.is_empty() {
+                println!("no extension packages installed");
+            }
+            for (package, install) in &packages {
+                let commands = install["commands"].as_object().map(|c| c.len()).unwrap_or(0);
+                println!("{package} {} ({}): {commands} commands, smoke {}", install["version"].as_str().unwrap_or(""), install["origin"].as_str().unwrap_or(""), install["smoke"].as_str().unwrap_or(""));
+            }
+        }
+        "op" => {
+            let id = a.next("op id")?;
+            print(&crate::runtime::runtime_op(c.agent.as_ref(), &id)?.ok_or_else(|| bad(format!("no runtime operation {id}")))?);
+        }
         "register" => {
-            let kind = match a.get("kind").as_deref() {
-                Some("container") => RuntimeKind::Container,
-                Some("host_native") => RuntimeKind::HostNative,
-                Some("remote_node") => RuntimeKind::RemoteNode,
-                Some("remote_ssh") => RuntimeKind::RemoteSsh,
-                _ => return Err(bad("--kind takes container | host_native | remote_node | remote_ssh")),
+            let connector = match a.get("connector").as_deref() {
+                Some("ssh") => RuntimeConnector::Ssh {
+                    host: a.get("host").ok_or_else(|| bad("missing --host"))?,
+                    user: a.get("user"),
+                    port: a.get("port").map(|p| p.parse::<u16>().map_err(|_| bad("--port takes a number"))).transpose()?,
+                    identity_file: a.get("identity-file"),
+                },
+                Some("node_executor") => RuntimeConnector::NodeExecutor {
+                    node_did: a.get("node-did"),
+                    executor_id: a.get("executor-id"),
+                    profile_id: a.get("profile").unwrap_or_default(),
+                },
+                _ => return Err(bad("--connector takes ssh | node_executor (the private runtime and the owner's nodes are projected from the settings)")),
             };
-            let exec = a.get("exec").map(|e| json_arg::<Value>(&e)).transpose()?;
             print(
                 &registry
                     .register(
                         &RuntimeRegister {
                             runtime_id: a.next("runtime id")?,
-                            kind,
+                            connector,
                             name: a.get("name").ok_or_else(|| bad("missing --name"))?,
-                            description: a.get("description").unwrap_or_default(),
-                            exec,
-                            roots: a.all("root").into_iter().map(PathBuf::from).collect(),
-                            capabilities: json!({}),
+                            desc: a.get("desc").unwrap_or_default(),
+                            enabled: true,
                             default: false,
-                            computer: Default::default(),
-                            baseline: match a.get("baseline").as_deref() {
-                                None | Some("standard") => buckyos_api::RuntimeBaseline::Standard,
-                                Some("extended") => buckyos_api::RuntimeBaseline::Extended,
-                                Some(b) => return Err(bad(format!("--baseline takes standard | extended, not `{b}`"))),
+                            grant: RuntimeGrant {
+                                ops: Vec::new(),
+                                roots: a.all("root").into_iter().map(PathBuf::from).collect(),
+                                computer: Default::default(),
+                                expires_at_ms: a.num("expires-at-ms")?,
                             },
                         },
-                        &c.who,
+                        &format!("dev:{}", c.who),
                     )
                     .await?,
             );
@@ -2091,7 +2507,7 @@ async fn cmd_runtime(mut a: Args) -> R<i32> {
                                 bad("missing --expected-revision (read runtime get first)")
                             })?,
                             name: a.get("name"),
-                            description: a.get("description"),
+                            desc: a.get("desc"),
                             roots: (!roots.is_empty())
                                 .then(|| roots.into_iter().map(PathBuf::from).collect()),
                         },
@@ -2105,12 +2521,84 @@ async fn cmd_runtime(mut a: Args) -> R<i32> {
             let revision = a
                 .num("expected-revision")?
                 .ok_or_else(|| bad("missing --expected-revision (read runtime get first)"))?;
-            registry.unregister(&id, revision, &c.who).await?;
-            print(&json!({ "runtime_id": id, "unregistered": true }));
+            print(&registry.unregister(&id, revision, &c.who).await?);
         }
         _ => return Err(bad(format!("unknown runtime command `{command}`"))),
     }
     Ok(0)
+}
+
+fn run_command_line(words: &[String], windows: bool) -> String {
+    let quoted = |quote: fn(&str) -> String| words.iter().map(|word| quote(word)).collect::<Vec<_>>().join(" ");
+    match words {
+        [line] => line.clone(),
+        _ if windows => format!("& {}", quoted(crate::baseline::powershell_quote)),
+        _ => quoted(shell_quote),
+    }
+}
+
+/// `run --runtime <id|workspace> [--cwd <dir>] [--timeout <secs>] -- <command...>`:
+/// one command on another runtime of this agent, from a session whose
+/// working runtime is the private one (R-W5). Several words after `--` are a
+/// command and its arguments, which reach it as they are; one word is a line
+/// for the target's shell.
+async fn cmd_runtime_run(argv: Vec<String>) -> R<i32> {
+    let split = argv.iter().position(|x| x == "--").ok_or_else(|| bad("run takes `-- <command...>` after its options"))?;
+    let words = &argv[split + 1..];
+    if words.iter().all(|word| word.trim().is_empty()) {
+        return Err(bad("run: no command after `--`"));
+    }
+    let a = Args::parse(argv[..split].to_vec(), &[]);
+    let sid = env_sid().ok_or_else(|| bad("run runs inside a session ($OPENDAN_SESSION_ID)"))?;
+    let c = ctx(&a, None, false).await?;
+    let entry = c
+        .agent
+        .sessions()
+        .lookup(&sid)
+        .await?
+        .ok_or_else(|| bad(format!("session {sid} is not registered")))?;
+    let sd = SessionDir::open(&entry.location)?;
+    let cfg = sd.config()?;
+    if !cfg.runtime.is_private() {
+        return Err(bad(format!(
+            "this session's working runtime is `{}`: a single-machine session has no `agent-session run`; its creator places the material and commands on that machine",
+            cfg.runtime.runtime_id()
+        )));
+    }
+    let target = a.get("runtime").ok_or_else(|| bad("missing --runtime <runtime_id|workspace>"))?;
+    let (runtime_id, cwd) = if target == "workspace" {
+        let b = cfg
+            .workspace_binding
+            .as_ref()
+            .ok_or_else(|| bad("the session has no workspace; name a runtime id and --cwd"))?;
+        (canonical_runtime(&b.location.runtime_id).to_string(), Some(b.location.directory.display().to_string()))
+    } else {
+        (canonical_runtime(&target).to_string(), a.get("cwd"))
+    };
+    if is_private_runtime(&runtime_id) && target != "workspace" {
+        return Err(bad("the private runtime is where this session's `shell` already runs; use `shell`"));
+    }
+    let timeout_ms = a
+        .num::<u64>("timeout")?
+        .map(|s| s * 1000)
+        .unwrap_or(crate::runtime::RUNTIME_EXEC_DEFAULT_TIMEOUT_MS);
+    let windows = c.agent.runtimes().lookup(&runtime_id).await?.is_some_and(|r| r.caps.platform.os == "windows");
+    let command = run_command_line(words, windows);
+    let op = crate::runtime::runtime_exec(c.agent.as_ref(), &runtime_id, &command, cwd.as_deref(), timeout_ms, Some(&format!("session:{sid}"))).await?;
+    let record = crate::runtime::session_run_record(&sd, &op, env_call_id())?;
+    print(&record);
+    Ok(if op.timed_out { 124 } else { op.exit_code })
+}
+/// The user's time zone of the calling session (a cron timetable without
+/// `--timezone` takes it), if it has one.
+async fn session_timezone(c: &Ctx) -> Option<String> {
+    let sid = env_sid()?;
+    let e = c.agent.sessions().lookup(&sid).await.ok()??;
+    SessionDir::open(&e.location).ok()?.config().ok()?.session.timezone.filter(|t| !t.is_empty())
+}
+
+fn read_text_file(path: &str) -> R<String> {
+    std::fs::read_to_string(path).map_err(|e| bad(format!("read {path}: {e}")))
 }
 
 /// The caller of a goal operation: inside a session its kind decides what it
@@ -2163,6 +2651,37 @@ fn skills_arg(a: &Args) -> Vec<GoalSkill> {
         .collect()
 }
 
+fn lifecycle_arg(s: &str) -> R<GoalLifecycle> {
+    match s {
+        "achieve" => Ok(GoalLifecycle::Achieve),
+        "maintain" => Ok(GoalLifecycle::Maintain),
+        other => Err(bad(format!("bad --lifecycle {other} (achieve | maintain)"))),
+    }
+}
+
+/// `goal check run` before there is a goal: what its check would be run
+/// with, from the arguments.
+async fn draft_goal(c: &Ctx, a: &Args) -> R<GoalDefinition> {
+    let schedule = GoalScheduleSpec {
+        every_secs: a.num::<u64>("every")?,
+        cron: a.get("cron"),
+        timezone: match a.get("timezone") {
+            Some(t) => Some(t),
+            None => session_timezone(c).await,
+        },
+        ..Default::default()
+    };
+    crate::goal_time::validate_timetable(schedule.every_secs, schedule.cron.as_deref(), schedule.timezone.as_deref()).map_err(bad)?;
+    let now = crate::now_ms();
+    Ok(serde_json::from_value(json!({
+        "schema": GOAL_SCHEMA, "goal_id": "g-draft", "revision": 0,
+        "title": a.get("title").unwrap_or_default(), "objective": a.get("objective").unwrap_or_default(),
+        "scope": GoalScope { workspace: a.get("workspace"), paths: a.all("path"), objects: a.all("object") },
+        "schedule": schedule, "owner": c.who, "created_by": { "principal": c.who, "via": "draft" },
+        "status": GoalStatus::Active, "session": { "epoch": 0, "sid": "" }, "created_at_ms": now,
+    }))?)
+}
+
 async fn goal_show(c: &Ctx, a: &Args, id: &str) -> R<Value> {
     let goals = c.agent.goals();
     let goal = goals
@@ -2173,7 +2692,7 @@ async fn goal_show(c: &Ctx, a: &Args, id: &str) -> R<Value> {
     let session = c.agent.sessions().lookup(&goal.session.sid).await?;
     v["session"] = json!(session.map(|e| json!({
         "session_id": e.session_id, "run_state": e.status.run_state, "outcome": e.status.outcome,
-        "waiting_for": e.status.waiting_for, "turn_open": e.status.turn_open,
+        "needs_input": e.status.needs_input, "turn_open": e.status.turn_open,
         "one_line_status": e.status.one_line_status,
     })));
     if a.has("state") {
@@ -2242,11 +2761,8 @@ async fn cmd_goal(mut a: Args) -> R<i32> {
                 req.title = Some(t);
             }
             req.key = a.get("key").or(req.key);
-            match a.get("lifecycle").as_deref() {
-                None => {}
-                Some("achieve") => req.lifecycle = GoalLifecycle::Achieve,
-                Some("maintain") => req.lifecycle = GoalLifecycle::Maintain,
-                Some(s) => return Err(bad(format!("bad --lifecycle {s} (achieve | maintain)"))),
+            if let Some(l) = a.get("lifecycle") {
+                req.lifecycle = lifecycle_arg(&l)?;
             }
             if let Some(t) = a.get("achieved-when") {
                 req.achieved_when = Some(t);
@@ -2258,7 +2774,12 @@ async fn cmd_goal(mut a: Args) -> R<i32> {
                 req.distance_evaluation = t;
             }
             req.constraints.extend(a.all("constraint"));
-            req.initial_skills.extend(skills_arg(&a));
+            for mut k in skills_arg(&a) {
+                if k.reference.is_none() {
+                    k.reference = crate::goal::goal_skill_ref(c.agent.as_ref(), &k.name).await;
+                }
+                req.initial_skills.push(k);
+            }
             if let Some(w) = a.get("workspace") {
                 req.scope.workspace = Some(w);
             }
@@ -2267,8 +2788,23 @@ async fn cmd_goal(mut a: Args) -> R<i32> {
             if let Some(n) = a.num::<u64>("every")? {
                 req.schedule.every_secs = Some(n);
             }
+            if let Some(expr) = a.get("cron") {
+                req.schedule.cron = Some(expr);
+                req.schedule.timezone = match a.get("timezone") {
+                    Some(t) => Some(t),
+                    None => session_timezone(&c).await,
+                };
+            } else if let Some(t) = a.get("timezone") {
+                req.schedule.timezone = Some(t);
+            }
             if let Some(n) = a.num::<u64>("min-interval")? {
                 req.schedule.min_interval_secs = Some(n);
+            }
+            if let Some(n) = a.num::<u64>("guarantee")? {
+                req.schedule.guarantee_secs = Some(n);
+            }
+            if let Some(f) = a.get("check") {
+                req.check_script = Some(read_text_file(&f)?);
             }
             if a.has("start") {
                 req.schedule.start_on_create = true;
@@ -2318,13 +2854,67 @@ async fn cmd_goal(mut a: Args) -> R<i32> {
             if let Some(t) = a.get("distance") {
                 req.distance_evaluation = Some(t);
             }
-            if let Some(n) = a.num::<u64>("every")? {
-                let mut s = goals
-                    .get(&id)
-                    .await?
-                    .ok_or_else(|| bad(format!("goal {id} does not exist")))?
-                    .schedule;
-                s.every_secs = Some(n);
+            if let Some(l) = a.get("lifecycle") {
+                req.lifecycle = Some(lifecycle_arg(&l)?);
+            }
+            if let Some(t) = a.get("achieved-when") {
+                req.achieved_when = Some(t);
+            }
+            if let Some(t) = a.get("healthy-state") {
+                req.healthy_state = Some(t);
+            }
+            let constraints = a.all("constraint");
+            if !constraints.is_empty() {
+                req.constraints = Some(constraints);
+            }
+            let current = goals.get(&id).await?.ok_or_else(|| bad(format!("goal {id} does not exist")))?;
+            let mut skills = current.initial_skills.clone();
+            for mut k in skills_arg(&a) {
+                if k.reference.is_none() {
+                    k.reference = crate::goal::goal_skill_ref(c.agent.as_ref(), &k.name).await;
+                }
+                match skills.iter_mut().find(|x| x.name == k.name) {
+                    Some(x) => *x = k,
+                    None => skills.push(k),
+                }
+            }
+            if skills != current.initial_skills {
+                req.initial_skills = Some(skills);
+            }
+            let (paths, objects) = (a.all("path"), a.all("object"));
+            if a.get("workspace").is_some() || !paths.is_empty() || !objects.is_empty() {
+                let mut scope = current.scope.clone();
+                if let Some(w) = a.get("workspace") {
+                    scope.workspace = Some(w).filter(|w| w != "none");
+                }
+                if !paths.is_empty() {
+                    scope.paths = paths;
+                }
+                if !objects.is_empty() {
+                    scope.objects = objects;
+                }
+                req.scope = Some(scope);
+            }
+            let touches_schedule = ["every", "cron", "timezone", "min-interval", "guarantee"].iter().any(|k| a.get(k).is_some());
+            if touches_schedule {
+                let mut s = current.schedule.clone();
+                if let Some(n) = a.num::<u64>("every")? {
+                    s.every_secs = Some(n);
+                    s.cron = None;
+                }
+                if let Some(c) = a.get("cron") {
+                    s.cron = Some(c);
+                    s.every_secs = None;
+                }
+                if let Some(t) = a.get("timezone") {
+                    s.timezone = Some(t);
+                }
+                if let Some(n) = a.num::<u64>("min-interval")? {
+                    s.min_interval_secs = Some(n);
+                }
+                if let Some(n) = a.num::<u64>("guarantee")? {
+                    s.guarantee_secs = Some(n);
+                }
                 req.schedule = Some(s);
             }
             if let Some(b) = a.get("budget") {
@@ -2403,6 +2993,101 @@ async fn cmd_goal(mut a: Args) -> R<i32> {
                 print(&json!({ "posted": index, "key": key, "session_id": goal.session.sid }));
             }
         }
+        "stats" => {
+            let id = goal_id_arg(&c, &mut a).await?;
+            let periods = a.num::<usize>("periods")?.unwrap_or(crate::goal_stats::STATS_PERIODS);
+            print(&goals.stats(&id, periods).await?);
+        }
+        "check" => {
+            let op = a.next("show | run | set")?;
+            let id = match goal_id_arg(&c, &mut a).await {
+                Ok(id) => Some(id),
+                // A script tried out before its goal exists.
+                Err(_) if op == "run" && a.get("script").is_some() => None,
+                Err(e) => return Err(e),
+            };
+            let goal = match &id {
+                Some(id) => goals.get(id).await?.ok_or_else(|| bad(format!("goal {id} does not exist")))?,
+                None => draft_goal(&c, &a).await?,
+            };
+            let id = goal.goal_id.clone();
+            match op.as_str() {
+                "show" => {
+                    let version = a.num::<u64>("version")?;
+                    let d = crate::goal::defaults(c.agent.agent_root(), crate::goal::GOAL_CLASS);
+                    print(&json!({
+                        "goal_id": id,
+                        "timetable": crate::goal_time::Timetable::of(&goal, &d).map(|t| t.describe()),
+                        "script": goal.schedule.check,
+                        "source": goals.check_script(&id, version).await?,
+                        "schedule": goals.schedule(&id).await?,
+                        "context": crate::goal::context_of(&goal, &d),
+                        "hard_interval_secs": crate::goal::min_interval_secs(&goal, &d),
+                        "hard_guarantee_secs": crate::goal::guarantee_secs(&goal, &d),
+                    }));
+                }
+                "run" => {
+                    let draft = a.get("script").map(PathBuf::from);
+                    if let Some(p) = &draft {
+                        if !p.is_file() {
+                            return Err(bad(format!("--script {}: no such file", p.display())));
+                        }
+                    }
+                    let draft = match draft {
+                        Some(p) => Some(crate::canonical_path(&p).unwrap_or(p)),
+                        None => None,
+                    };
+                    let work = std::env::temp_dir().join("opendan-goal-checks");
+                    let runner: Box<dyn crate::goal_check::CheckRunner> = match crate::goal_check::DenoCheckRunner::discover(work) {
+                        Some(d) => Box::new(d),
+                        None => Box::new(crate::goal_check::MissingRunner),
+                    };
+                    let run = crate::goal_check::run_for(
+                        c.agent.as_ref(),
+                        runner.as_ref(),
+                        &goal,
+                        draft.as_deref(),
+                        &crate::goal_check::CheckWhen::new("test"),
+                        crate::now_ms(),
+                    )
+                    .await?;
+                    let code = if run.verdict.is_ok() { 0 } else { 1 };
+                    print(&json!({
+                        "outcome": run.outcome().as_str(),
+                        "run": run.verdict.as_ref().ok().map(|v| v.run),
+                        "reason": run.verdict.as_ref().ok().and_then(|v| v.reason.clone()),
+                        "state": run.verdict.as_ref().ok().and_then(|v| v.state.clone()),
+                        "notify": run.verdict.as_ref().ok().and_then(|v| v.notify.clone()),
+                        "error": run.verdict.as_ref().err(),
+                        "log": run.log,
+                        "elapsed_ms": run.elapsed_ms,
+                    }));
+                    return Ok(code);
+                }
+                "set" => {
+                    let mut req = crate::state::GoalCheckChange {
+                        script: a.get("script").map(|f| read_text_file(&f)).transpose()?,
+                        restore_package: a.has("restore"),
+                        clear_script: a.has("clear"),
+                        every_secs: a.num::<u64>("every")?,
+                        cron: a.get("cron"),
+                        timezone: a.get("timezone"),
+                        context: a
+                            .get("context")
+                            .map(|c| GoalContext::parse(&c).ok_or_else(|| bad(format!("bad --context {c} (fresh | carry)"))))
+                            .transpose()?,
+                        reason: a.get("reason"),
+                        ..Default::default()
+                    };
+                    if req.cron.is_some() && req.timezone.is_none() && goal.schedule.timezone.is_none() {
+                        req.timezone = session_timezone(&c).await;
+                    }
+                    print(&goals.set_check(&id, &req, &caller).await?);
+                }
+                other => return Err(bad(format!("goal check {other}: show | run | set"))),
+            }
+        }
+        "job" => return cmd_goal_job(&c, a, &caller).await,
         "skills" => {
             // A change of the Goal State: applied by the session's driver.
             let sid = env_sid().ok_or_else(|| bad("goal skills runs inside a goal session ($OPENDAN_SESSION_ID)"))?;
@@ -2412,7 +3097,7 @@ async fn cmd_goal(mut a: Args) -> R<i32> {
                 "add" => {
                     let (n, r) = match name.split_once('=') {
                         Some((n, r)) => (n.to_string(), Some(r.to_string())),
-                        None => (name.clone(), None),
+                        None => (name.clone(), crate::goal::goal_skill_ref(c.agent.as_ref(), &name).await),
                     };
                     ControlCommand::GoalSkills {
                         add: vec![GoalSkill {
@@ -2441,6 +3126,104 @@ async fn cmd_goal(mut a: Args) -> R<i32> {
         other => return Err(bad(format!("unknown goal command `{other}`"))),
     }
     Ok(0)
+}
+
+/// `goal job put | list | show | run | log | enable | disable | rollback |
+/// rm`: the programs the host runs for a goal (`--goal <id>`, or the calling
+/// goal session's).
+async fn cmd_goal_job(c: &Ctx, mut a: Args, caller: &GoalCaller) -> R<i32> {
+    use crate::goal_jobs::{read_program_dir, split_command, JobPut};
+    let op = a.next("put | list | show | run | log | enable | disable | rollback | rm")?;
+    let job_id = if op == "list" { String::new() } else { a.next("<job_id>")? };
+    let goal_id = match a.get("goal") {
+        Some(g) => g,
+        None => goal_id_arg(c, &mut a).await.map_err(|_| bad("missing --goal <goal_id>"))?,
+    };
+    let goals = c.agent.goals();
+    if goals.get(&goal_id).await?.is_none() {
+        return Err(bad(format!("goal {goal_id} does not exist")));
+    }
+    let view = |jobs: Vec<crate::goal_jobs::JobView>| {
+        jobs.into_iter()
+            .find(|j| j.job.job_id == job_id)
+            .ok_or_else(|| Fail::from(OpenDanError::NotFound(format!("job {job_id} of goal {goal_id}"))))
+    };
+    match op.as_str() {
+        "list" => print(&goals.jobs(&goal_id).await?),
+        "show" => {
+            let v = view(goals.jobs(&goal_id).await?)?;
+            let runs = goals.job_runs(&goal_id, &job_id, a.num::<usize>("runs")?.unwrap_or(10)).await?;
+            print(&json!({ "job": v, "runs": runs }));
+        }
+        "put" => {
+            let dir = PathBuf::from(a.get("dir").ok_or_else(|| bad("missing --dir <program directory>"))?);
+            if !dir.is_dir() {
+                return Err(bad(format!("--dir {}: no such directory", dir.display())));
+            }
+            let (files, executable) = read_program_dir(&dir)?;
+            let command = split_command(&a.get("command").ok_or_else(|| bad("missing --command \"<program> <args>\" ({dir}: the installed directory)"))?)?;
+            let cron = a.get("cron");
+            let req = JobPut {
+                job_id: job_id.clone(),
+                title: a.get("title"),
+                command,
+                every_secs: a.num("every")?,
+                timezone: match a.get("timezone") {
+                    Some(t) => Some(t),
+                    None if cron.is_some() => session_timezone(c).await,
+                    None => None,
+                },
+                cron,
+                timeout_secs: a.num("timeout")?,
+                files,
+                executable,
+            };
+            print(&goals.job_put(&goal_id, &req, caller).await?);
+        }
+        "run" => {
+            let req = goals.job_run(&goal_id, &job_id, caller).await?;
+            let Some(wait) = a.num::<u64>("wait")? else {
+                if !a.has("wait") {
+                    print(&json!({ "requested": req.request_id, "note": "the host starts it within a few seconds; `goal job show` has the run" }));
+                    return Ok(0);
+                }
+                return wait_job(c, &goal_id, &job_id, &req.request_id, 600).await;
+            };
+            return wait_job(c, &goal_id, &job_id, &req.request_id, wait).await;
+        }
+        "log" => {
+            let run = a.get("run");
+            match goals.job_log(&goal_id, &job_id, run.as_deref()).await? {
+                Some(text) => print!("{text}"),
+                None => return Err(bad("no such run is kept")),
+            }
+        }
+        "enable" | "disable" => print(&goals.job_set_enabled(&goal_id, &job_id, op == "enable", caller).await?),
+        "rollback" => print(&goals.job_rollback(&goal_id, &job_id, a.num("to")?, caller).await?),
+        "rm" => {
+            goals.job_delete(&goal_id, &job_id, caller).await?;
+            print(&json!({ "deleted": job_id }));
+        }
+        other => return Err(bad(format!("goal job {other}: put | list | show | run | log | enable | disable | rollback | rm"))),
+    }
+    Ok(0)
+}
+
+/// Wait for the run a request asked for (exit 0 ok, 1 not, 3 still running).
+async fn wait_job(c: &Ctx, goal_id: &str, job_id: &str, request_id: &str, secs: u64) -> R<i32> {
+    let end = std::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        let runs = c.agent.goals().job_runs(goal_id, job_id, 20).await?;
+        if let Some(run) = runs.iter().find(|r| r.request_id.as_deref() == Some(request_id)) {
+            print(run);
+            return Ok(if run.status == crate::goal_jobs::JobRunStatus::Ok { 0 } else { 1 });
+        }
+        if std::time::Instant::now() >= end {
+            print(&json!({ "requested": request_id, "note": "not finished yet" }));
+            return Ok(3);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 /// Host the agent's goals (and every session this identity drives) until
@@ -2562,6 +3345,12 @@ async fn cmd_notify(mut a: Args) -> R<i32> {
             };
             if c.agent.agent_root().is_some() {
                 complete_notify_source(c.agent.as_ref(), &mut source).await;
+            }
+            if let Some(url) = a.get("url").map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
+                if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with('/')) {
+                    return Err(bad(format!("--url {url}: a link (https://…) or a path of this Zone (/…)")).into());
+                }
+                source.link = Some(url);
             }
             req.source = Some(source);
             let v = notify.send(req).await?;
@@ -2749,18 +3538,13 @@ fn inline_files(argv: Vec<String>) -> R<(Vec<String>, Option<String>)> {
 async fn remote_main(remote: crate::session_context::SessionClient, cmd: String, argv: Vec<String>) -> R<i32> {
     let sid = remote.ctx.session_id.clone();
     if cmd == "task" {
-        use agent_tool::task_bridge::{TaskBridgeRequest, TaskBridgeResponse, TaskOp};
+        use agent_tool::task_bridge::{TaskBridgeRequest, TaskBridgeResponse};
         let mut a = Args::parse(argv, &[]);
-        let op = match a.next("state | wait | cancel")?.as_str() {
-            "state" => TaskOp::State,
-            "wait" => TaskOp::Wait,
-            "cancel" => TaskOp::Cancel,
-            other => return Err(bad(format!("task takes state | wait | cancel, not `{other}`"))),
-        };
+        let op = task_op(&a.next("state | cancel")?)?;
         let request = TaskBridgeRequest {
             op,
             task_id: a.next("<task_id>")?,
-            wait_ms: a.num("wait-ms")?,
+            wait_ms: None,
         };
         let v = remote
             .call("session.task", json!({ "sid": sid, "request": request }))
@@ -2768,12 +3552,6 @@ async fn remote_main(remote: crate::session_context::SessionClient, cmd: String,
         let resp: TaskBridgeResponse = serde_json::from_value(v)?;
         println!("{}", resp.text);
         return Ok(resp.exit_code());
-    }
-    if cmd == "skill" && argv.first().map(String::as_str) == Some("install") {
-        return Err(bad(
-            "skill install reads the package where the command runs, and this runtime is not the agent's: \
-install it from a session on the agent's own runtime, or with `buckyos skill install`",
-        ));
     }
     let (argv, stdin) = inline_files(argv)?;
     let mut full = vec![cmd];
@@ -2799,27 +3577,23 @@ async fn real_main() -> R<i32> {
         return Ok(if argv.is_empty() { 2 } else { 0 });
     }
     let cmd = argv.remove(0);
-    if let Some((path, sc)) = remote_context(&mut argv) {
-        // What only reads this machine runs here; the rest is the session's
-        // business on the control side.
-        match (cmd.as_str(), argv.first().map(String::as_str)) {
-            ("ask-user", _) => std::env::set_var("OPENDAN_SESSION_ID", &sc.session_id),
-            ("runtime", Some("baseline")) => {}
-            _ => {
-                let client = crate::session_context::SessionClient { path, ctx: sc };
-                return remote_main(client, cmd, argv).await;
-            }
-        }
+    // `run -- <command>` is the session helper `agent-session run`; `xagent
+    // run <sid>` drives a session.
+    if cmd == "run" && argv.iter().any(|x| x == "--") && remote_context(&mut argv.clone()).is_none() {
+        return cmd_runtime_run(argv).await;
     }
-    // `--run` is a flag of `status` and takes a run id for `xllm`;
-    // `--accept` is a verdict of `todo review` and a criterion elsewhere.
+    if let Some((path, sc)) = remote_context(&mut argv) {
+        // Inside a session on a node: the session's business is on the control side.
+        let client = crate::session_context::SessionClient { path, ctx: sc };
+        return remote_main(client, cmd, argv).await;
+    }
+    // `--run` is a flag of `status` and takes a run id for `xllm`.
     let extra: &[&str] = match (cmd.as_str(), argv.first().map(String::as_str)) {
         ("status", _) => &["run"],
-        ("todo", Some("review")) => &["accept", "reject", "need-evidence", "json"],
-        ("todo", _) => &["json"],
-        ("skill", _) => &["json", "replace"],
-        ("runtime", Some("baseline")) => &["json", "check", "overlay"],
-        ("workspace" | "runtime", Some("list")) | ("sessions", _) => &["json"],
+        ("todo", _) => &["json", "clear-accept"],
+        ("skill", _) => &["json", "all", "stats"],
+        ("runtime", Some("check")) => &["full"],
+        ("workspace" | "runtime", Some("list")) | ("sessions", _) | ("recall", _) => &["json"],
         ("copy", _) => &["replace"],
         _ => &[],
     };
@@ -2842,18 +3616,17 @@ async fn real_main() -> R<i32> {
         "workspace" => cmd_workspace(a).await,
         "runtime" => cmd_runtime(a).await,
         "recall" => cmd_recall(a).await,
-        "note" => cmd_note(a).await,
         "sessions" => cmd_sessions(a).await,
         "read-session" => cmd_read_session(a).await,
         "artifact" => cmd_artifact(a).await,
         "create-worksession" => cmd_create_worksession(a).await,
-        "ask-user" => cmd_ask_user(a),
         "wait" => cmd_wait(a).await,
         "goal" => cmd_goal(a).await,
         "notify" => cmd_notify(a).await,
         "todo" => cmd_todo(a).await,
         "task" => cmd_task(a).await,
         "skill" => cmd_skill(a).await,
+        "sync" => cmd_sync(a).await,
         "copy" => cmd_copy(a).await,
         other => {
             eprintln!("xagent: unknown command `{other}`\n\n{USAGE}");
@@ -2875,15 +3648,34 @@ fn session_cli() -> Option<PathBuf> {
 
 /// Run the `xagent` command line and exit with its status.
 pub fn main() -> ! {
-    let rt = tokio::runtime::Runtime::new().expect("create tokio runtime");
-    let code = match rt.block_on(real_main()) {
-        Ok(code) => code,
-        Err(f) => {
-            eprintln!("xagent: {}", f.msg);
-            f.code
-        }
-    };
+    let code = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let rt = tokio::runtime::Runtime::new().expect("create tokio runtime");
+            match rt.block_on(real_main()) {
+                Ok(code) => code,
+                Err(f) => {
+                    eprintln!("xagent: {}", f.msg);
+                    f.code
+                }
+            }
+        })
+        .expect("start xagent thread")
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e));
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+
+    #[test]
+    fn a_powershell_target_calls_the_command_with_its_words_quoted() {
+        let words = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<_>>();
+        assert_eq!(run_command_line(&words(&["my prog", "it's", "$x"]), true), "& 'my prog' 'it''s' '$x'");
+        assert_eq!(run_command_line(&words(&["Get-Process | Select -First 1"]), true), "Get-Process | Select -First 1");
+    }
 }
 
 #[cfg(test)]

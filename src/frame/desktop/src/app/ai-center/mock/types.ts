@@ -1,3 +1,5 @@
+import type { OnUnavailable, UsecaseCoverageChange, UsecaseRequirement } from '../datamodel/usecases'
+
 // ========== Enums ==========
 
 export type ProviderType = string
@@ -18,15 +20,14 @@ export type ApiType =
   | 'decision' | 'rerank'
   | 'image.txt2img' | 'image.img2img' | 'image.inpaint' | 'image.upscale' | 'image.bg_remove'
   | 'vision.ocr' | 'vision.caption' | 'vision.detect' | 'vision.segment'
-  | 'audio.tts' | 'audio.asr' | 'audio.music' | 'audio.enhance'
+  | 'audio.tts' | 'audio.asr' | 'audio.caption' | 'audio.music' | 'audio.enhance'
   | 'video.generate' | 'video.edit' | 'video.extend' | 'video.upscale'
   | 'agent.computer_use'
 
 export type ModelHealthStatus = 'available' | 'degraded' | 'unavailable'
 export type QuotaState = 'normal' | 'near_limit' | 'exhausted' | 'unknown'
 export type SchedulerProfile =
-  | 'cost_first' | 'latency_first' | 'quality_first' | 'balanced' | 'local_first' | 'strict_local'
-export type FallbackMode = 'parent' | 'strict' | 'disabled' | 'target_logical' | 'target_exact'
+  | 'latency_first' | 'quality_first' | 'balanced' | 'local_first' | 'strict_local'
 export type PricingMode = 'per_token' | 'subscription' | 'free_quota' | 'unknown'
 
 // ========== Inventory / Models ==========
@@ -103,12 +104,16 @@ export interface ProviderConfig {
   provider_runtime_type: ProviderRuntimeType
   provider_profile_id: string
   protocol_adapter_id: string
+  /** A custom instance's protocol clients, the default first; fixed once the instance is added. */
+  protocol_adapters?: ProviderProtocolAdapter[]
   provider_origin: ProviderOrigin
   auth_mode?: AuthMode
   credential_configured: boolean
   base_url: string
   auto_sync_models: boolean
   created_at: string
+  /** Manually marked faulty: routing is unchanged, calls are not sent to it. */
+  marked_faulty?: boolean
 }
 
 export interface ProviderStatus {
@@ -153,6 +158,7 @@ export interface UsageEvent {
   requested_model: string
   api_type: ApiType
   tenant_id: string
+  user_id?: string
   app_id?: string
   agent_id?: string
   session_id?: string
@@ -161,7 +167,14 @@ export interface UsageEvent {
   token_equivalent?: number
   estimated_cost?: number
   finance_snapshot?: UsageFinanceSnapshot
-  status: 'success' | 'failed'
+  /** AI Credit charged (decimal string) and how (`charged`, `free`, `unpriced`, `unknown_usage`). */
+  credit?: string
+  credit_status?: 'charged' | 'free' | 'unpriced' | 'unknown_usage'
+  /** `type:*` / `group:*` of the charged user at the time of the call. */
+  subjects?: string[]
+  /** The exact model the usecase's "when unavailable" policy replaced. */
+  fallback_from?: string
+  status: 'success' | 'failed' | 'pending' | 'cancelled' | 'unknown'
 }
 
 export interface UsageFinanceSnapshot {
@@ -176,6 +189,9 @@ export interface UsageSummary {
   total_requests: number
   finance_totals: Money[]
   finance_complete: boolean
+  /** AI Credit charged (decimal string); not complete when a charge is unpriced or its outcome unknown. */
+  credit_total: string
+  credit_complete: boolean
   today_tokens: number
   this_month_tokens: number
   by_api_namespace: Record<ApiNamespace, number>
@@ -208,8 +224,6 @@ export interface LogicalRouteItem {
 export interface RoutePolicy {
   profile?: SchedulerProfile
   local_only?: boolean
-  allow_fallback?: boolean
-  runtime_failover?: boolean
   required_features?: string[]
   allowed_provider_instances?: string[]
   blocked_provider_instances?: string[]
@@ -223,7 +237,6 @@ export interface LogicalNode {
   api_type?: ApiType
   items?: Record<string, LogicalRouteItem>
   exact_model_weights: Record<string, number>
-  fallback?: { mode: FallbackMode; target?: string }
   policy?: RoutePolicy
   locked?: boolean
   children?: LogicalNode[]
@@ -250,11 +263,10 @@ export interface RouteTrace {
   selected_provider_instance_name?: string
   selected_provider_model_id?: string
   provider_trace_id?: string
+  /** The route's pre-call estimate, in the Provider's own currency. */
   pricing_snapshot?: {
-    input_token_usd?: number
-    output_token_usd?: number
-    cache_input_token_usd?: number
-    estimated_cost_usd?: number
+    estimated_cost?: number
+    currency?: string
   }
   created_at_ms?: number
   latency_ms?: number
@@ -283,11 +295,10 @@ export interface RouteTrace {
     }
   }>
   filtered_candidates: Array<{ exact_model: string; reason: string }>
-  fallback_applied: boolean
-  fallback_chain: Array<{ from: string; to: string; reason: string }>
+  /** Set when the answer did not come from the usecase's own model. */
+  fallback?: RouteFallback
   session_sticky_hit: boolean
   scheduler_profile: SchedulerProfile
-  runtime_failover_count: number
   user_summary?: {
     display_name: string
     model_family: string
@@ -297,6 +308,16 @@ export interface RouteTrace {
     was_failover: boolean
   }
   warnings: string[]
+}
+
+/** `coverage`: the usecase has no model and the fallback LLM served it (`from` the usecase, `to` `llm.fallback`);
+ * `unavailable`: its model failed and its "when unavailable" policy served it (`from`/`to` exact models). */
+export interface RouteFallback {
+  kind: 'coverage' | 'unavailable'
+  from: string
+  to: string
+  policy?: OnUnavailable
+  reason?: string
 }
 
 // ========== Local Model ==========
@@ -323,6 +344,66 @@ export interface AIStatus {
 
 // ========== Wizard ==========
 
+/** How the instance secret is presented to one protocol client. */
+export interface ProviderClientCredential {
+  kind: 'bearer' | 'named_header'
+  header_name?: string
+}
+
+/** One protocol client of a custom instance: `{base}` is the instance base URL, `{origin}` its scheme and host. */
+export interface ProviderProtocolAdapter {
+  id: string
+  base_url?: string
+  credential?: ProviderClientCredential
+}
+
+export type ProviderProbeStatus = 'present' | 'unauthorized' | 'absent' | 'unknown'
+
+export interface ProviderProbeEvidence {
+  method: string
+  url: string
+  http_status?: number
+  error?: string
+}
+
+export interface ProviderProbeClient {
+  protocol_adapter_id: string
+  protocol_family_id: string
+  status: ProviderProbeStatus
+  evidence: ProviderProbeEvidence
+  selected: boolean
+  needs_confirmation: boolean
+  base_url?: string
+  credential?: ProviderClientCredential
+}
+
+export interface ProviderProbeFamily {
+  protocol_family_id: string
+  status: ProviderProbeStatus
+  evidence: ProviderProbeEvidence
+  credential?: ProviderClientCredential
+  models: string[]
+}
+
+export interface ProviderProbeSoftware {
+  provider_profile_id: string
+  display_name: string
+  evidence: ProviderProbeEvidence
+}
+
+/** `provider.probe`: what an endpoint serves, and the client list it suggests. */
+export interface ProviderProbeResult {
+  base_url: string
+  recognized: ProviderProbeSoftware[]
+  families: ProviderProbeFamily[]
+  clients: ProviderProbeClient[]
+  protocol_adapters: ProviderProtocolAdapter[]
+  needs_confirmation: boolean
+}
+
+/** A custom endpoint's clients come from a probe, or are listed by hand in advanced mode. */
+export type CustomProviderMode = 'probe' | 'advanced'
+
 export interface WizardDraft {
   rules_config_json?: string
   rules_settings_revision?: number
@@ -334,14 +415,23 @@ export interface WizardDraft {
   display_name: string
   base_url: string
   operation_base_urls: Record<string, string>
-  protocol_family_id: string | null
-  protocol_adapter_id?: string
+  /** A custom instance's protocol clients, the default first. */
+  protocol_adapters: ProviderProtocolAdapter[]
+  custom_mode?: CustomProviderMode
+  /** The last probe of `base_url` with `api_key`; editing either clears it. */
+  probe?: ProviderProbeResult
+  /** The user reviewed the clients the probe could not decide. */
+  probe_confirmed?: boolean
+  /** Model names for an endpoint without a model list (advanced mode). */
+  manual_models?: string[]
   region?: string
   workspace?: string
   account?: string
   policy_region?: string
   auth_mode: AuthMode
   api_key: string
+  /** The Provider works without a key: a custom endpoint, or a profile whose credential is optional. */
+  credential_optional?: boolean
   auto_sync_models: boolean
   discovery_behavior_id?: string
   /** Complete profile-owned list used to derive exclusions for live discovery. */
@@ -362,11 +452,17 @@ export interface KnownProviderProfile {
   region_base_urls: Record<string, string>
   operation_base_urls?: Record<string, string>
   protocol_adapter_id: string
+  extra_protocol_adapters: string[]
   discovery_behavior_id: string
   provider_rules_id?: string
   model_driver_overrides?: Record<string, string>
   rules_catalog?: Record<string, unknown>
   ui_hints: Record<string, unknown>
+  /** `ui_hints.category`: `gateway` for self-hosted software and gateways. */
+  category?: string
+  description?: string
+  /** `ui_hints.credential.required` is false: the instance may carry no key. */
+  credential_optional?: boolean
   endpoint_hints: Record<string, ProviderEndpointHint>
   connection_fields: Partial<Record<'region' | 'workspace' | 'account' | 'policy_region', ProviderConnectionField>>
   setup_group?: ProviderSetupGroup
@@ -393,16 +489,20 @@ export interface ProviderConnectionField {
   allowed_values: string[]
 }
 
-export interface ProtocolFamilyOption {
+/** A protocol client a custom instance may list. */
+export interface ProtocolClientOption {
   protocol_adapter_id: string
   protocol_family_id: string
   display_name: string
+  /** The base URL template the client uses when an item names none. */
+  default_base_url: string
 }
 
 export interface ProviderSetupCatalog {
-  catalog_revision: number
+  /** The metadata generation the catalog was built from. */
+  generation: number
   providers: KnownProviderProfile[]
-  protocol_families: ProtocolFamilyOption[]
+  protocol_clients: ProtocolClientOption[]
 }
 
 export interface FilteredProviderCapability {
@@ -418,7 +518,8 @@ export interface ValidationResult {
   models_recognized?: string[]
   unmatched_models?: unknown[]
   unavailable_presets?: unknown[]
-  routing_candidates?: Record<string, string[]>
+  /** Every usecase of the Zone before and after the Provider is added. */
+  usecase_coverage?: UsecaseCoverageChange[]
   warnings?: string[]
   base_url_reachable: boolean
   auth_valid: boolean
@@ -444,4 +545,6 @@ export interface StoreSnapshot {
   localModels: LocalModel[]
   aiStatus: AIStatus
   settingsRevision: number
+  /** Hard requirements of each usecase, from its logical definition. */
+  usecaseRequirements: Record<string, UsecaseRequirement>
 }

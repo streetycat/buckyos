@@ -1,6 +1,6 @@
 # 用户类型、系统用户组与通讯录投影
 
-本文是用户类型的权威定义：每种用户能否登录、能用哪些 App、能否改自己的 Profile / 密码 / 通讯录、会出现在谁的通讯录里，以及权限从哪里来。verify-hub、scheduler / RBAC、Control Panel、msg-center、HomeStation、Desktop、WebSDK 对同一种用户给出一致的行为。决策过程见 `notepads/user-type-definition-todo.md`（2026-10-21）。
+本文是用户类型的权威定义：每种用户能否登录、能用哪些 App、能否改自己的 Profile / 密码 / 通讯录、会出现在谁的通讯录里，以及权限从哪里来。verify-hub、scheduler / RBAC、Control Panel、msg-center、HomeStation、Desktop、WebSDK 对同一种用户给出一致的行为。决策过程见 `notepads/done/user-type-definition-todo.md`（2026-10-21）。
 
 ## 1. 主体分类
 
@@ -61,15 +61,17 @@ Root 就是 Zone owner 的账号记录（`users/root`），不可登录，不可
 
 ### 2.5 Limited
 
-零权限底座。Limited 用户默认没有任何业务与资源权限，RBAC 组 `limited` 只有自身策略：读自己的 `users/<id>/settings`、读写自己的 `users/<id>/profile`，以及自己的通讯录（`obj://msg-center/owners/*/contacts`，msg-center 再把 owner 绑定到调用者本人，并按“能否改通讯录”拦写操作），不含会话、邮箱等其它 owner 数据；另可调用 AICC（`obj://config/services/aicc/info` 读），但能用哪些 Provider / 模型完全由其所在系统用户组的可见性允许项决定，`type:limited` 默认没有允许项（[AI Center Token 额度 PRD](../ai_center/AI_Center_Quota_PRD.md) §3.4）。管理员把它加入系统用户组后，经 App 可用性、资源授权和通讯录投影获得能力。企业客户（Limited + customer 组）、企业员工、未成年人、临时 Desktop 账号都用 Limited 加不同的组表达。
+零权限底座。Limited 用户默认没有任何业务与资源权限，RBAC 组 `limited` 只有自身策略：读自己的 `users/<id>/settings`、读写自己的 `users/<id>/profile`，以及自己的通讯录（`obj://msg-center/owners/*/contacts`，msg-center 再把 owner 绑定到调用者本人，并按“能否改通讯录”拦写操作），不含会话、邮箱等其它 owner 数据；另可调用 AICC（`obj://config/services/aicc/info` 读），但能用哪些 Provider / 模型完全由 AICC 用户策略决定（`type:limited`、其所在 `group:*` 与 `user:*` 的策略按层覆盖），`type:limited` 默认没有策略（[AICC 用户策略](../../doc/aicc/aicc_user_policy.md) §2）。管理员把它加入系统用户组后，经 App 可用性、资源授权和通讯录投影获得能力。企业客户（Limited + customer 组）、企业员工、未成年人、临时 Desktop 账号都用 Limited 加不同的组表达。
 
-Limited 的会话是受限会话（token 带 `restricted: true` 与 `scopes`，混合 SSO 2026-10-22 起）：系统服务默认拒绝，只有显式开放的方法可用——本人 settings / profile / 通讯录 / 改密 / 桌面状态（`account_self`）、msg-center 群路径、AI Workspace、HomeStation，以及 AICC 的推理、模型与 Provider 列表、本人额度查询（`aicc`；External 的受限会话不含此 scope）。类型升级不会让已签发的会话增权，要获得新权限须重新登录。Limited 不签发 sudo。
+Limited 的会话是受限会话（token 带 `restricted: true` 与 `scopes`，混合 SSO 2026-10-22 起）：系统服务默认拒绝，只有显式开放的方法可用——本人 settings / profile / 通讯录 / 改密 / 桌面状态（`account_self`）、msg-center 群路径、AI Workspace、HomeStation，以及 AICC 的推理、模型与 Provider 列表、本人余额与 limit 状态（`policy.status` / `credit.account.get`，`aicc`；External 的受限会话不含此 scope）。类型升级不会让已签发的会话增权，要获得新权限须重新登录。Limited 不签发 sudo。
 
 已知限制（v1 接受）：系统用户组不带系统 RBAC 策略，Limited 加入组后仍不能使用个人邮箱（`obj://msg-center/inbox/*`）、自己的任务、上传等系统能力，也不注册个人消息投递，只经群会话参与消息。需要完整 Desktop 能力的人应使用 User 类型。以后如果要让组带系统权限，再引入“权限目录”。
 
 ## 3. External 与匿名访问者
 
 ### 3.1 External
+
+以下描述现行实现。外部 DID 邀请的拟议权限模型见本节末尾。
 
 - 只能经 DID 联合登录产生。verify-hub 签发的本 Zone token 以原 DID 为主体（`sub`），`principal_kind` 仍为 `user`，另带 `external: true` 标记（`TOKEN_EXTERNAL_CLAIM`）与受限会话上限（不含 `account_self`），联合会话最长 30 天。不认识该标记的服务按普通用户查账号记录，查不到即拒绝，不会落入“非 User 主体放行”的分支。
 - 本 Zone 不保存 External 的 Profile，只允许保存 verify-hub 会话记录、按 DID 的封禁记录和审计记录；名字与头像从该 DID 的公开文档解析。
@@ -78,6 +80,27 @@ Limited 的会话是受限会话（token 带 `restricted: true` 与 `scopes`，�
 - 要让某个 External 成为本 Zone 成员，走邀请入驻流程，完成后即有账号记录、不再是 External。
 
 UserType.md 早期的 friends（非系统登录用户，有 SNS 读、评论写权限）由 External 加资源授权表达，不单列类型。
+
+#### 外部 DID 的邀请与登录资格（拟议）
+
+有归属 Zone 的原生 DID 由归属 Zone 证明。OAuth 外部访问由目标 Zone 向自己配置的来源验证账号。目标 Zone 分别处理系统登录资格和 App 或 service 访问资格，资源操作由后端判权。
+
+- App 只能为自己的实例签发访问邀请。授予系统登录资格的邀请由有权办理该操作的系统服务签发，使用系统链接。verify-hub 签发会话前须能查询与此次请求对应的有效邀请或已生效的授权，并核对已经证明的 DID 与目标。
+- 每次发邀请都保存记录。仅获得 App 访问资格的 DID 可以显示在管理员的「不可登录用户」中。该记录表示外部 DID 在本 Zone 获得过哪些邀请或授权。写入记录本身不创建密码、Profile 或系统用户组关系。开放链接可以先记录入口，兑换后再记录已经验证的 DID。
+- 管理员可以为原生 DID 单独开启本 Zone 登录。受邀者之后仍通过归属 Zone 证明该 DID。若希望 OAuth 访问者用 Google 登录本系统，则须创建或选定本地普通账户并明确绑定 Google 凭据。已有 App 会话按原授权使用。账号停用、封禁和 Root 登录限制继续生效。
+
+#### 管理员把外部 DID 绑定到本 Zone 账号（已实现，先只用于 AICC）
+
+上一条“为原生 DID 单独开启本 Zone 登录”的第一个落地场景：另一个 Zone 的 AICC 把本 Zone 的 AICC 当作 Provider（[AICC 作为另一个 AICC 的 Provider TODO](../../notepads/aicc-zone-aicc-provider-todo.md) §4.4 方式 L）。
+
+- 管理员在 Control Panel 新建账号时填对方 DID（`user.create` 的 `bound_did`，此时密码可省），或把 DID 绑定到已有账号（`user.did_binding.add`）；`user.did_binding.list` 列出、`user.did_binding.remove` 移除，账号本身保留。都只能从管理员的 Control Panel 会话调用。
+- 账号类型不限（Root 除外），推荐 Limited。与邀请入驻不同，不要求对方的 OwnerDocument 绑定本 Zone；绑定时只要求这个 DID 能解析到它的归属 Zone、不属于本 Zone、还没有对应账号。对方填写主机名时按 `did:web:<主机名>` 处理。
+- 写入 `native_login_binding` 记录。对方之后每次登录仍由自己 Zone 的设备签断言证明这个 DID（[跨 Zone 登录断言契约](../../doc/arch/verify-hub/跨Zone登录断言契约.md) §3）；verify-hub 对 target `aicc` 签这个账号的会话，scope 只有 `aicc`，账号是 User 或 Admin 也一样。msg-center、HomeStation 的跨 Zone 登录仍是 External。
+- 绑定移除、账号停用后，已签发的会话在下一次续期时结束（access token 最长 15 分钟）。
+- 账号还要在 AICC 策略里打开 `provider_access` 才能被对方 AICC 使用；能用哪些模型、价格系数和 limit 由它的组策略决定，扣它自己的 Credit。
+- 已知影响：绑定后这个 DID 的浏览器联合登录（`login_by_remote_verify_hub`）和定向给它的资源分享也会映射到这个账号，按账号类型的上限生效；这就是“单独开启本 Zone 登录”的本意，不另加限制。
+
+客服场景中，客户可以在受邀 Zone 领取临时的本地身份（本 Zone 的二级 DID）。现有专属邀请使用本地 Limited 账号和临时免密凭据，验证由该 Zone 完成。这条本地身份路径独立于访客持自己已有 DID 的联合登录。[用户管理的目标交互](Users_Agents_PRD.md) · [跨 Zone 实施与验收](../../notepads/cross-zone-resource-share-sso-todo.md)
 
 ### 3.2 匿名访问者
 
@@ -128,6 +151,7 @@ AI Workspace、HomeStation 等资源方可以把“owner 的某个联系人分�
 - 引导期：Root + Admin。
 - `user.create`（管理员）：支持 User、Limited，可同时指定系统用户组与改密码 / 改通讯录覆盖；Admin 只能经改类型提升。
 - `user.invite.create`：类型为 User 或 Limited（混合 SSO P-2，2026-10-21），Admin 经 `user.change_type` 提升；`groups` 指系统用户组。
+- `user.create` 带 `bound_did`、`user.did_binding.add`：把另一个 Zone 的 DID 绑定到账号（§3.1 末尾），先只用于 AICC。
 - `user.change_type`：只在 Admin、User、Limited 之间转换。类型或组变更后，旧会话不自动获得新权限。
 - External 不创建账号记录。
 
@@ -272,10 +296,7 @@ SSO 可以看成是 Verify Hub 登录能力在 Zone 之间的扩展。
 
 对 BuckyOS 内部跨 Zone 登录来说，DID 通常是明确的。因为系统凭证的核心是 username / DID，每个可登录用户都应该能映射到一个确定的 DID。
 
-如果未来支持 Gmail 等传统外部账号作为联合登录方式，也必须在登录完成后绑定到一个 DID。绑定方式有两种：
-
-1. 绑定到一个已经存在的 DID，相当于为该 DID 增加一种新的登录方式。
-2. 作为 Target Zone 内的本地账号创建一个二级 DID。
+Google 可以证明两种用途的身份。受邀访问 App 或 service 时，`alice@gmail.com` 经规范化得到 `did:web:alice.google.com`。首次接受邀请时，Zone 将上游主体与该 DID 固定关联。管理员在 Add User 邀请或绑定该 Google 账号后，可用 Google 或账号密码登录同一个本地普通账户，其他 Zone 可邀请其稳定 DID `did:web:alice.example.com`。绑定前已接受的外部授权保留在原外部主体名下。绑定前发出的待接受邀请可用 Google 或绑定后的本地会话兑现到本地 DID。之后分享者按邮箱选收件人时系统返回本地账号。[SDK 的身份与会话示例](../../doc/sdk/SSO.md#oauth-identities)
 
 
 

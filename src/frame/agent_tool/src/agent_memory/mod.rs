@@ -28,7 +28,7 @@ pub use derived::{seg as percent_segment, SQLITE_FILE};
 pub use log::{occasion_digest, tail_seq, ArchiveEntry, ArchiveManifest, Tail};
 pub use model::*;
 pub use recall::{
-    group_by_semantic_kind, item_search_text, AliasCandidate, AmbiguousAlias, FadeConfig, IndexUse,
+    item_search_text, AliasCandidate, AmbiguousAlias, FadeConfig, IndexUse,
     RecallItem, RecallOutcome, RecallQuery, RecallResult, ScoreParts, DEFAULT_BODY_TRUNCATE_BYTES,
     DEFAULT_MAX_BYTES, DEFAULT_MAX_RECORDS,
 };
@@ -257,9 +257,13 @@ fn check_meta(meta: &Value) -> Result<Option<String>> {
     let (major, minor) = schema_parts(found);
     let (want_major, want_minor) = schema_parts(SCHEMA_VERSION);
     if major != want_major {
-        return Err(AgentMemoryError::Unsupported(format!(
-            "schema_version {found}; this build reads {SCHEMA_VERSION}"
-        )));
+        return Err(AgentMemoryError::Unsupported(
+            buckyos_api::completed_install::pre_release_data(
+                "Agent Memory",
+                format!("schema_version {found}"),
+                SCHEMA_VERSION,
+            ),
+        ));
     }
     let lang = meta
         .get("primary_language")
@@ -755,19 +759,6 @@ impl AgentMemory {
             "blake3:{}",
             blake3::hash(&serde_json::to_vec(&v)?).to_hex()
         ))
-    }
-
-    /// The result of an earlier commit with this idempotency key.
-    pub fn lookup_commit(&self, key: &str) -> Result<Option<CommitResult>> {
-        let view = self.view()?;
-        Ok(view.occasion_for_key(key).map(|occ| CommitResult {
-            occasion_id: occ.occasion_id.clone(),
-            seq: occ.seq,
-            status: CommitStatus::AlreadyCommitted,
-            report: Self::report_for(&view, occ),
-            derived: DerivedStatus::Current,
-            recovered_torn_tail: false,
-        }))
     }
 
     /// One occasion, atomically: validate on a copy of the state, append
@@ -1446,7 +1437,7 @@ impl AgentMemory {
             // replaces the full one.
             if fs::hard_link(self.log_path(), &dst).is_err() {
                 fs::copy(self.log_path(), &dst)?;
-                fs::File::open(&dst)?.sync_all()?;
+                OpenOptions::new().write(true).open(&dst)?.sync_all()?;
             }
             derived::sync_dir(&dir)?;
             manifest.archives.push(ArchiveEntry {

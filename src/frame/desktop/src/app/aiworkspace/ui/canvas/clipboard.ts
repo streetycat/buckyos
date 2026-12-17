@@ -14,9 +14,14 @@
  *                  roots of a new mind map (Blocks never live loose with children); a whole control is placed by its
  *                  origin. A Block pasted under a node becomes a node, laid out by the control (a non-text one keeps its
  *                  size). Lines stay on the canvas.
+ *   composites     (扩展控件 P1) a copied instance is pasted with `tree.clone` while its source exists in this Workspace
+ *                  (the core copies the subtree and the own data, the definition stays shared); its Blocks pasted onto
+ *                  the canvas are ordinary Blocks (no mind map around them); a Block pasted into a composite takes the
+ *                  slot of the Block it follows, else the first slot that accepts it (none: refused).
  *
- * The clipboard is per window and in memory; it never touches the system clipboard, annotations, run
- * history or data snapshots. */
+ * A clip travels as a desktop transfer record behind the handle a copy or cut writes (./transfer.ts, 剪贴板规范 §3.4):
+ * a paste uses it only when that paste carries its handle. It never touches annotations, run history or data
+ * snapshots. */
 
 import { isControlKind, isTextView } from '@controls/contract'
 import { num } from '@controls/placement'
@@ -24,17 +29,19 @@ import { randomId } from '../../api/ids'
 import type { Json, Operation, StoredPlacement } from '../../api/types'
 import { aiwsT } from '../../i18n'
 import type { WorkspaceStore } from '../../state/store'
-import { Emitter } from '../../state/emitter'
 import { boxOf } from './connectors/geometry'
 import { isConnector } from './connectors/layout'
 import type { Point } from './geometry'
-import { isCanvasContainer } from '../controls/registry'
+import { isComposite, slotForDrop } from '../controls/composite/model'
+import { isBoxControl, isCanvasContainer } from '../controls/registry'
 import { boundsOf, topLevel, type Laid } from './layout'
 import type { Rect } from './render/camera'
 
 /** `ends`: a line's two ends (world) when it was copied. `node`: it was laid out by a control (its placement keeps the
  * stored "auto" components; `controlConfig`: that control's config, for a new map around it). `kind`: a container's. */
-interface ClipItem { id: string; isGroup: boolean; kind?: string; placement: StoredPlacement; payload: Record<string, Json>; children: ClipItem[]; ends?: [Point, Point]; node?: boolean; controlConfig?: Record<string, Json>
+interface ClipItem { rev?: number; id: string; isGroup: boolean; kind?: string; placement: StoredPlacement; payload: Record<string, Json>; children: ClipItem[]; ends?: [Point, Point]; node?: boolean; controlConfig?: Record<string, Json>
+  /** The kind of the control laying it out (a tree control wraps pasted nodes in a new map; a composite does not). */
+  controlKind?: string
   /** A top-level item's placement as stored (its "auto" size components). */
   stored?: StoredPlacement }
 
@@ -45,27 +52,9 @@ export interface Clip {
   ids: string[]
   items: ClipItem[]
   bounds: Rect
+  /** Pastes of a copy so far: each one lands a step further. */
   pastes: number
 }
-
-class CanvasClipboard {
-  private clip: Clip | null = null
-  private readonly emitter = new Emitter()
-  readonly subscribe = this.emitter.subscribe
-  snapshot = (): Clip | null => this.clip
-
-  set(clip: Clip | null) {
-    this.clip = clip
-    this.emitter.emit()
-  }
-
-  notePaste() {
-    if (this.clip) this.clip = { ...this.clip, pastes: this.clip.pastes + 1 }
-    this.emitter.emit()
-  }
-}
-
-export const canvasClipboard = new CanvasClipboard()
 
 async function snapshotItem(store: WorkspaceStore, laid: Map<string, Laid>, id: string, placement: StoredPlacement): Promise<ClipItem | null> {
   const entity = store.outline.get(id)
@@ -86,56 +75,58 @@ async function snapshotItem(store: WorkspaceStore, laid: Map<string, Laid>, id: 
   const geom = l?.connector?.geom
   const control = l?.node ? store.outline.get(l.node.control) : undefined
   return { id, isGroup, ...(isGroup ? { kind: entity.kind } : {}), placement, payload, children, ...(geom ? { ends: [geom.start.point, geom.end.point] as [Point, Point] } : {}),
-    ...(l?.node ? { node: true, controlConfig: (control?.config ?? {}) as Record<string, Json> } : {}) }
+    ...(l?.node ? { node: true, controlKind: control?.kind ?? undefined, controlConfig: (control?.config ?? {}) as Record<string, Json> } : {}) }
 }
 
 const hasLines = (items: ClipItem[]): boolean => items.some((item) => item.ends !== undefined || hasLines(item.children))
 const isInk = (payload: Record<string, Json>) => (payload.view as { type?: string } | undefined)?.type === 'ink'
 const hasInk = (items: ClipItem[]): boolean => items.some((item) => isInk(item.payload) || hasInk(item.children))
 
-/** The world placement of a laid-out object, rotation included; a control by its origin (its size stays "auto"). */
+/** The world placement of a laid-out object, rotation included; a control that wraps its Blocks by its origin (its size
+ * stays "auto"), a box-sized one (to-do, calendar, PDF Frame) like a Block: the core takes "auto" only from the former. */
 function worldPlacement(l: Laid): StoredPlacement {
-  if (l.control) return { x: Math.round(l.control.origin.x), y: Math.round(l.control.origin.y), w: 'auto', h: 'auto' }
+  if (l.control && !isBoxControl(l.control.kind)) return { x: Math.round(l.control.origin.x), y: Math.round(l.control.origin.y), w: 'auto', h: 'auto' }
   return { x: Math.round(l.rect.x), y: Math.round(l.rect.y), w: Math.round(l.rect.w), h: Math.round(l.rect.h), ...(l.rotation ? { rotation: l.rotation } : {}) }
 }
 
-/** The clip of the top-level selection, without putting it on the clipboard (Ctrl+D duplicates through it). */
+/** The clip of the top-level selection (a copy snapshots the view payloads now; Ctrl+D duplicates through it). */
 export async function makeClip(store: WorkspaceStore, surfaceId: string, laid: Map<string, Laid>, selection: ReadonlySet<string>, kind: 'copy' | 'cut'): Promise<Clip | null> {
   // a cut moves the objects: locked ones stay out of it
-  const ids = topLevel(laid, new Set(selection)).filter((id) => kind === 'copy' || !laid.get(id)?.locked)
-  const bounds = boundsOf(laid, ids)
+  const ids = topLevel(laid, new Set(selection)).filter((id) => kind === 'copy' || !(laid.get(id)?.locked ?? store.outline.get(id)?.locked))
+  const pinned = ids.filter((id) => store.outline.get(id)?.placement?.viewport)
+  const bounds = boundsOf(laid, ids) ?? (pinned.length ? { x: 0, y: 0, w: 0, h: 0 } : null)
   if (ids.length === 0 || !bounds) return null
   const items: ClipItem[] = []
   if (kind === 'copy') {
     for (const id of ids) {
       const l = laid.get(id)
-      if (!l) continue
-      const item = await snapshotItem(store, laid, id, worldPlacement(l))
-      if (item) items.push({ ...item, ...(l.entity.placement ? { stored: l.entity.placement } : {}) })
+      const stored = store.outline.get(id)?.placement
+      const placement = stored?.viewport ? stored : l && worldPlacement(l)
+      if (!placement) continue
+      const item = await snapshotItem(store, laid, id, placement)
+      if (item) items.push({ ...item, stored })
     }
   } else {
     for (const id of ids) {
       const l = laid.get(id)
+      const root = store.outline.get(id)
+      if (root?.placement?.viewport && !root.locked) {
+        items.push({ id, isGroup: root.type_id === 'buckyos.container', placement: root.placement, payload: {}, children: [], rev: root.struct_rev })
+        continue
+      }
       // a cut remembers whether it carries lines (a flow page refuses them)
       const lines = l && (isConnector(l.entity) || store.outline.descendants(id).some((d) => isConnector(d)))
       const control = l?.node ? store.outline.get(l.node.control) : undefined
       if (l) items.push({ id, isGroup: l.isGroup, ...(l.isGroup ? { kind: l.entity.kind } : {}), placement: worldPlacement(l), payload: {}, children: [], ...(lines ? { ends: [{ x: 0, y: 0 }, { x: 0, y: 0 }] as [Point, Point] } : {}),
-        ...(l.node ? { node: true, controlConfig: (control?.config ?? {}) as Record<string, Json> } : {}) })
+        ...(l.node ? { node: true, controlKind: control?.kind ?? undefined, controlConfig: (control?.config ?? {}) as Record<string, Json> } : {}) })
     }
   }
   return { workspaceId: store.session.workspaceId, surfaceId, kind, ids, items, bounds, pastes: 0 }
 }
 
-/** Put the top-level selection on the clipboard. Copy snapshots the view payloads now. */
-export async function copyToClipboard(store: WorkspaceStore, surfaceId: string, laid: Map<string, Laid>, selection: ReadonlySet<string>, kind: 'copy' | 'cut'): Promise<number> {
-  const clip = await makeClip(store, surfaceId, laid, selection, kind)
-  if (!clip) return 0
-  canvasClipboard.set(clip)
-  return clip.items.length
-}
-
-/** Does a Block size itself inside a control (a text view, a control)? Its pasted size then stays "auto". */
-const sizesItself = (item: ClipItem) => (item.isGroup ? isControlKind(item.kind) : isTextView((item.payload.view as { type?: string } | undefined)?.type))
+/** Does a Block size itself inside a control (a text view, a control that wraps its Blocks)? Its pasted size then stays
+ * "auto"; a box-sized control keeps the size the user gave it. */
+const sizesItself = (item: ClipItem) => (item.isGroup ? isControlKind(item.kind) && !isBoxControl(item.kind) : isTextView((item.payload.view as { type?: string } | undefined)?.type))
 /** Where a Block goes inside a control: laid out ("auto" x / y), its size its own or the one it had. */
 function inControl(item: ClipItem, stored?: StoredPlacement): StoredPlacement {
   if (sizesItself(item) && (stored === undefined || stored.w === 'auto' || stored.h === 'auto')) return { x: 'auto', y: 'auto', w: 'auto', h: 'auto' }
@@ -162,6 +153,7 @@ export function pasteOperations(store: WorkspaceStore, clip: Clip, target: Paste
     return { operations: [], newIds: [], label: '', refused: aiwsT('aiworkspace.canvas.clipboard.inkOnFlowPage') }
   }
   const into = target.into
+  if (into && clip.items.some((i) => i.placement.viewport)) return { operations: [], newIds: [], label: '', refused: aiwsT('aiworkspace.float.detach') }
   // a control lays out Blocks, not lines (连接线方案 R7: lines are drawn on the canvas)
   if (into && hasLines(clip.items)) return { operations: [], newIds: [], label: '', refused: aiwsT('aiworkspace.mindmap.noLinesInside') }
   if (into && clip.kind === 'cut' && clip.items.some((item) => item.id === into.parentId || store.outline.ancestors(into.parentId).includes(item.id))) {
@@ -171,7 +163,7 @@ export function pasteOperations(store: WorkspaceStore, clip: Clip, target: Paste
   const anchor = target.at ?? { x: target.center.x - clip.bounds.w / 2 + step, y: target.center.y - clip.bounds.h / 2 + step }
   const dx = Math.round(anchor.x - clip.bounds.x)
   const dy = Math.round(anchor.y - clip.bounds.y)
-  const shifted = (p: StoredPlacement): StoredPlacement => ({ ...p, x: (num(p.x) ?? 0) + dx, y: (num(p.y) ?? 0) + dy })
+  const shifted = (p: StoredPlacement): StoredPlacement => p.x === undefined ? p : ({ ...p, x: (num(p.x) ?? 0) + dx, y: (num(p.y) ?? 0) + dy })
   const operations: Operation[] = []
   const newIds: string[] = []
   let key = store.outline.childrenOf(target.surfaceId).at(-1)?.order_key ?? undefined
@@ -185,12 +177,25 @@ export function pasteOperations(store: WorkspaceStore, clip: Clip, target: Paste
     const high = siblings[at + 1]?.order_key ?? undefined
     for (let i = 0; i < clip.items.length; i++) { low = store.core.order_key_between(low, high); intoKeys.push(low) }
   }
-  // nodes pasted onto the canvas become the roots of a new mind map (a Block holding Blocks lives only in a control)
-  const wrap = !into && clip.items.some((item) => item.node)
+  // a Block pasted into a composite fills a slot: the one of the Block it follows, else the first that takes it
+  const slots: (string | null)[] = []
+  if (into && isComposite(store.outline.get(into.parentId))) {
+    const moving = new Set(clip.kind === 'cut' ? clip.items.map((item) => item.id) : [])
+    for (const item of clip.items) {
+      const view = (item.payload.view as { type?: string } | undefined)?.type ?? store.outline.get(item.id)?.view_type ?? null
+      const block = { type_id: item.isGroup ? 'buckyos.container' : 'buckyos.cell', view_type: view, def_id: (item.payload.def_ref as { entity_id?: string } | undefined)?.entity_id ?? store.outline.get(item.id)?.def_id ?? null }
+      const slot = slotForDrop(store, into.parentId, block, into.after ?? null, moving)
+      if (!slot) return { operations: [], newIds: [], label: '', refused: aiwsT('aiworkspace.ext.composite.slotRefuses') }
+      slots.push(slot)
+    }
+  }
+  // nodes of a tree control pasted onto the canvas become the roots of a new mind map (a Block holding Blocks lives
+  // only in such a control); a composite's Blocks are ordinary Blocks on their own
+  const wrap = !into && clip.items.some((item) => item.node && item.controlKind === 'mindmap')
   const mapId = wrap ? randomId('m') : null
   let mapKey: string | undefined
   if (wrap && mapId) {
-    const first = clip.items.find((item) => item.node)!
+    const first = clip.items.find((item) => item.node && item.controlKind === 'mindmap')!
     const origin = shifted(first.placement)
     operations.push({ op: 'entity.create', entity_id: mapId, type_id: 'buckyos.container', parent_id: target.surfaceId, order_key: nextKey(),
       ...(target.isFree ? { placement: { x: origin.x, y: origin.y, w: 'auto', h: 'auto' } } : {}),
@@ -198,8 +203,15 @@ export function pasteOperations(store: WorkspaceStore, clip: Clip, target: Paste
   }
   /** Where a top-level item goes: under the node pasted into, into the new map, or onto the canvas. */
   const destination = (item: ClipItem, index: number, stored: StoredPlacement | undefined): { parent: string; key: string; placement: StoredPlacement | null } => {
+    const v = item.placement.viewport
+    if (v) {
+      const offset = clip.surfaceId === target.surfaceId ? 16 * (clip.pastes + 1) : 0
+      const placement = clip.kind === 'copy' && offset
+        ? { ...item.placement, viewport: { ...v, dx: (v.dx ?? 0) + offset, dy: (v.dy ?? 0) + offset } } : item.placement
+      return { parent: target.surfaceId, key: nextKey(), placement }
+    }
     if (into) return { parent: into.parentId, key: intoKeys[index], placement: inControl(item, stored) }
-    if (mapId && item.node) { mapKey = store.core.order_key_between(mapKey, undefined); return { parent: mapId, key: mapKey, placement: inControl(item, stored) } }
+    if (mapId && item.node && item.controlKind === 'mindmap') { mapKey = store.core.order_key_between(mapKey, undefined); return { parent: mapId, key: mapKey, placement: inControl(item, stored) } }
     return { parent: target.surfaceId, key: nextKey(), placement: target.isFree ? shifted(item.placement) : null }
   }
   if (clip.kind === 'cut') {
@@ -208,10 +220,13 @@ export function pasteOperations(store: WorkspaceStore, clip: Clip, target: Paste
       if (!entity || entity.deleted) return
       const d = destination(item, index, entity.placement)
       const sameParent = entity.parent_id === d.parent
-      if (target.isFree && d.placement) store.noteLayoutIntent(item.id, d.placement, sameParent ? undefined : d.key, sameParent ? undefined : d.parent)
-      operations.push(sameParent && !into
-        ? { op: 'tree.place', entity_id: item.id, ...(d.placement ? { placement: d.placement } : {}) }
-        : { op: 'tree.move', entity_id: item.id, new_parent_id: d.parent, order_key: d.key, ...(d.placement ? { placement: d.placement } : {}) })
+      if (target.isFree && d.placement && !d.placement.viewport) store.noteLayoutIntent(item.id, d.placement, sameParent ? undefined : d.key, sameParent ? undefined : d.parent)
+      // into a composite a Block takes its slot; out of one into anything else it drops it
+      const slot = slots.length > 0 ? slots[index] : entity.slot && isComposite(store.outline.get(entity.parent_id ?? '')) && !into ? null : undefined
+      const expect = item.placement.viewport ? { expect: { rev: item.rev } } : {}
+      operations.push(sameParent && !into && slot === undefined
+        ? { op: 'tree.place', entity_id: item.id, ...expect, ...(d.placement ? { placement: d.placement } : {}) }
+        : { op: 'tree.move', entity_id: item.id, ...expect, new_parent_id: d.parent, order_key: d.key, ...(d.placement ? { placement: d.placement } : {}), ...(slot !== undefined ? { slot } : {}) })
       newIds.push(item.id)
     })
     return { operations, newIds, label: aiwsT('aiworkspace.canvas.clipboard.moveLabel', { count: newIds.length }) }
@@ -275,11 +290,34 @@ export function pasteOperations(store: WorkspaceStore, clip: Clip, target: Paste
     }
     return id
   }
+  const seed = randomId('s')
   clip.items.forEach((item, index) => {
     const d = destination(item, index, item.stored)
-    newIds.push(create(item, d.parent, d.key, d.placement, { x: 0, y: 0 }, true))
+    // a composite instance whose source is still here: the core copies it (Q17), sharing its definition
+    const source = store.outline.get(item.id)
+    if (item.isGroup && item.kind === 'composite' && clip.workspaceId === store.session.workspaceId && source && !source.deleted) {
+      operations.push({ op: 'tree.clone', source_id: item.id, parent_id: d.parent, order_key: d.key, id_seed: seed, ...(d.placement ? { placement: d.placement } : {}), ...(slots.length > 0 ? { slot: slots[index] } : {}) })
+      newIds.push(store.core.clone_id(seed, item.id))
+      return
+    }
+    const id = create(item, d.parent, d.key, d.placement, { x: 0, y: 0 }, true)
+    if (slots.length > 0) {
+      const op = operations.find((o) => o.op === 'entity.create' && o.entity_id === id)
+      if (op) op.payload = { ...(op.payload as Record<string, Json>), slot: slots[index] }
+    }
+    newIds.push(id)
   })
   // lines after every object they may be bound to (§7: a binding needs its target to exist)
   operations.push(...lines)
+  for (const op of operations) {
+    const payload = op.payload as { view?: {type:string}; config?: {source?:{cell_id:string}}; bindings?: {directory?:{entity_id:string}} } | undefined
+    if (payload?.view?.type !== 'photo_wall') continue
+    const source = payload.config?.source?.cell_id
+    const dir = payload.bindings?.directory?.entity_id
+    if (source && dir && fresh.has(source)) {
+      op.payload = { ...payload, config: { ...payload.config, source: {cell_id:fresh.get(source)!} },
+        bindings:{ ...payload.bindings,directory:{entity_id:cloned.get(dir) ?? dir} } }
+    }
+  }
   return { operations, newIds, label: aiwsT('aiworkspace.canvas.clipboard.pasteLabel', { count: newIds.length }) }
 }

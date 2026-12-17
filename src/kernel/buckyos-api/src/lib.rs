@@ -1,15 +1,26 @@
-#![allow(dead_code)]
 use std::env;
 
 use log::{info, warn};
 
 mod aiworkspace_client;
 mod control_panel;
+pub mod backup_checklist;
+pub mod completed_install;
+mod cross_zone_auth;
+mod cross_zone_client;
 mod device_identity;
+mod domain_hosting;
+pub use domain_hosting::*;
 mod group_hook;
 mod homestation_client;
+pub mod host_account;
 pub mod bucket_client;
 mod hybrid_sso;
+mod federation_owner;
+pub use federation_owner::resolve_federation_owner;
+mod oauth;
+mod resource_share;
+pub use resource_share::*;
 mod msg_center_client;
 mod msg_contact;
 mod msg_notify;
@@ -25,13 +36,15 @@ mod task_dispatcher;
 mod task_mgr;
 mod taskdata;
 mod thunk_object;
+mod json_schema;
+pub mod media_manifest;
+pub mod media_fit;
 mod user_groups;
 mod verify_hub_client;
 pub mod workflow_dsl;
 pub mod workflow_runtime;
 mod workflow_service;
 pub mod workflow_types;
-mod zone_gateway;
 
 pub mod agent_daemon;
 pub use agent_daemon::*;
@@ -40,13 +53,27 @@ pub use agent_daemon_transport::agent_daemon_byte_stream;
 mod agent_permissions;
 mod aicc_client;
 mod aicc_decision;
+mod aicc_api_token;
 mod aicc_quota;
+mod aicc_routing;
 mod aicc_usage_log;
 mod aicc_video;
 mod app_availability;
 mod app_doc;
+pub mod local_models;
+pub use local_models::*;
+pub mod nfs_filedb;
+pub mod object_extensions;
+pub mod owner_record_ref;
+pub mod owner_resource;
+mod ext_tools;
+pub mod ext_tools_install;
+pub mod pikg;
+pub mod pikg_trust;
+pub mod portable_name;
 mod app_identity;
 pub mod app_install;
+pub mod app_lifecycle;
 mod app_mgr;
 mod app_schema;
 mod gateway_control;
@@ -59,6 +86,7 @@ mod computer;
 pub use computer::*;
 mod node_executor;
 mod node_executor_proto;
+pub mod node_executor_ipc;
 mod opendan_client;
 mod permission;
 mod process_util;
@@ -72,18 +100,24 @@ mod runtime;
 pub mod test_config;
 
 pub use agent_permissions::*;
+pub use aicc_api_token::*;
 pub use aicc_client::*;
 pub use aicc_decision::*;
 pub use aicc_quota::*;
+pub use aicc_routing::*;
 pub use aicc_usage_log::*;
 pub use aicc_video::*;
 pub use aiworkspace_client::*;
 pub use app_availability::*;
 pub use app_doc::*;
+pub use ext_tools::*;
 pub use app_identity::*;
 pub use app_install::*;
+pub use app_lifecycle::*;
 pub use app_schema::*;
 pub use control_panel::*;
+pub use cross_zone_auth::*;
+pub use cross_zone_client::*;
 pub use cyfs_gateway_api::{
     generate_sn_device_token, get_real_sn_host_name, sn_auth_login, sn_auth_register,
     sn_register_device_online, sn_resolve_ood_by_did, sn_resolve_ood_by_hostname,
@@ -100,13 +134,14 @@ pub use bucket_client::{
     BUCKET_EVENT_PREFIX, BUCKET_INDEX_RDB_INSTANCE_ID,
 };
 pub use hybrid_sso::*;
+pub use oauth::*;
 pub use msg_center_client::*;
 pub use msg_contact::*;
 pub use msg_notify::*;
 pub use nfs_copy::*;
 pub use nfs_server_client::*;
 pub use nfs_share::*;
-pub use named_store_client::RuntimeNamedStore;
+pub use named_store_client::{RuntimeContentByteSource, RuntimeNamedStore};
 pub use repo_client::*;
 pub use scheduler_client::*;
 pub use sn_user_client::*;
@@ -115,13 +150,14 @@ pub use task_dispatcher::*;
 pub use task_mgr::*;
 pub use taskdata::*;
 pub use thunk_object::*;
+pub use json_schema::{apply_schema_defaults, validate_json_schema};
+pub use media_manifest::*;
 pub use user_groups::*;
 pub use verify_hub_client::*;
 pub use workflow_dsl::*;
 pub use workflow_runtime::*;
 pub use workflow_service::*;
 pub use workflow_types::*;
-pub use zone_gateway::*;
 
 pub use app_mgr::*;
 pub use gateway_control::*;
@@ -494,6 +530,8 @@ mod tests {
                 pikg_digest: None,
             },
             run_mode: crate::AppRunMode::Container,
+            removal: None,
+            model: None,
         };
         let raw = serde_json::to_string(&config).expect("serialize app_instance_config");
 

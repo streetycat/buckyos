@@ -25,21 +25,12 @@ pub struct ExecutorTarget {
 }
 
 pub struct ExecutorDirectory {
-    endpoint: Option<String>,
     token: Arc<dyn Fn() -> TokenFuture + Send + Sync>,
 }
 
 impl ExecutorDirectory {
-    pub fn new(endpoint: String, token: Arc<dyn Fn() -> TokenFuture + Send + Sync>) -> Arc<Self> {
-        Arc::new(Self {
-            endpoint: Some(endpoint),
-            token,
-        })
-    }
-
     pub fn from_buckyos_runtime() -> Arc<Self> {
         Arc::new(Self {
-            endpoint: None,
             token: Arc::new(|| {
                 Box::pin(async {
                     let runtime =
@@ -50,16 +41,16 @@ impl ExecutorDirectory {
         })
     }
 
+    async fn endpoint(&self) -> Result<String, String> {
+        buckyos_api::get_buckyos_api_runtime()
+            .map_err(|e| e.to_string())?
+            .get_zone_service_url("control-panel", false)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     async fn call(&self, method: &str, params: Value, token: String) -> Result<Value, String> {
-        let endpoint = match &self.endpoint {
-            Some(endpoint) => endpoint.clone(),
-            None => buckyos_api::get_buckyos_api_runtime()
-                .map_err(|e| e.to_string())?
-                .get_zone_service_url("control-panel", false)
-                .await
-                .map_err(|e| e.to_string())?,
-        };
-        let rpc = kRPC::kRPC::new_with_timeout_secs(&endpoint, Some(token), 15);
+        let rpc = kRPC::kRPC::new_with_timeout_secs(&self.endpoint().await?, Some(token), 15);
         rpc.call(method, params).await.map_err(|e| e.to_string())
     }
 
@@ -93,6 +84,19 @@ impl ExecutorDirectory {
     }
 }
 
+fn route_url(control_panel: &str, path: &str) -> Option<reqwest::Url> {
+    let mut url = reqwest::Url::parse(control_panel).ok()?;
+    let scheme = match url.scheme() {
+        "https" => "wss",
+        "http" => "ws",
+        _ => return None,
+    };
+    url.set_scheme(scheme).ok()?;
+    url.set_path(path);
+    url.set_query(None);
+    Some(url)
+}
+
 pub struct WssExecutorConnector {
     directory: Arc<ExecutorDirectory>,
     target: ExecutorTarget,
@@ -119,14 +123,14 @@ impl NodeExecutorConnector for WssExecutorConnector {
         {
             return Err(error("stale executor route".into()));
         }
-        let url =
-            reqwest::Url::parse(&route.ws_url).map_err(|_| error("invalid route URL".into()))?;
-        let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
-        if url.scheme() != "wss" && !(url.scheme() == "ws" && loopback) {
-            return Err(error("executor route requires WSS".into()));
-        }
-        let mut request = route
-            .ws_url
+        let path = reqwest::Url::parse(&route.ws_url)
+            .map_err(|_| error("invalid route URL".into()))?
+            .path()
+            .to_string();
+        let url = route_url(&self.directory.endpoint().await.map_err(error)?, &path)
+            .ok_or_else(|| error("invalid control-panel URL".into()))?;
+        let mut request = url
+            .as_str()
             .into_client_request()
             .map_err(|_| error("invalid route URL".into()))?;
         request.headers_mut().insert(
@@ -167,6 +171,10 @@ impl TypedTool for ExecutorListTool {
     fn description(&self) -> &str {
         "List authorized online executors with their current generation, profiles, ledger and actual capabilities. Offline devices are unavailable."
     }
+    fn build_output(&self, output: &Self::Output) -> Option<String> {
+        Some(output.to_string())
+    }
+
     async fn execute(
         &self,
         _ctx: &ToolCtx<'_>,
@@ -236,6 +244,10 @@ impl TypedTool for ExecutorCallTool {
     fn description(&self) -> &str {
         "Execute a command or file operation on an explicit online executor without moving this Agent session. Persist operation locators before dispatch. Query/cancel use operation_call_id from the result; after reconnection select the new generation and retain the original store_id. Unknown outcomes are never replayed. Linux UI is unsupported."
     }
+    fn build_output(&self, output: &Self::Output) -> Option<String> {
+        Some(output.to_string())
+    }
+
     async fn execute(&self, _ctx: &ToolCtx<'_>, args: Self::Args) -> Result<Value, AgentToolError> {
         let fail = |e: buckyos_api::ExecutorError| AgentToolError::Transport {
             message: e.message,
@@ -382,12 +394,31 @@ impl TypedTool for ExecutorCallTool {
 pub fn executor_tools(run: RunBindingSlot) -> Vec<Arc<dyn AgentTool>> {
     let directory = ExecutorDirectory::from_buckyos_runtime();
     vec![
-        Arc::new(TypedToolHandle::with_null_host(ExecutorListTool {
+        Arc::new(TypedToolHandle::new(ExecutorListTool {
             directory: directory.clone(),
         })),
-        Arc::new(TypedToolHandle::with_null_host(ExecutorCallTool {
+        Arc::new(TypedToolHandle::new(ExecutorCallTool {
             directory,
             run,
         })),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::route_url;
+
+    #[test]
+    fn the_stream_route_goes_to_the_agents_own_control_panel_origin() {
+        let path = "/kapi/control-panel/executor/route/abc";
+        assert_eq!(
+            route_url("http://host.docker.internal:4020/kapi/control-panel", path).unwrap().as_str(),
+            "ws://host.docker.internal:4020/kapi/control-panel/executor/route/abc"
+        );
+        assert_eq!(
+            route_url("https://test.buckyos.io/kapi/control-panel?x=1", path).unwrap().as_str(),
+            "wss://test.buckyos.io/kapi/control-panel/executor/route/abc"
+        );
+        assert!(route_url("file:///kapi/control-panel", path).is_none());
+    }
 }

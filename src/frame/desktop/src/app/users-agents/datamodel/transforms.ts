@@ -227,6 +227,7 @@ export function toSelfEntity(
       apps: appNames.length > 0 ? appNames.join(', ') : (fallback.settings.apps ?? 'No apps'),
     },
     didDocument: detail.did_document ?? fallback.didDocument,
+    canChangePassword: detail.allow_password_change === true,
   }
 }
 
@@ -234,6 +235,7 @@ export function toLocalUserEntity(
   user: UserInfo,
   apps: AppSummary[],
   now: string,
+  zoneOwner: string | null = null,
 ): LocalUserEntity {
   const source = zoneUserSource(user.is_local)
   const status = zoneUserStatus(user.state)
@@ -260,6 +262,7 @@ export function toLocalUserEntity(
         ? 'passkey-ready'
         : 'password-set',
     canChangePassword: passwordChangeAllowed && status === 'active',
+    isZoneOwner: zoneOwner !== null && user.user_id === zoneOwner,
     passwordChangeAllowed,
     passwordChangeOverride,
     contactEditAllowed,
@@ -289,6 +292,7 @@ export function toVisibleLocalUserEntities(
   appsByUser: ReadonlyMap<string, AppSummary[]>,
   selfUserId: string,
   now: string,
+  zoneOwner: string | null = null,
 ): LocalUserEntity[] {
   const seenUserIds = new Set([selfUserId])
   const visibleUsers: LocalUserEntity[] = []
@@ -303,7 +307,7 @@ export function toVisibleLocalUserEntities(
       continue
     }
     seenUserIds.add(userId)
-    visibleUsers.push(toLocalUserEntity(user, appsByUser.get(userId) ?? [], now))
+    visibleUsers.push(toLocalUserEntity(user, appsByUser.get(userId) ?? [], now, zoneOwner))
   }
 
   return visibleUsers
@@ -370,6 +374,7 @@ export function toAgentEntity(entry: AgentEntry): AgentEntity {
     nickname: entry.profile?.display_name?.trim() || undefined,
     status: agentStateToStatus(install?.state, entry.runtime?.state),
     install,
+    permissionMode: entry.permission_mode,
     settings: entry.settings,
     template: entry.template ?? null,
     runtime: entry.runtime ?? null,

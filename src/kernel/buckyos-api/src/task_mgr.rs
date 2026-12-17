@@ -1,6 +1,6 @@
 //! TaskMgr 2.0 shared protocol layer.
 //!
-//! Design: `doc/task_mgr/task-mgr 2.0.md`. This module carries the shared
+//! Design: `design/task_mgr/task-mgr 2.0.md`. This module carries the shared
 //! types, the durable schema DDL, the kRPC request/response payloads, the
 //! `TaskManagerClient` and the server-side handler trait for the Task Core
 //! half of the TaskMgr 2.0 subsystem. The Dispatch Center protocol lives in
@@ -37,6 +37,8 @@ pub const TASK_MANAGER_RDB_INSTANCE_ID: &str = "task-mgr-main";
 /// opaque string task ids, immutable input, one-shot result, composite
 /// phase, executor binding with runner epoch, ACL grants and durable events.
 pub const TASK_MANAGER_RDB_SCHEMA_VERSION: u64 = 8;
+pub const TASK_MANAGER_READ_PHYSICAL_SCHEMA: &str =
+    "SELECT meta_value FROM task_store_meta WHERE meta_key = 'schema_version'";
 
 /// Sqlite DDL for the Task Core database. `CREATE TABLE IF NOT EXISTS` so the
 /// bootstrap is safe to re-run on every process start. Boolean-like columns
@@ -98,6 +100,8 @@ CREATE INDEX IF NOT EXISTS idx_task_phase_updated ON task(phase, updated_at, tas
 CREATE INDEX IF NOT EXISTS idx_task_creator_created ON task(creator_user_id, creator_app_id, created_at, task_id);
 CREATE INDEX IF NOT EXISTS idx_task_schema_created ON task(schema_id, schema_version, created_at, task_id);
 CREATE INDEX IF NOT EXISTS idx_task_runner_phase ON task(runner_target_id, runner_instance_id, phase);
+CREATE INDEX IF NOT EXISTS idx_task_schema_order ON task(schema_id, created_at, task_id);
+CREATE INDEX IF NOT EXISTS idx_task_runner_app_created ON task(runner_app_id, created_at, task_id);
 
 CREATE TABLE IF NOT EXISTS task_assignee (
     task_id            TEXT NOT NULL REFERENCES task(task_id),
@@ -234,6 +238,8 @@ CREATE INDEX IF NOT EXISTS idx_task_phase_updated ON task(phase, updated_at, tas
 CREATE INDEX IF NOT EXISTS idx_task_creator_created ON task(creator_user_id, creator_app_id, created_at, task_id);
 CREATE INDEX IF NOT EXISTS idx_task_schema_created ON task(schema_id, schema_version, created_at, task_id);
 CREATE INDEX IF NOT EXISTS idx_task_runner_phase ON task(runner_target_id, runner_instance_id, phase);
+CREATE INDEX IF NOT EXISTS idx_task_schema_order ON task(schema_id, created_at, task_id);
+CREATE INDEX IF NOT EXISTS idx_task_runner_app_created ON task(runner_app_id, created_at, task_id);
 
 CREATE TABLE IF NOT EXISTS task_assignee (
     task_id            TEXT NOT NULL REFERENCES task(task_id),
@@ -1031,6 +1037,7 @@ pub const DOWNLOAD_TASK_SCHEMA_ID: &str = "download/v1";
 /// The revision of `download/v1` run by control-panel's URL downloader
 /// (`download.create`): user-creatable and shown in system notifications.
 pub const DOWNLOAD_TASK_SCHEMA_NOTIFY_VERSION: u32 = 2;
+pub const DOWNLOAD_TASK_SCHEMA_SERVER_VERSION: u32 = 3;
 pub const SCHEDULER_DISPATCH_THUNK_TASK_SCHEMA_ID: &str = "scheduler.dispatch_thunk/v1";
 pub const WORKFLOW_RUN_TREE_TASK_SCHEMA_ID: &str = "workflow.run_tree/v1";
 pub const WORKFLOW_STEP_TASK_SCHEMA_ID: &str = "workflow.step/v1";
@@ -1302,6 +1309,13 @@ pub fn builtin_task_schemas() -> Vec<TaskSchemaDefinition> {
         enabled: true,
         created_at: 0,
     });
+    let mut download = schemas.last().unwrap().clone();
+    download.schema_version = DOWNLOAD_TASK_SCHEMA_SERVER_VERSION;
+    download.presentation_schema = Some(json!({
+        (TASK_PRESENTATION_SYSTEM_NOTIFY): TaskSystemNotify::Progress,
+        "terminal_notify": "server",
+    }));
+    schemas.push(download);
     schemas.push(crate::nfs_copy_task_schema());
     schemas.push(crate::nfs_share_snapshot_task_schema());
     schemas
@@ -1655,6 +1669,9 @@ pub struct ListTasksReq {
     pub created_after: Option<u64>,
     #[serde(default)]
     pub created_before: Option<u64>,
+    /// Descending (created_at, task_id) order. Keep the same order when following a cursor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub newest_first: bool,
     /// Include archived tasks (hidden by default).
     #[serde(default)]
     pub include_archived: bool,
@@ -3278,153 +3295,5 @@ impl<T: TaskManagerHandler> RPCHandler for TaskManagerServerHandler<T> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn executor_serde_roundtrip() {
-        let app = TaskExecutor::App {
-            target_id: Some("t1".into()),
-            app_id: "app".into(),
-            app_instance_id: Some("i1".into()),
-        };
-        let json = serde_json::to_value(&app).unwrap();
-        assert_eq!(json["kind"], "App");
-        let back: TaskExecutor = serde_json::from_value(json).unwrap();
-        assert_eq!(back, app);
-
-        let unbound_json = serde_json::to_value(TaskExecutor::Unbound).unwrap();
-        assert_eq!(unbound_json["kind"], "Unbound");
-    }
-
-    #[test]
-    fn error_code_roundtrip() {
-        let err = task_mgr_error(TASK_ERR_REVISION_CONFLICT, "expected 3, found 5");
-        assert_eq!(task_mgr_error_code(&err), Some(TASK_ERR_REVISION_CONFLICT));
-
-        let denied = task_mgr_error(TASK_ERR_PERMISSION_DENIED, "no Control action");
-        assert!(matches!(denied, RPCErrors::NoPermission(_)));
-        assert_eq!(
-            task_mgr_error_code(&denied),
-            Some(TASK_ERR_PERMISSION_DENIED)
-        );
-
-        let unrelated = RPCErrors::ReasonError("task_not_found_elsewhere: x".into());
-        assert_eq!(task_mgr_error_code(&unrelated), None);
-
-        // As the kRPC client returns a server's error.
-        let over_krpc = |e: RPCErrors| RPCErrors::ReasonError(format!("rpc call error: {e}"));
-        let missing = over_krpc(task_mgr_error(TASK_ERR_NOT_FOUND, "work-981e"));
-        assert_eq!(task_mgr_error_code(&missing), Some(TASK_ERR_NOT_FOUND));
-        let denied = over_krpc(task_mgr_error(TASK_ERR_PERMISSION_DENIED, "no Control action"));
-        assert_eq!(
-            task_mgr_error_code(&denied),
-            Some(TASK_ERR_PERMISSION_DENIED)
-        );
-        let first = over_krpc(task_mgr_error(
-            TASK_ERR_REVISION_CONFLICT,
-            "retry after task_not_found",
-        ));
-        assert_eq!(
-            task_mgr_error_code(&first),
-            Some(TASK_ERR_REVISION_CONFLICT)
-        );
-    }
-
-    #[test]
-    fn digest_is_key_order_insensitive() {
-        let a = json!({"b": 1, "a": {"y": 2, "x": [1, 2]}});
-        let b = json!({"a": {"x": [1, 2], "y": 2}, "b": 1});
-        assert_eq!(compute_task_input_digest(&a), compute_task_input_digest(&b));
-        assert_ne!(
-            compute_task_input_digest(&a),
-            compute_task_input_digest(&json!({"a": {"x": [2, 1], "y": 2}, "b": 1}))
-        );
-    }
-
-    #[test]
-    fn builtin_catalog_covers_every_task_data_type() {
-        let schemas = builtin_task_schemas();
-        let registered: std::collections::HashSet<&str> = schemas
-            .iter()
-            .map(|schema| schema.schema_id.as_str())
-            .collect();
-        for kind in crate::TaskDataType::ALL {
-            let schema_id = task_schema_id_for(*kind);
-            assert!(
-                registered.contains(schema_id),
-                "task data type {} maps to schema {} which is not in the built-in catalog",
-                kind,
-                schema_id
-            );
-        }
-    }
-
-    #[test]
-    fn builtin_catalog_has_no_duplicate_ids() {
-        let schemas = builtin_task_schemas();
-        let unique: std::collections::HashSet<(&String, u32)> = schemas
-            .iter()
-            .map(|schema| (&schema.schema_id, schema.schema_version))
-            .collect();
-        assert_eq!(
-            unique.len(),
-            schemas.len(),
-            "duplicate built-in schema revision"
-        );
-        for schema in &schemas {
-            assert!(
-                !schema.allowed_executor_kinds.is_empty(),
-                "{} has no allowed executor kind",
-                schema.schema_id
-            );
-            assert!(
-                schema.schema_id.contains("/v"),
-                "{} is missing its major version suffix",
-                schema.schema_id
-            );
-        }
-    }
-
-    #[test]
-    fn download_notify_revision_is_the_latest_and_marked() {
-        let schemas = builtin_task_schemas();
-        let downloads: Vec<&TaskSchemaDefinition> = schemas
-            .iter()
-            .filter(|schema| schema.schema_id == DOWNLOAD_TASK_SCHEMA_ID)
-            .collect();
-        let latest = downloads
-            .iter()
-            .max_by_key(|schema| schema.schema_version)
-            .unwrap();
-        assert_eq!(latest.schema_version, DOWNLOAD_TASK_SCHEMA_NOTIFY_VERSION);
-        assert_eq!(latest.system_notify(), Some(TaskSystemNotify::Progress));
-        assert!(latest.user_creatable);
-        let first = downloads
-            .iter()
-            .find(|schema| schema.schema_version == 1)
-            .unwrap();
-        assert_eq!(first.system_notify(), None);
-        assert_eq!(
-            serde_json::to_value(TaskSystemNotify::Completion).unwrap(),
-            json!("completion")
-        );
-    }
-
-    #[test]
-    fn control_profile_serde() {
-        let profile = TaskControlProfile {
-            pause: ControlAvailability::Available,
-            resume: ControlAvailability::Unavailable {
-                reason: Some("not yet started".into()),
-            },
-            cancel: CancelCapability::Safe,
-            updated_at: 42,
-        };
-        let json = serde_json::to_value(&profile).unwrap();
-        assert_eq!(json["pause"]["kind"], "Available");
-        assert_eq!(json["cancel"]["kind"], "Safe");
-        let back: TaskControlProfile = serde_json::from_value(json).unwrap();
-        assert_eq!(back, profile);
-    }
-}
+#[path = "task_mgr_tests.rs"]
+mod tests;

@@ -1,0 +1,307 @@
+{
+  "manifest_version": 7,
+  "purpose": "aiws",
+  "host_api": {
+    "html": 8
+  },
+  "controls": [
+    {
+      "digest": "sha256:e49c88f64ceaa864267d649114e9f26f67081d321459a62c9d6ace4607a01b9a",
+      "dir": "controls/journey/",
+      "ident": "did:bns:buckyos#journey",
+      "kind": "html",
+      "name": "journey",
+      "title": "Team trip",
+      "version": 1
+    }
+  ],
+  "workspace_templates": [
+    {
+      "category": "workspace",
+      "data": {
+        "bindings": [
+          {
+            "from": "/members",
+            "group": "companions",
+            "to": "group"
+          },
+          {
+            "fields": {
+              "did": "/did",
+              "title": "/name",
+              "user_id": "/user_id"
+            },
+            "from": "/members",
+            "table": "roster",
+            "to": "table"
+          },
+          {
+            "fields": {
+              "address": "/address",
+              "category": {
+                "const": "lodging"
+              },
+              "lat": "/geo/lat",
+              "lon": "/geo/lon",
+              "title": "/name"
+            },
+            "from": "/lodging",
+            "table": "places",
+            "to": "table"
+          },
+          {
+            "fields": {
+              "kind": "/kind",
+              "text": "/text",
+              "who": "/member"
+            },
+            "from": "/notes",
+            "table": "tips",
+            "to": "table"
+          }
+        ],
+        "schema": "https://ndn.buckyos.org/schemas/team-trip/v0.json",
+        "wizard": {
+          "steps": [
+            {
+              "description": "Pick a month and duration. Set exact dates later in Prepare.",
+              "fields": [
+                "/destination",
+                "/month",
+                "/days"
+              ],
+              "title": "Where and when?"
+            },
+            {
+              "description": "Describe the group in your own words. You can invite people later.",
+              "fields": [
+                "/team_size",
+                "/team_type"
+              ],
+              "title": "Who’s going?"
+            },
+            {
+              "description": "Both options track reservations, assignees and participants.",
+              "fields": [
+                "/accounting",
+                "/currency"
+              ],
+              "title": "Bookings and expenses"
+            },
+            {
+              "fields": [
+                "/note"
+              ],
+              "title": "Review your plans"
+            }
+          ]
+        }
+      },
+      "description": "Describe a destination, travel month, group and expense preferences. Let your Agent plan the shared itinerary and artwork, or start planning yourself. Update AI Workspace for the sticky note wall. Older clients can still read discussions in Annotations.",
+      "digest": "sha256:0e5b07a6bc727562ab8eac5f00a5651d3ca967a475d2445337a7f5aa20662ea1",
+      "id": "team-trip",
+      "meta": {
+        "migration": {
+          "cells": {
+            "coverage": {
+              "trip_panel": "orders"
+            },
+            "finish-trip": {
+              "trip_panel": "finish"
+            },
+            "organizer": {
+              "trip_panel": "prepare"
+            },
+            "planning": {
+              "trip_panel": "planning"
+            },
+            "prep-orders": {
+              "trip_panel": "orders"
+            },
+            "trip-bar": {
+              "trip_bar": true
+            }
+          },
+          "copy_keys": {
+            "overview-table": [
+              "bindings",
+              "on"
+            ]
+          },
+          "defaults": {
+            "all-photos": [
+              "item_fields",
+              "mobile_album"
+            ],
+            "itinerary-1": [
+              "plan_fields"
+            ],
+            "overview-table": [
+              "stop_fields",
+              "item_fields",
+              "filter_presets"
+            ],
+            "page-bookings": [
+              "context_actions",
+              "interactive"
+            ],
+            "page-photos": [
+              "extend_to_edges"
+            ],
+            "page-tips": [
+              "context_actions",
+              "interactive",
+              "theme"
+            ],
+            "photos": [
+              "item_fields",
+              "mobile_album"
+            ],
+            "places-map": [
+              "stop_fields",
+              "item_fields",
+              "phone_overview",
+              "phone_presenter",
+              "phone_prepare_walks",
+              "place_detail"
+            ],
+            "plan-1": [
+              "stop_fields"
+            ],
+            "prep-photos": [
+              "item_fields"
+            ]
+          },
+          "pages": [
+            {
+              "cell": "-nav",
+              "config": {
+                "day": "$value",
+                "mode": "day"
+              },
+              "from": "organizer",
+              "inherit": {
+                "page-itinerary": [
+                  "toolbar"
+                ],
+                "page-prep": [
+                  "context_actions"
+                ]
+              },
+              "marker": "trip_day",
+              "match": {
+                "trip_panel": "day"
+              },
+              "prefix": "trip-day-",
+              "within": {
+                "-photos": {
+                  "config": [
+                    "item_fields"
+                  ],
+                  "from": "all-photos"
+                },
+                "-plan": {
+                  "config": [
+                    "stop_fields",
+                    "item_fields"
+                  ],
+                  "from": "overview-table"
+                }
+              }
+            },
+            {
+              "cell": "-nav",
+              "config": {
+                "day": null,
+                "mode": "publish"
+              },
+              "from": "organizer",
+              "id": "page-memory",
+              "inherit": {
+                "page-prep": [
+                  "context_actions"
+                ]
+              },
+              "marker": "trip_day",
+              "match": {
+                "trip_panel": "publish"
+              },
+              "within": {
+                "-highlights": {
+                  "config": [
+                    "item_fields"
+                  ],
+                  "from": "all-photos"
+                }
+              }
+            }
+          ],
+          "remove": [
+            "trip",
+            "trip_day"
+          ],
+          "replace": {
+            "overview-table": [
+              "stop_fields",
+              "item_fields"
+            ],
+            "page-itinerary": [
+              "params",
+              "toolbar"
+            ],
+            "places-map": [
+              "day",
+              "stop_fields",
+              "item_fields"
+            ]
+          },
+          "surfaces": [
+            "page-prep",
+            "page-itinerary",
+            "page-photos"
+          ]
+        },
+        "setup": [
+          {
+            "equals": "off",
+            "omit_cells": [
+              "expenses-1"
+            ],
+            "omit_fields": {
+              "bookings": [
+                "billing",
+                "currency",
+                "quote",
+                "paid"
+              ]
+            },
+            "when": "/accounting"
+          },
+          {
+            "defaults": {
+              "bookings": {
+                "currency": "/currency"
+              },
+              "expenses": {
+                "currency": "/currency"
+              }
+            },
+            "equals": "on",
+            "when": "/accounting"
+          }
+        ],
+        "topic": "travel"
+      },
+      "requires": {
+        "controls": [
+          "did:bns:buckyos#journey"
+        ],
+        "host_api": {
+          "html": 8
+        }
+      },
+      "snapshot": "templates/team-trip/snapshot.json",
+      "title": "Team trip"
+    }
+  ]
+}

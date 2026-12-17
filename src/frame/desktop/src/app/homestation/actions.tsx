@@ -1,13 +1,14 @@
 import { useMemo } from 'react'
 import { useWindowDialog } from '../../desktop/windows/dialogs'
 import { useI18n } from '../../i18n/provider'
-import { AudienceBody, ConfirmBody, EditBody, QuoteBody } from './actionDialogs'
+import { AudienceBody, ConfirmBody, EditBody, QuoteBody, QuoteShareBody } from './actionDialogs'
 import { audienceLabel, isNarrowerAudience } from './datamodel/format'
-import type { AudienceSpec, CardView, MuteRule } from './datamodel/types'
+import type { AudienceSpec, CardView, MuteRule, QuoteShareInput } from './datamodel/types'
 import type { HomeStationStore } from './store/types'
 import { useHsNav } from './navContext'
-import type { EntryUrl, ObjId } from './protocol/feed'
+import type { Did, EntryUrl, ObjId } from './protocol/feed'
 import { useHomeStationStore } from './store/context'
+import { useRequireTerms } from './terms/useTerms'
 import { useToast } from './ui/toastContext'
 
 export function useItemActions() {
@@ -16,6 +17,7 @@ export function useItemActions() {
   const dialog = useWindowDialog()
   const toast = useToast()
   const nav = useHsNav()
+  const requireTerms = useRequireTerms()
 
   return useMemo(() => {
     const nameOf = (did: string) => store.peekIdentity(did).name
@@ -29,6 +31,7 @@ export function useItemActions() {
     return {
       async toggleLike(view: CardView) {
         const on = !view.personal?.like.on
+        if (on && !(await requireTerms())) return
         if (on && !view.item.audience.restricted && !store.peekSettings().likeNoticeShown) {
           const ok = await confirm(
             t('homestation.like.noticeTitle', 'Likes are public'),
@@ -47,6 +50,7 @@ export function useItemActions() {
         toast({ text: on ? t('homestation.bookmark.addedPrivate', 'Bookmarked privately. Only you can see it.') : t('homestation.bookmark.removed', 'Removed from bookmarks.'), tone: on ? 'success' : 'info' })
       },
       async setBookmarkPublic(view: CardView, makePublic: boolean) {
+        if (makePublic && !(await requireTerms())) return
         await store.setBookmark(view.item.objId, { on: true, public: makePublic })
         toast({ text: makePublic ? t('homestation.bookmark.public', 'Your bookmark is now public and shows up in your published interactions.') : t('homestation.bookmark.private', 'Your bookmark is private again. A withdrawn state was published for the public one.') })
       },
@@ -61,7 +65,7 @@ export function useItemActions() {
         if (on) toast({ text: t('homestation.dislike.note', 'Noted locally. Dislikes are not published (pending decision).') })
       },
       async repost(view: CardView) {
-        if (!view.canRepost) return
+        if (!view.canRepost || !(await requireTerms())) return
         const ok = await confirm(
           t('homestation.repost.confirmTitle', 'Repost to your homepage?'),
           t('homestation.repost.confirmBody', 'Your repost is a new post signed by you that wraps this exact version. It appears on your homepage and is delivered to your followers.'),
@@ -77,14 +81,14 @@ export function useItemActions() {
         toast({ text: t('homestation.repost.undone', 'Repost withdrawn. The original is unchanged.') })
       },
       async quote(view: CardView) {
-        if (!view.canRepost) return
-        const result = await dialog.open<{ text: string; audience: AudienceSpec }>({
+        if (!view.canRepost || !(await requireTerms())) return
+        const result = await dialog.open<{ text: string; audience: AudienceSpec; mentions?: Did[] }>({
           title: t('homestation.quote.title', 'Quote repost'),
           size: 'md',
           renderBody: controls => <QuoteBody controls={controls} defaultAudience={store.peekSettings().defaultAudience} />,
         })
         if (!result) return
-        await store.quote(view.item.objId, result.text, result.audience)
+        await store.quote(view.item.objId, result.text, result.audience, result.mentions)
         toast({ text: t('homestation.quote.done', 'Quote published. It’s in My publications.'), tone: 'success', action: openPublished })
       },
       async mute(rule: MuteRule) {
@@ -100,18 +104,18 @@ export function useItemActions() {
         await store.markLessLike(view.item.objId)
         toast({ text: t('homestation.lessLike', 'Got it — this only tunes your local recommendations.') })
       },
+      /** A private capture goes out only as a quote repost: your words plus a card of it (K11). */
       async shareCapture(view: CardView) {
-        const audience = store.peekSettings().defaultAudience
-        const ok = await confirm(
-          t('homestation.share.title', 'Share to your homepage?'),
-          t('homestation.share.body', 'Your Spider’s private copy becomes a post signed by you that wraps the snapshot. The original author did not sign it, and the link to the source stays as provenance.'),
-          t('homestation.share.confirm', 'Share'),
-          { notes: [t('homestation.share.audience', 'Audience: {{label}}', { label: labelOf(audience) })], testId: 'hs-share-confirm' },
-        )
-        if (!ok) return
-        const task = await store.shareCapture(view.item.objId)
+        if (!(await requireTerms())) return
+        const input = await dialog.open<QuoteShareInput>({
+          title: t('homestation.share.quoteTitle', 'Quote repost to your homepage'),
+          size: 'md',
+          renderBody: controls => <QuoteShareBody controls={controls} captureId={view.item.objId} title={view.item.object.content?.title} defaultAudience={store.peekSettings().defaultAudience} />,
+        })
+        if (!input) return
+        const task = await store.shareCapture(view.item.objId, input)
         if (task.stage === 'failed') toast({ text: t('homestation.publish.failedToast', 'Publishing failed. Nothing was published.'), tone: 'warning' })
-        else toast({ text: t('homestation.share.done', 'Shared to your homepage.'), tone: 'success', action: openPublished })
+        else toast({ text: t('homestation.share.quoteDone', 'Quote repost published. It’s in My publications.'), tone: 'success', action: openPublished })
       },
       async copyObjId(objId: ObjId) {
         try {
@@ -135,10 +139,19 @@ export function useItemActions() {
         await store.withdraw(entry)
         toast({ text: t('homestation.withdraw.done', 'Withdrawn.') })
       },
-      async edit(entry: EntryUrl, text: string) {
+      /** Posts open the full composer on their current version (E1); comments and quotes edit their text. */
+      async edit(view: CardView) {
+        const entry = view.item.entry
+        if (!entry) return
+        if (view.item.object.kind === 'post') {
+          nav.navigate({ name: 'publish', edit: { entry: entry.entry, objId: view.item.objId } })
+          return
+        }
+        if (!(await requireTerms())) return
+        const text = view.item.object.content?.text ?? ''
         const next = await dialog.open<string>({ title: t('homestation.edit.title', 'Edit post'), size: 'md', renderBody: controls => <EditBody controls={controls} initialText={text} /> })
         if (!next || next === text) return
-        await store.editPost(entry, next)
+        await store.editPost(entry.entry, next)
         toast({ text: t('homestation.edit.done', 'New version published. Readers holding the old one will see “Updated”.'), tone: 'success' })
       },
       async changeAudience(entry: EntryUrl, current: AudienceSpec) {
@@ -152,7 +165,7 @@ export function useItemActions() {
         toast({ text: state === 'unavailable' ? t('homestation.resources.stillUnavailable', 'Still unavailable: none of the known holders answered.') : t('homestation.resources.ready', 'Ready to play.'), tone: state === 'unavailable' ? 'warning' : 'success' })
       },
     }
-  }, [dialog, nav, store, t, toast])
+  }, [dialog, nav, requireTerms, store, t, toast])
 }
 
 export type ItemActions = ReturnType<typeof useItemActions>

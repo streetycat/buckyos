@@ -2,12 +2,15 @@
 
 import { useRef, useState } from 'react'
 import { Alert, Chip, Button, CircularProgress } from '@mui/material'
-import { Link, ShieldAlert, Trash2 } from 'lucide-react'
+import { Key, Link, ShieldAlert, Trash2 } from 'lucide-react'
 import type { LocalUserEntity } from '../../datamodel/types'
+import { AccountInviteForm } from '../invites/AccountInviteForm'
 import { HeaderSection } from '../sections/HeaderSection'
 import { SocialAccountsSection } from '../sections/SocialAccountsSection'
 import { InfoFieldsSection } from '../sections/InfoFieldsSection'
 import { AccountAdminSection } from '../sections/AccountAdminSection'
+import { DidBindingsSection } from '../sections/DidBindingsSection'
+import { ChangePasswordDialog } from '../sections/SecuritySection'
 import { MetricCard } from '../../../../components/AppPanelPrimitives'
 import { useUsersAgentsStore, useViewerIsAdmin } from '../../hooks/use-users-agents-store'
 import { useI18n } from '../../../../i18n/provider'
@@ -36,7 +39,8 @@ const statusColor = {
 
 export function LocalUserDetailPage({ user, onRemoved, onNotice }: LocalUserDetailPageProps) {
   const store = useUsersAgentsStore()
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
+  const [binding, setBinding] = useState(false)
   const isAdmin = useViewerIsAdmin()
   const requestSudo = useSudoByPassword()
   const pending = useRef(false)
@@ -44,6 +48,9 @@ export function LocalUserDetailPage({ user, onRemoved, onNotice }: LocalUserDeta
   const [committed, setCommitted] = useState(false)
   const [uncertain, setUncertain] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [resettingPassword, setResettingPassword] = useState(false)
+  const [passwordReset, setPasswordReset] = useState(false)
+  const canResetPassword = isAdmin && !user.isZoneOwner && user.status !== 'pending-invitation'
 
   const refreshAfterDelete = async () => {
     try {
@@ -182,7 +189,7 @@ export function LocalUserDetailPage({ user, onRemoved, onNotice }: LocalUserDeta
               [t('usersAgents.localUser.inviteUrl'), user.invitation.inviteUrl],
               [t('usersAgents.localUser.targetZone'), user.invitation.targetZone],
               [t('usersAgents.localUser.requestedDid'), user.invitation.requestedDid],
-              [t('usersAgents.localUser.expires'), new Date(user.invitation.expiresAt).toLocaleString()],
+              [t('usersAgents.localUser.expires'), new Date(user.invitation.expiresAt).toLocaleString(locale)],
             ].map(([label, value]) => (
               <div key={label} className="flex items-baseline gap-3">
                 <span className="w-28 shrink-0 text-[12px] font-medium" style={{ color: 'var(--cp-muted)' }}>
@@ -209,9 +216,11 @@ export function LocalUserDetailPage({ user, onRemoved, onNotice }: LocalUserDeta
 
       <AccountAdminSection user={user} />
 
+      <DidBindingsSection user={user} />
+
       <InfoFieldsSection title={t('usersAgents.section.profile')} fields={user.profile} editable={false} />
 
-      <SocialAccountsSection entityId={user.id} accounts={user.socialAccounts} editable={false} />
+      <SocialAccountsSection accounts={user.socialAccounts} />
 
       <InfoFieldsSection title={t('usersAgents.section.settings')} fields={user.settings} editable={false} />
 
@@ -258,7 +267,7 @@ export function LocalUserDetailPage({ user, onRemoved, onNotice }: LocalUserDeta
             <span className="text-sm" style={{ color: 'var(--cp-text)' }}>
               {user.status === 'pending-invitation'
                 ? t('usersAgents.localUser.notActivated')
-                : new Date(user.lastActive).toLocaleString()}
+                : new Date(user.lastActive).toLocaleString(locale)}
             </span>
           </div>
           <div className="flex items-baseline gap-3">
@@ -288,19 +297,49 @@ export function LocalUserDetailPage({ user, onRemoved, onNotice }: LocalUserDeta
         </div>
 
         {isAdmin && <div className="mt-4 pt-3" style={{ borderTop: '1px solid color-mix(in srgb, var(--cp-border) 40%, transparent)' }}>
+          {user.status === 'active' && (user.role === 'admin' || user.role === 'user') && (binding ? <AccountInviteForm existingUser={user.id} onClose={() => setBinding(false)} /> : <Button onClick={() => setBinding(true)}>{t('sso.userInvite.bindGoogle','Bind Google to this account')}</Button>)}
           {error ? <Alert severity={committed || uncertain ? 'warning' : 'error'} className="mb-3">{error}</Alert> : null}
-          <Button
-            size="small"
-            color="error"
-            variant="outlined"
-            startIcon={busy ? <CircularProgress size={14} color="inherit" /> : <Trash2 size={14} />}
-            onClick={() => void handleRemove()}
-            disabled={busy || committed || uncertain}
-            data-testid="local-user-delete"
-          >
-            {t('usersAgents.localUser.remove')}
-          </Button>
+          {passwordReset ? (
+            <Alert severity="success" className="mb-3" data-testid="local-user-password-reset-done">
+              {t('usersAgents.password.resetDone', undefined, { name: user.displayName })}
+            </Alert>
+          ) : null}
+          <div className="flex flex-wrap gap-2">
+            {canResetPassword ? (
+              <Button
+                size="small"
+                variant="outlined"
+                startIcon={<Key size={14} />}
+                onClick={() => { setPasswordReset(false); setResettingPassword(true) }}
+                disabled={busy || committed || uncertain}
+                data-testid="local-user-password-reset"
+              >
+                {t('usersAgents.password.reset')}
+              </Button>
+            ) : null}
+            <Button
+              size="small"
+              color="error"
+              variant="outlined"
+              startIcon={busy ? <CircularProgress size={14} color="inherit" /> : <Trash2 size={14} />}
+              onClick={() => void handleRemove()}
+              disabled={busy || committed || uncertain}
+              data-testid="local-user-delete"
+            >
+              {t('usersAgents.localUser.remove')}
+            </Button>
+          </div>
           {(committed || uncertain) && error ? <Button disabled={busy} onClick={() => void retryRefresh()}>{t('usersAgents.lifecycle.refresh')}</Button> : null}
+          {resettingPassword ? (
+            <ChangePasswordDialog
+              userId={user.id}
+              sudoUserId={store.getSnapshot().self.id}
+              title={t('usersAgents.password.resetFor', undefined, { name: user.displayName })}
+              testIdPrefix="local-user-password"
+              onClose={() => setResettingPassword(false)}
+              onChanged={() => { setResettingPassword(false); setPasswordReset(true) }}
+            />
+          ) : null}
         </div>}
       </div>
     </div>

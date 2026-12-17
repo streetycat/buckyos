@@ -24,18 +24,27 @@ import { globalSettingsStore } from '../../app/settings/data/store'
 import {
   badgeLabel,
   isTaskFinished,
+  mergeActivity,
+  messagePreview,
   messageSessionPath,
-  notificationCount,
-  notifyPath,
+  notifyCategoryLabel,
   taskPath,
-  trayStore,
-  type TrayMessageItem,
-  type TrayNotifyItem,
-  type TraySnapshot,
-  type TrayTaskItem,
-} from './trayModel'
+  taskStateLabel,
+  type ActivityLabel,
+  type ActivityMessageItem,
+  type ActivityNotifyItem,
+  type ActivityTaskItem,
+} from '../../shared/activity/model.ts'
+import { standaloneFrame } from '../../app/standalone/frame'
+import { getNotifyWatch } from '../../app/messagehub/notify'
+import { notificationTarget } from '../../shared/activity/notifies.ts'
+import { notificationCount, trayStore, type TraySnapshot } from './trayModel'
 
 type Translate = ReturnType<typeof useI18n>['t']
+
+function labelText(label: ActivityLabel | string, t: Translate): string {
+  return typeof label === 'string' ? label : t(label.key, label.text, label.values)
+}
 
 /* ── Shared popover ── */
 
@@ -183,7 +192,7 @@ function TrayPopover({
             style={{ left: placement.arrow ?? 24, visibility: placement.arrow === null ? 'hidden' : undefined }}
           />
           <div
-            className="shell-panel flex flex-col overflow-hidden rounded-[20px] shadow-[0_20px_52px_color-mix(in_srgb,var(--cp-shadow)_18%,transparent)] backdrop-blur-xl"
+            className="shell-panel flex flex-col overflow-hidden"
             style={{ maxHeight: 'inherit' }}
           >
             {children(close)}
@@ -198,7 +207,7 @@ function TrayPopover({
 function PanelHeader({ title, children }: { title: string; children?: ReactNode }) {
   return (
     <div className="flex shrink-0 items-center gap-2 border-b border-[color:color-mix(in_srgb,var(--cp-border)_70%,transparent)] px-4 py-2.5">
-      <h2 className="min-w-0 flex-1 truncate font-display text-[13px] font-semibold text-[color:var(--cp-text)]">{title}</h2>
+      <h2 className="min-w-0 flex-1 truncate text-sm font-medium text-[color:var(--cp-text)]">{title}</h2>
       {children}
     </div>
   )
@@ -246,7 +255,7 @@ function isImageSource(value: string | undefined): value is string {
   return Boolean(value && /^(data:image\/|https?:\/\/|\/)/.test(value))
 }
 
-function ConversationAvatar({ item }: { item: TrayMessageItem }) {
+function ConversationAvatar({ item }: { item: ActivityMessageItem }) {
   const [broken, setBroken] = useState(false)
   if (isImageSource(item.avatar) && !broken) {
     return <img src={item.avatar} alt="" className="size-9 shrink-0 rounded-full object-cover" onError={() => setBroken(true)} />
@@ -258,17 +267,12 @@ function ConversationAvatar({ item }: { item: TrayMessageItem }) {
   )
 }
 
-function messagePreview(item: TrayMessageItem, showContent: boolean, t: Translate): string {
-  if (!showContent) {
-    return item.unreadCount === 1
-      ? t('tray.messages.newOne', '1 new message')
-      : t('tray.messages.newCount', '{{count}} new messages', { count: item.unreadCount })
-  }
-  const text = item.text || t('tray.messages.noPreview', 'New message')
-  return item.senderName ? `${item.senderName}: ${text}` : text
+function previewText(item: ActivityMessageItem, showContent: boolean, t: Translate): string {
+  const { sender, text } = messagePreview(item, showContent)
+  return sender ? `${sender}: ${labelText(text, t)}` : labelText(text, t)
 }
 
-function MessageRow({ item, onOpen, showContent }: { item: TrayMessageItem; onOpen: () => void; showContent: boolean }) {
+function MessageRow({ item, onOpen, showContent }: { item: ActivityMessageItem; onOpen: () => void; showContent: boolean }) {
   const { t } = useI18n()
   const relative = useRelativeTime()
   return (
@@ -281,7 +285,7 @@ function MessageRow({ item, onOpen, showContent }: { item: TrayMessageItem; onOp
         </span>
         <span className="mt-0.5 flex items-start gap-2">
           <span className="line-clamp-2 min-w-0 flex-1 break-words text-[12px] leading-[18px] text-[color:var(--cp-muted)]" data-testid="tray-row-text">
-            {messagePreview(item, showContent, t)}
+            {previewText(item, showContent, t)}
           </span>
           <span className="mt-0.5 inline-flex min-h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-[color:var(--cp-danger)] px-1 text-[9px] font-semibold leading-none text-white">
             {badgeLabel(item.unreadCount)}
@@ -357,12 +361,6 @@ export function MessageTray({
 
 const categoryIcons = { todo: ListTodo, agent: Bot, app: AppWindow } as const
 
-function categoryLabel(category: TrayNotifyItem['category'], t: Translate): string {
-  if (category === 'todo') return t('tray.notify.todo', 'To-do')
-  if (category === 'agent') return t('tray.notify.agent', 'Agent')
-  return t('tray.notify.app', 'App')
-}
-
 function RowIcon({ children, tone }: { children: ReactNode; tone: string }) {
   return (
     <span
@@ -374,12 +372,27 @@ function RowIcon({ children, tone }: { children: ReactNode; tone: string }) {
   )
 }
 
-function NotifyRow({ item, onOpen }: { item: TrayNotifyItem; onOpen: () => void }) {
+function NotifyRow({ item, onOpen }: { item: ActivityNotifyItem; onOpen: (path: string) => void }) {
+  const [failed, setFailed] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const act = async (action: 'ack' | 'dismiss' | 'open') => {
+    const watch = getNotifyWatch()
+    setBusy(true)
+    setFailed(false)
+    try {
+      const entry = await watch.load(item.notifyId)
+      if (watch !== getNotifyWatch() || entry.stale || !entry.view || !['open', 'read'].includes(entry.view.status)) throw Error('Unavailable')
+      if (action === 'open') onOpen(notificationTarget(entry.view).href)
+      else if (entry.view.kind === 'notice') await watch[action](item.notifyId)
+    } catch { setFailed(true) }
+    finally { setBusy(false); trayStore.refresh() }
+  }
   const { t } = useI18n()
   const relative = useRelativeTime()
   const Icon = categoryIcons[item.category]
   return (
-    <button type="button" className={rowClass} onClick={onOpen} data-testid="tray-notify-row" data-notify-id={item.notifyId}>
+    <div>
+    <button type="button" className={rowClass} disabled={busy} onClick={() => void act('open')} data-testid="tray-notify-row" data-notify-id={item.notifyId}>
       <RowIcon tone="var(--cp-accent)"><Icon className="size-4" /></RowIcon>
       <span className="min-w-0 flex-1">
         <span className="flex items-baseline gap-2">
@@ -390,7 +403,7 @@ function NotifyRow({ item, onOpen }: { item: TrayNotifyItem; onOpen: () => void 
           <span className="mt-0.5 line-clamp-2 break-words text-[12px] leading-[18px] text-[color:var(--cp-muted)]">{item.message}</span>
         ) : null}
         <span className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-[color:var(--cp-muted)]">
-          <span>{categoryLabel(item.category, t)}</span>
+          <span>{labelText(notifyCategoryLabel(item.category), t)}</span>
           {item.needsAnswer ? (
             <span className="rounded-full bg-[color:color-mix(in_srgb,var(--cp-warning)_16%,var(--cp-surface))] px-1.5 py-0.5 font-medium text-[color:var(--cp-warning)]">
               {t('tray.notify.needsAnswer', 'Needs your answer')}
@@ -399,27 +412,16 @@ function NotifyRow({ item, onOpen }: { item: TrayNotifyItem; onOpen: () => void 
         </span>
       </span>
     </button>
+    {item.kind === 'notice' && <div className="flex justify-end gap-4 px-3 pb-2 text-xs text-[color:var(--cp-accent)]">
+      <button disabled={busy} onClick={() => void act('ack')}>{t('messagehub.notify.ack')}</button>
+      <button disabled={busy} onClick={() => void act('dismiss')}>{t('messagehub.notify.dismiss')}</button>
+    </div>}
+    {failed && <p role="alert" className="px-3 text-xs text-[color:var(--cp-danger)]">{t('messagehub.notify.failed')}</p>}
+    </div>
   )
 }
 
-function taskStateText(task: TrayTaskItem, t: Translate): string {
-  switch (task.state) {
-    case 'completed':
-      return t('tray.task.completed', 'Completed')
-    case 'failed':
-      return task.message ? t('tray.task.failedWith', 'Failed: {{detail}}', { detail: task.message }) : t('tray.task.failed', 'Failed')
-    case 'canceled':
-      return t('tray.task.canceled', 'Canceled')
-    case 'waiting':
-      return task.message || t('tray.task.waiting', 'Waiting')
-    case 'paused':
-      return t('tray.task.paused', 'Paused')
-    default:
-      return task.message || t('tray.task.running', 'In progress')
-  }
-}
-
-function TaskRow({ item, onDismiss, onOpen }: { item: TrayTaskItem; onDismiss: () => void; onOpen: () => void }) {
+function TaskRow({ item, onDismiss, onOpen }: { item: ActivityTaskItem; onDismiss: () => void; onOpen: () => void }) {
   const { t } = useI18n()
   const relative = useRelativeTime()
   const finished = isTaskFinished(item.state)
@@ -445,7 +447,7 @@ function TaskRow({ item, onDismiss, onOpen }: { item: TrayTaskItem; onDismiss: (
             {finished ? <span className="shrink-0 text-[10px] text-[color:var(--cp-muted)]">{relative(item.timestamp)}</span> : null}
           </span>
           <span className="mt-0.5 line-clamp-2 break-words text-[12px] leading-[18px] text-[color:var(--cp-muted)]" data-testid="tray-row-text">
-            {taskStateText(item, t)}
+            {labelText(taskStateLabel(item), t)}
           </span>
           {!finished ? (
             <span className="mt-1.5 flex items-center gap-2">
@@ -484,9 +486,38 @@ function TaskRow({ item, onDismiss, onOpen }: { item: TrayTaskItem; onDismiss: (
   )
 }
 
-type NotificationEntry =
-  | { kind: 'notify'; item: TrayNotifyItem; timestamp: number }
-  | { kind: 'task'; item: TrayTaskItem; timestamp: number }
+export function NotificationHint({ snapshot, onNavigate }: { snapshot: TraySnapshot; onNavigate: (path: string) => void }) {
+  const { t } = useI18n()
+  const { status, notifies } = snapshot.notifications
+  const baseline = useRef<{ at: number; ids: Set<string> } | null>(null)
+  const [active, setActive] = useState<string>()
+  useEffect(() => {
+    if (standaloneFrame.inClient || status !== 'ready') return
+    const last = baseline.current
+    const at = Math.max(last?.at ?? 0, notifies[0]?.timestamp ?? 0)
+    const ids = last?.at === at ? new Set(last.ids) : new Set<string>()
+    const fresh = last && notifies.find(item => item.level !== 'quiet' &&
+      (item.timestamp > last.at || (item.timestamp === last.at && !last.ids.has(item.notifyId))))
+    for (const item of notifies) if (item.timestamp === at) ids.add(item.notifyId)
+    baseline.current = { at, ids }
+    if (fresh && document.visibilityState === 'visible') setActive(fresh.notifyId)
+  }, [status, notifies])
+  useEffect(() => {
+    if (!active) return
+    const timeout = setTimeout(() => setActive(undefined), 6500)
+    return () => clearTimeout(timeout)
+  }, [active])
+  const item = active && notifies.find(row => row.notifyId === active)
+  if (!item) return null
+  return createPortal(
+    <aside role="status" className="fixed right-3 top-12 z-[1000] flex w-[min(22rem,94vw)] items-start rounded-2xl border bg-[var(--cp-surface)] p-2 shadow-lg">
+      <div className="min-w-0 flex-1">
+        <NotifyRow item={item} onOpen={path => { setActive(undefined); onNavigate(path) }} />
+      </div>
+      <button className="p-2" aria-label={t('common.close', 'Close')} onClick={() => setActive(undefined)}><X className="size-4" /></button>
+    </aside>, document.body,
+  )
+}
 
 export function NotificationTray({
   onNavigate,
@@ -500,12 +531,9 @@ export function NotificationTray({
   const running = tasks.filter((task) => !isTaskFinished(task.state))
   const finished = tasks.filter((task) => isTaskFinished(task.state))
   // Running tasks stay on top; notifications and finished tasks by time.
-  const entries: NotificationEntry[] = [
-    ...notifies.map((item) => ({ kind: 'notify' as const, item, timestamp: item.timestamp })),
-    ...finished.map((item) => ({ kind: 'task' as const, item, timestamp: item.timestamp })),
-  ].sort((a, b) => b.timestamp - a.timestamp)
+  const entries = mergeActivity({ notifies, tasks: finished })
 
-  const openTask = (task: TrayTaskItem, close: () => void) => {
+  const openTask = (task: ActivityTaskItem, close: () => void) => {
     if (isTaskFinished(task.state)) trayStore.dismissTask(task.taskId)
     close()
     onNavigate(taskPath(task.taskId))
@@ -546,18 +574,18 @@ export function NotificationTray({
             {entries.map((entry) =>
               entry.kind === 'notify' ? (
                 <NotifyRow
-                  key={`notify-${entry.item.notifyId}`}
+                  key={entry.key}
                   item={entry.item}
-                  onOpen={() => { close(); onNavigate(notifyPath(entry.item.notifyId)) }}
+                  onOpen={(path) => { close(); onNavigate(path) }}
                 />
-              ) : (
+              ) : entry.kind === 'task' ? (
                 <TaskRow
-                  key={`task-${entry.item.taskId}`}
+                  key={entry.key}
                   item={entry.item}
                   onOpen={() => openTask(entry.item, close)}
                   onDismiss={() => trayStore.dismissTask(entry.item.taskId)}
                 />
-              ),
+              ) : null,
             )}
             {running.length === 0 && entries.length === 0 ? (
               <EmptyState>

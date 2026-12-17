@@ -1,18 +1,19 @@
-//! Result collection and validation (许愿格 §8.4–§8.7): what a program run writes and what the model
-//! submits with `put_result` become `wish.results.v2` results, checked on the spot against the output
-//! contract and the production rules, with a preview the model reads in the same run. The collector
-//! also holds the checks, the facts, and the final summary, and assembles the candidate.
+//! Result collection and validation (许愿格 §8.4–§8.7, AI Native 第一期 §2.2–§2.5): what a macro run writes
+//! becomes `wish.results.v2` results, checked on the spot against the output contract, with a preview the model
+//! reads in the same run. Every result comes from the macro; nothing is written directly. The collector resolves
+//! the macro's `declare` into its manifest (field names → field ids while coding), checks that a stored macro's HTML
+//! code did not change (running), holds the checks, the facts and the final summary, and assembles the candidate.
 
-use aiworkspace_core::wish::{is_check_id, is_input_name, is_result_name, PROGRAM_ONLY_TYPES, RESULTS_SCHEMA};
+use aiworkspace_core::canonical::{canonical_json, sha256_hex};
+use aiworkspace_core::wish::{check_manifest, is_check_id, is_input_name, is_result_name, RESULTS_SCHEMA};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub const MAX_TABLE_ROWS: usize = 50_000;
 pub const MAX_TABLE_FIELDS: usize = 100;
+/// Longest text a result may hold inline (a slot's text).
 pub const MAX_DIRECT_CHARS: usize = 20_000;
-/// A written (direct) table-like answer above this many rows must come from a program (§8.2).
-pub const DIRECT_ROWS_LIMIT: usize = 20;
 pub const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_HTML_BYTES: usize = 256 * 1024;
 const PREVIEW_ROWS: usize = 5;
@@ -23,10 +24,23 @@ pub struct ProgramRun {
     pub facts: Value,
     pub checks: Vec<Value>,
     pub external: Vec<String>,
-    pub llm_map: Value,
+    /// AI calls of the run (`aiws.js` `aiStats`): `{ complete: { calls, cached, tokens, input_tokens }, map: { calls, items, cached,
+    /// tokens, input_tokens }, image, video, models }`.
+    pub ai: Value,
+    /// The manifest of this macro version (resolved from `declare` while coding; the stored one when running).
+    pub manifest: Option<Value>,
     pub source: String,
+    /// The macro version: source and manifest (`aiworkspace_core::wish::macro_digest`).
     pub digest: String,
     pub logs: String,
+}
+
+impl ProgramRun {
+    /// Whether the macro called the model (results then carry model judgement).
+    pub fn used_ai(&self) -> bool {
+        let n = |a: &str, k: &str| self.ai.get(a).and_then(|x| x.get(k)).and_then(Value::as_u64).unwrap_or(0);
+        n("complete", "calls") + n("complete", "cached") + n("map", "items") > 0
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +51,8 @@ pub struct InputInfo {
     pub records: Option<BTreeSet<String>>,
     /// a control or a Block laid out by one (a mind map node): the control's kind
     pub control: Option<String>,
+    /// table inputs: the fields in the snapshot, `(field_id, name, type)` (the names a macro declares)
+    pub fields: Vec<(String, String, String)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -44,13 +60,14 @@ pub struct Collector {
     pub contract: Value,
     pub checks_def: Vec<Value>,
     pub program: Option<ProgramRun>,
-    pub direct: BTreeMap<String, Value>,
     pub prev_bindings: BTreeMap<String, Value>,
     pub inputs: BTreeMap<String, InputInfo>,
     pub workdir: PathBuf,
     pub finished: Option<Value>,
-    /// Program results stay; written results are kept as they are (program re-run).
-    pub program_only: bool,
+    /// Running a stored macro: its manifest (the HTML code it fixed, what it reads).
+    pub stored_manifest: Option<Value>,
+    /// The composite control definitions of the Workspace by identity: `(entity id, composition)` (扩展控件 P3).
+    pub composites: BTreeMap<String, (String, Value)>,
 }
 
 fn contract_results(contract: &Value) -> Vec<Value> {
@@ -68,10 +85,11 @@ fn is_datetime(s: &str) -> bool {
 
 /// Field type of a column from its values (declared types win).
 pub fn infer_type<'a>(values: impl Iterator<Item = &'a Value>) -> &'static str {
-    let (mut n, mut nums, mut bools, mut dates, mut dts, mut arrays) = (0, 0, 0, 0, 0, 0);
+    let (mut n, mut nums, mut bools, mut dates, mut dts, mut arrays, mut money) = (0, 0, 0, 0, 0, 0, 0);
     for v in values {
         match v {
             Value::Null => continue,
+            v if is_money(v) => money += 1,
             Value::Number(_) => nums += 1,
             Value::Bool(_) => bools += 1,
             Value::String(s) if is_date(s) => dates += 1,
@@ -94,12 +112,25 @@ pub fn infer_type<'a>(values: impl Iterator<Item = &'a Value>) -> &'static str {
         "datetime"
     } else if arrays == n {
         "multi_select"
+    } else if money == n {
+        "currency"
     } else {
         "text"
     }
 }
 
-const FIELD_TYPES: &[&str] = &["text", "number", "decimal", "boolean", "date", "datetime", "select", "multi_select"];
+const FIELD_TYPES: &[&str] = &["text", "number", "decimal", "currency", "boolean", "date", "datetime", "select", "multi_select"];
+
+/// `{ amount, currency }`: an amount (number or numeric text) with a three-letter code (表格导入 TODO §6).
+pub fn is_money(v: &Value) -> bool {
+    let Some(o) = v.as_object() else { return false };
+    let amount = match o.get("amount") {
+        Some(Value::Number(n)) => n.as_f64().is_some_and(f64::is_finite),
+        Some(Value::String(s)) => super::profile::numeric_text(s).is_some(),
+        _ => false,
+    };
+    amount && o.len() == 2 && o.get("currency").and_then(Value::as_str).is_some_and(|c| c.len() == 3 && c.chars().all(|c| c.is_ascii_alphabetic()))
+}
 
 /// `{ name: type }` or `[{ name, type, options?, scale? }]` → `[{ name, type, options?, scale? }]`.
 fn declared_fields(v: Option<&Value>) -> Result<Vec<Value>, String> {
@@ -127,6 +158,9 @@ pub fn check_value(ty: &str, v: &Value) -> bool {
         (_, Value::Null) => true,
         ("number" | "decimal", Value::Number(n)) => n.as_f64().is_some_and(f64::is_finite),
         ("number" | "decimal", Value::String(s)) => super::profile::numeric_text(s).is_some(),
+        ("currency", Value::Number(n)) => n.as_f64().is_some_and(f64::is_finite),
+        ("currency", Value::String(s)) => super::profile::numeric_text(s).is_some(),
+        ("currency", v @ Value::Object(_)) => is_money(v),
         ("boolean", Value::Bool(_)) => true,
         ("date", Value::String(s)) => is_date(s) || is_datetime(s),
         ("datetime", Value::String(s)) => is_datetime(s) || is_date(s),
@@ -143,6 +177,8 @@ pub fn sniff_file(bytes: &[u8]) -> (String, Option<(u64, u64)>) {
     let media = crate::objects::sniff_media_type(bytes).to_string();
     let dims = match media.as_str() {
         "image/png" if bytes.len() >= 24 => Some((u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as u64, u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as u64)),
+        "image/jpeg" => jpeg_dims(bytes),
+        "image/webp" => webp_dims(bytes),
         "image/svg+xml" => {
             let head = String::from_utf8_lossy(&bytes[..bytes.len().min(2048)]).to_string();
             let attr = |n: &str| -> Option<u64> {
@@ -164,6 +200,43 @@ pub fn sniff_file(bytes: &[u8]) -> (String, Option<(u64, u64)>) {
         _ => None,
     };
     (media, dims.filter(|(w, h)| *w > 0 && *h > 0 && *w <= 1 << 20 && *h <= 1 << 20))
+}
+
+/// The canvas size of a WebP from its first chunk: `VP8 ` (lossy: the key frame's 14-bit sizes), `VP8L` (lossless: 14-bit
+/// sizes minus one after the signature) or `VP8X` (extended: 24-bit sizes minus one).
+fn webp_dims(b: &[u8]) -> Option<(u64, u64)> {
+    let le16 = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as u64;
+    let le24 = |i: usize| b[i] as u64 | ((b[i + 1] as u64) << 8) | ((b[i + 2] as u64) << 16);
+    match b.get(12..16)? {
+        b"VP8 " if b.len() >= 30 && b[23..26] == [0x9d, 0x01, 0x2a] => Some((le16(26) & 0x3fff, le16(28) & 0x3fff)),
+        b"VP8L" if b.len() >= 25 && b[20] == 0x2f => {
+            let bits = u32::from_le_bytes([b[21], b[22], b[23], b[24]]) as u64;
+            Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+        }
+        b"VP8X" if b.len() >= 30 => Some((le24(24) + 1, le24(27) + 1)),
+        _ => None,
+    }
+}
+
+/// The size in a JPEG's frame header (SOF0–SOF15 but DHT, JPG and DAC), when the bytes reach it.
+fn jpeg_dims(b: &[u8]) -> Option<(u64, u64)> {
+    let mut i = 2;
+    while i + 9 < b.len() {
+        if b[i] != 0xFF {
+            return None;
+        }
+        let marker = b[i + 1];
+        if marker == 0xFF {
+            i += 1;
+            continue;
+        }
+        let len = u16::from_be_bytes([b[i + 2], b[i + 3]]) as usize;
+        if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            return Some((u16::from_be_bytes([b[i + 7], b[i + 8]]) as u64, u16::from_be_bytes([b[i + 5], b[i + 6]]) as u64));
+        }
+        i += 2 + len;
+    }
+    None
 }
 
 /// All numbers written in a text (with separators, decimals, percent).
@@ -241,7 +314,7 @@ impl Collector {
         Ok(real)
     }
 
-    /// Normalize one raw result (program or `put_result`) into `wish.results.v2`.
+    /// Normalize one raw result (the macro's) into `wish.results.v2`.
     pub fn normalize(&self, raw: &Value, approach: &str) -> Result<Value, Vec<String>> {
         let mut errs = Vec::new();
         let name = raw["name"].as_str().unwrap_or("").to_string();
@@ -266,15 +339,6 @@ impl Collector {
             other => return Err(vec![format!("Result \"{name}\" has unsupported type {other}")]),
         };
         let contract_ty = contract.as_ref().and_then(|c| c["type"].as_str()).unwrap_or("").to_string();
-        let contract_approach = contract.as_ref().and_then(|c| c["approach"].as_str()).unwrap_or("").to_string();
-        if approach == "direct" {
-            if PROGRAM_ONLY_TYPES.contains(&ty) {
-                return Err(vec![format!("Result \"{name}\" is of type {ty}: tables and derived columns can only be produced by a program (output them in program/main.js with aiws.result.table / aiws.result.columns, then call run_program)")]);
-            }
-            if contract_approach == "program" {
-                return Err(vec![format!("Result \"{name}\" is contracted to be produced by the program: output it in the program and call run_program instead of writing it directly with put_result")]);
-            }
-        }
         let mut out = json!({ "name": name, "approach": approach });
         if let Some(c) = &contract {
             out["title"] = c.get("title").cloned().unwrap_or(json!(name));
@@ -441,17 +505,25 @@ impl Collector {
                     errs.push(format!("Text result \"{name}\" is empty"));
                 }
                 if approach == "direct" && md.chars().count() > MAX_DIRECT_CHARS {
-                    errs.push(format!("Text result \"{name}\" exceeds {MAX_DIRECT_CHARS} characters: generate long content with a program"));
-                }
-                if approach == "direct" {
-                    // a written table of many rows is data, not text
-                    let table_lines = md.lines().filter(|l| l.trim_start().starts_with('|')).count();
-                    if table_lines > DIRECT_ROWS_LIMIT + 2 {
-                        errs.push(format!("Text result \"{name}\" contains {table_lines} table lines: structured results of more than {DIRECT_ROWS_LIMIT} rows must be produced by a program (aiws.result.table)"));
-                    }
+                    errs.push(format!("Text result \"{name}\" exceeds {MAX_DIRECT_CHARS} characters"));
                 }
                 out["markdown"] = json!(md);
                 "richtext"
+            }
+            "file" if raw.get("object_id").is_some() => {
+                // a generated picture or video (aiws.ai.image / ai.video) or an asset input: already a staged asset of
+                // this Workspace, which staging checks (`stage_files`); the macro never held its bytes
+                let id = raw["object_id"].as_str().unwrap_or("");
+                if !id.starts_with("cyfile:") || id.len() > 128 {
+                    errs.push(format!("File result \"{name}\" names no file of this Workspace ({id})"));
+                }
+                let media = raw["media_type"].as_str().filter(|m| m.contains('/') && m.len() <= 128).unwrap_or("application/octet-stream");
+                out["file"] = json!({ "object_id": id, "media_type": media, "size": raw.get("size").and_then(Value::as_u64) });
+                if media.starts_with("image/") {
+                    "image"
+                } else {
+                    "asset"
+                }
             }
             "file" => {
                 let p = raw["path"].as_str().unwrap_or("");
@@ -512,7 +584,7 @@ impl Collector {
                 "control"
             }
             _ => {
-                errs.push("video results need a real media tool and are not supported in the first version".into());
+                errs.push(format!("Result \"{name}\" has an unknown type (a picture or a clip is a file: aiws.result.file)"));
                 "video"
             }
         };
@@ -531,6 +603,9 @@ impl Collector {
     /// → `control: { kind, config, nodes: [{ text, children }], under?, under_id? }`. The tree is bounded and its
     /// titles fit the core; `under` names an input that is a control or one of its nodes.
     fn control(&self, name: &str, raw: &Value, contract: Option<&Value>, out: &mut Value, errs: &mut Vec<String>) {
+        if raw.get("def").is_some_and(|d| !d.is_null()) || contract.is_some_and(|c| c.get("def").is_some()) {
+            return self.composite(name, raw, contract, out, errs);
+        }
         let kind = raw["kind"].as_str().unwrap_or("");
         if !aiworkspace_core::types::is_control_kind(kind) {
             errs.push(format!("Control result \"{name}\" needs kind, a control of catalog/controls.json (not {kind:?})"));
@@ -579,15 +654,76 @@ impl Collector {
         out["control"] = c;
     }
 
-    /// The results now held (program first), by name.
-    pub fn all(&self) -> Vec<Value> {
-        let mut v: Vec<Value> = self.program.as_ref().map(|p| p.results.clone()).unwrap_or_default();
-        for (n, r) in &self.direct {
-            if !v.iter().any(|x| x["name"] == json!(n)) {
-                v.push(r.clone());
+    /// A composite result (扩展控件 P3): `{ def: "<ident>", config?, slots: { <slot>: [ "result:<n>" | "input:<n>" |
+    /// { view: "richtext", markdown } ] }, under?: { input, slot } }` → `control: { kind: composite, def, def_id, config,
+    /// slots, under?, under_id?, under_slot? }`. The definition must be in the Workspace; the slots its composition's.
+    fn composite(&self, name: &str, raw: &Value, contract: Option<&Value>, out: &mut Value, errs: &mut Vec<String>) {
+        let ident = raw["def"].as_str().or_else(|| contract.and_then(|c| c["def"].as_str())).unwrap_or("");
+        if let Some(d) = contract.and_then(|c| c["def"].as_str()).filter(|d| *d != ident) {
+            errs.push(format!("Control result \"{name}\" is contracted as an instance of {d}, not {ident}"));
+        }
+        let Some((def_id, composition)) = self.composites.get(ident) else {
+            errs.push(format!("Control result \"{name}\" names the composite control {ident:?}, which is not in this Workspace: import it first (buckyos aiws ext-import)"));
+            return;
+        };
+        let slots_def = composition.get("slots").and_then(Value::as_object).cloned().unwrap_or_default();
+        let mut config = Map::new();
+        match raw.get("config") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(c)) if aiworkspace_core::canonical::canonical_json(&Value::Object(c.clone())).map_or(usize::MAX, |s| s.len()) <= aiworkspace_core::types::MAX_CONFIG_BYTES => config = c.clone(),
+            Some(_) => errs.push(format!("The config of control result \"{name}\" must be an object of at most {} KiB", aiworkspace_core::types::MAX_CONFIG_BYTES / 1024)),
+        }
+        let mut slots = Map::new();
+        let mut items = 0;
+        for (slot, list) in raw.get("slots").and_then(Value::as_object).into_iter().flatten() {
+            if !slots_def.contains_key(slot) {
+                errs.push(format!("Control result \"{name}\": {slot} is not a slot of {ident} ({})", slots_def.keys().cloned().collect::<Vec<_>>().join(", ")));
+                continue;
+            }
+            let Some(list) = list.as_array() else {
+                errs.push(format!("Control result \"{name}\": slots.{slot} must be a list"));
+                continue;
+            };
+            for it in list {
+                items += 1;
+                let ok = match it {
+                    Value::String(s) => match s.split_once(':') {
+                        Some(("result", r)) => is_result_name(r) && r != name,
+                        Some(("input", i)) => self.inputs.contains_key(i),
+                        _ => false,
+                    },
+                    Value::Object(o) => o.get("view").and_then(Value::as_str) == Some("richtext") && o.get("markdown").and_then(Value::as_str).is_some_and(|m| m.chars().count() <= MAX_DIRECT_CHARS),
+                    _ => false,
+                };
+                if !ok {
+                    errs.push(format!("Control result \"{name}\": slots.{slot} item {it} must be \"result:<another result>\", \"input:<an input>\" or {{ view: \"richtext\", markdown }}"));
+                }
+            }
+            slots.insert(slot.clone(), list.clone().into());
+        }
+        if items == 0 {
+            errs.push(format!("Control result \"{name}\" puts nothing into the slots of {ident}"));
+        }
+        if items > 64 {
+            errs.push(format!("Control result \"{name}\" puts more than 64 Blocks into {ident}"));
+        }
+        let mut c = json!({ "kind": aiworkspace_core::types::COMPOSITE, "def": ident, "def_id": def_id, "config": config, "slots": slots });
+        if let Some(u) = raw.get("under").filter(|u| !u.is_null()) {
+            match (u["input"].as_str().and_then(|n| self.inputs.get(n).map(|i| (n, i))), u["slot"].as_str()) {
+                (Some((n, i)), Some(slot)) if i.type_id == aiworkspace_core::model::TYPE_CONTAINER && i.control.as_deref() == Some(aiworkspace_core::types::COMPOSITE) => {
+                    c["under"] = json!(n);
+                    c["under_id"] = json!(i.entity_id);
+                    c["under_slot"] = json!(slot);
+                }
+                _ => errs.push(format!("under: control result \"{name}\" goes into {{ input, slot }}: an input that is a composite, and one of its slots")),
             }
         }
-        v
+        out["control"] = c;
+    }
+
+    /// The results the macro produced.
+    pub fn all(&self) -> Vec<Value> {
+        self.program.as_ref().map(|p| p.results.clone()).unwrap_or_default()
     }
 
     /// One result as the model and the UI see it before application.
@@ -636,6 +772,11 @@ impl Collector {
             }
             "image" | "asset" => p["file"] = json!({ "media_type": r["file"]["media_type"], "size": r["file"]["size"], "image": r["file"].get("image") }),
             "html" => p["html"] = json!({ "bytes": r["html"]["html"].as_str().map_or(0, str::len), "bindings": r["html"]["bindings"] }),
+            "control" if r["control"]["kind"] == aiworkspace_core::types::COMPOSITE => {
+                let c = &r["control"];
+                p["control"] = json!({ "kind": c["kind"], "def": c["def"], "config": c["config"], "under": c.get("under"),
+                                       "slots": c["slots"].as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), json!(v.as_array().map_or(0, Vec::len)))).collect::<Map<String, Value>>()) });
+            }
             "control" => {
                 let c = &r["control"];
                 let tree = super::outline::tree_of(&c["nodes"]);
@@ -666,6 +807,9 @@ impl Collector {
         for d in &self.checks_def {
             let id = d["id"].as_str().unwrap_or("");
             let mut c = json!({ "id": id, "kind": d["kind"], "text": d["text"] });
+            if let Some(l) = d.get("level").filter(|l| l.is_string()) {
+                c["level"] = l.clone();
+            }
             match d["kind"].as_str() {
                 Some("program") => match reported.get(id) {
                     Some(r) => {
@@ -694,15 +838,17 @@ impl Collector {
         out
     }
 
-    /// Numbers in written results that cannot be found in the facts or in program results (§8.7).
+    /// Numbers in the macro's text results (rich text, a record's text values) that cannot be found in its facts or
+    /// its table results (§8.7, 第一期 §2.4): text the macro had the model write must cite what the macro computed.
     pub fn uncited_numbers(&self, prompt_texts: &[&str]) -> Vec<Value> {
+        let Some(p) = &self.program else { return Vec::new() };
         let mut known = Vec::new();
-        if let Some(p) = &self.program {
-            collect_numbers(&p.facts, &mut known);
-            for r in &p.results {
-                collect_numbers(&r["table"]["rows"], &mut known);
-                collect_numbers(&r["columns"]["values"], &mut known);
-                collect_numbers(&r["record"]["props"], &mut known);
+        collect_numbers(&p.facts, &mut known);
+        for r in &p.results {
+            collect_numbers(&r["table"]["rows"], &mut known);
+            collect_numbers(&r["columns"]["values"], &mut known);
+            for v in r["record"]["props"].as_object().into_iter().flatten().map(|(_, v)| v).filter(|v| v.is_number()) {
+                collect_numbers(v, &mut known);
             }
         }
         let mut given = Vec::new();
@@ -710,10 +856,11 @@ impl Collector {
             given.extend(numbers_in(t).into_iter().map(|(_, n)| n));
         }
         let mut out = Vec::new();
-        for (name, r) in &self.direct {
+        for r in &p.results {
+            let name = r["name"].as_str().unwrap_or("");
             let text = match r["type"].as_str() {
                 Some("richtext") => r["markdown"].as_str().unwrap_or("").to_string(),
-                Some("record") => r["record"]["props"].to_string(),
+                Some("record") => r["record"]["props"].as_object().into_iter().flatten().filter_map(|(_, v)| v.as_str()).collect::<Vec<_>>().join("\n"),
                 _ => continue,
             };
             let mut missing: Vec<String> = Vec::new();
@@ -733,28 +880,24 @@ impl Collector {
         out
     }
 
-    /// Host-level problems that block `finish` (§8.4).
+    /// Host-level problems that block `finish` (§8.4): a contracted result missing, a program check not run, no
+    /// successful trial run, no manifest.
     pub fn blocking(&self) -> Vec<String> {
         let mut out = Vec::new();
+        let Some(p) = &self.program else { return vec!["The macro has not run successfully yet: call run_program first".into()] };
+        if p.manifest.is_none() {
+            out.push("The macro declares nothing: call aiws.declare({ inputs: { … } }) at its start".into());
+        }
         let have: BTreeSet<String> = self.all().iter().filter_map(|r| r["name"].as_str().map(str::to_string)).collect();
         for c in contract_results(&self.contract) {
             let n = c["name"].as_str().unwrap_or("");
-            if self.program_only && c["approach"] == json!("direct") {
-                continue;
-            }
             if !have.contains(n) {
-                out.push(format!("Contracted result \"{n}\" has not been produced yet ({})", if c["approach"] == json!("program") { "output it from the program, then call run_program" } else { "submit it with put_result" }));
+                out.push(format!("Contracted result \"{n}\" has not been produced yet: output it from the macro, then call run_program"));
             }
         }
-        if !self.program_only {
-            for c in self.checks() {
-                if c["kind"] == json!("program") && c["status"] == json!("not_run") && c.get("extra").is_none() {
-                    out.push(format!("Program check \"{}\" was not run: call aiws.check('{}', passed, detail) in the program", c["id"].as_str().unwrap_or(""), c["id"].as_str().unwrap_or("")));
-                }
-            }
-            let needs_program = contract_results(&self.contract).iter().any(|c| c["approach"] == json!("program")) || self.checks_def.iter().any(|c| c["kind"] == json!("program"));
-            if needs_program && self.program.is_none() {
-                out.push("The program has not run successfully yet: call run_program first".into());
+        for c in self.checks() {
+            if c["kind"] == json!("program") && c["status"] == json!("not_run") && c.get("extra").is_none() {
+                out.push(format!("Program check \"{}\" was not run: call aiws.check('{}', passed, detail) in the macro", c["id"].as_str().unwrap_or(""), c["id"].as_str().unwrap_or("")));
             }
         }
         out
@@ -764,7 +907,7 @@ impl Collector {
     pub fn candidate(&self) -> Value {
         let results: Vec<Value> = self.all();
         let model_judgment: Vec<Value> = match &self.program {
-            Some(p) if p.llm_map.get("items").and_then(Value::as_u64).unwrap_or(0) > 0 => results.iter().filter(|r| r["approach"] == json!("program")).map(|r| r["name"].clone()).collect(),
+            Some(p) if p.used_ai() => results.iter().map(|r| r["name"].clone()).collect(),
             _ => Vec::new(),
         };
         let fin = self.finished.clone().unwrap_or(json!({}));
@@ -775,7 +918,7 @@ impl Collector {
             "checks": self.checks(),
             "external_data": self.program.as_ref().map(|p| p.external.clone()).unwrap_or_default(),
             "model_judgment": model_judgment,
-            "llm_map": self.program.as_ref().map(|p| p.llm_map.clone()).unwrap_or(Value::Null),
+            "ai": self.program.as_ref().map(|p| p.ai.clone()).unwrap_or(Value::Null),
             "summary": fin.get("summary").cloned().unwrap_or(json!("")),
             "assumptions": fin.get("assumptions").cloned().unwrap_or(json!([])),
             "warnings": fin.get("warnings").cloned().unwrap_or(json!([])),
@@ -785,7 +928,73 @@ impl Collector {
     }
 }
 
-/// Validate a program's `output/.aiws/results.json` into a `ProgramRun` (results normalized).
+/// The digest of an HTML result's code (第一期 §2.5): what a macro version fixes.
+pub fn html_code_digest(html: &Value) -> String {
+    sha256_hex(canonical_json(&json!({ "html": html["html"], "css": html["css"], "js": html["js"] })).unwrap_or_default().as_bytes())
+}
+
+/// What `aiws.declare` said, resolved against the inputs of this stage (coding): field names → field ids, plus what
+/// the macro produced (`results`, with each HTML result's code digest).
+fn resolve_manifest(c: &Collector, declare: &Value, results: &[Value], errs: &mut Vec<String>) -> Option<Value> {
+    let d = declare.as_object()?;
+    let mut inputs = Map::new();
+    for (name, spec) in d.get("inputs").and_then(Value::as_object).into_iter().flatten() {
+        let Some(info) = c.inputs.get(name) else {
+            errs.push(format!("aiws.declare: there is no input named {name} (inputs: {})", c.inputs.keys().cloned().collect::<Vec<_>>().join(", ")));
+            continue;
+        };
+        let wanted: Vec<String> = match spec {
+            Value::Array(a) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+            Value::Object(o) => o.get("fields").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
+            _ => Vec::new(),
+        };
+        let mut v = json!({ "entity_id": info.entity_id, "type_id": info.type_id });
+        if info.records.is_some() {
+            let mut fields = Vec::new();
+            for f in &wanted {
+                match info.fields.iter().find(|(_, n, _)| n == f) {
+                    Some((id, n, t)) => fields.push(json!({ "field_id": id, "name": n, "type": t })),
+                    None => errs.push(format!("aiws.declare: input {name} has no field {f} (fields: {})", info.fields.iter().map(|(_, n, _)| n.as_str()).collect::<Vec<_>>().join(", "))),
+                }
+            }
+            v["fields"] = json!(fields);
+        }
+        inputs.insert(name.clone(), v);
+    }
+    let mut produced = Map::new();
+    for r in results {
+        let mut x = json!({ "type": r["type"] });
+        if r["type"] == json!("html") {
+            x["code_digest"] = json!(html_code_digest(&r["html"]));
+        }
+        produced.insert(r["name"].as_str().unwrap_or("").to_string(), x);
+    }
+    let mut m = json!({ "inputs": inputs, "results": produced });
+    for k in ["ai", "zone", "params", "resources"] {
+        if let Some(x) = d.get(k).filter(|x| !x.is_null()) {
+            m[k] = x.clone();
+        }
+    }
+    if let Err(e) = check_manifest(&m) {
+        errs.push(format!("aiws.declare: {}", e.detail));
+    }
+    Some(m)
+}
+
+/// HTML results whose code is not the code the stored macro fixed (第一期 §2.5): running cannot change code.
+pub fn code_changed(manifest: &Value, results: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in results.iter().filter(|r| r["type"] == json!("html")) {
+        let name = r["name"].as_str().unwrap_or("");
+        if manifest["results"][name]["code_digest"].as_str() != Some(html_code_digest(&r["html"]).as_str()) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// Validate a macro's `output/.aiws/results.json` into a `ProgramRun` (results normalized, manifest resolved). The
+/// caller checks `code_changed` when running a stored macro.
 pub fn program_output(c: &Collector, raw: &Value, source: &str, logs: &str) -> Result<ProgramRun, Vec<String>> {
     let mut errs = Vec::new();
     let mut results = Vec::new();
@@ -793,11 +1002,7 @@ pub fn program_output(c: &Collector, raw: &Value, source: &str, logs: &str) -> R
     for r in raw["results"].as_array().into_iter().flatten() {
         let n = r["name"].as_str().unwrap_or("").to_string();
         if !names.insert(n.clone()) {
-            errs.push(format!("The program output result \"{n}\" twice"));
-            continue;
-        }
-        if c.direct.contains_key(&n) {
-            errs.push(format!("Result \"{n}\" was already submitted with put_result: name conflict"));
+            errs.push(format!("The macro output result \"{n}\" twice"));
             continue;
         }
         match c.normalize(r, "program") {
@@ -814,17 +1019,23 @@ pub fn program_output(c: &Collector, raw: &Value, source: &str, logs: &str) -> R
         }
         checks.push(json!({ "id": id, "passed": ch["passed"] == json!(true), "detail": ch.get("detail").cloned().unwrap_or(Value::Null) }));
     }
+    let manifest = match &c.stored_manifest {
+        Some(m) => Some(m.clone()),
+        None => raw.get("declare").filter(|d| d.is_object()).and_then(|d| resolve_manifest(c, d, &results, &mut errs)),
+    };
     if !errs.is_empty() {
         return Err(errs);
     }
+    let digest = aiworkspace_core::wish::macro_digest(source, manifest.as_ref().unwrap_or(&Value::Null));
     Ok(ProgramRun {
         results,
         facts: raw.get("facts").cloned().unwrap_or(json!({})),
         checks,
         external: raw["external"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
-        llm_map: raw.get("llm_map").cloned().unwrap_or(Value::Null),
+        ai: raw.get("ai").cloned().unwrap_or(Value::Null),
+        manifest,
         source: source.to_string(),
-        digest: aiworkspace_core::canonical::sha256_hex(source.as_bytes()),
+        digest,
         logs: logs.to_string(),
     })
 }
@@ -850,7 +1061,34 @@ mod tests {
         assert_eq!(infer_type([json!(1), json!(2.5), Value::Null].iter()), "number");
         assert_eq!(infer_type([json!("2026-07-01"), json!("2026-08-01")].iter()), "date");
         assert_eq!(infer_type([json!("a"), json!(1)].iter()), "text");
+        assert_eq!(infer_type([json!({"amount": 12.5, "currency": "USD"}), json!({"amount": "3", "currency": "CNY"})].iter()), "currency");
+        assert_eq!(infer_type([json!({"amount": 12.5, "currency": "USD"}), json!(3)].iter()), "text");
+        assert!(check_value("currency", &json!({"amount": "12.50", "currency": "EUR"})));
+        assert!(check_value("currency", &json!(12)));
+        assert!(!check_value("currency", &json!({"amount": "x", "currency": "EUR"})));
+        assert!(!check_value("currency", &json!("twelve")));
         let (m, d) = sniff_file(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360"></svg>"#);
         assert_eq!((m.as_str(), d), ("image/svg+xml", Some((640, 360))));
+    }
+
+    #[test]
+    fn webp_sizes_from_each_kind_of_first_chunk() {
+        // the first 30 bytes of 300×200 files libwebp wrote: lossy, lossless, and extended (with alpha)
+        let heads: [(&str, [u8; 30]); 3] = [
+            ("VP8 ", [0x52, 0x49, 0x46, 0x46, 0xd8, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20, 0xcc, 0, 0, 0, 0xd0, 0x10, 0, 0x9d, 0x01, 0x2a, 0x2c, 0x01, 0xc8, 0]),
+            ("VP8L", [0x52, 0x49, 0x46, 0x46, 0x24, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4c, 0x17, 0, 0, 0, 0x2f, 0x2b, 0xc1, 0x31, 0, 0x07, 0x10, 0xf5, 0x8f, 0xfe]),
+            ("VP8X", [0x52, 0x49, 0x46, 0x46, 0x04, 0x01, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x58, 0x0a, 0, 0, 0, 0x10, 0, 0, 0, 0x2b, 0x01, 0, 0xc7, 0, 0]),
+        ];
+        for (kind, head) in heads {
+            assert_eq!(sniff_file(&head), ("image/webp".to_string(), Some((300, 200))), "{kind}");
+            let short = if kind == "VP8L" { 25 } else { 30 };
+            assert_eq!(sniff_file(&head[..short - 1]).1, None, "{kind} cut before its size");
+        }
+        let mut no_start_code = heads[0].1;
+        no_start_code[23] = 0;
+        assert_eq!(sniff_file(&no_start_code).1, None);
+        let mut no_signature = heads[1].1;
+        no_signature[20] = 0;
+        assert_eq!(sniff_file(&no_signature).1, None);
     }
 }

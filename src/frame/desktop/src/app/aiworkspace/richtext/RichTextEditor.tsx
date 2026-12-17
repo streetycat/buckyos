@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { createPortal } from 'react-dom'
 import { Bold, Code, CodeXml, FileCode, Heading, Heading1, Heading2, Heading3, Image as ImageIcon, Italic, Link2, List, ListOrdered, ListTree, MessageSquarePlus, Minus, Pilcrow, Sparkles, Strikethrough, Table, TextQuote, Type } from 'lucide-react'
 import { UndoManager } from 'loro-crdt'
-import { createNodeFromLoroObj, LoroSyncPlugin, loroUndoPluginKey, type LoroDocType, type LoroNodeMapping } from 'loro-prosemirror'
+import { createNodeFromLoroObj, LoroSyncPlugin, loroSyncPluginKey, loroUndoPluginKey, type LoroDocType, type LoroNodeMapping } from 'loro-prosemirror'
 import { baseKeymap, chainCommands, exitCode, toggleMark, wrapIn } from 'prosemirror-commands'
 import { keymap } from 'prosemirror-keymap'
 import { DOMSerializer, Fragment, Node as PMNode, Slice, type MarkType, type NodeType, type Schema } from 'prosemirror-model'
@@ -21,16 +21,18 @@ import { aiwsT } from '../i18n'
 import type { CapturedAnchor } from '../anchors/registry'
 import { annotationsPlugin, captureAnchor, makeHost, richTextAnchors, selectionOf, setAnnotations, type Placement } from '../anchors/richtext'
 import { AnnotationGutter } from '../ui/annotations'
-import { consumeIntent, useEditorToolbar, useIntent } from '../ui/blocks/editorToolbar'
+import { openLink } from '../ui/blocks/affordances'
+import { consumeIntent, useEditorToolbar, useIntent, type Intent } from '../ui/blocks/editorToolbar'
 import { useFlowBlock } from '../ui/blocks/flowContext'
 import type { ToolbarItem } from '../ui/blocks/registry'
 import { registryEntries } from '../ui/canvas/catalog'
+import { textDocument } from '../ui/canvas/transfer'
 import { useAiwsText } from '../useAiwsText'
 import { blockIdAt, blockIdPlugin } from './blockId'
 import { RichTextCollab } from './collab'
 import { astPlainText, deleteDraft, listDrafts, type RichTextDraft } from './drafts'
 import { FormatBubble, MarkdownSourceEditor, SlashMenu, type SlashItem } from './EditorMenus'
-import { codeFenceOnEnter, inputRulesPlugin, plainOnBackspace, undoInputRule } from './inputRules'
+import { codeFenceOnEnter, inputRulesPlugin, plainOnBackspace, undoInputRule, webAddresses } from './inputRules'
 import { markdownCodec, type MdCodec } from './markdownSource'
 import { placeholderPlugin } from './placeholder'
 import { closeSlash, slashKey, slashPlugin, type SlashKey, type SlashState } from './slash'
@@ -51,6 +53,7 @@ export interface RichTextEditorProps {
   /** Called with the collab once it is open (the host uses it to resume after a lock was re-acquired). */
   onCollab?: (collab: RichTextCollab | null) => void
   /** A canvas Block's id: where the canvas sends "type this" / "put the caret here" when it opens the editor. */
+  placeholder?: string
   intentKey?: string
 }
 
@@ -168,16 +171,19 @@ interface ViewExtras {
   onEscape: () => boolean
   /** Ctrl+Alt+M: annotate the selection, or the block around the caret. */
   onAnnotate: () => boolean
+  placeholder?: string
+  page: boolean
 }
 
 function buildView(
   host: HTMLElement, store: WorkspaceStore, collab: RichTextCollab, isEditable: () => boolean,
   setEmbeds: (update: (previous: Embeds) => Embeds) => void, onOpenEntity: (entityId: string) => void,
   annotations: { onPlaced: (placements: Placement[]) => void; onClick: (annotationId: string) => void },
-  onUpdate: () => void, extras: ViewExtras,
+  onUpdate: (view: EditorView, previous: EditorState) => void, extras: ViewExtras,
 ): { view: EditorView; dispose: () => void } {
   const schema = store.pmSchema
   const working = collab.working
+  const opensLink = (view: EditorView, event: MouseEvent) => !view.editable || event.ctrlKey || event.metaKey || (extras.page && !event.shiftKey && !event.altKey)
   const mapping: LoroNodeMapping = new Map()
   const doc = createNodeFromLoroObj(schema, (working as LoroDocType).getMap('doc'), mapping)
 
@@ -225,7 +231,7 @@ function buildView(
         blockIdPlugin(),
         slashPlugin((key) => extras.slashKeys(key)),
         inputRulesPlugin(schema),
-        placeholderPlugin(),
+        placeholderPlugin(extras.placeholder),
         annotationsPlugin({ entityId: collab.entityId, loro: () => working, ...annotations }),
         // the format tools show what applies at the caret: they follow every state change
         new Plugin({ view: () => ({ update: onUpdate }) }),
@@ -260,7 +266,9 @@ function buildView(
       ],
     }),
     editable: isEditable,
-    attributes: { class: 'aiws-prose', spellcheck: 'false', 'data-testid': `aiws-richtext-${collab.entityId}` },
+    // a text the caller may not change still takes the focus on a click: a selection in it can be commented on (the
+    // format bubble follows the focus)
+    attributes: () => ({ class: 'aiws-prose', spellcheck: 'false', 'data-testid': `aiws-richtext-${collab.entityId}`, ...(isEditable() ? {} : { tabindex: '-1' }) }),
     nodeViews: {
       object_embed: (node) => {
         const dom = document.createElement('div')
@@ -284,17 +292,24 @@ function buildView(
       },
     },
     handleClickOn: (view, _pos, node, _nodePos, event) => {
-      if (node.type.name !== 'object_link') return false
-      // while editing, a plain click places the caret; Ctrl/Cmd+click opens the linked object (read-only: a plain click opens it)
-      if (view.editable && !(event.ctrlKey || event.metaKey)) return false
+      // editing on a canvas, a plain click places the caret and Ctrl/Cmd+click opens a link; on a page (always editing) and read-only, a plain click opens it
+      if (node.type.name !== 'object_link' || !opensLink(view, event)) return false
       onOpenEntity(String((node.attrs.ref as Reference).entity_id))
       return true
     },
-    // Markdown pasted as plain text becomes formatted text (Shift+paste keeps it as typed)
+    handleClick: (view, _pos, event) => {
+      const link = event.target instanceof Element ? event.target.closest('a[href]') : null
+      if (!link || !view.dom.contains(link) || !view.editable || !opensLink(view, event)) return false
+      openLink({ openEntity: onOpenEntity }, link.getAttribute('href') ?? '')
+      return true
+    },
+    // Markdown pasted as plain text becomes formatted text, web addresses links (Shift+paste keeps it as typed)
     clipboardTextParser: (text, $context, plain) => {
-      if (plain || $context.parent.type.spec.code || !looksLikeMarkdown(text)) return undefined as unknown as Slice
+      const markdown = looksLikeMarkdown(text)
+      if (plain || $context.parent.type.spec.code || (!markdown && webAddresses(text).length === 0)) return undefined as unknown as Slice
       try {
-        const nodes = extras.codec().parse(text.replace(/\r\n?/g, '\n')).map((json) => PMNode.fromJSON(schema, json))
+        const parsed = markdown ? extras.codec().parse(text.replace(/\r\n?/g, '\n')) : ((textDocument(text)?.content ?? []) as object[])
+        const nodes = parsed.map((json) => PMNode.fromJSON(schema, json))
         if (nodes.length === 0) return undefined as unknown as Slice
         return Slice.maxOpen(Fragment.fromArray(nodes))
       } catch {
@@ -369,8 +384,9 @@ function insertDivider(schema: Schema): Command {
   }
 }
 
-/** Block types offered in a flow page's `/` menu besides text (data, media, AI); the canvas-only ones are left out. */
-const FLOW_SLASH_SKIP = new Set(['richtext', 'note', 'shape', 'frame', 'connector'])
+/** Block types offered in a flow page's `/` menu besides text (data, media, AI); a canvas-only type says so itself
+ * (`traits.flowInsertable`, UI 框架 PRD §10.1). */
+const slashOffers = (definition: { type: string; traits?: { flowInsertable?: false } }) => definition.type !== 'richtext' && definition.traits?.flowInsertable !== false
 const SLASH_ICONS: Record<string, typeof Table> = { table: Table, asset: ImageIcon, record: ListTree, wish: Sparkles }
 
 function EditorSurface(props: RichTextEditorProps & { collab: RichTextCollab }) {
@@ -380,6 +396,7 @@ function EditorSurface(props: RichTextEditorProps & { collab: RichTextCollab }) 
   const store = useStore()
   const { t } = useAiwsText()
   const flow = useFlowBlock()
+  const page = flow !== null
   const hostRef = useRef<HTMLDivElement>(null)
   const [root, bindRoot] = useState<HTMLDivElement | null>(null)
   const viewRef = useRef<EditorView | null>(null)
@@ -404,6 +421,7 @@ function EditorSurface(props: RichTextEditorProps & { collab: RichTextCollab }) 
   const [names] = useState(() => new Map<'f', (id: string) => string>())
   const codec = useMemo(() => markdownCodec(store.core, (id) => names.get('f')?.(id) ?? id), [store, names])
   const toggleSourceRef = useRef<() => void>(() => undefined)
+  const requestSourceExit = useRef<(() => void) | null>(null)
 
   useEffect(() => {
     openEntityRef.current = onOpenEntity
@@ -423,16 +441,16 @@ function EditorSurface(props: RichTextEditorProps & { collab: RichTextCollab }) 
   }, [editable])
 
   // the canvas opened this editor by typing or by double-clicking a spot: the text goes in, the caret goes there
-  const applyIntent = (view: EditorView, intent: string) => {
+  const applyIntent = (view: EditorView, { value, caretAt }: Intent) => {
     if (!editableRef.current) return
-    if (intent.startsWith('type:')) {
+    if (value.startsWith('type:')) {
       const end = Selection.atEnd(view.state.doc)
-      view.dispatch(view.state.tr.setSelection(end).insertText(intent.slice(5)))
-    } else if (intent.startsWith('caret:')) {
-      const [left, top] = intent.slice(6).split(',').map(Number)
-      const pos = view.posAtCoords({ left, top })
+      view.dispatch(view.state.tr.setSelection(end).insertText(value.slice(5)))
+    } else if (caretAt) {
+      view.dom.closest('.aiws-block-body')?.scrollTo(caretAt.scrollLeft, caretAt.scrollTop)
+      const pos = view.posAtCoords(caretAt)
       view.dispatch(view.state.tr.setSelection(pos ? TextSelection.near(view.state.doc.resolve(pos.pos)) : Selection.atEnd(view.state.doc)))
-    } else if (intent === 'newline') {
+    } else if (value === 'newline') {
       // "continue writing" below the text: an empty last line, or a new one
       const doc = view.state.doc
       const lastNode = doc.lastChild
@@ -461,35 +479,37 @@ function EditorSurface(props: RichTextEditorProps & { collab: RichTextCollab }) 
     const result = buildView(host, store, collab, () => editableRef.current, setEmbeds, (id) => openEntityRef.current(id), {
       onPlaced: setPlacements,
       onClick: (id) => activateRef.current?.(id),
-    }, () => {
-      const view = viewRef.current
-      if (!view) return
+    }, (view, previous) => {
       const state = view.state
+      if (loroSyncPluginKey.getState(state)?.docSubscription && !loroSyncPluginKey.getState(previous)?.docSubscription) {
+        setBuilt({ view, host })
+      }
       const marks = store.pmSchema.marks
       const next = { strong: markActive(state, marks.strong), em: markActive(state, marks.em), strike: markActive(state, marks.strike), code: markActive(state, marks.code), block: blockKind(state), list: listKind(state) }
       setAt((previous) => (Object.entries(next).every(([key, value]) => previous[key as keyof typeof previous] === value) ? previous : next))
       follow()
       docEvents.emit()
     }, {
+      placeholder: props.placeholder,
       slashKeys: (key) => slashKeys.get('h')?.(key) ?? false,
       toggleSource: () => toggleSourceRef.current(),
       codec: () => codec,
       onFocusChange: () => window.setTimeout(follow, 0),
       onEscape: () => escapeHolder.get('f')?.() ?? false,
       onAnnotate: () => escapeHolder.get('a')?.() ?? false,
+      page,
     })
     viewRef.current = result.view
-    setBuilt({ view: result.view, host })
     return () => {
       viewRef.current = null
       setBuilt(null)
       result.dispose()
     }
-  }, [store, collab, slashKeys, docEvents, codec, escapeHolder])
+  }, [store, collab, slashKeys, docEvents, codec, escapeHolder, page, props.placeholder])
 
   useEffect(() => {
     if (!built || built.view.isDestroyed || !intent || !intentKey) return
-    consumeIntent(intentKey, intent)
+    consumeIntent(store, intentKey, intent)
     if (source.on) {
       // the text area takes the caret at its end (typed characters go after it)
       const area = root?.querySelector<HTMLTextAreaElement>('textarea.aiws-md-source')
@@ -499,8 +519,8 @@ function EditorSurface(props: RichTextEditorProps & { collab: RichTextCollab }) 
       if (intent.value.startsWith('type:') && editableRef.current) document.execCommand('insertText', false, intent.value.slice(5))
       return
     }
-    applyIntent(built.view, intent.value)
-  }, [built, intent, intentKey, source.on, root])
+    applyIntent(built.view, intent)
+  }, [store, built, intent, intentKey, source.on, root])
 
   useEffect(() => {
     if (built && !built.view.isDestroyed) setAnnotations(built.view, annotations, activeAnnotation)
@@ -510,8 +530,7 @@ function EditorSurface(props: RichTextEditorProps & { collab: RichTextCollab }) 
     const view = built?.view
     if (!view || view.isDestroyed) return
     if (source.on) {
-      setSource({ on: false, blockId: null })
-      writeSourcePref(collab.entityId, false)
+      requestSourceExit.current?.()
     } else {
       setSource({ on: true, blockId: blockIdAt(view.state.doc, view.state.selection.head) })
       writeSourcePref(collab.entityId, true)
@@ -611,7 +630,7 @@ function EditorSurface(props: RichTextEditorProps & { collab: RichTextCollab }) 
     { id: 'code', label: t('aiworkspace.richtext.block.code'), icon: CodeXml, keywords: 'code pre dm daima ```', hint: '```', group: basic, run: () => slashRun(setBlock(schema.nodes.code_block, { language: '' })) },
     { id: 'divider', label: t('aiworkspace.richtext.block.divider'), icon: Minus, keywords: 'divider hr line fgx fengexian ---', hint: '---', group: basic, run: () => slashRun(insertDivider(schema)) },
     { id: 'link', label: t('aiworkspace.richtext.slash.link'), icon: Link2, keywords: 'link embed object lj lianjie qr qianru', group: basic, run: () => slashRun(null, () => setLinkAt(true)) },
-    ...(flow ? registryEntries().filter((entry) => entry.catalog.standard && !FLOW_SLASH_SKIP.has(entry.definition.type)).map((entry): SlashItem => ({
+    ...(flow ? registryEntries().filter((entry) => entry.catalog.standard && slashOffers(entry.definition)).map((entry): SlashItem => ({
       id: `block-${entry.definition.type}`, label: entry.title, icon: SLASH_ICONS[entry.definition.type] ?? Table,
       keywords: `${entry.definition.type} block ${entry.definition.type === 'table' ? 'bg biaoge database' : entry.definition.type === 'asset' ? 'tp tupian image picture file' : entry.definition.type === 'wish' ? 'xyg xuyuan ai wish' : ''}`,
       group: t('aiworkspace.richtext.slash.groupInsertBelow'), run: () => slashRun(null, () => flow.insertAfter(entry)),
@@ -633,11 +652,12 @@ function EditorSurface(props: RichTextEditorProps & { collab: RichTextCollab }) 
       <div className="aiws-richtext-body">
         <div ref={hostRef} className="aiws-prose-host" hidden={source.on} />
         {source.on && built && (
-          <MarkdownSourceEditor key={collab.generation} view={built.view} codec={codec} editable={editable} startBlockId={source.blockId} onExit={leaveSource} subscribeDoc={docEvents.subscribe} />
+          <MarkdownSourceEditor key={collab.generation} view={built.view} codec={codec} editable={editable} startBlockId={source.blockId} onExit={leaveSource}
+            requestExit={requestSourceExit} subscribeDoc={docEvents.subscribe} collab={collab} />
         )}
-        {!source.on && (
+        {!source.on && placements.length > 0 && (
           <AnnotationGutter container={built?.host ?? null} marks={annotations} placements={placements} active={activeAnnotation}
-            onActivate={(id) => props.onActivateAnnotation?.(id)} version={placements.length} />
+            onActivate={(id) => props.onActivateAnnotation?.(id)} />
         )}
       </div>
       {showBubble && overlay && createPortal(<FormatBubble view={built.view} items={tools} container={overlay} version={`${float.from}:${float.to}`} />, overlay)}
@@ -652,7 +672,7 @@ function EditorSurface(props: RichTextEditorProps & { collab: RichTextCollab }) 
         </div>
       )}
       {[...embeds].map(([dom, reference]) => createPortal(renderEmbed(reference), dom))}
-      <DraftsBar entityId={collab.entityId} open={showDrafts} onToggle={() => setShowDrafts((value) => !value)} generation={collab.generation} />
+      <DraftsBar entityId={collab.entityId} open={showDrafts} onToggle={() => setShowDrafts((value) => !value)} generation={collab.generation} sourceMode={source.on} />
     </div>
   )
 }
@@ -682,7 +702,7 @@ function LinkPicker({ objects, cells, nameOf, onPick }: { objects: EntityEnvelop
   )
 }
 
-function DraftsBar({ entityId, open, onToggle, generation }: { entityId: string; open: boolean; onToggle: () => void; generation: number }) {
+function DraftsBar({ entityId, open, onToggle, generation, sourceMode }: { entityId: string; open: boolean; onToggle: () => void; generation: number; sourceMode: boolean }) {
   const store = useStore()
   const { t, dateTime } = useAiwsText()
   const [tick, setTick] = useState(0)
@@ -690,7 +710,7 @@ function DraftsBar({ entityId, open, onToggle, generation }: { entityId: string;
   useEffect(() => {
     const id = window.setTimeout(() => setDrafts(listDrafts(store.session.workspaceId, entityId)), 0)
     return () => window.clearTimeout(id)
-  }, [store, entityId, tick, generation])
+  }, [store, entityId, tick, generation, sourceMode])
   if (drafts.length === 0) return null
   return (
     <div className="aiws-drafts" data-testid="aiws-drafts">
@@ -698,8 +718,11 @@ function DraftsBar({ entityId, open, onToggle, generation }: { entityId: string;
       {open && drafts.map((draft) => (
         <div key={draft.draft_id} className="aiws-draft">
           <div className="aiws-muted">{dateTime(draft.saved_at)} · {draft.reason}</div>
-          <pre>{astPlainText(draft.ast) || JSON.stringify(draft.ast)}</pre>
-          <details><summary>{t('aiworkspace.richtext.drafts.exportJson')}</summary><textarea readOnly rows={6} value={JSON.stringify(draft.ast, null, 2)} /></details>
+          {typeof draft.markdown === 'string' && <textarea readOnly rows={6} aria-label={t('aiworkspace.richtext.source.label')} value={draft.markdown} />}
+          {draft.ast !== undefined && <>
+            <pre>{astPlainText(draft.ast) || JSON.stringify(draft.ast)}</pre>
+            <details><summary>{t('aiworkspace.richtext.drafts.exportJson')}</summary><textarea readOnly rows={6} value={JSON.stringify(draft.ast, null, 2)} /></details>
+          </>}
           <button type="button" onClick={() => { deleteDraft(draft.draft_id); setTick((value) => value + 1) }}>{t('aiworkspace.richtext.drafts.delete')}</button>
         </div>
       ))}

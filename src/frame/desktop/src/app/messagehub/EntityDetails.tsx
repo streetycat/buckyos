@@ -1,9 +1,5 @@
 import { useState } from 'react'
-import { useForm } from 'react-hook-form'
-import { z } from 'zod'
-import { zodResolver } from '@hookform/resolvers/zod'
 import { useMessageHubStore } from './store'
-import { hubButtonClass, hubInputClass } from './SessionDialogs'
 import { RelationSection } from './RelationPanel'
 import { GroupPanel } from './GroupPanel'
 import {
@@ -19,7 +15,9 @@ import {
 } from 'lucide-react'
 import { useI18n } from '../../i18n/provider'
 import type { EntityDetail, MessageHubContext } from './types'
+import type { EntityPreferencePatch } from './EntityList'
 import { HubAvatar } from './HubAvatar'
+import { tunnelSupportsManualSessions } from './sessionModel'
 
 interface EntityDetailsProps {
   entity: EntityDetail
@@ -27,12 +25,16 @@ interface EntityDetailsProps {
   onClose: () => void
   /** Opens the new-group dialog with these members preselected. */
   onCreateGroup?: (members: string[]) => void
+  /** Mute / pin of the entity as a whole (every session of it); without it the two actions are not offered. */
+  onEntityPreferences?: (entityIds: string[], patch: EntityPreferencePatch) => Promise<void>
+  /** The content alone, inside another panel that already shows who the entity is and its mute / pin (the Agent panel). */
+  embedded?: boolean
 }
 
 function DetailAvatar({ entity }: { entity: EntityDetail }) {
   return (
     <div className="mx-auto flex w-fit">
-      <HubAvatar type={entity.type} name={entity.name} avatar={entity.avatar} size={80} systemNotify={entity.systemNotify} />
+      <HubAvatar type={entity.type} name={entity.name} did={entity.id} avatar={entity.avatar} size={80} systemNotify={entity.systemNotify} />
     </div>
   )
 }
@@ -63,9 +65,16 @@ function InfoRow({
   )
 }
 
-export function EntityDetails({ entity, context, onClose, onCreateGroup }: EntityDetailsProps) {
+export function EntityDetails({ entity, context, onClose, onCreateGroup, onEntityPreferences, embedded = false }: EntityDetailsProps) {
   const { t } = useI18n()
   const store = useMessageHubStore()
+  const [preferring, setPreferring] = useState(false)
+  const [preferFailed, setPreferFailed] = useState(false)
+  const canPrefer = !!onEntityPreferences && context?.mode !== 'observe' && !preferring
+  const prefer = (patch: EntityPreferencePatch) => {
+    setPreferring(true); setPreferFailed(false)
+    void onEntityPreferences!([entity.id], patch).catch(() => setPreferFailed(true)).finally(() => setPreferring(false))
+  }
   const groupInfo = context && entity.type === 'group' ? store.group(context, entity.id) : null
   const canStartGroup = Boolean(onCreateGroup && context?.mode === 'self' && context.ownerDid === context.viewerDid && (entity.type === 'person' || entity.type === 'agent') && entity.id.startsWith('did:') && !entity.id.startsWith('did:msgtunnel:') && entity.accessLevel !== 'block' && store.connections(context, entity.id).some(choice => choice.binding.kind === 'native'))
 
@@ -78,16 +87,17 @@ export function EntityDetails({ entity, context, onClose, onCreateGroup }: Entit
 
   return (
     <div
-      className="flex flex-col h-full"
-      style={{ background: 'var(--cp-surface)' }}
+      className={embedded ? '' : 'flex flex-col h-full'}
+      style={embedded ? undefined : { background: 'var(--cp-surface)' }}
+      data-testid="entity-details"
     >
-      {/* Header */}
+      {embedded ? null : <>
       <div
         className="flex flex-shrink-0 items-center justify-between py-1 pl-4 pr-1"
         style={{ borderBottom: '1px solid var(--cp-border)' }}
       >
         <h2
-          className="text-sm font-semibold"
+          className="text-sm font-medium"
           style={{ color: 'var(--cp-text)' }}
         >
           {t('messagehub.entityDetails')}
@@ -104,13 +114,14 @@ export function EntityDetails({ entity, context, onClose, onCreateGroup }: Entit
         </button>
       </div>
 
+      </>}
       {/* Content */}
-      <div className="flex-1 overflow-y-auto px-4 py-4 shell-scrollbar">
+      <div className={embedded ? '' : 'flex-1 overflow-y-auto px-4 py-4 shell-scrollbar'}>
         {/* Avatar & Name */}
-        <div className="text-center mb-4">
+        <div className={embedded ? 'hidden' : 'text-center mb-4'}>
           <DetailAvatar entity={entity} />
           <h3
-            className="text-lg font-bold mt-3"
+            className="mt-3 text-lg font-medium"
             style={{ color: 'var(--cp-text)' }}
           >
             {entity.name}
@@ -121,7 +132,7 @@ export function EntityDetails({ entity, context, onClose, onCreateGroup }: Entit
           <p className="text-xs mt-1" style={{ color: 'var(--cp-muted)' }}>
             {typeLabels[entity.type]}
             {entity.isOnline && (
-              <span style={{ color: 'var(--cp-success)' }}> &bull; online</span>
+              <span style={{ color: 'var(--cp-success)' }}> &bull; {t('messagehub.agentPanel.online')}</span>
             )}
           </p>
           {entity.statusText && (
@@ -256,17 +267,22 @@ export function EntityDetails({ entity, context, onClose, onCreateGroup }: Entit
         )}
 
         {/* Actions */}
-        <div
+        {embedded || !onEntityPreferences ? null : <div
           className="rounded-xl overflow-hidden mb-4"
           style={{
             background:
               'color-mix(in srgb, var(--cp-text) 4%, transparent)',
           }}
+          data-testid="entity-preferences"
         >
           <button
-            disabled={context?.mode === 'observe'}
-            className="flex items-center gap-3 w-full px-3 py-2.5 text-sm text-left transition-colors"
+            type="button"
+            disabled={!canPrefer}
+            aria-pressed={!!entity.isMuted}
+            onClick={() => prefer({ muted: !entity.isMuted })}
+            className="flex items-center gap-3 w-full px-3 py-2.5 text-sm text-left transition-colors disabled:opacity-50"
             style={{ color: 'var(--cp-text)' }}
+            data-testid="entity-mute"
           >
             {entity.isMuted ? (
               <>
@@ -281,9 +297,13 @@ export function EntityDetails({ entity, context, onClose, onCreateGroup }: Entit
             )}
           </button>
           <button
-            disabled={context?.mode === 'observe'}
-            className="flex items-center gap-3 w-full px-3 py-2.5 text-sm text-left transition-colors"
+            type="button"
+            disabled={!canPrefer}
+            aria-pressed={!!entity.isPinned}
+            onClick={() => prefer({ pinned: !entity.isPinned })}
+            className="flex items-center gap-3 w-full px-3 py-2.5 text-sm text-left transition-colors disabled:opacity-50"
             style={{ color: 'var(--cp-text)' }}
+            data-testid="entity-pin"
           >
             {entity.isPinned ? (
               <>
@@ -297,26 +317,35 @@ export function EntityDetails({ entity, context, onClose, onCreateGroup }: Entit
               </>
             )}
           </button>
-        </div>
+          {preferFailed ? <p role="alert" className="px-3 pb-2 text-xs text-[color:var(--cp-danger)]">{t('messagehub.sessionMenu.failed')}</p> : null}
+        </div>}
 
         {/* The system notify sender is neither a contact to admit nor a peer to start sessions with. */}
         {context && !entity.systemNotify && <RelationSection key={`relation:${entity.id}`} entity={entity} context={context} />}
-        {context && !entity.systemNotify && <CreationPolicyEditor key={entity.id} entity={entity} context={context} />}
+        {context && !entity.systemNotify && <TunnelSessionCapabilities entity={entity} context={context} />}
       </div>
     </div>
   )
 }
 
-const policySchema = z.object({ policy: z.enum(['default', 'allow', 'deny']) })
-function CreationPolicyEditor({ entity, context }: { entity: EntityDetail; context: MessageHubContext }) {
+/**
+ * The tunnels this entity is reached over, each with whether it lets the owner open more
+ * conversations by hand. Read from the tunnel's own capability; nothing here is a setting.
+ */
+function TunnelSessionCapabilities({ entity, context }: { entity: EntityDetail; context: MessageHubContext }) {
   const { t } = useI18n(), store = useMessageHubStore()
-  const form = useForm<z.infer<typeof policySchema>>({ resolver: zodResolver(policySchema), defaultValues: { policy: store.policy(context, entity.id) } })
-  const [status, setStatus] = useState('')
-  return <form className="space-y-3" onSubmit={form.handleSubmit(async ({ policy }) => { setStatus(''); try { await store.setPolicy(context, entity.id, policy); setStatus('saved') } catch { setStatus('operationFailed') } })}>
-    <label className="block text-sm">{t('messagehub.creationPolicy')}<select className={hubInputClass} disabled={context.mode === 'observe' || form.formState.isSubmitting} {...form.register('policy')}>{(['default', 'allow', 'deny'] as const).map(policy => <option key={policy} value={policy}>{t(`messagehub.policy.${policy}`)}</option>)}</select></label>
-    <p className="text-xs text-[color:var(--cp-muted)]">{t(entity.type === 'agent' ? 'messagehub.agentCreationDefault' : 'messagehub.otherCreationDefault')}</p>
-    {entity.sessionCreation?.unavailableReason && <p className="text-xs">{t(`messagehub.reason.${entity.sessionCreation.unavailableReason}`)}</p>}
-    <button className={hubButtonClass} type="submit" disabled={context.mode === 'observe' || form.formState.isSubmitting}>{t(form.formState.isSubmitting ? 'messagehub.saving' : 'messagehub.save')}</button>
-    {status && <p role={status === 'saved' ? 'status' : 'alert'}>{t(`messagehub.${status}`)}</p>}
-  </form>
+  const tunnels = store.connections(context, entity.id).flatMap(choice => choice.binding.kind === 'tunnel' ? [{ id: choice.id, label: choice.label, binding: choice.binding }] : [])
+  if (tunnels.length === 0) return null
+  return <div className="mb-4 rounded-xl px-3 py-2.5" style={{ background: 'color-mix(in srgb, var(--cp-text) 4%, transparent)' }} data-testid="entity-tunnels">
+    <p className="text-xs" style={{ color: 'var(--cp-muted)' }}>{t('messagehub.tunnels')}</p>
+    <ul className="mt-1 space-y-1.5">
+      {tunnels.map(tunnel => {
+        const manual = tunnelSupportsManualSessions(tunnel.binding)
+        return <li key={tunnel.id} className="flex flex-wrap items-center justify-between gap-2 text-sm" data-testid="entity-tunnel" data-tunnel={tunnel.id} data-manual-sessions={manual ? 'yes' : 'no'}>
+          <span className="min-w-0 break-words">{tunnel.label}</span>
+          <span className="shrink-0 rounded-full px-2 py-0.5 text-xs" style={{ background: 'color-mix(in srgb, var(--cp-text) 7%, transparent)', color: manual ? 'var(--cp-text)' : 'var(--cp-muted)' }}>{t(manual ? 'messagehub.tunnelManualSessions' : 'messagehub.tunnelNoManualSessions')}</span>
+        </li>
+      })}
+    </ul>
+  </div>
 }

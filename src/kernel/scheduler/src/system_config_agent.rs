@@ -2,10 +2,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
 use buckyos_api::{
-    rbac_literal,
-    spec_schedule_status_key, AdmissionOrigin, AgentPermissionMode, AgentSlot, AgentSpec,
-    AppAdmission, AppType, MailboxAddress, MailboxKind, ProductProfile, SelectorType,
-    SpecScheduleStatus,
+    rbac_literal, AgentPermissionMode, AgentSpec, AppType, MailboxAddress, MailboxKind,
+    SelectorType,
 };
 use log::*;
 use package_lib::PackageId;
@@ -18,23 +16,25 @@ use crate::service::*;
 use crate::system_config_builder::{
     derive_sn_ai_provider_endpoints, reconcile_managed_sn_ai_provider,
 };
-use crate::zone_route_builder::{build_forward_plan, DidIpHint, NodeGatewayRouteCandidate};
+use crate::zone_route_builder::{
+    build_forward_plan, cross_zone_relay_url, DidIpHint, NodeGatewayRouteCandidate,
+};
 use buckyos_api::{
-    app_availability_policy_key, get_buckyos_api_runtime, zone_document_hostname,
-    AppAvailabilityGroupRule, AppAvailabilityPolicy, AppId, AppInstanceId, AppRegistry,
-    AppServiceSpec, AvailabilityEffect, KernelServiceSpec, NodeConfig,
-    SchedulerRefreshRbacResponse, ServiceInstanceReportInfo, ServiceState, SystemConfigClient,
+    app_availability_policy_key, get_buckyos_api_runtime, zone_document_hostname, AppAvailabilityPolicy, AppId, AppInstanceId, AppRegistry,
+    AppServiceSpec, AvailabilityEffect, DomainHosting, DomainHostingMode, KernelServiceSpec, NodeConfig,
+    ProductProfile, PRODUCT_PROFILE_KEY, SchedulerRefreshRbacResponse, ServiceInstanceReportInfo, ServiceState, SystemConfigClient,
     UserSettings, UserState, UserType as ApiUserType, ZoneConfig, ZoneGatewaySettings,
-    validate_user_group_id, USER_GROUPS_CONFIG_PREFIX, USER_GROUP_REF_PREFIX, APP_REGISTRY_KEY, CONTROL_PANEL_SERVICE_PORT, NFS_SERVER_SERVICE_NAME,
+    validate_user_group_id, USER_GROUPS_CONFIG_PREFIX, USER_GROUP_REF_PREFIX, APP_REGISTRY_KEY, CONTROL_PANEL_SERVICE_PORT, DOMAIN_HOSTING_KEY, NFS_SERVER_SERVICE_NAME,
 };
 use buckyos_kit::*;
-use name_client::*;
 use name_lib::{get_x_from_jwk, DeviceInfo, ZoneDocument};
 
 const SYSTEM_CONFIG_SERVICE_PORT: u16 = 3200;
 const FIXED_SERVICE_WEIGHT: u32 = 100;
 const DEFAULT_REQUIRED_CPU_MHZ: u32 = 50;
 const DEFAULT_REQUIRED_MEMORY: u64 = 32 * 1024 * 1024;
+/// `<host>.<zone>` origins nfs-server serves by itself; each is a reserved host name.
+pub(crate) const NFS_SERVER_HOSTS: [&str; 2] = ["share", "s3"];
 
 /// Account records with an unknown `type` join no group: they are skipped
 /// with a warning instead of falling back to an ordinary user.
@@ -75,6 +75,7 @@ fn craete_node_item_by_device_info(device_name: &str, device_info: &DeviceInfo) 
         gpu_tflops: device_info.gpu_tflops.unwrap_or(0.0) as f32,
         resources: HashMap::new(),
         op_tasks: vec![],
+        model_runtime: None,
     }
 }
 
@@ -83,146 +84,32 @@ fn node_label(node_id: &str) -> String {
     format!("node:{node_id}")
 }
 
-fn schedule_status(code: &str, message: impl ToString) -> SpecScheduleStatus {
-    SpecScheduleStatus {
-        code: code.to_string(),
-        message: message.to_string(),
-    }
-}
-
-/// Whether the product runs this deployed App spec at all: the same rule
-/// control-panel applied at submission, checked again so a spec written
-/// directly into system-config, an old task or a changed product cannot
-/// start what the product does not run. A bounded product also runs only
-/// the Agent that holds the run slot, and without containers an Agent runs
-/// only natively.
-pub(crate) fn app_spec_admission(
-    product: &ProductProfile,
-    app_config: &AppServiceSpec,
-    input_config: &HashMap<String, String>,
-) -> std::result::Result<(), SpecScheduleStatus> {
-    match product.admit_app(&app_config.app_doc, AdmissionOrigin::Deployed) {
-        Err(denied) => Err(schedule_status(denied.code(), denied)),
-        Ok(AppAdmission::Agent) => {
-            let owner = app_config.owner_user_id.as_str();
-            let app_id = app_config.app_id();
-            if product.capabilities.max_running_agents.is_some() {
-                match AgentSlot::from_system_config(input_config) {
-                    Some(slot) if slot.holds(owner, app_id.as_str()) => {}
-                    Some(slot) => {
-                        return Err(schedule_status(
-                            "product_agent_slot",
-                            format!(
-                                "this BuckyOS edition runs one Agent; {} holds the run slot",
-                                slot.agent_id
-                            ),
-                        ))
-                    }
-                    None => {
-                        return Err(schedule_status(
-                            "product_agent_slot",
-                            "this BuckyOS edition runs one Agent and this one holds no run slot",
-                        ))
-                    }
-                }
-            }
-            if !product.container_enabled()
-                && buckyos_api::native_agent_node(input_config, owner, &app_id).is_none()
-            {
-                return Err(schedule_status(
-                    "agent_host_runtime_required",
-                    "without a container runtime an Agent runs only on a node's host runtime: \
-                     make `host` its default runtime and open the node to the owner's Agents",
-                ));
-            }
-            Ok(())
-        }
-        Ok(_) => Ok(()),
-    }
-}
-
-/// `services/<spec_id>/schedule_status` follows `unschedulable`: written
-/// when it changes, removed once the spec is placed or gone.
-fn schedule_status_actions(
-    scheduler_ctx: &NodeScheduler,
-    input_config: &HashMap<String, String>,
-) -> HashMap<String, KVAction> {
-    let mut actions = HashMap::new();
-    for (spec_id, spec) in &scheduler_ctx.specs {
-        if !spec.spec_type.is_app_like() {
-            continue;
-        }
-        let key = spec_schedule_status_key(spec_id);
-        match scheduler_ctx.unschedulable.get(spec_id) {
-            Some(status) => {
-                let raw = serde_json::to_string(status).unwrap_or_default();
-                if input_config.get(&key) != Some(&raw) {
-                    actions.insert(key, KVAction::Update(raw));
-                }
-            }
-            None if spec.state == ServiceSpecState::Deployed && input_config.contains_key(&key) => {
-                actions.insert(key, KVAction::Remove);
-            }
-            None => {}
-        }
-    }
-    for key in input_config.keys() {
-        let Some(spec_id) = key
-            .strip_prefix("services/")
-            .and_then(|rest| rest.strip_suffix("/schedule_status"))
-        else {
-            continue;
-        };
-        if !scheduler_ctx.specs.contains_key(spec_id) {
-            actions.insert(key.clone(), KVAction::Remove);
-        }
-    }
-    actions
-}
-
 fn create_service_spec_by_app_config(
     full_app_id: &str,
     owner_user_id: &str,
     app_config: &AppServiceSpec,
     input_config: &HashMap<String, String>,
-    product: &ProductProfile,
 ) -> ServiceSpec {
     let spec_state = ServiceSpecState::from(app_config.state.clone());
     let is_agent = app_config.app_doc.get_app_type() == AppType::Agent;
+    let is_model = app_config.app_doc.get_app_type() == AppType::Model;
     // The zone owner's Agent on its host-native runtime: its Agent Service
     // runs natively on that node, without a container.
     let native_node = is_agent
         .then(|| buckyos_api::native_agent_node(input_config, owner_user_id, &app_config.app_id()))
         .flatten();
 
-    let mut need_container = is_agent && native_node.is_none();
-    if !product.container_enabled() {
-        // The product admitted this App only to run natively
-        // (`app_spec_admission`): its preinstalled script apps and its Agent.
-        need_container = false;
-    } else if !is_agent {
-        need_container = true;
-        if app_config
-            .app_doc
-            .pkg_list
-            .iter()
-            .into_iter()
-            .any(|(_, pkg)| pkg.docker_image_name.is_none())
-            && matches!(
-                app_config.app_doc.author.to_string().as_str(),
-                "did:web:buckyos.ai" | "did:web:buckyos.io" | "did:web:buckyos.org"
-            )
-        {
-            need_container = false;
-        }
-    }
+    // An App with a script package runs in a container or natively,
+    // whichever its node offers (`app_run_mode`); any other App needs one.
+    let need_container = if is_agent {
+        native_node.is_none()
+    } else if is_model {
+        false
+    } else {
+        app_config.app_doc.pkg_list.script.is_none()
+    };
 
     let service_ports_config = app_config.spec_config.to_service_ports_config();
-    // A product that bounds its Agents runs each with one service instance.
-    let best_instance_count = match product.capabilities.max_running_agents {
-        Some(_) if is_agent => app_config.expected_instance_count.min(1),
-        _ => app_config.expected_instance_count,
-    };
     ServiceSpec {
         id: full_app_id.to_string(),
         app_index: app_config.app_index,
@@ -231,7 +118,7 @@ fn create_service_spec_by_app_config(
         spec_type: ServiceSpecType::App,
         state: spec_state,
         need_container,
-        best_instance_count,
+        best_instance_count: app_config.expected_instance_count,
         required_cpu_mhz: DEFAULT_REQUIRED_CPU_MHZ,
         required_memory: DEFAULT_REQUIRED_MEMORY,
         required_gpu_tflops: 0.0,
@@ -239,6 +126,14 @@ fn create_service_spec_by_app_config(
         node_affinity: native_node.as_deref().map(node_label),
         network_affinity: None,
         service_ports_config: service_ports_config,
+        model: is_model.then(|| ModelAppSpec {
+            demand: app_config.model.as_ref().map(|model| ModelDemand {
+                need_mb: model.need_mb,
+                need_host_mb: model.need_host_mb,
+                device: model.device.clone(),
+                requested_at: model.requested_at,
+            }),
+        }),
     }
 }
 
@@ -264,16 +159,73 @@ fn create_service_spec_by_service_config(
         node_affinity: None,
         network_affinity: None,
         service_ports_config: service_ports_config,
+        model: None,
     }
 }
 
+/// `nodes/<node>/model_runtime/{status,settings}` and the device's state → the node's model
+/// runtime. A node with no status, or with a document that does not parse, takes no model App.
+fn node_model_runtime(
+    status: Option<&String>,
+    settings: Option<&String>,
+    device_state: Option<&str>,
+    node_id: &str,
+) -> Option<NodeModelRuntime> {
+    let status: buckyos_api::ModelRuntimeStatus = match serde_json::from_str(status?) {
+        Ok(status) => status,
+        Err(error) => {
+            warn!("skip model runtime of {node_id}: bad status: {error}");
+            return None;
+        }
+    };
+    let settings = match settings.map(|raw| buckyos_api::ModelRuntimeSettings::parse(node_id, raw)) {
+        None => None,
+        Some(Ok(settings)) => Some(settings),
+        Some(Err(error)) => {
+            warn!("skip model runtime of {node_id}: bad settings: {error}");
+            return None;
+        }
+    };
+    Some(NodeModelRuntime {
+        enabled: buckyos_api::model_node_usable(settings.as_ref(), device_state),
+        pools: status.pools,
+    })
+}
+
+/// Whether a model App instance's node config entry is what its spec asks for now.
+fn model_entry_in_sync(
+    node_id: &str,
+    entry: &buckyos_api::AppServiceInstanceConfig,
+    device_list: &HashMap<String, DeviceInfo>,
+    input_config: &HashMap<String, String>,
+) -> bool {
+    let spec_id = entry.node_execution_spec.app_instance_id.to_string();
+    let (Ok(spec), Some(alloc), Some(device)) = (
+        get_app_spec_by_spec_id(&spec_id, input_config),
+        entry.model.as_ref(),
+        device_list.get(node_id),
+    ) else {
+        return true;
+    };
+    if spec.model.is_none() {
+        return true;
+    }
+    let running = entry.target_state == buckyos_api::ServiceInstanceState::Started;
+    crate::app::model_instance_config(node_id, &spec, device, alloc, running)
+        .map(|desired| &desired == entry)
+        .unwrap_or(true)
+}
+
+/// The scheduler's view of the system config. A kernel service's instances are the `kernel.<id>`
+/// entries of the node configs, whatever their node's state; a report
+/// (`services/<id>/instances/<node>`) gives its entry the liveness and is dropped without one.
 pub fn create_scheduler_by_system_config(
     input_config: &HashMap<String, String>,
 ) -> Result<(NodeScheduler, HashMap<String, DeviceInfo>)> {
     let mut scheduler_ctx = NodeScheduler::new_empty(1);
     let mut device_list: HashMap<String, DeviceInfo> = HashMap::new();
     let mut reported_instances = Vec::new();
-    let product = ProductProfile::from_system_config(input_config).map_err(anyhow::Error::msg)?;
+    let mut model_entries = Vec::new();
     for (key, value) in input_config.iter() {
         //add node
         if key.starts_with("devices/") && key.ends_with("/info") {
@@ -282,7 +234,6 @@ pub fn create_scheduler_by_system_config(
                 error!("serde_json::from_str failed: {:?}", e);
                 e
             })?;
-            let node_item = craete_node_item_by_device_info(device_name, &device_info);
             let node_item = craete_node_item_by_device_info(device_name, &device_info);
             device_list.insert(device_name.to_string(), device_info);
             scheduler_ctx.add_node(node_item);
@@ -312,27 +263,12 @@ pub fn create_scheduler_by_system_config(
                     }
                     let app_instance_id = app_config.app_instance_id();
                     if app_config.app_doc.selector_type != SelectorType::Static {
-                        let mut service_spec = create_service_spec_by_app_config(
+                        let service_spec = create_service_spec_by_app_config(
                             &app_instance_id.to_string(),
                             user_id,
                             &app_config,
                             input_config,
-                            &product,
                         );
-                        if let Err(status) =
-                            app_spec_admission(&product, &app_config, input_config)
-                        {
-                            // Not run by this product: no new instance, and
-                            // the instances it has are stopped.
-                            warn!(
-                                "app spec {} is not schedulable: {} ({})",
-                                service_spec.id, status.message, status.code
-                            );
-                            service_spec.state = ServiceSpecState::Disable;
-                            scheduler_ctx
-                                .unschedulable
-                                .insert(service_spec.id.clone(), status);
-                        }
                         scheduler_ctx.add_service_spec(service_spec);
                     }
                 }
@@ -380,12 +316,21 @@ pub fn create_scheduler_by_system_config(
                 e
             })?;
             for (app_instance_id, app_config) in node_config.apps.iter() {
-                let app_config_str = app_config.to_string();
-                info!(
-                    "add app instance:{},{}",
-                    format!("{} @ {}", app_instance_id, node_id),
-                    app_config_str.as_str()
-                );
+                let is_model = app_config.node_execution_spec.app_type == AppType::Model;
+                if is_model {
+                    // The entry carries the engine key.
+                    info!(
+                        "add model app instance:{} @ {} target={:?}",
+                        app_instance_id, node_id, app_config.target_state
+                    );
+                } else {
+                    let app_config_str = app_config.to_string();
+                    info!(
+                        "add app instance:{},{}",
+                        format!("{} @ {}", app_instance_id, node_id),
+                        app_config_str.as_str()
+                    );
+                }
 
                 //let node_install_config = app_config.node_install_config.as_ref().unwrap();
 
@@ -404,8 +349,39 @@ pub fn create_scheduler_by_system_config(
                     last_update_time: 0,
                     state: InstanceState::from(app_config.target_state.clone()),
                     service_ports: app_config.service_ports_config.clone(),
+                    model: is_model.then(|| ModelReplica {
+                        alloc: app_config.model.clone().map(|mut alloc| {
+                            alloc.spec = None;
+                            alloc
+                        }),
+                        in_sync: true,
+                    }),
                 };
+                if is_model {
+                    model_entries.push((instance.replica_key.clone(), app_config.clone()));
+                }
                 scheduler_ctx.add_replica_instance(instance);
+            }
+            for (service_id, kernel_config) in node_config.kernel.iter() {
+                scheduler_ctx.add_replica_instance(ReplicaInstance {
+                    spec_id: service_id.clone(),
+                    node_id: node_id.to_string(),
+                    res_limits: HashMap::new(),
+                    replica_key: ReplicaKey {
+                        service: ReplicaServiceIdentity::System {
+                            service_id: buckyos_api::SystemServiceId::parse(service_id)
+                                .map_err(anyhow::Error::msg)?,
+                        },
+                        node_id: node_id.to_string(),
+                    },
+                    last_update_time: 0,
+                    state: InstanceState::from(kernel_config.target_state.clone()),
+                    service_ports: kernel_config
+                        .service_sepc
+                        .spec_config
+                        .to_service_ports_config(),
+                    model: None,
+                });
             }
         }
         //add instance
@@ -439,8 +415,28 @@ pub fn create_scheduler_by_system_config(
                 last_update_time: instance_info.last_update_time,
                 state: InstanceState::from(instance_info.state.clone()),
                 service_ports: instance_info.service_ports.clone(),
+                model: None,
             };
             reported_instances.push(instance);
+        }
+    }
+
+    for node in scheduler_ctx.nodes.values_mut() {
+        node.model_runtime = node_model_runtime(
+            input_config.get(&buckyos_api::model_runtime_status_key(&node.id)),
+            input_config.get(&buckyos_api::model_runtime_settings_key(&node.id)),
+            device_list.get(&node.id).and_then(|device| device.state.as_deref()),
+            &node.id,
+        );
+    }
+    for (replica_key, entry) in model_entries {
+        let in_sync = model_entry_in_sync(&replica_key.node_id, &entry, &device_list, input_config);
+        if let Some(model) = scheduler_ctx
+            .replica_instances
+            .get_mut(&replica_key)
+            .and_then(|instance| instance.model.as_mut())
+        {
+            model.in_sync = in_sync;
         }
     }
 
@@ -451,8 +447,10 @@ pub fn create_scheduler_by_system_config(
                     target.last_update_time = instance.last_update_time;
                 }
             }
-        } else {
+        } else if scheduler_ctx.replica_instances.contains_key(&instance.replica_key) {
             scheduler_ctx.add_replica_instance(instance);
+        } else {
+            info!("skip report of {}: not placed there", instance.replica_key);
         }
     }
 
@@ -474,7 +472,6 @@ pub(crate) fn schedule_action_to_tx_actions(
     device_list: &HashMap<String, DeviceInfo>,
     input_config: &HashMap<String, String>,
     need_update_gateway_node_list: &mut HashSet<String>,
-    need_update_rbac: &mut bool,
 ) -> Result<HashMap<String, KVAction>> {
     let mut result = HashMap::new();
     let zone_config = input_config.get("boot/config");
@@ -483,8 +480,7 @@ pub(crate) fn schedule_action_to_tx_actions(
     }
     let zone_config = zone_config.unwrap();
     let zone_config: ZoneConfig = serde_json::from_str(zone_config.as_str())?;
-    let zone_document = zone_config.zone_document()?;
-    let zone_gateway = zone_document.get_default_zone_gateway();
+    zone_config.zone_document()?;
     match action {
         SchedulerAction::ChangeNodeStatus(node_id, node_status) => {
             let key = format!("nodes/{}/config", node_id);
@@ -517,10 +513,6 @@ pub(crate) fn schedule_action_to_tx_actions(
                 }
             }
         }
-        SchedulerAction::CreateOPTask(_new_op_task) => {
-            //TODO:
-            unimplemented!();
-        }
         SchedulerAction::InstanceReplica(new_instance) => {
             //最复杂的流程,需要根据pod的类型,来执行实例化操作
             let service_spec = scheduler_ctx.get_service_spec(new_instance.spec_id.as_str());
@@ -548,12 +540,8 @@ pub(crate) fn schedule_action_to_tx_actions(
                     let service_config = service_config.unwrap();
                     let service_config: KernelServiceSpec =
                         serde_json::from_str(service_config.as_str())?;
-                    let is_zone_gateway = zone_gateway
-                        .as_ref()
-                        .map(|gw| gw == &new_instance.node_id)
-                        .unwrap_or(false);
                     let instance_action =
-                        instance_service(new_instance, &service_config, is_zone_gateway)?;
+                        instance_service(new_instance, &service_config)?;
                     info!("will instance service pod: {}", new_instance.spec_id);
                     result.extend(instance_action);
                 }
@@ -582,12 +570,17 @@ pub(crate) fn schedule_action_to_tx_actions(
                         last_update_time: 0,
                         state: InstanceState::Deleted,
                         service_ports: HashMap::new(),
+                        model: None,
                     }
                 });
             match service_spec.spec_type {
                 ServiceSpecType::App => {
                     info!("will uninstance app service: {}", instance.spec_id);
-                    let uninstance_action = uninstance_app_service(&instance)?;
+                    let removal = match instance.replica_key.app_instance_id() {
+                        Some(id) => crate::app::app_removal_request(id, input_config)?,
+                        None => None,
+                    };
+                    let uninstance_action = uninstance_app_service(&instance, removal.as_ref())?;
                     result.extend(uninstance_action);
                 }
                 ServiceSpecType::Service | ServiceSpecType::Kernel => {
@@ -618,6 +611,11 @@ pub(crate) fn schedule_action_to_tx_actions(
                 }
             }
         }
+        SchedulerAction::DropInstance(replica_key) => {
+            need_update_gateway_node_list.insert(replica_key.node_id.clone());
+            info!("will drop app instance: {}", replica_key);
+            result.extend(drop_app_instance(replica_key)?);
+        }
         SchedulerAction::UpdateServiceInfo(spec_id, service_info) => {
             if should_skip_app_service_info_deletion(spec_id.as_str(), service_info, input_config)?
             {
@@ -628,7 +626,7 @@ pub(crate) fn schedule_action_to_tx_actions(
                 return Ok(result);
             }
             let update_action =
-                update_service_info(spec_id.as_str(), service_info, device_list, &input_config)?;
+                update_service_info(spec_id.as_str(), service_info, device_list)?;
             info!("will update service info: {}", spec_id);
             result.extend(update_action);
         }
@@ -644,20 +642,6 @@ pub fn get_spec_id_from_service_info_id(service_info_id: &str) -> (String, Strin
         return (service_info_id.to_string(), "www".to_string());
     }
     (spec_id.to_string(), service_name.to_string())
-}
-
-pub fn get_service_spec_by_spec_id(
-    spec_id: &str,
-    input_system_config: &HashMap<String, String>,
-) -> Result<ServiceSpec> {
-    let key = format!("services/{}/spec", spec_id);
-    let service_spec = input_system_config.get(&key);
-    if service_spec.is_none() {
-        return Err(anyhow::anyhow!("service_spec not found"));
-    }
-    let service_spec = service_spec.unwrap();
-    let service_spec: ServiceSpec = serde_json::from_str(service_spec.as_str())?;
-    Ok(service_spec)
 }
 
 pub fn get_appid_and_userid_from_spec_id(spec_id: &str) -> Result<(String, String)> {
@@ -722,13 +706,22 @@ fn reconcile_app_instance_specs(
                     continue;
                 }
             };
+            // The model pass owns a model App's entry, rewriting it whole when stale.
+            if desired_spec.app_doc.get_app_type() == AppType::Model {
+                continue;
+            }
 
             let desired_execution_spec = desired_spec
                 .to_node_execution_spec()
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?;
             // An Agent's run mode follows its owner's runtime choice
-            // (native on the node of its host-native default runtime).
-            let desired_run_mode = crate::app::app_run_mode(node_id, &desired_spec, input_system_config);
+            // (native on the node of its host-native default runtime); an
+            // App keeps the one its node gave it when placed.
+            let desired_run_mode = if desired_spec.app_doc.get_app_type() == AppType::Agent {
+                crate::app::agent_run_mode(node_id, &desired_spec, input_system_config)
+            } else {
+                instance_config.run_mode
+            };
             if instance_config.run_mode != desired_run_mode {
                 set_paths.insert(
                     format!("/apps/{instance_id}/run_mode"),
@@ -810,20 +803,15 @@ pub fn get_zone_config(input_system_config: &HashMap<String, String>) -> Result<
 pub fn get_zone_gateway_settings(
     input_system_config: &HashMap<String, String>,
 ) -> Result<ZoneGatewaySettings> {
-    let key = "services/gateway/settings";
-    let zone_gateway_settings = input_system_config.get(key);
-    if zone_gateway_settings.is_none() {
-        warn!("zone_gateway_settings not found, use default");
-        return Ok(ZoneGatewaySettings::default());
-    }
-    let zone_gateway_settings = zone_gateway_settings.unwrap();
-    info!("zone_gateway_settings: {}", zone_gateway_settings);
-    let zone_gateway_settings: ZoneGatewaySettings =
-        serde_json::from_str(zone_gateway_settings.as_str()).map_err(|e| {
-            error!("serde_json::from_str failed: {:?}", e);
-            e
-        })?;
-    Ok(zone_gateway_settings)
+    let key = buckyos_api::ZONE_GATEWAY_SETTINGS_KEY;
+    let raw = input_system_config.get(key).ok_or_else(|| {
+        anyhow::anyhow!(buckyos_api::completed_install::pre_release_data(
+            key,
+            "no settings",
+            "the settings the scheduler writes at boot"
+        ))
+    })?;
+    ZoneGatewaySettings::parse(raw).map_err(anyhow::Error::msg)
 }
 
 pub fn get_web_app_list(
@@ -909,6 +897,7 @@ impl Default for NodeGatewayAccessMode {
 struct NodeGatewayNodeInfo {
     this_node_id: String,
     this_zone_host: String,
+    cross_zone_relay: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -931,6 +920,8 @@ struct NodeGatewayAppInfoEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     deployment: Option<buckyos_api::DeploymentIdentity>,
     access_mode: NodeGatewayAccessMode,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    resource_share_callback: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     node_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1062,7 +1053,7 @@ fn parse_sdk_version(app_spec: &AppServiceSpec) -> u32 {
 
 fn is_non_sdk_container_app_service(app_spec: &AppServiceSpec) -> bool {
     app_spec.app_doc.selector_type != SelectorType::Static
-        && app_spec.app_doc.get_app_type() != AppType::Agent
+        && !matches!(app_spec.app_doc.get_app_type(), AppType::Agent | AppType::Model)
         && app_spec.app_doc.sdk_version.is_none()
 }
 
@@ -1091,6 +1082,7 @@ fn build_app_host_entry(
         app_id: app_spec.app_id().clone(),
         app_instance_id: app_spec.app_instance_id().clone(),
         app_owner_user_id: app_spec.owner_user_id.clone(),
+        resource_share_callback: app_spec.app_doc.permissions.iter().any(|p| p.scope_path == buckyos_api::SHARE_DIRECTED_PERMISSION),
         sdk_version: parse_sdk_version(app_spec),
         deployment: Some(app_spec.deployment.clone()),
         access_mode,
@@ -1135,6 +1127,7 @@ fn build_app_host_entry_from_persisted_service_info(
         app_id: app_spec.app_id().clone(),
         app_instance_id: app_spec.app_instance_id().clone(),
         app_owner_user_id: app_spec.owner_user_id.clone(),
+        resource_share_callback: app_spec.app_doc.permissions.iter().any(|p| p.scope_path == buckyos_api::SHARE_DIRECTED_PERMISSION),
         sdk_version: parse_sdk_version(app_spec),
         deployment: Some(app_spec.deployment.clone()),
         access_mode,
@@ -1150,6 +1143,12 @@ fn build_static_web_app_host_entry(
     app_spec: &AppServiceSpec,
     guest_allowed: bool,
 ) -> Option<NodeGatewayAppInfoEntry> {
+    if let Err(reason) = buckyos_api::check_app_sdk(
+        app_spec.app_doc.sdk_version.as_deref(), buckyos_api::MINIMUM_APP_SDK,
+    ) {
+        warn!("cannot publish static web App {}: {reason}", app_spec.app_instance_id());
+        return None;
+    }
     let web_pkg = app_spec.app_doc.pkg_list.web.as_ref()?;
     let dir_pkg_id = PackageId::get_pkg_id_unique_name(web_pkg.pkg_id.as_str());
     let dir_pkg_objid = web_pkg.pkg_objid.as_ref().map(|objid| objid.to_string());
@@ -1158,6 +1157,7 @@ fn build_static_web_app_host_entry(
         app_id: app_spec.app_id().clone(),
         app_instance_id: app_spec.app_instance_id().clone(),
         app_owner_user_id: app_spec.owner_user_id.clone(),
+        resource_share_callback: false,
         sdk_version: parse_sdk_version(app_spec),
         deployment: Some(app_spec.deployment.clone()),
         access_mode: if guest_allowed {
@@ -1291,6 +1291,7 @@ pub(crate) async fn update_node_gateway_info(
         node_info: NodeGatewayNodeInfo {
             this_node_id: node_id.to_string(),
             this_zone_host: zone_host.clone(),
+            cross_zone_relay: cross_zone_relay_url(node_id, &zone_config, &zone_host, &device_list),
         },
         app_info: HashMap::new(),
         service_info: HashMap::new(),
@@ -1389,10 +1390,10 @@ pub(crate) async fn update_node_gateway_info(
                 }
             } else if spec_id == NFS_SERVER_SERVICE_NAME {
                 // `share.<zone>/s/{token}`: share links served by nfs-server (its own
-                // origin, apart from the Desktop), see notepads/share-content-mgr-tech-design-todo.md.
+                // origin, apart from the Desktop), see notepads/done/share-content-mgr-tech-design-todo.md.
                 // `s3.<zone>`: the S3 compatible endpoint of application object buckets.
                 if let Some(selector) = selector.as_ref() {
-                    for host in ["share", "s3"] {
+                    for host in NFS_SERVER_HOSTS {
                         node_gateway_info.app_info.insert(
                             host.to_string(),
                             NodeGatewayAppEntry::Service(NodeGatewayAppServiceInfoEntry {
@@ -1491,6 +1492,11 @@ pub(crate) async fn update_node_gateway_info(
             },
         );
 
+        if node_gateway_info.service_info.contains_key("msg-center") {
+            node_gateway_info.app_info.insert("messagehub".into(), NodeGatewayAppEntry::Service(NodeGatewayAppServiceInfoEntry {
+                service_id:"msg-center".into(), selector:control_panel_selector.clone(),
+            }));
+        }
         let control_panel_entry = NodeGatewayAppEntry::Service(NodeGatewayAppServiceInfoEntry {
             service_id: "control-panel".to_string(),
             selector: control_panel_selector,
@@ -1535,12 +1541,159 @@ pub(crate) async fn update_node_gateway_infos(
     Ok(result)
 }
 
-/// The SN a node obtains its zone certificates through (DNS-01): the Zone's relay SN,
-/// else the SN the device publishes its address to (`wan_dyn`: DDNS without relay).
+/// The SN API of a Zone that has an SN account, whatever its access mode: DNS-01 through the
+/// SN and the self-cert report go there. Whether traffic is relayed is decided by the net_id.
 fn node_sn_api_url(zone_sn: Option<&str>, ddns_sn_url: Option<&str>) -> Option<String> {
     zone_sn
         .map(|sn_host| format!("https://{}/kapi/sn", sn_host))
         .or_else(|| ddns_sn_url.map(str::to_string))
+}
+
+fn get_domain_hosting(
+    input_system_config: &HashMap<String, String>,
+    zone_config: &ZoneDocument,
+) -> Result<Option<DomainHosting>> {
+    let Some(raw) = input_system_config.get(DOMAIN_HOSTING_KEY) else {
+        return Ok(None);
+    };
+    let hosting = DomainHosting::parse(raw).map_err(anyhow::Error::msg)?;
+    let zone_hostname = zone_document_hostname(zone_config);
+    if hosting.domain != zone_hostname {
+        return Err(anyhow::anyhow!(
+            "it is for {}, the Zone is {}",
+            hosting.domain,
+            zone_hostname
+        ));
+    }
+    Ok(Some(hosting))
+}
+
+/// Sections of `nodes/<id>/gateway_config` that follow the Zone's domain hosting.
+const DOMAIN_GATEWAY_SECTIONS: [&str; 3] = ["acme", "stacks", "self_cert_report"];
+
+fn build_domain_gateway_config(
+    node_id: &str,
+    zone_config: &ZoneDocument,
+    hosting: Option<&DomainHosting>,
+    device_info: Option<&DeviceInfo>,
+) -> Result<Value> {
+    let ddns_sn_url = device_info.and_then(|d| d.device_doc.ddns_sn_url.as_deref());
+    let sn_url = node_sn_api_url(zone_config.sn.as_deref(), ddns_sn_url);
+    if sn_url.is_none() && hosting.is_none() {
+        return Ok(json!({}));
+    }
+    let device_info =
+        device_info.ok_or_else(|| anyhow::anyhow!("device info {} not found", node_id))?;
+    let identity_paths = buckyos_api::device_identity_paths(&device_info.device_doc.id)
+        .map_err(|err| anyhow::anyhow!("build device identity paths failed: {}", err))?;
+    let key_path = identity_paths.authentication_private_key.display().to_string();
+    let device_config_path = identity_paths.did_json.display().to_string();
+    let zone_hostname = zone_document_hostname(zone_config);
+    let hosts = [format!("*.{}", zone_hostname), zone_hostname];
+
+    let mut config = json!({
+        "stacks": {
+            "zone_tls": {
+                "bind": "[::]:443",
+                "protocol": "tls",
+                "hosts": hosts,
+                // node_gateway speaks HTTP/2 too: browsers then share one connection
+                // instead of running out of their 6 HTTP/1.1 connections per host.
+                "alpn_protocols": ["h2", "http/1.1"],
+                "hook_point": {
+                    "main": {
+                        "blocks": {
+                            "default": {
+                                "block": "return \"server node_gateway\";\n"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let dns_provider = match hosting {
+        Some(hosting) if !hosting.uses_acme() => None,
+        Some(DomainHosting {
+            mode: DomainHostingMode::DnsApi,
+            credential_id: Some(credential_id),
+            ..
+        }) => {
+            let credential_path = buckyos_api::identity_roots()
+                .map_err(anyhow::Error::msg)?
+                .security_root
+                .join("dns_credentials")
+                .join(format!("{credential_id}.json"));
+            Some((
+                "dns-api",
+                json!({ "credential_path": credential_path.display().to_string() }),
+            ))
+        }
+        _ => sn_url.as_ref().map(|sn_url| {
+            (
+                "sn-dns",
+                json!({
+                    "sn": sn_url,
+                    "key_path": key_path,
+                    "device_config_path": device_config_path
+                }),
+            )
+        }),
+    };
+    if let Some((name, params)) = dns_provider {
+        let acme_hosts = hosts.each_ref().map(|host| {
+            json!({ "host": host, "challenge_type": "dns-01", "dns_provider": name })
+        });
+        config["acme"] = json!({ "dns_providers": { name: params }, "hosts": acme_hosts });
+        if let Some(issuer) = hosting.and_then(|hosting| hosting.acme_issuer.as_deref()) {
+            config["acme"]["issuer"] = json!(issuer);
+        }
+    }
+    if let Some(sn_url) = sn_url {
+        config["self_cert_report"] = json!({
+            "sn": sn_url,
+            "key_path": key_path,
+            "device_config_path": device_config_path,
+            "hosts": hosts
+        });
+    }
+    Ok(config)
+}
+
+/// Nodes whose gateway_config no longer matches the Zone's domain hosting.
+fn nodes_with_stale_domain_config<'a>(
+    node_ids: impl Iterator<Item = &'a String>,
+    input_system_config: &HashMap<String, String>,
+) -> Result<HashSet<String>> {
+    let zone_config = get_zone_config(input_system_config)?;
+    let hosting = match get_domain_hosting(input_system_config, &zone_config) {
+        Ok(hosting) => hosting,
+        Err(err) => {
+            error!("keep the gateway configs, {DOMAIN_HOSTING_KEY} is invalid: {err}");
+            return Ok(HashSet::new());
+        }
+    };
+    let device_list = get_device_list(input_system_config)?;
+    let mut stale = HashSet::new();
+    for node_id in node_ids {
+        let (Some(device_info), Some(current)) = (
+            device_list.get(node_id),
+            input_system_config.get(&format!("nodes/{node_id}/gateway_config")),
+        ) else {
+            continue;
+        };
+        let expected =
+            build_domain_gateway_config(node_id, &zone_config, hosting.as_ref(), Some(device_info))?;
+        let current: Value = serde_json::from_str(current).unwrap_or_default();
+        if DOMAIN_GATEWAY_SECTIONS
+            .iter()
+            .any(|section| current.get(section) != expected.get(section))
+        {
+            stale.insert(node_id.clone());
+        }
+    }
+    Ok(stale)
 }
 
 pub(crate) async fn update_node_gateway_config(
@@ -1548,66 +1701,24 @@ pub(crate) async fn update_node_gateway_config(
     input_system_config: &HashMap<String, String>,
 ) -> Result<HashMap<String, KVAction>> {
     let zone_config = get_zone_config(input_system_config)?;
+    let mut result = HashMap::new();
+    let hosting = match get_domain_hosting(input_system_config, &zone_config) {
+        Ok(hosting) => hosting,
+        Err(err) => {
+            error!("keep the gateway configs, {DOMAIN_HOSTING_KEY} is invalid: {err}");
+            return Ok(result);
+        }
+    };
     let web_app_servers = build_web_app_servers(input_system_config)?;
     let device_list = get_device_list(input_system_config)?;
-    let mut result = HashMap::new();
 
     for node_id in need_update_gateway_node_list.iter() {
-        let mut node_gateway_json = json!({});
-
-        let device_info = device_list.get(node_id);
-        let ddns_sn_url = device_info.and_then(|d| d.device_doc.ddns_sn_url.as_deref());
-        if let Some(sn_url) = node_sn_api_url(zone_config.sn.as_deref(), ddns_sn_url) {
-            info!("SN enabled, add acme/tls stack for node {}", node_id);
-            let device_info =
-                device_info.ok_or_else(|| anyhow::anyhow!("device info {} not found", node_id))?;
-            let identity_paths = buckyos_api::device_identity_paths(&device_info.device_doc.id)
-                .map_err(|err| anyhow::anyhow!("build device identity paths failed: {}", err))?;
-            let zone_hostname = zone_document_hostname(&zone_config);
-            let wildcard_zone_domain = format!("*.{}", zone_hostname);
-            node_gateway_json = json!({
-                "acme": {
-                    "dns_providers": {
-                        "sn-dns": {
-                            "sn": sn_url,
-                            "key_path": identity_paths.authentication_private_key.display().to_string(),
-                            "device_config_path": identity_paths.did_json.display().to_string()
-                        }
-                    },
-                    "hosts": [
-                        {
-                            "host": wildcard_zone_domain.clone(),
-                            "challenge_type": "dns-01",
-                            "dns_provider": "sn-dns"
-                        },
-                        {
-                            "host": zone_hostname.clone(),
-                            "challenge_type": "dns-01",
-                            "dns_provider": "sn-dns"
-                        }
-                    ]
-                },
-                "stacks": {
-                    "zone_tls": {
-                        "bind": "[::]:443",
-                        "protocol": "tls",
-                        "hosts": [
-                            wildcard_zone_domain,
-                            zone_hostname
-                        ],
-                        "hook_point": {
-                            "main": {
-                                "blocks": {
-                                    "default": {
-                                        "block": "return \"server node_gateway\";\n"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-        }
+        let mut node_gateway_json = build_domain_gateway_config(
+            node_id,
+            &zone_config,
+            hosting.as_ref(),
+            device_list.get(node_id),
+        )?;
 
         if !web_app_servers.is_empty() {
             node_gateway_json["servers"] = json!({});
@@ -1641,7 +1752,7 @@ async fn update_rbac(
         policy.push_str(line.as_str());
     }
     let mut agent_specs = Vec::new();
-    let mut read_only_apps = HashSet::new();
+    let mut read_only_apps = BTreeSet::new();
     let mut paths = input_config.keys().collect::<Vec<_>>();
     paths.sort();
     for path in paths {
@@ -1710,8 +1821,10 @@ async fn update_rbac(
         }
     }
 
-    for (node_id, node_item) in scheduler_ctx.nodes.iter() {
-        match node_item.node_type {
+    let mut node_ids = scheduler_ctx.nodes.keys().collect::<Vec<_>>();
+    node_ids.sort();
+    for node_id in node_ids {
+        match scheduler_ctx.nodes[node_id].node_type {
             NodeType::OOD => {
                 push_policy_line(&mut rbac_policy, format!("g, {}, ood", node_id));
             }
@@ -1724,7 +1837,10 @@ async fn update_rbac(
         }
     }
 
-    for (spec_id, service_spec) in scheduler_ctx.specs.iter() {
+    let mut spec_ids = scheduler_ctx.specs.keys().collect::<Vec<_>>();
+    spec_ids.sort();
+    for spec_id in spec_ids {
+        let service_spec = &scheduler_ctx.specs[spec_id];
         match service_spec.spec_type {
             ServiceSpecType::App => {
                 if !read_only_apps
@@ -1799,6 +1915,8 @@ async fn update_rbac(
             rbac_literal(&agent_spec.binding.target_app_instance_id.to_string());
         let mailbox = MailboxAddress::new(agent_spec.agent_did.clone(), None)
             .map_err(anyhow::Error::msg)?;
+        let owner_contacts = MailboxAddress::new(agent_spec.agent_doc.owner.clone(), None)
+            .map_err(anyhow::Error::msg)?.contacts_resource();
         let agent_host = rbac_literal(&agent_spec.agent_did.to_host_name());
         for resource in [format!("obj://{agent_host}"), format!("obj://{agent_host}/*")] {
             push_policy_line(
@@ -1807,6 +1925,17 @@ async fn update_rbac(
             );
         }
         for subject in [&runtime_subject, &agent_subject] {
+            let contact_actions = if agent_spec.permission_mode == AgentPermissionMode::ReadWrite
+                && (subject != &runtime_subject || !runtime_read_only)
+            {
+                "read|write"
+            } else {
+                "read"
+            };
+            push_policy_line(
+                &mut rbac_policy,
+                format!("p, {subject}, {},{contact_actions},allow", rbac_literal(&owner_contacts)),
+            );
             for key in ["settings", "profile", "spec", "info"] {
                 push_policy_line(
                     &mut rbac_policy,
@@ -1892,21 +2021,14 @@ pub(crate) async fn update_rbac_for_test(
         .unwrap()
 }
 
+/// Held by tests that install the process-wide RBAC enforcer and then check
+/// against it, so parallel tests do not swap the policy under each other.
 #[cfg(test)]
-mod node_gateway_tests {
-    use super::*;
+pub(crate) static RBAC_ENFORCER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    #[test]
-    fn a_zone_without_relay_gets_certificates_through_its_ddns_sn() {
-        let ddns = Some("https://sn.devtests.org/kapi/sn");
-        assert_eq!(
-            node_sn_api_url(Some("sn.devtests.org"), None).as_deref(),
-            Some("https://sn.devtests.org/kapi/sn")
-        );
-        assert_eq!(node_sn_api_url(None, ddns).as_deref(), ddns);
-        assert_eq!(node_sn_api_url(None, None), None);
-    }
-}
+#[cfg(test)]
+#[path = "system_config_agent_node_gateway_tests.rs"]
+mod node_gateway_tests;
 
 #[cfg(test)]
 mod user_type_rbac_tests {
@@ -1968,6 +2090,7 @@ mod user_type_rbac_tests {
         assert!(!policy.lines().any(|l| l.starts_with("p, su_")));
 
         // PRE-01: a User's sudo session cannot rewrite its own settings or doc.
+        let _rbac = RBAC_ENFORCER_TEST_LOCK.lock().await;
         let config = buckyos_api::build_current_rbac_config(Some(policy));
         rbac::create_enforcer(&config.model, &config.policy)
             .await
@@ -1991,245 +2114,8 @@ mod user_type_rbac_tests {
 }
 
 #[cfg(test)]
-mod agent_rbac_tests {
-    use super::*;
-    use buckyos_api::{agent_spec_key, AgentId, AgentServiceBinding, AGENT_SPEC_SCHEMA_VERSION};
-    use name_lib::{generate_ed25519_key_pair, AgentDocument, DID};
-
-    fn agent_spec(owner: &str, name: &str) -> AgentSpec {
-        let agent_did = DID::new("web", &format!("{name}.example.com"));
-        let (_, public_key) = generate_ed25519_key_pair();
-        let agent_doc = AgentDocument::new(
-            agent_did.clone(),
-            DID::new("web", &format!("{owner}.example.com")),
-            serde_json::from_value(public_key).unwrap(),
-        );
-        let (agent_doc_object_id, _) = ndn_lib::build_named_object_by_json(
-            "agentdoc",
-            &serde_json::to_value(&agent_doc).unwrap(),
-        );
-        let agent_id = AgentId::from_agent_did(&agent_did).unwrap();
-        AgentSpec {
-            schema_version: AGENT_SPEC_SCHEMA_VERSION,
-            agent_id: agent_id.clone(),
-            agent_did: agent_did.clone(),
-            agent_doc_object_id: agent_doc_object_id.clone(),
-            agent_doc,
-            permission_mode: AgentPermissionMode::ReadWrite,
-            binding: AgentServiceBinding {
-                schema_version: AGENT_SPEC_SCHEMA_VERSION,
-                agent_did,
-                agent_doc_object_id,
-                target_app_instance_id: format!("{agent_id}@{owner}").parse().unwrap(),
-                service_name: "www".to_string(),
-                generation: 1,
-            },
-            generation: 1,
-        }
-    }
-
-    #[tokio::test]
-    async fn each_agent_spec_grants_agent_role_to_its_constructed_app() {
-        let input = ["xiaobai", "xiaohei"]
-            .into_iter()
-            .map(|name| {
-                let spec = agent_spec("bob", name);
-                (
-                    agent_spec_key("bob", &spec.agent_id),
-                    serde_json::to_string(&spec).unwrap(),
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        let actions = update_rbac(&input, &NodeScheduler::new_empty(1))
-            .await
-            .unwrap();
-        let Some(KVAction::Update(policy)) = actions.get("system/rbac/policy") else {
-            panic!("RBAC policy should be generated");
-        };
-        let lines = policy.lines().collect::<HashSet<_>>();
-        for name in ["xiaobai", "xiaohei"] {
-            for expected in [
-                format!("g, did:web:{name}.example.com, agent"),
-                format!("g, app:{name}.example.com, agent_runtime"),
-                format!("g, app:{name}.example.com, agent"),
-                format!("g, app:{name}.example.com, agent_read_write"),
-            ] {
-                assert!(lines.contains(expected.as_str()), "missing `{expected}`");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn agent_permissions_preserve_owner_limits_and_read_only_runtime_state() {
-        let writable = agent_spec("bob", "writer");
-        let mut readonly = agent_spec("bob", "reader");
-        readonly.permission_mode = AgentPermissionMode::ReadOnly;
-        let input = [&writable, &readonly]
-            .into_iter()
-            .map(|spec| {
-                (
-                    agent_spec_key("bob", &spec.agent_id),
-                    serde_json::to_string(spec).unwrap(),
-                )
-            })
-            .collect();
-        let mut scheduler = NodeScheduler::new_empty(1);
-        scheduler.users.insert(
-            "bob".into(),
-            UserItem {
-                userid: "bob".into(),
-                user_type: ApiUserType::User,
-                groups: Vec::new(),
-                res_pool_id: None,
-            },
-        );
-        let mut service = create_service_spec_by_app_config(
-            "reader.example.com@bob",
-            "bob",
-            &super::app_lifecycle_tests::app_spec(),
-            &input,
-            &ProductProfile::full(),
-        );
-        service.app_id = readonly.agent_id.to_string();
-        scheduler.specs.insert(service.id.clone(), service);
-        let actions = update_rbac(&input, &scheduler).await.unwrap();
-        let Some(KVAction::Update(policy)) = actions.get("system/rbac/policy") else {
-            panic!("RBAC policy should be generated");
-        };
-        assert!(!policy.contains("g, app:reader.example.com, app"));
-        assert!(!policy.contains("g, app:reader.example.com, agent_runtime"));
-        assert!(!policy.contains("g, did:web:reader.example.com, agent"));
-        let config = buckyos_api::build_current_rbac_config(Some(policy));
-        rbac::create_enforcer(&config.model, &config.policy)
-            .await
-            .unwrap();
-        let writer = "app:writer.example.com";
-        let reader = "app:reader.example.com";
-        for resource in [
-            "obj://config/users/bob/profile",
-            "obj://config/users/bob/apps/notes/settings",
-        ] {
-            assert!(rbac::enforce("bob", writer, resource, "write", None).await);
-            assert!(rbac::enforce("bob", reader, resource, "read", None).await);
-            assert!(!rbac::enforce("bob", reader, resource, "write", None).await);
-        }
-        for resource in [
-            "obj://config/users/alice/profile",
-            "obj://config/security/alice/key",
-        ] {
-            for app in [writer, reader] {
-                assert!(!rbac::enforce("bob", app, resource, "read", None).await);
-                assert!(!rbac::enforce("bob", app, resource, "write", None).await);
-            }
-        }
-        assert!(!rbac::enforce(
-            "bob",
-            writer,
-            "obj://config/users/bob/settings",
-            "write",
-            None
-        )
-        .await);
-        for resource in [
-            "obj://config/users/bob/settings",
-            "obj://config/users/bob/agents/writer.example.com/key",
-            "obj://config/users/bob/agents/reader.example.com/key",
-            "obj://config/security/bob/key",
-        ] {
-            assert!(!rbac::enforce("bob", reader, resource, "read", None).await);
-            assert!(!rbac::enforce("root", reader, resource, "read", None).await);
-        }
-        for key in ["settings", "profile", "spec", "key"] {
-            let resource = format!(
-                "obj://config/users/bob/agents/reader.example.com/{key}"
-            );
-            for action in ["write", "create", "delete", "update", "delegate"] {
-                assert!(!rbac::enforce("root", reader, &resource, action, None).await);
-            }
-        }
-        for resource in [
-            "obj://config/users/bob/agents/reader.example.com/info",
-            "obj://config/users/bob/apps/reader.example.com/info",
-            "obj://config/services/reader.example.com@bob/instances/ood1",
-        ] {
-            assert!(rbac::enforce("bob", reader, resource, "write", None).await);
-        }
-        assert!(!rbac::enforce(
-            "root",
-            reader,
-            "obj://config/users/bob/agents/readerXexampleXcom/info",
-            "write",
-            None
-        )
-        .await);
-        let mailbox = MailboxAddress::new(
-            readonly.agent_did.clone(),
-            Some("session.1".into()),
-        )
-        .unwrap();
-        for resource in [
-            mailbox.owner_resource(),
-            mailbox.resource(MailboxKind::Inbox),
-            mailbox.resource(MailboxKind::Sent),
-            mailbox.resource(MailboxKind::RequestBox),
-        ] {
-            assert!(rbac::enforce("bob", reader, &resource, "write", None).await);
-            assert!(rbac::enforce(
-                &readonly.agent_did.to_string(),
-                "system:control-panel",
-                &resource,
-                "write",
-                None
-            )
-            .await);
-        }
-        let owner_mailbox = MailboxAddress::new(
-            DID::new("web", "bob.example.com"),
-            Some("session.1".into()),
-        )
-        .unwrap();
-        for resource in [
-            owner_mailbox.owner_resource(),
-            owner_mailbox.resource(MailboxKind::Inbox),
-            owner_mailbox.resource(MailboxKind::Sent),
-        ] {
-            assert!(!rbac::enforce("bob", reader, &resource, "write", None).await);
-            assert!(!rbac::enforce(
-                &readonly.agent_did.to_string(),
-                "system:control-panel",
-                &resource,
-                "write",
-                None
-            )
-            .await);
-        }
-    }
-
-    #[tokio::test]
-    async fn read_only_binding_restricts_a_shared_runtime() {
-        let mut reader = agent_spec("bob", "reader");
-        reader.permission_mode = AgentPermissionMode::ReadOnly;
-        let mut writer = agent_spec("bob", "writer");
-        writer.binding.target_app_instance_id = reader.binding.target_app_instance_id.clone();
-        let input = [&reader, &writer]
-            .into_iter()
-            .map(|spec| {
-                (
-                    agent_spec_key("bob", &spec.agent_id),
-                    serde_json::to_string(spec).unwrap(),
-                )
-            })
-            .collect();
-        let actions = update_rbac(&input, &NodeScheduler::new_empty(1))
-            .await
-            .unwrap();
-        let Some(KVAction::Update(policy)) = actions.get("system/rbac/policy") else {
-            panic!("RBAC policy should be generated");
-        };
-        assert!(policy.contains("g, app:reader.example.com, agent_read_only"));
-        assert!(!policy.contains("agent_read_write"));
-    }
-}
+#[path = "system_config_agent_agent_rbac_tests.rs"]
+mod agent_rbac_tests;
 
 pub(crate) struct SchedulePlan {
     pub tx_actions: HashMap<String, KVAction>,
@@ -2263,17 +2149,24 @@ fn validate_beta22_app_state(input: &HashMap<String, String>) -> Result<()> {
         "_".to_string(),
         "www".to_string(),
         "sys".to_string(),
+        "jump".to_string(),
         "homestation".to_string(),
+        "messagehub".to_string(),
         "share".to_string(),
         "s3".to_string(),
         // every AI Workspace's own origin folds onto this entry (`aiws-<id>.<zone>`)
         "aiws".to_string(),
     ]);
-    if let Some(raw) = input.get("services/gateway/settings") {
-        let settings: ZoneGatewaySettings = serde_json::from_str(raw)?;
+    if let Some(raw) = input.get(buckyos_api::ZONE_GATEWAY_SETTINGS_KEY) {
+        let settings = ZoneGatewaySettings::parse(raw).map_err(anyhow::Error::msg)?;
         reserved.extend(settings.shortcuts.keys().cloned());
     }
     registry.validate(&reserved).map_err(anyhow::Error::msg)?;
+    ProductProfile::from_system_config(input).map_err(|error| {
+        anyhow::anyhow!(
+            "{PRODUCT_PROFILE_KEY} is unreadable, waiting for control-panel to republish it: {error}"
+        )
+    })?;
 
     for (path, raw) in input {
         let parts = path.split('/').collect::<Vec<_>>();
@@ -2334,8 +2227,8 @@ fn validate_beta22_app_state(input: &HashMap<String, String>) -> Result<()> {
 pub(crate) mod app_lifecycle_tests {
     use super::*;
     use buckyos_api::{
-        AppDoc, AppServiceInstanceConfig, DeploymentIdentity, MountPointConfig,
-        ServiceInstanceState, ServiceSpecConfig, SubPkgDesc,
+        AppDataDisposition, AppDoc, AppRemovalRequest, AppServiceInstanceConfig,
+        DeploymentIdentity, MountPointConfig, ServiceInstanceState, ServiceSpecConfig, SubPkgDesc,
     };
     use name_lib::{DeviceDocument, DID};
     use ndn_lib::NamedObject;
@@ -2356,7 +2249,7 @@ pub(crate) mod app_lifecycle_tests {
         spec_config.data_mount_point.insert(
             "/data".into(),
             MountPointConfig {
-                target_path: "home/alice/.local/share/notes".into(),
+                target_path: "cyfs:///home/alice/.local/share/notes".into(),
                 access: "read_write".into(),
             },
         );
@@ -2382,6 +2275,7 @@ pub(crate) mod app_lifecycle_tests {
             expected_instance_count: 1,
             state: ServiceState::Running,
             spec_config,
+            model: None,
         }
     }
 
@@ -2441,19 +2335,23 @@ pub(crate) mod app_lifecycle_tests {
             };
             let mut config: Value = serde_json::from_str(&input[&key]).unwrap();
             for (path, value) in paths {
-                *config.pointer_mut(&path).expect("existing node allocation") = value.unwrap();
+                assert!(
+                    config.pointer(&path).is_some() || path.ends_with("/removal"),
+                    "existing node allocation"
+                );
+                buckyos_kit::set_json_by_path(&mut config, &path, value.as_ref());
             }
             input.insert(key, config.to_string());
         }
     }
 
-    /// The zone owner's Agent whose default runtime is the node's host
-    /// runtime: no container is needed (also on a node without containers),
+    /// In a product without containers, the zone owner's Agent whose default
+    /// runtime is the node's host runtime: no container is needed,
     /// it is pinned to that node and its instance runs natively; switching
     /// the default back to the container flips the instance in place.
     #[test]
     fn an_owner_agent_on_its_host_runtime_runs_natively() {
-        use buckyos_api::{AgentRuntimeSettings, AgentRuntimeTarget, AgentSettings, AppRunMode, ComputerAccess};
+        use buckyos_api::{AgentRuntimeSettings, AgentRuntimeTarget, AgentSettings, AppRunMode};
         for node_has_containers in [true, false] {
             let owner = DID::new("bns", "alice");
             let app_doc = AppDoc::builder(AppType::Agent, "jarvis", "0.7.0", "alice", &owner)
@@ -2488,6 +2386,7 @@ pub(crate) mod app_lifecycle_tests {
                 expected_instance_count: 1,
                 state: ServiceState::New,
                 spec_config: ServiceSpecConfig::default(),
+                model: None,
             };
             let mut doc = DeviceDocument::new("node1", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into());
             doc.support_container = node_has_containers;
@@ -2499,9 +2398,7 @@ pub(crate) mod app_lifecycle_tests {
                     "host".to_string(),
                     AgentRuntimeSettings {
                         enabled: true,
-                        computer: ComputerAccess::None,
                         target: AgentRuntimeTarget::Node { node_id: "node1".into(), node_did: device.id.to_string() },
-                        baseline: None,
                     },
                 )]),
                 default_runtime_id: default.map(str::to_string),
@@ -2511,6 +2408,7 @@ pub(crate) mod app_lifecycle_tests {
                 ("devices/node1/info".to_string(), serde_json::to_string(&device).unwrap()),
                 (buckyos_api::user_app_spec_key("alice", spec.app_id()), serde_json::to_string(&spec).unwrap()),
                 (buckyos_api::ZONE_OWNER_USER_ID_KEY.to_string(), json!("alice").to_string()),
+                (buckyos_api::PRODUCT_PROFILE_KEY.to_string(), include_str!("../../../product/lite.json").to_string()),
                 (
                     buckyos_api::agent_settings_key("alice", &agent_id),
                     serde_json::to_string(&settings(Some("host"))).unwrap(),
@@ -2566,6 +2464,70 @@ pub(crate) mod app_lifecycle_tests {
         }
     }
 
+    /// An App with a script package needs no container: on a node with a
+    /// container runtime its instance runs in a container, on one without
+    /// natively, and it keeps that run mode once placed.
+    #[test]
+    fn a_script_app_runs_in_a_container_where_its_node_has_one_else_natively() {
+        use buckyos_api::AppRunMode;
+        for node_has_containers in [true, false] {
+            let mut spec = app_spec();
+            let owner = DID::new("bns", "alice");
+            spec.app_doc = AppDoc::builder(AppType::AppService, "notes", "0.1.2", "alice", &owner)
+                .script_pkg(
+                    SubPkgDesc::new("all.script.notes.alice.bns.did#0.1.2")
+                        .package_meta_object_id(ndn_lib::ObjId::new_by_raw("pkg".into(), vec![3; 32])),
+                )
+                .service_port("www", 3000)
+                .build()
+                .unwrap();
+            assert_eq!(spec.app_doc.app_did(), &spec.app_did);
+            spec.deployment.app_doc_object_id = spec.app_doc.gen_obj_id().0;
+            spec.state = ServiceState::New;
+            let mut doc = DeviceDocument::new("node1", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into());
+            doc.support_container = node_has_containers;
+            let mut device = DeviceInfo::from_device_doc(&doc);
+            device.arch = "amd64".into();
+            let mut input = HashMap::from([
+                ("devices/node1/info".to_string(), serde_json::to_string(&device).unwrap()),
+                (buckyos_api::user_app_spec_key("alice", spec.app_id()), serde_json::to_string(&spec).unwrap()),
+                (
+                    "nodes/node1/config".to_string(),
+                    json!({"node_id": "node1", "node_did": device.id, "kernel": {}, "frame_services": {},
+                           "state": buckyos_api::NodeState::Running, "apps": {}})
+                    .to_string(),
+                ),
+            ]);
+            let (mut scheduler, devices) = create_scheduler_by_system_config(&input).unwrap();
+            let app_id = spec.app_instance_id.to_string();
+            assert!(!scheduler.get_service_spec(&app_id).unwrap().need_container);
+            let actions = scheduler.schedule(None).unwrap();
+            let instance = actions
+                .iter()
+                .find_map(|a| match a {
+                    SchedulerAction::InstanceReplica(i) => Some(i.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no placement (containers={node_has_containers}): {actions:?}"));
+            assert_eq!(instance.node_id, "node1");
+            let node_actions = instance_app_service(&instance, &devices, &input).unwrap();
+            let Some(KVAction::SetByJsonPath(paths)) = node_actions.get("nodes/node1/config") else {
+                panic!("no node config action")
+            };
+            let mut config: Value = serde_json::from_str(&input["nodes/node1/config"]).unwrap();
+            config["apps"][&app_id] = paths[&format!("/apps/{app_id}")].clone().unwrap();
+            input.insert("nodes/node1/config".into(), config.to_string());
+            let node: NodeConfig = serde_json::from_str(&input["nodes/node1/config"]).unwrap();
+            let expected = if node_has_containers {
+                AppRunMode::Container
+            } else {
+                AppRunMode::Native
+            };
+            assert_eq!(node.apps[&spec.app_instance_id].run_mode, expected);
+            assert!(reconcile_app_instance_specs(&input).unwrap().0.is_empty(), "stable");
+        }
+    }
+
     #[test]
     fn stop_start_and_retained_uninstall_reinstall_reuse_node_and_volume() {
         for reinstall in [false, true] {
@@ -2592,7 +2554,20 @@ pub(crate) mod app_lifecycle_tests {
                 assert!(actions
                     .iter()
                     .any(|action| matches!(action, SchedulerAction::RemoveInstance(..))));
-                apply_node_actions(&mut input, uninstance_app_service(&replica).unwrap());
+                let removal = AppRemovalRequest {
+                    task_id: "uninstall-1".into(),
+                    data_disposition: AppDataDisposition::Delete,
+                    requested_at: 7,
+                };
+                apply_node_actions(
+                    &mut input,
+                    uninstance_app_service(&replica, Some(&removal)).unwrap(),
+                );
+                let removed: NodeConfig =
+                    serde_json::from_str(&input["nodes/node1/config"]).unwrap();
+                let removed = &removed.apps[&spec.app_instance_id];
+                assert_eq!(removed.target_state, ServiceInstanceState::Stopped);
+                assert_eq!(removed.removal.as_ref(), Some(&removal));
                 spec.deployment.spec_generation += 1;
                 spec.deployment.task_id = "install-2".into();
             }
@@ -2622,6 +2597,7 @@ pub(crate) mod app_lifecycle_tests {
             let restored = &restored.apps[&spec.app_instance_id];
             let original = &original.apps[&spec.app_instance_id];
             assert_eq!(restored.target_state, ServiceInstanceState::Started);
+            assert!(restored.removal.is_none(), "a reinstall drops the removal request");
             assert_eq!(restored.service_ports_config, original.service_ports_config);
             assert_eq!(
                 restored.node_execution_spec.service_spec_config,
@@ -2672,6 +2648,7 @@ pub(crate) mod app_lifecycle_tests {
 #[cfg(test)]
 mod beta22_state_tests {
     use super::*;
+    use buckyos_api::AppAvailabilityGroupRule;
 
     #[test]
     fn missing_registry_fails_closed() {
@@ -2679,6 +2656,23 @@ mod beta22_state_tests {
         assert!(error
             .to_string()
             .contains("rebuild SystemConfig from empty state"));
+    }
+
+    #[test]
+    fn an_unreadable_product_skips_the_round() {
+        let mut input = HashMap::from([(
+            APP_REGISTRY_KEY.to_string(),
+            serde_json::to_string(&AppRegistry::default()).unwrap(),
+        )]);
+        validate_beta22_app_state(&input).unwrap();
+        input.insert(PRODUCT_PROFILE_KEY.to_string(), "{\"edition\":\"lite\"}".to_string());
+        let error = validate_beta22_app_state(&input).unwrap_err();
+        assert!(error.to_string().contains(PRODUCT_PROFILE_KEY));
+        input.insert(
+            PRODUCT_PROFILE_KEY.to_string(),
+            serde_json::to_string(&ProductProfile::full()).unwrap(),
+        );
+        validate_beta22_app_state(&input).unwrap();
     }
 
     #[test]
@@ -2690,6 +2684,28 @@ mod beta22_state_tests {
             serde_json::to_string(&registry).unwrap(),
         )]);
         assert!(validate_beta22_app_state(&input).is_err());
+    }
+
+    #[test]
+    fn no_app_takes_a_host_name_nfs_server_serves() {
+        for host in NFS_SERVER_HOSTS {
+            let app_did = name_lib::DID::new("web", &format!("{host}.example.com"));
+            let mut registry = AppRegistry::default();
+            registry.apps.insert(
+                AppId::from_app_did(&app_did).unwrap(),
+                buckyos_api::AppAllocation {
+                    app_did,
+                    app_name: host.to_string(),
+                    allocated_at: 1,
+                },
+            );
+            let input = HashMap::from([(
+                APP_REGISTRY_KEY.to_string(),
+                serde_json::to_string(&registry).unwrap(),
+            )]);
+            let error = validate_beta22_app_state(&input).unwrap_err();
+            assert_eq!(error.to_string(), format!("reserved app_name `{host}`"));
+        }
     }
 
     #[test]
@@ -2721,7 +2737,8 @@ fn update_managed_sn_ai_provider(
     let Some(current_settings) = input_system_config.get(AICC_SETTINGS_KEY) else {
         return Ok(HashMap::new());
     };
-    let current_settings: Value = serde_json::from_str(current_settings)?;
+    let buckyos_api::StoredAiccSettings::V1(current_settings) =
+        serde_json::from_str::<buckyos_api::StoredAiccSettings<Value>>(current_settings)?;
 
     let endpoints = (|| -> Result<_> {
         let boot_config = input_system_config
@@ -2762,12 +2779,17 @@ fn update_managed_sn_ai_provider(
     let mut actions = HashMap::new();
     actions.insert(
         AICC_SETTINGS_KEY.to_string(),
-        KVAction::Update(serde_json::to_string_pretty(&reconciled)?),
+        KVAction::Update(serde_json::to_string_pretty(&buckyos_api::StoredAiccSettings::V1(reconciled))?),
     );
     Ok(actions)
 }
 
+/// One scheduler round at a time in this process: the main loop, the install executor's round
+/// and `refresh_rbac` each read the config, plan and write it back without a CAS.
+static SCHEDULE_ROUND: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(crate) async fn refresh_rbac() -> Result<SchedulerRefreshRbacResponse> {
+    let _round = SCHEDULE_ROUND.lock().await;
     let buckyos_api_runtime = get_buckyos_api_runtime()?;
     let system_config_client = buckyos_api_runtime.get_system_config_client().await?;
     let input_system_config = load_scheduler_input_config(&system_config_client).await?;
@@ -2793,13 +2815,13 @@ pub(crate) async fn refresh_rbac() -> Result<SchedulerRefreshRbacResponse> {
 }
 
 fn content_registry_action(input: &HashMap<String, String>) -> Option<(String, KVAction)> {
-    let mut handlers = serde_json::Map::new();
-    handlers.insert("system#preview".into(), buckyos_api::preview_content_handler());
+    let mut handlers: serde_json::Map<String, Value> = buckyos_api::system_content_handlers().into_iter().collect();
     for (key, value) in input {
         let parts: Vec<_> = key.split('/').collect();
         if parts.len() != 5 || parts[0] != "users" || parts[2] != "apps" || parts[4] != "spec" { continue; }
         let Ok(spec) = serde_json::from_str::<AppServiceSpec>(value) else { continue; };
         if !spec.enable || matches!(spec.state, ServiceState::Deleted | ServiceState::Stopped | ServiceState::Stopping) { continue; }
+        if spec.app_doc.get_app_type() == AppType::Model { continue; }
         if let Err(error) = buckyos_api::validate_content_handlers(&spec.app_doc) {
             log::warn!("invalid content handlers at {key}: {error}");
             continue;
@@ -2837,7 +2859,11 @@ mod content_registry_tests {
         let mut input = HashMap::from([(key.clone(), serde_json::to_string(&spec).unwrap())]);
         let (registry_key, KVAction::Update(body)) = content_registry_action(&input).unwrap() else { panic!() };
         let registry: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(registry["handlers"].as_object().unwrap().len(), 2);
+        let system = buckyos_api::system_content_handlers();
+        assert_eq!(registry["handlers"].as_object().unwrap().len(), system.len() + 1);
+        for (key, handler) in &system {
+            assert_eq!(&registry["handlers"][key], handler);
+        }
         assert_eq!(registry["handlers"][format!("{}#text", spec.app_instance_id)]["app_instance_id"], spec.app_instance_id.to_string());
         input.insert(registry_key, body);
         assert!(content_registry_action(&input).is_none());
@@ -2845,18 +2871,68 @@ mod content_registry_tests {
             spec.state = state;
             input.insert(key.clone(), serde_json::to_string(&spec).unwrap());
             let (_, KVAction::Update(body)) = content_registry_action(&input).unwrap() else { panic!() };
-            assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["handlers"].as_object().unwrap().len(), 1);
+            assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["handlers"].as_object().unwrap().len(), system.len());
         }
         spec.state = ServiceState::Running;
         spec.enable = false;
         input.insert(key.clone(), serde_json::to_string(&spec).unwrap());
         let (_, KVAction::Update(body)) = content_registry_action(&input).unwrap() else { panic!() };
-        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["handlers"].as_object().unwrap().len(), 1);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["handlers"].as_object().unwrap().len(), system.len());
         spec.enable = true;
         spec.app_doc.content_handlers[0]["intents"]["open"]["priority"] = json!(81);
         input.insert(key, serde_json::to_string(&spec).unwrap());
         let (_, KVAction::Update(body)) = content_registry_action(&input).unwrap() else { panic!() };
-        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["handlers"].as_object().unwrap().len(), 1);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["handlers"].as_object().unwrap().len(), system.len());
+    }
+}
+
+#[cfg(test)]
+mod schedule_snapshot_tests {
+    use super::*;
+    use crate::model_pass_test::zone_input;
+
+    #[tokio::test]
+    async fn an_unreadable_snapshot_is_discarded_and_rewritten() {
+        let mut input = zone_input(&[("ood1", "ood", true)]);
+        let fresh = build_schedule_plan(&input, false).await.unwrap();
+        assert!(fresh.need_persist_snapshot);
+
+        input.insert("system/scheduler/snapshot".to_string(), "{\"nodes\":7}".to_string());
+        assert!(load_schedule_snapshot(&input).is_none());
+        let plan = build_schedule_plan(&input, false).await.unwrap();
+        assert!(plan.need_persist_snapshot);
+        assert_eq!(plan.tx_actions.keys().collect::<BTreeSet<_>>(), fresh.tx_actions.keys().collect::<BTreeSet<_>>());
+
+        input.insert("system/scheduler/snapshot".to_string(), serde_json::to_string(&plan.schedule_snapshot).unwrap());
+        assert!(load_schedule_snapshot(&input).is_some());
+    }
+}
+
+fn is_model_action(action: &SchedulerAction, scheduler_ctx: &NodeScheduler) -> bool {
+    let spec_id = match action {
+        SchedulerAction::InstanceReplica(instance) => instance.spec_id.clone(),
+        SchedulerAction::DropInstance(replica_key) => replica_key.spec_id(),
+        _ => return false,
+    };
+    scheduler_ctx
+        .get_service_spec(&spec_id)
+        .is_some_and(|spec| spec.model.is_some())
+}
+
+fn generic_specs(specs: &HashMap<String, ServiceSpec>) -> HashMap<&String, ServiceSpec> {
+    specs.iter().map(|(id, spec)| (id, spec.generic_part())).collect()
+}
+
+pub(crate) fn load_schedule_snapshot(
+    input_system_config: &HashMap<String, String>,
+) -> Option<NodeScheduler> {
+    let snapshot_str = input_system_config.get("system/scheduler/snapshot")?;
+    match serde_json::from_str::<NodeScheduler>(snapshot_str) {
+        Ok(snapshot) => Some(snapshot),
+        Err(err) => {
+            warn!("discarding unreadable system/scheduler/snapshot, rescheduling from specs: {err}");
+            None
+        }
     }
 }
 
@@ -2865,14 +2941,7 @@ pub(crate) async fn build_schedule_plan(
     is_boot: bool,
 ) -> Result<SchedulePlan> {
     let (mut scheduler_ctx, device_list) = create_scheduler_by_system_config(input_system_config)?;
-    let last_schedule_snapshot =
-        if let Some(snapshot_str) = input_system_config.get("system/scheduler/snapshot") {
-            Some(serde_json::from_str::<NodeScheduler>(
-                snapshot_str.as_str(),
-            )?)
-        } else {
-            None
-        };
+    let last_schedule_snapshot = load_schedule_snapshot(input_system_config);
     info!(
         "build_schedule_plan: is_boot={} nodes={} specs={} instances={} last_snapshot_present={}",
         is_boot,
@@ -2902,14 +2971,21 @@ pub(crate) async fn build_schedule_plan(
     let mut need_update_gateway_node_list: HashSet<String> = HashSet::new();
     let mut need_update_rbac = false;
     for action in action_list {
-        let new_tx_actions = schedule_action_to_tx_actions(
+        let new_tx_actions = match schedule_action_to_tx_actions(
             &action,
             &scheduler_ctx,
             &device_list,
             input_system_config,
             &mut need_update_gateway_node_list,
-            &mut need_update_rbac,
-        )?;
+        ) {
+            Ok(tx) => tx,
+            // A model App that cannot be written this round does not hold up the others.
+            Err(error) if is_model_action(&action, &scheduler_ctx) => {
+                warn!("skip model app action {:?}: {}", action, error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         extend_kv_action_map(&mut tx_actions, &new_tx_actions);
     }
 
@@ -2917,10 +2993,6 @@ pub(crate) async fn build_schedule_plan(
         reconcile_app_instance_specs(input_system_config)?;
     extend_kv_action_map(&mut tx_actions, &app_instance_spec_actions);
     need_update_gateway_node_list.extend(refreshed_app_nodes);
-    extend_kv_action_map(
-        &mut tx_actions,
-        &schedule_status_actions(&scheduler_ctx, input_system_config),
-    );
 
     if is_boot || last_schedule_snapshot.is_none() {
         need_update_rbac = true;
@@ -2930,7 +3002,7 @@ pub(crate) async fn build_schedule_plan(
         if scheduler_ctx.nodes != last_schedule_snapshot.nodes {
             need_update_rbac = true;
             need_update_gateway_node_list = scheduler_ctx.nodes.keys().cloned().collect();
-        } else if scheduler_ctx.specs != last_schedule_snapshot.specs
+        } else if generic_specs(&scheduler_ctx.specs) != generic_specs(&last_schedule_snapshot.specs)
             || scheduler_ctx.users != last_schedule_snapshot.users
         {
             need_update_rbac = true;
@@ -2938,6 +3010,10 @@ pub(crate) async fn build_schedule_plan(
     }
 
     if !is_boot {
+        need_update_gateway_node_list.extend(nodes_with_stale_domain_config(
+            scheduler_ctx.nodes.keys(),
+            input_system_config,
+        )?);
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -2948,6 +3024,10 @@ pub(crate) async fn build_schedule_plan(
         if executor_changed {
             need_update_rbac = true;
         }
+        extend_kv_action_map(
+            &mut tx_actions,
+            &crate::ext_tools_projection::update_ext_tools_projection(input_system_config),
+        );
     }
 
     if need_update_rbac {
@@ -3001,6 +3081,7 @@ pub async fn schedule_loop(is_boot: bool, run_once: bool) -> Result<()> {
         }
 
         tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+        let _round = SCHEDULE_ROUND.lock().await;
         loop_step += 1;
         info!("schedule loop step:{}.", loop_step);
         let buckyos_api_runtime = get_buckyos_api_runtime().unwrap();
@@ -3090,273 +3171,4 @@ pub async fn schedule_loop(is_boot: bool, run_once: bool) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// BuckyOS Desktop Lite (`etc/product.json` → `system/product`): what the
-/// scheduler places, how, and why it places nothing for the rest.
-#[cfg(test)]
-mod lite_tests {
-    use super::*;
-    use buckyos_api::{
-        AgentRuntimeSettings, AgentRuntimeTarget, AgentSettings, AppDoc, AppRunMode,
-        AppServiceInstanceConfig, ComputerAccess, DeploymentIdentity, ServiceSpecConfig,
-        SubPkgDesc, AGENT_SLOT_KEY, PRODUCT_PROFILE_KEY,
-    };
-    use name_lib::{DeviceDocument, DID};
-    use ndn_lib::NamedObject;
-
-    const LITE: &str = include_str!("../../../product/lite.json");
-
-    fn spec_for(app_doc: AppDoc, owner: &str, app_index: u16) -> AppServiceSpec {
-        let app_instance_id =
-            AppInstanceId::new(AppId::from_app_did(app_doc.app_did()).unwrap(), owner).unwrap();
-        let name = app_doc.name.clone();
-        AppServiceSpec {
-            app_instance_id: app_instance_id.clone(),
-            app_did: app_doc.app_did().clone(),
-            deployment: DeploymentIdentity {
-                app_instance_id,
-                task_id: format!("install-{name}"),
-                app_doc_object_id: app_doc.gen_obj_id().0,
-                spec_generation: 1,
-                pikg_digest: None,
-            },
-            app_doc,
-            app_name: name.clone(),
-            app_host_name: name,
-            app_index,
-            owner_user_id: owner.to_string(),
-            permission: Vec::new(),
-            selected_components: Vec::new(),
-            packages: Vec::new(),
-            enable: true,
-            expected_instance_count: 1,
-            state: ServiceState::New,
-            spec_config: ServiceSpecConfig::default(),
-        }
-    }
-
-    fn pkg(name: &str, byte: u8) -> SubPkgDesc {
-        SubPkgDesc::new(name).package_meta_object_id(ndn_lib::ObjId::new_by_raw("pkg".into(), vec![byte; 32]))
-    }
-
-    fn systest() -> AppServiceSpec {
-        let owner = DID::new("bns", "buckyos");
-        let doc = AppDoc::builder(AppType::AppService, "buckyos-systest", "0.5.1", "did:bns:buckyos", &owner)
-            .app_did(DID::from_str("did:bns:buckyos-systest.buckyos").unwrap())
-            .script_pkg(pkg("all.script.buckyos-systest.buckyos.bns.did#0.5.1", 7))
-            .service_port("www", 3000)
-            .build()
-            .unwrap();
-        spec_for(doc, "alice", 3)
-    }
-
-    fn docker_app() -> AppServiceSpec {
-        let mut spec = super::app_lifecycle_tests::app_spec();
-        spec.state = ServiceState::New;
-        spec
-    }
-
-    fn agent(name: &str, app_index: u16) -> AppServiceSpec {
-        let owner = DID::new("bns", "alice");
-        let doc = AppDoc::builder(AppType::Agent, name, "0.7.0", "alice", &owner)
-            .app_did(DID::from_str(&format!("did:web:{name}.test.buckyos.io")).unwrap())
-            .agent_pkg(pkg(&format!("agent.{name}.test.buckyos.io#0.7.0"), 2))
-            .build()
-            .unwrap();
-        spec_for(doc, "alice", app_index)
-    }
-
-    fn host_default(spec: &AppServiceSpec, node_did: &str) -> (String, String) {
-        let agent_id = buckyos_api::AgentId::parse(spec.app_id().as_str()).unwrap();
-        let settings = AgentSettings {
-            runtimes: std::collections::BTreeMap::from([(
-                "host".to_string(),
-                AgentRuntimeSettings {
-                    enabled: true,
-                    computer: ComputerAccess::None,
-                    target: AgentRuntimeTarget::Node { node_id: "ood1".into(), node_did: node_did.into() },
-                    baseline: None,
-                },
-            )]),
-            default_runtime_id: Some("host".to_string()),
-            ..AgentSettings::default()
-        };
-        (
-            buckyos_api::agent_settings_key("alice", &agent_id),
-            serde_json::to_string(&settings).unwrap(),
-        )
-    }
-
-    fn lite_input(specs: &[&AppServiceSpec]) -> (HashMap<String, String>, DeviceInfo) {
-        let mut doc = DeviceDocument::new("ood1", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into());
-        doc.support_container = false;
-        let mut device = DeviceInfo::from_device_doc(&doc);
-        device.arch = "amd64".into();
-        let mut input = HashMap::from([
-            ("devices/ood1/info".to_string(), serde_json::to_string(&device).unwrap()),
-            (PRODUCT_PROFILE_KEY.to_string(), LITE.to_string()),
-            (buckyos_api::ZONE_OWNER_USER_ID_KEY.to_string(), json!("alice").to_string()),
-            (
-                buckyos_api::node_settings_key("ood1"),
-                json!({"executor": {"enabled": true, "owner_agents": {"enabled": true, "workdir_roots": ["/home/alice"]}}}).to_string(),
-            ),
-            (
-                "nodes/ood1/config".to_string(),
-                json!({"node_id": "ood1", "node_did": device.id, "kernel": {}, "frame_services": {},
-                       "state": buckyos_api::NodeState::Running, "apps": {}})
-                .to_string(),
-            ),
-        ]);
-        for spec in specs {
-            input.insert(
-                buckyos_api::user_app_spec_key(&spec.owner_user_id, spec.app_id()),
-                serde_json::to_string(spec).unwrap(),
-            );
-        }
-        (input, device)
-    }
-
-    fn placements(actions: &[SchedulerAction]) -> Vec<ReplicaInstance> {
-        actions
-            .iter()
-            .filter_map(|action| match action {
-                SchedulerAction::InstanceReplica(instance) => Some(instance.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn lite_runs_its_preinstalled_script_natively_and_no_docker_app() {
-        let (systest, docker) = (systest(), docker_app());
-        let (input, _) = lite_input(&[&systest, &docker]);
-        let (mut scheduler, devices) = create_scheduler_by_system_config(&input).unwrap();
-        let systest_id = systest.app_instance_id.to_string();
-        let docker_id = docker.app_instance_id.to_string();
-        assert!(!scheduler.get_service_spec(&systest_id).unwrap().need_container);
-        assert_eq!(scheduler.get_service_spec(&docker_id).unwrap().state, ServiceSpecState::Disable);
-        assert_eq!(scheduler.unschedulable[&docker_id].code, "product_container_app");
-
-        let actions = scheduler.schedule(None).unwrap();
-        let placed = placements(&actions);
-        assert_eq!(placed.len(), 1, "{actions:?}");
-        assert_eq!(placed[0].spec_id, systest_id);
-        let node_actions = instance_app_service(&placed[0], &devices, &input).unwrap();
-        let Some(KVAction::SetByJsonPath(paths)) = node_actions.get("nodes/ood1/config") else {
-            panic!("no node config action")
-        };
-        let config: AppServiceInstanceConfig =
-            serde_json::from_value(paths[&format!("/apps/{systest_id}")].clone().unwrap()).unwrap();
-        assert_eq!(config.run_mode, AppRunMode::Native);
-
-        let statuses = schedule_status_actions(&scheduler, &input);
-        let Some(KVAction::Update(raw)) = statuses.get(&spec_schedule_status_key(&docker_id)) else {
-            panic!("no status for the docker app: {statuses:?}")
-        };
-        assert!(raw.contains("product_container_app"));
-        assert!(!statuses.contains_key(&spec_schedule_status_key(&systest_id)));
-    }
-
-    #[test]
-    fn the_full_edition_still_runs_the_script_app_in_its_worker() {
-        let systest = systest();
-        let (mut input, _) = lite_input(&[&systest]);
-        input.remove(PRODUCT_PROFILE_KEY);
-        assert_eq!(
-            crate::app::app_run_mode("ood1", &systest, &input),
-            AppRunMode::Container
-        );
-        let (scheduler, _) = create_scheduler_by_system_config(&input).unwrap();
-        assert!(scheduler.unschedulable.is_empty());
-    }
-
-    #[test]
-    fn lite_runs_only_the_agent_holding_the_run_slot_and_only_natively() {
-        let (first, second) = (agent("jarvis", 20), agent("friday", 21));
-        let (mut input, device) = lite_input(&[&first, &second]);
-        for spec in [&first, &second] {
-            let (key, value) = host_default(spec, &device.id.to_string());
-            input.insert(key, value);
-        }
-        // Nobody holds the slot: no Agent runs.
-        let (scheduler, _) = create_scheduler_by_system_config(&input).unwrap();
-        assert_eq!(scheduler.unschedulable.len(), 2);
-        assert!(scheduler.unschedulable.values().all(|status| status.code == "product_agent_slot"));
-
-        input.insert(
-            AGENT_SLOT_KEY.to_string(),
-            serde_json::to_string(&AgentSlot {
-                owner_user_id: "alice".into(),
-                agent_id: first.app_id().to_string(),
-                acquired_at: 1,
-            })
-            .unwrap(),
-        );
-        let (mut scheduler, _) = create_scheduler_by_system_config(&input).unwrap();
-        let second_id = second.app_instance_id.to_string();
-        assert_eq!(scheduler.unschedulable.keys().collect::<Vec<_>>(), vec![&second_id]);
-        let placed = placements(&scheduler.schedule(None).unwrap());
-        assert_eq!(placed.len(), 1);
-        assert_eq!(placed[0].spec_id, first.app_instance_id.to_string());
-
-        // Without a host default the slot holder has nowhere to run: it is
-        // stopped, and its instance stays native (never flipped to a
-        // container this node cannot run).
-        let agent_id = buckyos_api::AgentId::parse(first.app_id().as_str()).unwrap();
-        input.insert(
-            buckyos_api::agent_settings_key("alice", &agent_id),
-            serde_json::to_string(&AgentSettings::default()).unwrap(),
-        );
-        let (scheduler, _) = create_scheduler_by_system_config(&input).unwrap();
-        assert_eq!(
-            scheduler.unschedulable[&first.app_instance_id.to_string()].code,
-            "agent_host_runtime_required"
-        );
-        assert_eq!(crate::app::app_run_mode("ood1", &first, &input), AppRunMode::Native);
-    }
-
-    #[test]
-    fn a_spec_no_node_can_take_does_not_stop_the_others() {
-        // Full edition, but this node runs no containers.
-        let (docker, owner_agent) = (docker_app(), agent("jarvis", 20));
-        let (mut input, device) = lite_input(&[&docker, &owner_agent]);
-        input.remove(PRODUCT_PROFILE_KEY);
-        let (key, value) = host_default(&owner_agent, &device.id.to_string());
-        input.insert(key, value);
-        let (mut scheduler, _) = create_scheduler_by_system_config(&input).unwrap();
-        let actions = scheduler.schedule(None).unwrap();
-        let placed = placements(&actions);
-        assert_eq!(placed.len(), 1, "{actions:?}");
-        assert_eq!(placed[0].spec_id, owner_agent.app_instance_id.to_string());
-        let docker_id = docker.app_instance_id.to_string();
-        assert_eq!(scheduler.unschedulable[&docker_id].code, "no_suitable_node");
-        assert!(scheduler.unschedulable[&docker_id].message.contains("container runtime"));
-        // Still New: it is tried again next round.
-        assert_eq!(scheduler.get_service_spec(&docker_id).unwrap().state, ServiceSpecState::New);
-        let snapshot = scheduler.clone();
-        let (mut next, _) = create_scheduler_by_system_config(&input).unwrap();
-        next.schedule(Some(&snapshot)).unwrap();
-        assert!(next.unschedulable.contains_key(&docker_id));
-    }
-
-    #[test]
-    fn a_status_is_removed_once_its_spec_is_placed_or_gone() {
-        let systest = systest();
-        let (mut input, _) = lite_input(&[&systest]);
-        let systest_id = systest.app_instance_id.to_string();
-        input.insert(
-            spec_schedule_status_key(&systest_id),
-            json!({"code": "no_suitable_node", "message": "x"}).to_string(),
-        );
-        input.insert(
-            spec_schedule_status_key("gone.example@alice"),
-            json!({"code": "no_suitable_node", "message": "x"}).to_string(),
-        );
-        let (mut scheduler, _) = create_scheduler_by_system_config(&input).unwrap();
-        scheduler.schedule(None).unwrap();
-        let actions = schedule_status_actions(&scheduler, &input);
-        assert!(matches!(actions.get(&spec_schedule_status_key(&systest_id)), Some(KVAction::Remove)));
-        assert!(matches!(actions.get(&spec_schedule_status_key("gone.example@alice")), Some(KVAction::Remove)));
-    }
 }

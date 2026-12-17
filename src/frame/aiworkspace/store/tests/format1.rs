@@ -20,25 +20,26 @@ fn a_run_only_subject_starts_runs_but_cannot_commit() {
     let h = env.svc.workspace(&id).unwrap();
     let mut ws = h.lock().unwrap();
     assert!(ws.grant(&alice(), "bob", None, &["read".into(), "run".into()]).is_ok());
-    assert!(ws.grant_with(&alice(), "carol", None, &["read".into()], Some("d1"), None).is_err(), "delegation fields need run");
-    ws.grant_with(&alice(), "carol", None, &["read".into(), "run".into()], Some("digest-1"), Some(&json!([{ "name": "summary", "parent_id": "data" }]))).unwrap();
-    let grants = ws.list_grants(&alice()).unwrap();
-    let carol = grants["grants"].as_array().unwrap().iter().find(|g| g["subject"] == "carol").unwrap();
-    assert_eq!((carol["task_digest"].as_str(), carol["outputs"][0]["name"].as_str()), (Some("digest-1"), Some("summary")));
-    assert_eq!(ws.run_grants(&Caller::user("carol")).unwrap()[0].1.as_deref(), Some("digest-1"));
-    // bob writes nothing by hand, but runs the Mock
+    // bob writes nothing by hand, but starts runs
     let denied = commit(&mut ws, &bob(), json!([{ "op": "entity.rename", "entity_id": "tasks", "name": "x", "expect": { "rev": 1 } }]));
     assert_eq!(code(&denied), "PERMISSION_DENIED", "{denied}");
-    let run = ws.proc_start(&bob(), "mock.task-summary@1", &json!({ "today": "2026-10-13" }), "run-bob").unwrap();
-    assert_eq!(run["state"], "waiting_confirmation", "{run}");
+    let (run, _) = ws.wish_run_create(&bob(), "wish.xllm@1", &json!({ "stage": "run" }), "run-bob", &Value::Null).unwrap();
     // a reader without run cannot
     ws.grant(&alice(), "dave", None, &["read".into()]).unwrap();
-    assert_eq!(ws.proc_start(&Caller::user("dave"), "mock.task-summary@1", &json!({ "today": "2026-10-13" }), "run-dave").unwrap_err().code.as_str(), "PERMISSION_DENIED");
-    // two users applying the same run meet one accepted record, written as the run's identity (D08)
-    let applied = ws.proc_apply(&alice(), run["run_id"].as_str().unwrap(), None).unwrap();
-    assert_eq!(applied["state"], "succeeded", "{applied}");
-    let again = ws.proc_apply(&bob(), run["run_id"].as_str().unwrap(), None).unwrap();
-    assert_eq!(again["result"]["commit_id"], applied["result"]["commit_id"]);
+    assert_eq!(ws.wish_run_create(&Caller::user("dave"), "wish.xllm@1", &json!({ "stage": "run" }), "run-dave", &Value::Null).unwrap_err().code.as_str(), "PERMISSION_DENIED");
+    // a run's Commit is written as the run's identity (D08) whoever it is written for: one accepted record
+    let rev = ws.read(&alice(), "tasks", None).unwrap()["meta_rev"].as_u64().unwrap();
+    let mut req = request(&ws, json!([{ "op": "entity.rename", "entity_id": "tasks", "name": "by the run", "expect": { "rev": rev } }]));
+    req["idempotency_key"] = json!(format!("run/{run}"));
+    req["run_id"] = json!(run);
+    let refused = ws.commit(&req, &alice(), &CommitOpts::default());
+    assert_eq!(refused["status"], "rejected", "only the service writes a run's Commit: {refused}");
+    let opts = CommitOpts { as_principal: Some("bob".into()), ..CommitOpts::default() };
+    let applied = ws.commit(&req, &alice(), &opts);
+    assert_eq!(applied["status"], "accepted", "{applied}");
+    let again = ws.commit(&req, &alice(), &opts);
+    assert_eq!(again["commit_id"], applied["commit_id"]);
+    let run = json!({ "run_id": run });
     let sub = ws.get_submission(&bob(), &ws.epoch.clone(), &format!("run/{}", run["run_id"].as_str().unwrap())).unwrap();
     assert_eq!(sub["status"], "accepted", "the record is bob's (the run's principal)");
     let changes = ws.get_changes(&alice(), &ws.epoch.clone(), 0, 100, false).unwrap();
@@ -114,6 +115,70 @@ fn a_fixed_version_resolves_only_while_a_snapshot_retains_it() {
     assert!(env.bound("alice", "objects", &format!("{id}/snapshot/{}", cp.snapshot_id)).is_none());
     assert_eq!(ws.resolve(&alice(), Some(&at(seq)), None).unwrap_err().code.as_str(), "VERSION_NOT_RETAINED");
     assert_eq!(ws.resolve(&alice(), Some(&json!({ "entity_id": "t", "mode": "fixed", "version": { "epoch": "ep_other", "seq": 1 } })), None).unwrap_err().code.as_str(), "VERSION_NOT_RETAINED");
+}
+
+#[test]
+fn fixed_annotation_versions_check_their_original_target_with_current_permissions() {
+    let env = env();
+    let id = project(&env);
+    let h = env.svc.workspace(&id).unwrap();
+    let mut ws = h.lock().unwrap();
+    let annotation = "versioned-note";
+    let quote = json!({ "exact": "本周项目进展" });
+    ok(&mut ws, &alice(), json!([{ "op": "entity.create", "entity_id": annotation, "type_id": "buckyos.annotation",
+        "parent_id": "surface-main-content", "order_key": "z", "payload": { "kind": "note", "target": { "entity_id": "notes" }, "context": { "quote": quote } } }]));
+    let cp = ws.checkpoint(&alice()).unwrap();
+    let by_seq = json!({ "epoch": ws.epoch, "seq": cp.seq });
+    let by_object = json!({ "content_root": cp.objects[annotation] });
+
+    // Re-anchoring the head to a visible entity must not make the earlier quote visible.
+    ok(&mut ws, &alice(), json!([{ "op": "entity.set_keys", "entity_id": annotation, "keys": [
+        { "key": "target", "value": { "entity_id": "tasks" }, "expect": { "rev": cp.seq } },
+        { "key": "context", "value": null, "expect": { "rev": cp.seq } }] }]));
+    ws.acl_set(&alice(), &json!([{ "subject": "bob", "allow": ["read"] }, { "subject": "bob", "resource": "notes", "deny": ["read"] }])).unwrap();
+    for version in [by_seq, by_object] {
+        let params = json!({ "entity_id": annotation, "version": version });
+        assert_eq!(ws.read_as(&bob(), &params).unwrap_err().code.as_str(), "PERMISSION_DENIED");
+        let allowed = ws.read_as(&alice(), &params).unwrap();
+        assert_eq!(allowed["object_id"], cp.objects[annotation]);
+        assert_eq!(allowed["object"]["content"]["context"]["quote"], quote);
+    }
+    assert_eq!(ws.restore_version_plan(&bob(), annotation, cp.seq).unwrap_err().code.as_str(), "PERMISSION_DENIED");
+    assert!(ws.restore_version_plan(&alice(), annotation, cp.seq).is_ok());
+}
+
+#[test]
+fn change_stream_filters_annotation_context_at_each_recorded_target() {
+    let env = env();
+    let id = project(&env);
+    let h = env.svc.workspace(&id).unwrap();
+    let mut ws = h.lock().unwrap();
+    let after = ws.head_seq;
+    ok(&mut ws, &alice(), json!([{ "op": "entity.create", "entity_id": "stream-note", "type_id": "buckyos.annotation",
+        "parent_id": "surface-main-content", "order_key": "z", "payload": { "kind": "note", "body": "comment", "target": { "entity_id": "notes" },
+        "context": { "label": "original excerpt" } } }]));
+    let rev = ws.head_seq;
+    let edit = |target: Option<&str>, label: &str| {
+        let mut keys = vec![json!({ "key": "context", "value": { "label": label }, "expect": { "rev": rev } })];
+        if let Some(id) = target {
+            keys.push(json!({ "key": "target", "value": { "entity_id": id }, "expect": { "rev": rev } }));
+        }
+        json!({ "op": "entity.set_keys", "entity_id": "stream-note", "keys": keys })
+    };
+    ok(&mut ws, &alice(), json!([edit(None, "first edit"), edit(Some("tasks"), "public label"),
+        edit(None, "another public label"), edit(Some("notes"), "final excerpt")]));
+    ws.acl_set(&alice(), &json!([{ "subject": "bob", "allow": ["read"] }, { "subject": "bob", "resource": "notes", "deny": ["read"] }])).unwrap();
+
+    let peer = ws.get_changes(&bob(), &ws.epoch, after, 100, true).unwrap();
+    let changes = peer["changes"].as_array().unwrap();
+    assert_eq!(changes[0]["ops"][0]["payload"]["body"], "comment");
+    assert_eq!(changes[1]["ops"][1]["keys"][0]["value"]["label"], "public label");
+    assert_eq!(changes[1]["ops"][2]["keys"][0]["value"]["label"], "another public label");
+    let owner = ws.get_changes(&alice(), &ws.epoch, after, 100, true).unwrap();
+    for private in ["original excerpt", "first edit", "final excerpt"] {
+        assert!(!peer.to_string().contains(private), "{private}");
+        assert!(owner.to_string().contains(private), "{private}");
+    }
 }
 
 #[test]

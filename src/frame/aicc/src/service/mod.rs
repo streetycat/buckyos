@@ -1,12 +1,15 @@
-mod cloud_update;
+mod api_tokens;
+mod balance_notice;
+mod contract;
 mod events;
 mod identity;
 mod inference;
 mod management;
+mod metadata_events;
 mod model_defaults;
 mod ports;
 mod provider_execution;
-mod quota;
+mod policy;
 mod settings_runtime;
 mod video_materials;
 
@@ -15,15 +18,16 @@ pub(crate) use identity::{RuntimeAuthorizer, SystemConfigUserDirectory, UserDire
 use inference::{inference_error, next_inference_id, now_ms, AuthenticatedResourceAuthorizer};
 pub(crate) use inference::{
     DriverMetadataPort, ProviderValidator, RuntimeInferencePort, UsageQueryPort,
+    VOICE_REF_UNAVAILABLE_REASON,
 };
 use ports::{
-    CloudUpdateDriverMetadataPort, RuntimeServiceAdapter, StorageQueryPort,
-    SystemConfigSettingsStore, TaskManagerExecutionPort,
+    FeedMetadataPort, RuntimeServiceAdapter, StorageQueryPort, SystemConfigSettingsStore,
+    TaskManagerExecutionPort,
 };
 pub(crate) use provider_execution::RuntimeProviderExecutionPort;
 #[cfg(test)]
-use quota::provider_quota;
-pub(crate) use quota::{ProviderQuotaTruthPort, QuotaPort, QuotaService};
+use policy::provider_quota;
+pub(crate) use policy::{PolicyPort, PolicyService, ProviderQuotaTruthPort};
 use settings_runtime::provider_auth_config;
 pub(crate) use settings_runtime::{RuntimeProviderValidator, ServiceRuntimeFactory};
 
@@ -38,13 +42,14 @@ use buckyos_api::{
     AudioSpeechRecognitionResponse, AudioTextToSpeechRequest, AudioTextToSpeechResponse,
     BuckyOSRuntimeType, CancelResponse, ComputerUseRequest, ComputerUseResponse,
     CreateDelegatedTaskReq, DecisionEvaluateRequest, DecisionEvaluateResponse,
-    DriverMetadataRuntimeApply, DriverMetadataUpdateSetReq, DriverMetadataUpdateSetResponse,
-    DriverMetadataUpdateStatus, DriverMetadataUpdateView, EmbeddingMultimodalRequest,
+    EmbeddingMultimodalRequest,
     EmbeddingMultimodalResponse, EmbeddingTextRequest, EmbeddingTextResponse, EventsListRequest,
     EventsListResponse, ImageBackgroundRemoveRequest, ImageBackgroundRemoveResponse,
     ImageInpaintRequest, ImageInpaintResponse, ImageToImageRequest, ImageToImageResponse,
     ImageUpscaleRequest, ImageUpscaleResponse, ListModelsRequest, LlmChatHelperRequest,
-    LlmChatInvokeRequest, LlmChatInvokeResponse, ProtocolAdapterListRequest,
+    LlmChatInvokeRequest, LlmChatInvokeResponse, MetadataFeedCheckNowResponse,
+    MetadataFeedStatus, MetadataItemsListResponse, MetadataProviderStatus,
+    ProtocolAdapterListRequest,
     ProtocolAdapterListResponse, ProviderAddRequest, ProviderAddResponse, ProviderAuthSettings,
     ProviderRulesPreviewRequest, ProviderRulesPreviewResponse, ProviderCatalogRequest, ProviderCatalogResponse, ProviderCredential,
     ProviderCredentialKind as ApiProviderCredentialKind, ProviderCredentials,
@@ -54,10 +59,11 @@ use buckyos_api::{
     ProviderInstanceInventoryState, ProviderInstanceInventoryView, ProviderInstanceType,
     ProviderInstanceView, ProviderListRequest, ProviderListResponse, ProviderRefreshModelsRequest,
     ProviderRefreshModelsResponse, ProviderReloadResult, ProviderUpdateRequest,
-    ProviderUpdateResponse, ProviderValidateRequest, ProviderValidateResponse,
+    ProviderProbeRequest, ProviderProbeResponse, ProviderUpdateResponse, ProviderValidateRequest,
+    ProviderValidateResponse,
     QueryRouteTraceRequest, QueryRouteTraceResponse, QueryUsageRequest, QueryUsageResponse,
     QuotaState, RequestControlResult, RequestDelegatedControlReq, RerankRequest, RerankResponse,
-    ResourceRef, RouteFallbackAttempt, RouteResolveRequest, RouteResolveResponse, RouteTrace,
+    ResourceRef, RouteResolveRequest, RouteResolveResponse, RouteTrace,
     RoutingGetRequest, RoutingGetResponse, RoutingPreviewEntry, RoutingPreviewRequest,
     RoutingPreviewResponse, RoutingUpdateRequest, RoutingUpdateResponse, RunnerWriteEnvelope,
     ServiceReloadSettingsRequest, ServiceReloadSettingsResponse, SystemConfigClient,
@@ -66,12 +72,13 @@ use buckyos_api::{
     VideoEditRequest, VideoEditResponse, VideoExtendRequest, VideoExtendResponse,
     VideoGenerateHelperRequest, VideoGenerateRequest, VideoGenerateResponse, VideoUpscaleRequest,
     VideoUpscaleResponse, VisionCaptionRequest, VisionCaptionResponse, VisionDetectRequest,
+    AudioCaptionRequest, AudioCaptionResponse,
     VisionDetectResponse, VisionOcrRequest, VisionOcrResponse, VisionSegmentRequest,
     VisionSegmentResponse, AICC_COMPUTE_TASK_SCHEMA_ID,
 };
 use buckyos_http_server::{
-    serve_http_by_rpc_handler, server_err, HttpServer, Runner, ServerError, ServerErrorCode,
-    ServerResult, StreamInfo,
+    serve_http_by_rpc_handler_with_limit, server_err, HttpServer, Runner, ServerError,
+    ServerErrorCode, ServerResult, StreamInfo,
 };
 use buckyos_kit::KVAction;
 use bytes::Bytes;
@@ -100,7 +107,8 @@ use crate::execution::{
     task_result_payload, ExecutionEngine, ExecutionOutput, ExecutionState, NativeTaskPoll,
     NativeTaskResumeDescriptor, NativeTaskUrlFallback, NativeTaskUrlFallbackTarget,
     PinnedProviderTask, ProviderExecution, ProviderExecutionPort, ProviderStartFailure,
-    ResumeCredential, ResumeCredentialKind, TaskBinding, TaskManagerPort, TaskSpec,
+    ResumeCredential, ResumeCredentialKind, TaskBinding, TaskManagerPort, TaskRequestView,
+    TaskSpec, task_request_view,
 };
 use crate::health::{HealthFailureKind, ModelHealthRegistry};
 #[cfg(test)]
@@ -130,10 +138,9 @@ use crate::resource::{
 };
 use crate::routing::policy::{
     CredentialScope, ProviderPrivacy, ProviderTrustLevel, ProviderTrustView, ProviderType,
-    ProviderTypeSource,
 };
 use crate::routing::{
-    policy_engine_for_route, CallerIdentity, CandidateRuntimeState, ProviderHealthStatus,
+    policy_engine_for_route, CallerIdentity, CandidateRuntimeState,
     QuotaLookup, QuotaSnapshot, QuotaSourceFactory, QuotaTruthPort, RouteDecision, Router,
     RoutingRequest,
 };
@@ -143,32 +150,47 @@ use crate::runtime::{
 };
 use crate::runtime::{PreparedRuntimeMutation, RuntimeState};
 use crate::settings::{
-    AiccSettings, MetadataSourceManager, ProductionMetadataOverrideLoader, ProductionRuntimeInputs,
-    ProviderLifecyclePolicy, ProviderSettings, SettingsDocument,
+    feed_compat_version, preinstalled_items, AiccFeedConsumer, AiccSettings, FeedRuntimeInputs,
+    LocalDirectoryLayer,
+    ProviderLifecyclePolicy, ProviderSettings, RegistryCheck, SettingsDocument,
+    SystemConfigFeedSettings, SystemConfigLayer, FEED_NAMESPACE,
 };
 use crate::storage::{
     AiccStorage, ArtifactUrlSourceRecord, ProviderArtifactKey, ProviderArtifactRecord,
     RouteTraceRecord,
 };
-use cloud_update::{
-    CloudUpdateClientProfile, CloudUpdateConfig, CloudUpdateManager, NdnCloudObjectFetcher,
-};
 use model_defaults::ServiceModelAssembler;
 #[cfg(test)]
-use model_defaults::{builtin_logical_model_definitions, builtin_logical_tree_overlay};
+use model_defaults::{assemble_registry, default_logical_tree};
 
 const RESOURCE_INFO: &str = "obj://config/services/aicc/info";
 const RESOURCE_SETTINGS: &str = "obj://config/services/aicc/settings";
-const CLOUD_UPDATE_CONFIG_KEY: &str = "services/aicc/driver_metadata_update";
 const ARTIFACT_OPEN_PATH: &str = "/kapi/aicc/artifact/open";
 const MAX_ARTIFACT_OPEN_REQUEST_BYTES: usize = 32 * 1024;
+/// kRPC request body limit of the AICC service itself. The shared default
+/// (`buckyos_http_server::DEFAULT_MAX_RPC_BODY_SIZE`, 1 MiB) is too small for
+/// an LLM request carrying a long tool-using context (~200k estimated tokens
+/// already exceed 1 MiB) or inline media. 32 MiB matches the per-request
+/// ceilings of the upstream providers and sits below the resource layer's
+/// inline totals (`ResourceLimits`: 4 MiB per inline resource, 16 resources).
+/// The body is buffered before the kRPC token inside it is checked, so
+/// concurrency × 32 MiB bounds the memory a caller can pin; AICC is only
+/// reachable inside the Zone, so no admission control is added here.
+/// Results reported to TaskMgr still obey TaskMgr's 1 MiB limit, see
+/// `MAX_TASK_RESULT_PAYLOAD_BYTES` in `execution`.
+pub(crate) const AICC_MAX_RPC_BODY_SIZE: usize = 32 * 1024 * 1024;
 
+/// `artifact/open`: a registered Provider artifact URL, or (`obj_id`) an
+/// artifact one of the caller's own calls produced.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ArtifactOpenRequest {
-    url: String,
+    #[serde(default)]
+    url: Option<String>,
     #[serde(default)]
     artifact_id: Option<String>,
+    #[serde(default)]
+    obj_id: Option<String>,
 }
 
 struct AiccHttpServer {
@@ -272,12 +294,22 @@ impl AiccHttpServer {
         };
         let mut context = RPCContext::default();
         context.token = Some(token);
-        let reader = match self
-            .handler
-            .0
-            .open_artifact_url_reader(&input.url, input.artifact_id.as_deref(), context)
-            .await
-        {
+        let reader = match (&input.url, &input.obj_id) {
+            (Some(url), None) => {
+                self.handler
+                    .0
+                    .open_artifact_url_reader(url, input.artifact_id.as_deref(), context)
+                    .await
+            }
+            (None, Some(obj_id)) if input.artifact_id.is_none() => {
+                self.handler.0.open_artifact_object(obj_id, context).await
+            }
+            _ => Err(AiccError::new(
+                AiccErrorCode::InvalidRequest,
+                "artifact open request needs either url (with an optional artifact_id) or obj_id",
+            )),
+        };
+        let reader = match reader {
             Ok(reader) => reader,
             Err(error) => return Self::artifact_error_response(error),
         };
@@ -321,13 +353,164 @@ impl AiccHttpServer {
 }
 
 #[async_trait]
+impl crate::protocol_server::ProtocolBackend for AiccService {
+    async fn open_output(
+        &self,
+        resource: &ResourceRef,
+        ctx: RPCContext,
+    ) -> Result<crate::protocol::ArtifactUrlReader, RPCErrors> {
+        let reader = match resource {
+            ResourceRef::NamedObject { obj_id } => {
+                self.open_artifact_object(&obj_id.to_string(), ctx).await
+            }
+            ResourceRef::Url { url, .. } => self.open_artifact_url_reader(url, None, ctx).await,
+            ResourceRef::Base64 { .. } => Err(AiccError::new(
+                AiccErrorCode::InvalidRequest,
+                "an inline result is read without opening it",
+            )),
+        };
+        reader.map_err(|error| error.to_krpc_error())
+    }
+
+    async fn video_task(
+        &self,
+        task_id: &str,
+        ctx: RPCContext,
+    ) -> Result<Option<crate::protocol_server::VideoTask>, RPCErrors> {
+        self.video_task_record(task_id, ctx).await
+    }
+}
+
+/// The video an OpenAI Videos caller sees for a task record: only the
+/// caller's own video tasks (the tenant was checked when the record was read).
+fn video_task_from_record(
+    record: crate::execution::ExecutionRecord,
+    user_id: &str,
+) -> Result<Option<crate::protocol_server::VideoTask>, RPCErrors> {
+    use crate::execution::ExecutionState;
+    use crate::protocol_server::{VideoTask, VideoTaskState};
+    let video_methods = [
+        buckyos_api::ai_methods::VIDEO_GENERATE,
+        buckyos_api::ai_methods::VIDEO_EDIT,
+        buckyos_api::ai_methods::VIDEO_EXTEND,
+    ];
+    if record.user_id != user_id || !video_methods.contains(&record.scope.method.as_str()) {
+        return Ok(None);
+    }
+    let state = match record.state {
+        ExecutionState::Submitted | ExecutionState::Queued => VideoTaskState::Queued,
+        ExecutionState::Running => VideoTaskState::InProgress,
+        ExecutionState::Succeeded => VideoTaskState::Completed,
+        ExecutionState::Failed | ExecutionState::Cancelled => VideoTaskState::Failed,
+    };
+    let videos = record
+        .output
+        .as_ref()
+        .and_then(|output| output.value.get("videos"))
+        .map(|videos| serde_json::from_value(videos.clone()))
+        .transpose()
+        .map_err(|error| {
+            inference_error(
+                AiccErrorCode::InternalError,
+                format!("the recorded videos are unreadable: {error}"),
+            )
+        })?
+        .unwrap_or_default();
+    let error = match (record.state, record.error) {
+        (ExecutionState::Cancelled, None) => Some(AiccError::new(
+            AiccErrorCode::Cancelled,
+            "the video job was cancelled",
+        )),
+        (_, error) => error,
+    };
+    Ok(Some(VideoTask {
+        task_id: record.task_id,
+        model: record.request_model,
+        state,
+        created_at_ms: record.created_at_ms,
+        videos,
+        error,
+    }))
+}
+
+/// A protocol-server reply as an HTTP response.
+fn protocol_server_response(
+    reply: crate::protocol_server::ServerReply,
+) -> ServerResult<http::Response<BoxBody<Bytes, ServerError>>> {
+    use crate::protocol_server::ReplyBody;
+    let mut response = http::Response::builder()
+        .status(reply.status)
+        .header(CACHE_CONTROL, "no-store");
+    for (name, value) in &reply.headers {
+        response = response.header(name, value);
+    }
+    let build_error = |error: http::Error| {
+        server_err!(
+            ServerErrorCode::InvalidData,
+            "build protocol server response failed: {}",
+            error
+        )
+    };
+    let full = |content_type: &str, bytes: Vec<u8>| {
+        (
+            content_type.to_string(),
+            BoxBody::new(
+                http_body_util::Full::new(Bytes::from(bytes)).map_err(|never| match never {}),
+            ),
+        )
+    };
+    let (content_type, body) = match reply.body {
+        ReplyBody::Json(value) => full(
+            "application/json",
+            serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec()),
+        ),
+        ReplyBody::Bytes {
+            content_type,
+            bytes,
+        } => full(&content_type, bytes),
+        ReplyBody::Stream(reader) => {
+            if let Some(length) = reader.content_length {
+                response = response.header(CONTENT_LENGTH, length);
+            }
+            let stream = reader.body.map_err(|error| {
+                std::io::Error::other(format!("result stream failed: {}", error.message))
+            });
+            let body = BodyExt::map_err(reqwest::Body::wrap_stream(stream), |error| {
+                server_err!(ServerErrorCode::InvalidData, "result stream failed: {}", error)
+            })
+            .boxed();
+            (
+                reader
+                    .content_type
+                    .unwrap_or_else(|| "application/octet-stream".to_string()),
+                body,
+            )
+        }
+    };
+    response
+        .header(CONTENT_TYPE, content_type)
+        .body(body)
+        .map_err(build_error)
+}
+
+#[async_trait]
 impl RPCHandler for AiccHttpServer {
     async fn handle_rpc_call(
         &self,
         request: RPCRequest,
         ip_from: std::net::IpAddr,
     ) -> Result<RPCResponse, RPCErrors> {
-        self.handler.handle_rpc_call(request, ip_from).await
+        let version = request
+            .params
+            .get(buckyos_api::AICC_CONTRACT_VERSION_PARAM)
+            .and_then(Value::as_u64)
+            .map(|version| version.min(u32::MAX as u64) as u32);
+        let method = request.method.clone();
+        let mut response = self.handler.handle_rpc_call(request, ip_from).await?;
+        if let (Some(version), kRPC::RPCResult::Success(result)) = (version, &mut response.result) {
+            contract::downgrade_response(contract::RESPONSE_FIELDS_SINCE, &method, version, result);
+        }
+        Ok(response)
     }
 }
 
@@ -338,11 +521,47 @@ impl HttpServer for AiccHttpServer {
         request: http::Request<BoxBody<Bytes, ServerError>>,
         info: StreamInfo,
     ) -> ServerResult<http::Response<BoxBody<Bytes, ServerError>>> {
+        if let Some(route) = crate::protocol_server::route(request.method(), request.uri().path()) {
+            let reply = match route {
+                Err(error) => error.into_reply(),
+                Ok(matched) => {
+                    let (parts, body) = request.into_parts();
+                    match http_body_util::Limited::new(body, AICC_MAX_RPC_BODY_SIZE)
+                        .collect()
+                        .await
+                    {
+                        Ok(body) => {
+                            crate::protocol_server::serve(
+                                &self.handler.0,
+                                matched,
+                                parts.uri.query(),
+                                &parts.headers,
+                                &body.to_bytes(),
+                                RPCContext::default(),
+                            )
+                            .await
+                        }
+                        Err(_) => crate::protocol_server::ServerError::payload_too_large(
+                            AICC_MAX_RPC_BODY_SIZE,
+                        )
+                        .in_family(matched.family())
+                        .into_reply(),
+                    }
+                }
+            };
+            return protocol_server_response(reply);
+        }
         if request.method() == Method::POST && request.uri().path() == ARTIFACT_OPEN_PATH {
             return self.open_artifact(request).await;
         }
         if request.method() == Method::POST {
-            return serve_http_by_rpc_handler(request, info, self).await;
+            return serve_http_by_rpc_handler_with_limit(
+                request,
+                info,
+                self,
+                AICC_MAX_RPC_BODY_SIZE,
+            )
+            .await;
         }
         Err(server_err!(
             ServerErrorCode::BadRequest,
@@ -366,7 +585,8 @@ impl HttpServer for AiccHttpServer {
 async fn serve_service(
     service: AiccService,
     runtime: Arc<RuntimeState>,
-    cloud_update: Arc<CloudUpdateManager>,
+    feed: Arc<config_feed::ConfigFeed>,
+    metadata_changes: metadata_events::MetadataChangeObserver,
     mut provider_events: broadcast::Receiver<ProviderRefreshEvent>,
 ) -> anyhow::Result<()> {
     let server = Arc::new(AiccHttpServer::new(service));
@@ -374,16 +594,20 @@ async fn serve_service(
     runner
         .add_http_server("/kapi/aicc".to_string(), server)
         .context("register /kapi/aicc failed")?;
-    let mut events = cloud_update.subscribe();
+    let mut generations = feed.subscribe();
     let event_runtime = runtime.clone();
     let convergence_task = tokio::spawn(async move {
-        loop {
-            match events.recv().await {
-                Ok(_) => {
-                    let _ = event_runtime.metadata_refreshed().await;
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
+        let mut seen = metadata_changes.observe().await;
+        while generations.changed().await.is_ok() {
+            if let Err(error) = event_runtime.metadata_refreshed().await {
+                log::warn!("AICC metadata convergence failed: {error}");
+            }
+            let now = metadata_changes.observe().await;
+            if let (Some(before), Some(after)) = (&seen, &now) {
+                metadata_changes.report(before, after);
+            }
+            if now.is_some() {
+                seen = now;
             }
         }
     });
@@ -399,12 +623,15 @@ async fn serve_service(
             }
         }
     });
-    cloud_update.start().await;
+    let retry_task = tokio::spawn(runtime.clone().retry_lagging_providers());
+    feed.start().await;
     let result = tokio::select! {
         result = runner.run() => result.context("AICC HTTP runner failed"),
         signal = tokio::signal::ctrl_c() => signal.context("listen for shutdown signal failed"),
     };
-    cloud_update.shutdown().await;
+    feed.shutdown().await;
+    retry_task.abort();
+    let _ = retry_task.await;
     convergence_task.abort();
     let _ = convergence_task.await;
     provider_convergence_task.abort();
@@ -430,6 +657,24 @@ pub(crate) async fn run_service() -> anyhow::Result<()> {
     api_runtime
         .set_main_service_port(buckyos_api::AICC_SERVICE_SERVICE_PORT)
         .await;
+    // Another Zone's AICC added as a Provider without a key is signed in to
+    // as this Zone's owner, by this node's device (§4.4).
+    match api_runtime.load_device_private_key() {
+        Ok(()) => {
+            let owner = api_runtime
+                .get_zone_config()
+                .and_then(|config| config.zone_document().ok())
+                .map(|zone| zone.owner);
+            match (buckyos_api::CrossZoneClient::from_runtime(&api_runtime), owner) {
+                (Ok(client), Some(owner)) => {
+                    crate::provider::install_cross_zone_login(Arc::new(client), owner)
+                }
+                (Err(error), _) => log::warn!("cross-Zone login to other AICCs unavailable: {error}"),
+                (_, None) => log::warn!("cross-Zone login to other AICCs unavailable: no Zone owner"),
+            }
+        }
+        Err(error) => log::warn!("device key unavailable, no cross-Zone login to other AICCs: {error}"),
+    }
     let data_dir = api_runtime.get_data_folder().map_err(anyhow::Error::msg)?;
     let buckyos_root_dir = api_runtime.buckyos_root_dir.clone();
     let system_config_url = api_runtime.get_system_config_url();
@@ -438,14 +683,6 @@ pub(crate) async fn run_service() -> anyhow::Result<()> {
         .get_local_named_store()
         .await
         .context("open AICC named resource store")?;
-    let client_version = api_runtime
-        .device_config
-        .as_ref()
-        .and_then(|document| document.extra_info.get("runtime_version"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| std::env::var("BUCKYOS_VERSION").ok())
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
     set_buckyos_api_runtime(api_runtime).map_err(anyhow::Error::msg)?;
 
     let system_config = SystemConfigClient::new(
@@ -458,54 +695,60 @@ pub(crate) async fn run_service() -> anyhow::Result<()> {
         .context("load AICC settings")?;
     let settings = SettingsDocument::parse(stored_settings.version, &stored_settings.value)
         .context("parse AICC settings")?;
-    let cloud_config = match system_config.get(CLOUD_UPDATE_CONFIG_KEY).await {
-        Ok(value) => serde_json::from_str(&value.value).context("parse cloud update config")?,
-        Err(SystemConfigError::KeyNotFound(_)) => CloudUpdateConfig::default(),
-        Err(error) => return Err(anyhow::Error::msg(error.to_string())),
-    };
-
     let codecs = builtin_provider_codecs().context("build builtin provider codecs")?;
-    let metadata_overrides = Arc::new(ProductionMetadataOverrideLoader::new(
-        buckyos_root_dir,
-        system_config_url.clone(),
-    ));
-    let metadata_sources = MetadataSourceManager::new(metadata_overrides)
-        .context("initialize metadata source manager")?;
-    let cloud_update = CloudUpdateManager::new_with_source_manager(
-        data_dir.join("driver_metadata").join("cloud"),
-        Arc::new(NdnCloudObjectFetcher::new(service_token.clone())),
-        CloudUpdateClientProfile {
-            client_version,
-            update_channel: std::env::var("BUCKYOS_UPDATE_CHANNEL")
-                .unwrap_or_else(|_| "stable".to_string()),
-            rollout_group: std::env::var("BUCKYOS_ROLLOUT_GROUP")
-                .unwrap_or_else(|_| "default".to_string()),
-            supported_features: Default::default(),
-        },
-        cloud_config,
-        metadata_sources.clone(),
-    )
-    .context("initialize cloud update manager")?;
     let storage = Arc::new(
         AiccStorage::open_from_service_spec()
             .await
             .context("open AICC storage")?,
     );
+    // A fresh feed state must not reuse a generation some stored inventory
+    // was already built for.
+    let generation_floor = storage
+        .max_metadata_applied_seq()
+        .await
+        .context("read applied metadata generations")?
+        .saturating_add(1);
+    let consumer = Arc::new(AiccFeedConsumer::default());
+    let feed = config_feed::ConfigFeed::open(config_feed::FeedOptions {
+        namespace: FEED_NAMESPACE.to_string(),
+        compat_version: feed_compat_version().context("read the metadata compat version")?,
+        data_dir: data_dir.clone(),
+        preinstalled: preinstalled_items().context("load preinstalled metadata")?,
+        local_layers: vec![
+            Arc::new(LocalDirectoryLayer::new(&buckyos_root_dir)),
+            Arc::new(SystemConfigLayer::new(system_config_url.clone())),
+        ],
+        consumer: consumer.clone(),
+        system_settings: Arc::new(SystemConfigFeedSettings::new(system_config_url.clone())),
+        local_test_file: Some(config_feed::default_local_test_file(&buckyos_root_dir)),
+        fetcher: Arc::new(config_feed::HttpFetcher::new().context("build metadata fetcher")?),
+        generation_floor,
+        clock: config_feed::system_clock(),
+    })
+    .await
+    .context("open AICC metadata feed")?;
     let events = Arc::new(AiccEventLog::default());
     let service_factory = Arc::new(ServiceRuntimeFactory::new(storage.clone(), events.clone()));
     let provider_events = service_factory.subscribe_provider_refreshes();
     let factory: Arc<dyn RuntimeFactory> = service_factory;
-    let runtime_inputs = ProductionRuntimeInputs::new(metadata_sources, cloud_update.clone());
-    let runtime = RuntimeState::bootstrap(settings, runtime_inputs, factory)
+    let runtime = RuntimeState::bootstrap(settings, FeedRuntimeInputs::new(feed.clone()), factory)
         .await
         .context("bootstrap AICC runtime")?;
+    consumer.install_registry_check(Arc::new(RuntimeRegistryCheck(Arc::downgrade(&runtime))));
     let resource_store: Arc<dyn ResourceStore> =
         Arc::new(NamedDataMgrResourceStore::new(named_store));
     let url_fetcher: Arc<dyn UrlResourceFetcher> =
         Arc::new(ReqwestUrlResourceFetcher::new().context("initialize AICC URL resource fetcher")?);
     let service_runtime: Arc<dyn ServiceRuntime> =
         Arc::new(RuntimeServiceAdapter::new(runtime.clone(), codecs.clone(), storage.clone()));
-    let model_health = Arc::new(ModelHealthRegistry::default());
+    let health_events = events.clone();
+    let balance_notices = balance_notice::BalanceNotices::new(Arc::downgrade(&runtime));
+    let model_health = Arc::new(ModelHealthRegistry::default().with_observer(Arc::new(
+        move |transition| {
+            balance_notices.observe(&transition);
+            health_events.observe_model_health(transition);
+        },
+    )));
     let provider_execution = Arc::new(RuntimeProviderExecutionPort::new(
         runtime.clone(),
         codecs.clone(),
@@ -515,8 +758,7 @@ pub(crate) async fn run_service() -> anyhow::Result<()> {
         model_health.clone(),
     ));
     let directory: Arc<dyn UserDirectory> = Arc::new(SystemConfigUserDirectory::default());
-    let quota_service = Arc::new(QuotaService::new(storage.clone(), directory.clone()));
-    quota_service.spawn_reconciler();
+    let policy_service = Arc::new(PolicyService::new(storage.clone(), directory.clone()));
     let execution = Arc::new(
         ExecutionEngine::new(
             storage.clone(),
@@ -524,7 +766,7 @@ pub(crate) async fn run_service() -> anyhow::Result<()> {
             provider_execution.clone(),
             storage.clone(),
         )
-        .with_admission(quota_service.clone()),
+        .with_admission(policy_service.clone()),
     );
     let recovery = execution.clone();
     tokio::spawn(async move {
@@ -535,7 +777,8 @@ pub(crate) async fn run_service() -> anyhow::Result<()> {
     let quota_factory = Arc::new(QuotaSourceFactory::new(Arc::new(
         ProviderQuotaTruthPort::new(runtime.clone()),
     )));
-    let inference = Arc::new(RuntimeInferencePort::new(
+    let inference = Arc::new(
+        RuntimeInferencePort::new(
         runtime.clone(),
         codecs,
         quota_factory,
@@ -545,10 +788,28 @@ pub(crate) async fn run_service() -> anyhow::Result<()> {
         url_fetcher,
         provider_execution.clone(),
         model_health,
-        quota_service.clone(),
-    ));
+        policy_service.clone(),
+    )
+        .with_events(events.clone()),
+    );
+    // Finish voice removals a device could not confirm, and drop interrupted
+    // registrations, now and every hour.
+    let voice_sweeper = inference.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            interval.tick().await;
+            voice_sweeper.sweep_voices().await;
+        }
+    });
+    let metadata_changes = metadata_events::MetadataChangeObserver::new(
+        runtime.clone(),
+        inference.clone(),
+        policy_service.clone(),
+        events.clone(),
+    );
     let service = AiccService::new(
-        Arc::new(RuntimeAuthorizer::new(directory)),
+        Arc::new(RuntimeAuthorizer::new(directory).with_api_tokens(storage.clone())),
         Arc::new(SystemConfigSettingsStore::new(system_config_url.clone())),
         service_runtime,
         Arc::new(RuntimeProviderValidator::new(
@@ -556,18 +817,31 @@ pub(crate) async fn run_service() -> anyhow::Result<()> {
             storage.clone(),
         )),
         Arc::new(StorageQueryPort::new(storage)),
-        quota_service,
-        Arc::new(CloudUpdateDriverMetadataPort::new(
-            system_config_url,
-            cloud_update.clone(),
-            runtime.clone(),
-        )),
+        policy_service,
+        Arc::new(FeedMetadataPort::new(feed.clone(), runtime.clone())),
     )
     .with_execution(execution)
     .with_inference(inference)
     .with_events(events)
     .with_artifact_url_reader(provider_execution);
-    serve_service(service, runtime, cloud_update, provider_events).await
+    serve_service(service, runtime, feed, metadata_changes, provider_events).await
+}
+
+/// `validate_merged` builds the candidate registry with the inventories the
+/// runtime holds now.
+struct RuntimeRegistryCheck(std::sync::Weak<RuntimeState>);
+
+#[async_trait]
+impl RegistryCheck for RuntimeRegistryCheck {
+    async fn check(&self, catalog: Arc<crate::catalog::CatalogSnapshot>) -> Result<(), String> {
+        match self.0.upgrade() {
+            Some(runtime) => runtime
+                .trial_registry(catalog)
+                .await
+                .map_err(|error| error.to_string()),
+            None => Ok(()),
+        }
+    }
 }
 
 /// A verified caller and whom its calls are charged to (PRD §3).
@@ -580,6 +854,17 @@ pub(crate) struct AuthorizedCaller {
     pub app_id: Option<String>,
     pub token: String,
     pub principal: CallerPrincipal,
+    /// Set for a caller that came through an API Token or a cross-Zone login
+    /// (another AICC, or other software): exact models only, no streaming,
+    /// no routing for it (design/aicc/aicc_user_policy.md §8).
+    pub external: Option<ExternalVia>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ExternalVia {
+    ApiToken { token_id: String },
+    /// An account session from a cross-Zone assertion login (target `aicc`).
+    CrossZone,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -597,6 +882,15 @@ pub(crate) enum CallerPrincipal {
     },
     /// A system service or device acting for itself.
     System { caller: String },
+    /// A group API Token: an independent user `token:<id>` that follows its
+    /// group's policies and has its own Credit account.
+    GroupToken {
+        token_id: String,
+        group_id: String,
+        /// The administrator who issued it; its artifacts are kept in that
+        /// account's AICC buckets.
+        issued_by: String,
+    },
 }
 
 #[async_trait]
@@ -657,6 +951,112 @@ pub(crate) struct RuntimeAdminSnapshot {
     pub providers: Vec<ProviderInstanceView>,
     pub inventory_revision: String,
     pub provider_health: BTreeMap<String, Value>,
+    /// Every exact model as the Provider view lists it, before the caller's
+    /// policy and price apply.
+    pub provider_view: Vec<ProviderViewEntry>,
+}
+
+/// One exact model of the Provider view (`models.list {view: "provider"}`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ProviderViewEntry {
+    pub provider_profile_id: String,
+    pub available: bool,
+    pub exact_model: String,
+    pub provider_instance_name: String,
+    pub provider_model_id: String,
+    pub variant: Option<String>,
+    pub model_driver_id: String,
+    pub origin_model_id: String,
+    pub api_types: Vec<buckyos_api::ApiType>,
+    pub operations: Vec<buckyos_api::AiccProviderViewOperation>,
+    pub capabilities: BTreeMap<String, Value>,
+    pub canonical_fields: BTreeMap<String, Value>,
+}
+
+/// The Provider profile of another AICC: its models are never listed to,
+/// nor executed for, an external caller (no chains, §4.9).
+pub(crate) use crate::provider::ZONE_AICC_PROVIDER_PROFILE_ID;
+
+fn provider_view_entries(
+    snapshot: &crate::runtime::RuntimeSnapshot,
+    codecs: &CodecRegistry,
+) -> Vec<ProviderViewEntry> {
+    let usable = snapshot
+        .settings
+        .providers
+        .iter()
+        .filter(|provider| provider.enabled && !provider.marked_faulty)
+        .map(|provider| provider.provider_instance_name.as_str())
+        .collect::<BTreeSet<_>>();
+    snapshot
+        .models
+        .model_views()
+        .into_iter()
+        .map(|model| {
+            let mut api_types = Vec::new();
+            let mut operations = Vec::new();
+            for api_type_name in &model.api_types {
+                let Ok(api_type) =
+                    serde_json::from_value::<buckyos_api::ApiType>(Value::String(api_type_name.clone()))
+                else {
+                    continue;
+                };
+                api_types.push(api_type);
+                let modes = model
+                    .operations
+                    .get(api_type_name)
+                    .map(|operation| crate::protocol::BindingRef::parse(operation, &model.protocol_adapter_id))
+                    .and_then(|binding| {
+                        codecs
+                            .operation_descriptor(&binding.protocol_adapter_id, &binding.operation_id, api_type)
+                            .ok()?
+                            .binding(api_type)
+                            .ok()
+                            .map(|binding| binding.execution_modes.clone())
+                    })
+                    .unwrap_or_default();
+                operations.push(buckyos_api::AiccProviderViewOperation {
+                    api_type,
+                    execution_modes: modes
+                        .into_iter()
+                        .map(|mode| match mode {
+                            ExecutionMode::Immediate => buckyos_api::ProtocolExecutionMode::Immediate,
+                            ExecutionMode::Stream => buckyos_api::ProtocolExecutionMode::Stream,
+                            ExecutionMode::NativeTask => buckyos_api::ProtocolExecutionMode::NativeTask,
+                        })
+                        .collect(),
+                });
+            }
+            let provider_model_id = match &model.variant {
+                Some(variant) => model
+                    .provider_model_id
+                    .strip_suffix(&format!(":{variant}"))
+                    .unwrap_or(&model.provider_model_id)
+                    .to_string(),
+                None => model.provider_model_id.clone(),
+            };
+            ProviderViewEntry {
+                available: usable.contains(model.provider_instance_name.as_str()),
+                provider_profile_id: model.provider_profile_id,
+                exact_model: model.exact_model,
+                provider_instance_name: model.provider_instance_name,
+                provider_model_id,
+                variant: model.variant,
+                model_driver_id: model.model_driver_id,
+                origin_model_id: model.origin_model_id,
+                api_types,
+                operations,
+                capabilities: model.capabilities,
+                canonical_fields: model
+                    .canonical_fields
+                    .iter()
+                    .filter_map(|(path, mapping)| {
+                        serde_json::to_value(mapping).ok().map(|value| (path.clone(), value))
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
 }
 
 #[async_trait]
@@ -688,6 +1088,76 @@ pub(crate) trait InferencePort: Send + Sync {
     ) -> Result<buckyos_api::RoutingPreviewResponse, RPCErrors>;
 
     async fn invoke(&self, caller: &AuthorizedCaller, call: AiccCall) -> Result<Value, RPCErrors>;
+
+    async fn voice_create(
+        &self,
+        _caller: &AuthorizedCaller,
+        _request: buckyos_api::AudioVoiceCreateRequest,
+    ) -> Result<buckyos_api::AudioVoiceInfo, RPCErrors> {
+        Err(RPCErrors::UnknownMethod(
+            buckyos_api::ai_methods::AUDIO_VOICE_CREATE.to_string(),
+        ))
+    }
+
+    async fn voice_list(
+        &self,
+        _caller: &AuthorizedCaller,
+    ) -> Result<buckyos_api::AudioVoiceListResponse, RPCErrors> {
+        Err(RPCErrors::UnknownMethod(
+            buckyos_api::ai_methods::AUDIO_VOICE_LIST.to_string(),
+        ))
+    }
+
+    async fn voice_delete(
+        &self,
+        _caller: &AuthorizedCaller,
+        _voice_ref: &str,
+    ) -> Result<buckyos_api::AudioVoiceDeleteResponse, RPCErrors> {
+        Err(RPCErrors::UnknownMethod(
+            buckyos_api::ai_methods::AUDIO_VOICE_DELETE.to_string(),
+        ))
+    }
+
+    /// `routing.usecases`, writes of the caller's own layer and groups,
+    /// `routing.groups.*` and `routing.bindings.*`.
+    async fn usecase_rpc(
+        &self,
+        _caller: &AuthorizedCaller,
+        method: &str,
+        _params: Value,
+    ) -> Result<Value, RPCErrors> {
+        Err(RPCErrors::UnknownMethod(method.to_string()))
+    }
+
+    async fn validate_usecase_route(
+        &self,
+        _caller: &AuthorizedCaller,
+        _zone: bool,
+        _usecase: &str,
+        _route: &buckyos_api::AiccUsecaseRoute,
+    ) -> Result<(), RPCErrors> {
+        Ok(())
+    }
+
+    /// Check a zone-layer change of a usecase's scheduler profile.
+    async fn validate_usecase_profile(
+        &self,
+        _request: &buckyos_api::RoutingUsecaseSetRequest,
+    ) -> Result<(), RPCErrors> {
+        Ok(())
+    }
+
+    /// An administrator changed the Provider: forget its observed failures.
+    fn provider_changed(&self, _provider_instance_name: &str) {}
+
+    /// The usecase table before and after a Provider is added.
+    async fn coverage_preview(
+        &self,
+        _caller: &AuthorizedCaller,
+        _added: &crate::model::ProviderInventory,
+    ) -> Result<Vec<buckyos_api::UsecaseCoverageChange>, RPCErrors> {
+        Ok(Vec::new())
+    }
 }
 
 #[derive(Clone)]
@@ -699,8 +1169,7 @@ struct InferenceRouteInput {
     requirements: buckyos_api::ModelRequirement,
     disable: buckyos_api::ModelDisable,
     policy: Option<buckyos_api::RoutePolicy>,
-    session_overlay: Option<buckyos_api::AiccRouteOverlay>,
-    session_id: Option<String>,
+    route_group: Option<String>,
     estimated_input_tokens: Option<u64>,
     estimated_output_tokens: Option<u64>,
     /// Measured clip lengths; empty until materials are prepared.
@@ -709,8 +1178,11 @@ struct InferenceRouteInput {
 
 struct RoutedInference {
     snapshot: Arc<crate::runtime::RuntimeSnapshot>,
+    /// The personal voice the route is pinned to.
+    voice: Option<crate::storage::VoiceRecord>,
     decision: RouteDecision,
-    runtime_failover: bool,
+    /// What the usecase's "when unavailable" policy needs.
+    context: Arc<inference::RouteContext>,
     trace_id: String,
     request_id: String,
 }
@@ -721,7 +1193,7 @@ pub(crate) struct AiccService {
     runtime: Arc<dyn ServiceRuntime>,
     validator: Arc<dyn ProviderValidator>,
     usage: Arc<dyn UsageQueryPort>,
-    quota: Arc<dyn QuotaPort>,
+    policy: Arc<dyn PolicyPort>,
     metadata: Arc<dyn DriverMetadataPort>,
     execution: Option<Arc<ExecutionEngine>>,
     inference: Option<Arc<dyn InferencePort>>,
@@ -737,7 +1209,7 @@ impl AiccService {
         runtime: Arc<dyn ServiceRuntime>,
         validator: Arc<dyn ProviderValidator>,
         usage: Arc<dyn UsageQueryPort>,
-        quota: Arc<dyn QuotaPort>,
+        policy: Arc<dyn PolicyPort>,
         metadata: Arc<dyn DriverMetadataPort>,
     ) -> Self {
         Self {
@@ -746,7 +1218,7 @@ impl AiccService {
             runtime,
             validator,
             usage,
-            quota,
+            policy,
             metadata,
             execution: None,
             inference: None,
@@ -802,6 +1274,49 @@ impl AiccService {
             .await
     }
 
+    async fn open_artifact_object(
+        &self,
+        obj_id: &str,
+        context: RPCContext,
+    ) -> Result<crate::protocol::ArtifactUrlReader, AiccError> {
+        let caller = self
+            .authorize_opened(&context, "read", RESOURCE_INFO)
+            .await
+            .map_err(|error| {
+                AiccError::from_krpc_error(&error).unwrap_or_else(|| {
+                    AiccError::new(AiccErrorCode::PolicyDenied, "artifact access is denied")
+                })
+            })?;
+        let reader = self.artifact_url_reader.as_ref().ok_or_else(|| {
+            AiccError::new(
+                AiccErrorCode::InternalError,
+                "artifact reader is unavailable",
+            )
+        })?;
+        reader
+            .open_artifact_object(&caller.tenant_id, &caller.user_id, obj_id)
+            .await
+    }
+
+    async fn video_task_record(
+        &self,
+        task_id: &str,
+        context: RPCContext,
+    ) -> Result<Option<crate::protocol_server::VideoTask>, RPCErrors> {
+        let caller = self.authorize_opened(&context, "read", RESOURCE_INFO).await?;
+        let execution = self.execution.as_ref().ok_or_else(|| {
+            inference_error(AiccErrorCode::InternalError, "the execution engine is unavailable")
+        })?;
+        let Some(record) = execution
+            .task_record(&caller.tenant_id, task_id)
+            .await
+            .map_err(|error| error.to_krpc_error())?
+        else {
+            return Ok(None);
+        };
+        video_task_from_record(record, &caller.user_id)
+    }
+
     async fn authorize(
         &self,
         context: &RPCContext,
@@ -817,17 +1332,20 @@ impl AiccService {
         action: &'static str,
         resource: &'static str,
     ) -> Result<AuthorizedCaller, RPCErrors> {
-        self.authorizer
+        let caller = self
+            .authorizer
             .authorize_opened(context, action, resource)
-            .await
+            .await?;
+        self.policy.check_provider_access(&caller).await?;
+        Ok(caller)
     }
 
     async fn access(
         &self,
         caller: &AuthorizedCaller,
         snapshot: &RuntimeAdminSnapshot,
-    ) -> Result<crate::visibility::Access, RPCErrors> {
-        self.quota.access(caller, &admin_inventory(snapshot)).await
+    ) -> Result<crate::policy::Access, RPCErrors> {
+        self.policy.access(caller, &admin_inventory(snapshot)).await
     }
 
     async fn invoke_typed<R>(
@@ -838,6 +1356,9 @@ impl AiccService {
     where
         R: DeserializeOwned,
     {
+        if caller.is_external() {
+            external_call_allowed(&call)?;
+        }
         let inference = self.inference.as_ref().ok_or_else(|| {
             inference_error(
                 AiccErrorCode::InternalError,
@@ -911,8 +1432,40 @@ impl AiccService {
     }
 }
 
-fn admin_inventory(snapshot: &RuntimeAdminSnapshot) -> crate::visibility::Inventory {
-    crate::visibility::Inventory::from_views(
+/// Refusal of a method an external caller may not use (§4.2).
+pub(crate) fn external_refused(what: &str) -> RPCErrors {
+    identity::aicc_rpc_error(
+        AiccErrorCode::PolicyDenied,
+        format!("{what} is not available through an API key or a cross-Zone login"),
+    )
+}
+
+/// An external caller calls exact models only and never streams: a
+/// Provider never routes (§4.2, Q7, Q8).
+pub(crate) fn external_call_allowed(call: &AiccCall) -> Result<(), RPCErrors> {
+    if matches!(
+        call,
+        AiccCall::RouteResolve(_)
+            | AiccCall::HelperLlmChat(_)
+            | AiccCall::HelperTextToImage(_)
+            | AiccCall::HelperVideoGenerate(_)
+    ) {
+        return Err(external_refused(&format!(
+            "{} (routing by usecase); call an exact model",
+            call.method()
+        )));
+    }
+    if call.execution_mode() == buckyos_api::AiccExecutionMode::Stream {
+        return Err(identity::aicc_rpc_error(
+            AiccErrorCode::UnsupportedExecutionMode,
+            "AICC does not stream to an API key or a cross-Zone login",
+        ));
+    }
+    Ok(())
+}
+
+fn admin_inventory(snapshot: &RuntimeAdminSnapshot) -> crate::policy::Inventory {
+    crate::policy::Inventory::from_views(
         snapshot
             .providers
             .iter()
@@ -928,8 +1481,8 @@ const RESTRICTED_RESOURCE: &str = "restricted";
 /// drop list items describing them.
 fn redact_hidden(
     value: &mut Value,
-    access: &crate::visibility::Access,
-    inventory: &crate::visibility::Inventory,
+    access: &crate::policy::Access,
+    inventory: &crate::policy::Inventory,
 ) {
     let hidden = |text: &str| {
         (text.contains('@') && inventory.contains_model(text) && !access.allows_model(text))
@@ -962,8 +1515,7 @@ fn validate_request(request: &ProviderAddRequest) -> ProviderValidateRequest {
         provider_instance_name: Some(request.provider_instance_name.clone()),
         provider_type: request.provider_type.clone(),
         provider_profile_id: request.provider_profile_id.clone(),
-        protocol_family_id: request.protocol_family_id.clone(),
-        protocol_adapter_id: request.protocol_adapter_id.clone(),
+        protocol_adapters: request.protocol_adapters.clone(),
         base_url: request.base_url.clone(),
         operation_base_urls: request.operation_base_urls.clone(),
         credentials: request.credentials.clone(),
@@ -984,8 +1536,7 @@ fn validate_settings_provider(provider: &ProviderSettings) -> ProviderValidateRe
         provider_instance_name: Some(provider.provider_instance_name.clone()),
         provider_type: provider.provider_type.clone(),
         provider_profile_id: provider.provider_profile_id.clone(),
-        protocol_family_id: provider.protocol_family_id.clone(),
-        protocol_adapter_id: Some(provider.protocol_adapter_id.clone()),
+        protocol_adapters: provider.protocol_adapters.clone(),
         base_url: provider.base_url.clone(),
         operation_base_urls: provider.operation_base_urls.clone(),
         credentials: provider.credentials.clone(),
@@ -1001,24 +1552,19 @@ fn validate_settings_provider(provider: &ProviderSettings) -> ProviderValidateRe
     }
 }
 
-fn provider_from_add(
-    request: ProviderAddRequest,
-    resolved_adapter: Option<String>,
-) -> Result<ProviderSettings, RPCErrors> {
-    let protocol_adapter_id = request
-        .protocol_adapter_id
-        .or(resolved_adapter)
-        .ok_or_else(|| RPCErrors::ReasonError("provider adapter was not resolved".to_string()))?;
-    let dynamic_login = request
-        .auth
-        .as_ref()
-        .is_some_and(|auth| matches!(auth, ProviderAuthSettings::DynamicLogin { .. }));
+fn provider_from_add(request: ProviderAddRequest) -> Result<ProviderSettings, RPCErrors> {
+    // Only the Zone's own SN login is managed by the system; another AICC
+    // signed in to across Zones is an ordinary Provider the admin may delete.
+    let dynamic_login = request.provider_profile_id != ZONE_AICC_PROVIDER_PROFILE_ID
+        && request
+            .auth
+            .as_ref()
+            .is_some_and(|auth| matches!(auth, ProviderAuthSettings::DynamicLogin { .. }));
     Ok(ProviderSettings {
         provider_instance_name: request.provider_instance_name,
         provider_type: request.provider_type,
         provider_profile_id: request.provider_profile_id,
-        protocol_family_id: request.protocol_family_id,
-        protocol_adapter_id,
+        protocol_adapters: request.protocol_adapters,
         base_url: request.base_url,
         operation_base_urls: request.operation_base_urls,
         credentials: request.credentials,
@@ -1035,6 +1581,7 @@ fn provider_from_add(
         lifecycle: ProviderLifecyclePolicy {
             non_deletable: dynamic_login,
         },
+        marked_faulty: false,
     })
 }
 
@@ -1057,17 +1604,14 @@ fn apply_provider_update(provider: &mut ProviderSettings, request: ProviderUpdat
     if let Some(profile) = request.provider_profile_id {
         provider.provider_profile_id = profile;
     }
-    if let Some(family) = request.protocol_family_id {
-        provider.protocol_family_id = Some(family);
-    }
-    if let Some(adapter) = request.protocol_adapter_id {
-        provider.protocol_adapter_id = adapter;
-    }
     if let Some(discovery) = request.discovery {
         provider.discovery = Some(discovery);
     }
     if let Some(rules) = request.instance_rules {
         provider.instance_rules = Some(rules);
+    }
+    if let Some(marked_faulty) = request.marked_faulty {
+        provider.marked_faulty = marked_faulty;
     }
 }
 
@@ -1384,19 +1928,13 @@ fn resolved_provider_model_rules(
                     .ok()
                     .flatten()
             });
-            let pricing = model
-                .and_then(|model| model.pricing.as_ref().map(|pricing| &pricing.value))
-                .or_else(|| rule.as_ref().and_then(|rule| rule.action.pricing.as_ref()));
+            let pricing = model.and_then(|model| model.pricing.as_ref().map(|pricing| &pricing.value));
             let operations = model
                 .map(|model| &model.operations)
                 .or_else(|| rule.as_ref().map(|rule| &rule.action.operations));
             let mut action = rule
                 .as_ref()
-                .and_then(|rule| serde_json::to_value(&rule.action).ok())
-                .map(|mut action| {
-                    action.as_object_mut().unwrap().remove("pricing");
-                    action
-                });
+                .and_then(|rule| serde_json::to_value(&rule.action).ok());
             let model_metadata = identity.as_ref().and_then(|identity| {
                 let resolved = catalog
                     .resolve_model(&identity.model_driver_id, &identity.model_id)
@@ -1457,6 +1995,8 @@ fn runtime_admin_snapshot(
     snapshot: &crate::runtime::RuntimeSnapshot,
     codecs: &CodecRegistry,
 ) -> RuntimeAdminSnapshot {
+    let provider_view = provider_view_entries(snapshot, codecs);
+    let provider_costs = crate::policy::provider_costs(snapshot);
     let providers = snapshot
         .settings
         .providers
@@ -1591,10 +2131,22 @@ fn runtime_admin_snapshot(
                 provider_instance_name: settings.provider_instance_name.clone(),
                 provider_type: settings.provider_type.clone(),
                 provider_profile_id: settings.provider_profile_id.clone(),
-                protocol_adapter_id: settings.protocol_adapter_id.clone(),
+                protocol_adapter_id: settings
+                    .protocol_adapters
+                    .first()
+                    .map(|client| client.id.clone())
+                    .or_else(|| {
+                        snapshot
+                            .catalog
+                            .known_provider(&settings.provider_profile_id)
+                            .map(|provider| provider.protocol_adapter_id.clone())
+                    })
+                    .unwrap_or_default(),
+                protocol_adapters: settings.protocol_adapters.clone(),
                 base_url: settings.base_url.clone(),
                 operation_base_urls: settings.operation_base_urls.clone(),
                 enabled: settings.enabled,
+                marked_faulty: settings.marked_faulty,
                 auth,
                 inventory,
                 health,
@@ -1623,7 +2175,7 @@ fn runtime_admin_snapshot(
         settings_revision: snapshot.settings_revision,
         catalog_revision: snapshot.catalog.target_revision_seq(),
         provider_catalog: ProviderCatalogResponse {
-            catalog_revision: snapshot.catalog.target_revision_seq(),
+            generation: snapshot.catalog.target_revision_seq(),
             providers: snapshot
                 .catalog
                 .known_providers()
@@ -1634,6 +2186,12 @@ fn runtime_admin_snapshot(
                     region_base_urls: provider.connection.region_base_urls.clone(),
                     operation_base_urls: provider.connection.operation_base_urls.clone(),
                     protocol_adapter_id: provider.protocol_adapter_id.clone(),
+                    extra_protocol_adapters: provider
+                        .extra_protocol_adapters
+                        .iter()
+                        .map(|client| client.id.clone())
+                        .collect(),
+                    state_namespace: provider.state_namespace.clone(),
                     discovery_behavior_id: provider.discovery_behavior_id.clone(),
                     dynamic_login_behavior_id: provider.dynamic_login_behavior_id.clone(),
                     connection_behavior_id: provider.connection_behavior_id.clone(),
@@ -1651,13 +2209,12 @@ fn runtime_admin_snapshot(
                 })
                 .collect(),
         },
-        protocol_adapters: protocol_adapter_response(
-            codecs,
-            &snapshot.catalog.custom_provider_adapter_ids(),
-        ),
+        protocol_adapters: protocol_adapter_response(codecs),
         models: json!({
             "catalog": model_catalog_json(&snapshot.catalog, &snapshot.models, &providers),
-            "models": snapshot.models.model_views().into_iter().map(|model| json!({
+            "models": snapshot.models.model_views().into_iter().map(|model| {
+                let cost = provider_costs.get(&(model.provider_instance_name.clone(), model.provider_model_id.clone()));
+                json!({
                 "exact_model": model.exact_model,
                 "model_uid": model.model_uid,
                 "provider_instance_name": model.provider_instance_name,
@@ -1673,7 +2230,9 @@ fn runtime_admin_snapshot(
                 "attributes": model.attributes,
                 "operations": model.operations,
                 "inventory_revision": model.inventory_revision,
-            })).collect::<Vec<_>>(),
+                "provider_cost_currency": cost.map(|cost| &cost.currency),
+                "provider_cost_zero": cost.map(|cost| cost.zero),
+            })}).collect::<Vec<_>>(),
             "directory": model_directory_json(&snapshot.models),
             "logical_definitions": logical_definitions_json(&snapshot.models),
             "catalog_patterns": snapshot.catalog.model_drivers().map(|driver| json!({
@@ -1682,11 +2241,12 @@ fn runtime_admin_snapshot(
             })).collect::<Vec<_>>(),
             "generation": snapshot.generation,
         }),
-        routing: snapshot.settings.session_config.clone().unwrap_or_default(),
+        routing: snapshot.settings.routing.clone().unwrap_or_default(),
         routing_command_status: snapshot.models.routing_command_status().to_vec(),
         providers,
         inventory_revision,
         provider_health,
+        provider_view,
     }
 }
 
@@ -1755,7 +2315,7 @@ fn model_catalog_json(
                     }).collect::<Vec<_>>();
                 json!({"id": spec.id, "path": path, "direct_only": spec.direct_only, "members": members})
             }).collect::<Vec<_>>();
-            json!({"id": driver.model_driver_id, "revision": driver.revision_seq, "models": models, "specs": specs})
+            json!({"id": driver.model_driver_id, "iat": catalog.item_iat(crate::catalog::CatalogKind::ModelDriver, &driver.model_driver_id), "models": models, "specs": specs})
         }).collect::<Vec<_>>(),
     })
 }
@@ -1812,7 +2372,6 @@ fn logical_definitions_json(models: &crate::model::ModelRegistry) -> Value {
                     "disable_line": logical.disable_line,
                     "default_options": logical.default_options,
                     "scheduler_profile": logical.scheduler_profile,
-                    "fallback": logical.fallback,
                 })
             })
             .collect(),
@@ -1863,10 +2422,7 @@ fn provider_health_state(health: ProviderHealthState) -> ProviderInstanceHealthS
     }
 }
 
-fn protocol_adapter_response(
-    codecs: &CodecRegistry,
-    custom_provider_adapter_ids: &BTreeSet<String>,
-) -> ProtocolAdapterListResponse {
+fn protocol_adapter_response(codecs: &CodecRegistry) -> ProtocolAdapterListResponse {
     ProtocolAdapterListResponse {
         adapters: codecs
             .adapters()
@@ -1874,23 +2430,32 @@ fn protocol_adapter_response(
                 default_operations: adapter.operations.values().flat_map(|operation| operation.bindings.iter())
                     .filter_map(|binding| {
                         let api_type = serde_json::to_value(binding.api_type).ok()?.as_str()?.to_string();
-                        let operation = crate::provider::resolve_operation(adapter, &BTreeMap::new(), None, binding.api_type, &api_type, None).ok()??;
-                        Some((api_type, operation))
+                        let operation = crate::protocol::resolve_binding(codecs, &crate::protocol::BindingQuery {
+                            clients: &crate::protocol::ProtocolClientSet::single(adapter.protocol_adapter_id.clone()),
+                            rule_adapter_id: None,
+                            overrides: &BTreeMap::new(),
+                            remote_methods: None,
+                            api_type: binding.api_type,
+                            default_operation: None,
+                            model_protocol_family: None,
+                        }).ok()??;
+                        Some((api_type, operation.operation_id))
                     }).collect(),
                 protocol_family_id: adapter.protocol_family_id.clone(),
                 protocol_adapter_id: adapter.protocol_adapter_id.clone(),
-                custom_provider_selectable: custom_provider_adapter_ids
-                    .contains(&adapter.protocol_adapter_id),
+                custom_provider_selectable: adapter.custom_provider_selectable,
                 interface_generation: adapter.interface_generation.clone(),
                 status: match adapter.status {
                     AdapterStatus::Stable => buckyos_api::ProtocolAdapterStatus::Stable,
                     AdapterStatus::Preview => buckyos_api::ProtocolAdapterStatus::Preview,
                     AdapterStatus::Deprecated => buckyos_api::ProtocolAdapterStatus::Deprecated,
                 },
-                probe_priority: adapter.probe_priority,
-                probe_path: adapter.probe_path.clone(),
+                default_base_url: adapter.default_base_url.clone(),
+                probe: adapter.probe.as_ref().map(|probe| buckyos_api::ProtocolAdapterProbe {
+                    base_url: probe.base_url.clone(),
+                    path: probe.path.clone(),
+                }),
                 base_adapter_id: adapter.base_adapter_id.clone(),
-                component_adapter_ids: adapter.component_adapter_ids.clone(),
                 operations: adapter
                     .operations
                     .values()
@@ -1951,57 +2516,28 @@ fn unique_values<T: PartialEq>(values: impl IntoIterator<Item = T>) -> Vec<T> {
 }
 
 #[cfg(test)]
-fn disabled_metadata_view(settings_revision: u64) -> DriverMetadataUpdateSetResponse {
-    DriverMetadataUpdateSetResponse {
-        ok: true,
-        settings_revision,
-        settings: DriverMetadataUpdateView {
-            enabled: false,
-            source_url: None,
-            source_configured: false,
-            interval_secs: 0,
-            metadata_target_seq: 0,
-            providers: Vec::new(),
-            status: DriverMetadataUpdateStatus::Disabled,
-            active_revision: None,
-            last_attempt_at_ms: None,
-            last_success_at_ms: None,
-            last_error: None,
-            consecutive_failures: 0,
-        },
-        runtime_apply: DriverMetadataRuntimeApply {
-            ok: true,
-            refresh_scheduled: Some(false),
-            error: None,
-        },
-    }
-}
-
+mod logical_tree_tests;
 #[cfg(test)]
 mod tests;
 
+/// The registry of the catalog's default logical tree over `inventories`.
 #[cfg(test)]
 pub(crate) fn builtin_registry_for_test(
     catalog: &crate::catalog::CatalogSnapshot,
     inventories: &[crate::model::ProviderInventory],
 ) -> crate::model::ModelRegistry {
-    crate::model::ModelRegistry::build(
-        catalog,
-        inventories,
-        builtin_logical_model_definitions(),
-        crate::model::RegistryLayers {
-            factory: Some(&builtin_logical_tree_overlay()),
-            ..Default::default()
-        },
-    )
-    .unwrap()
+    assemble_registry(catalog, inventories, None).unwrap()
 }
 
+/// The task definitions and factory overlay of the catalog's default
+/// logical tree.
 #[cfg(test)]
-pub(crate) fn issue666_test_definitions() -> Vec<crate::model::LogicalModelDefinition> {
-    builtin_logical_model_definitions()
-}
-#[cfg(test)]
-pub(crate) fn issue666_test_overlay() -> buckyos_api::AiccRouteOverlay {
-    builtin_logical_tree_overlay()
+pub(crate) fn default_logical_tree_for_test(
+    catalog: &crate::catalog::CatalogSnapshot,
+) -> (
+    Vec<crate::model::LogicalModelDefinition>,
+    buckyos_api::AiccRouteOverlay,
+) {
+    let tree = default_logical_tree(catalog).unwrap();
+    (tree.definitions, tree.factory)
 }

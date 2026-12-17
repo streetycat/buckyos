@@ -10,7 +10,8 @@
  *   { kind: 'pending', key }       replica session: a submission that was not sent yet → it is removed
  *                                  from the pending queue (no network). Once the backend accepted it the
  *                                  entry becomes a `commit` entry.
- *   { kind: 'resubmit', … }        the redo of a removed pending submission: the same operations again. */
+ *   { kind: 'resubmit', … }        the redo of a removed pending submission: the same operations again, under the
+ *                                  preconditions it was first submitted with (what it depended on must still hold). */
 
 import type { WorkspaceSession } from '../api/session'
 import type { CommitOutcome, Operation } from '../api/types'
@@ -22,7 +23,7 @@ export type UndoEntry =
   | { kind: 'editor'; entity_id: string; editor_id: string; steps: number; last_at: number }
   | { kind: 'commit'; commit_id: string; label: string }
   | { kind: 'pending'; key: string; label: string }
-  | { kind: 'resubmit'; operations: Operation[]; label: string }
+  | { kind: 'resubmit'; operations: Operation[]; preconditions?: unknown[]; label: string }
 
 export interface EditorUndoHandle {
   undo(): boolean
@@ -86,6 +87,7 @@ export class UndoCoordinator {
   private problem: string | null = null
   private replaying = false
   private chain: Promise<void> = Promise.resolve()
+  private readonly sending = new Set<Promise<void>>()
   private readonly editors = new Map<string, EditorUndoHandle>()
   private readonly emitter = new Emitter()
   private cached: UndoSnapshot = { undo: [], redo: [], busy: false, problem: null }
@@ -159,11 +161,20 @@ export class UndoCoordinator {
     this.publish()
   }
 
+  /** A submission of this session on its way to the backend: an undo asked for meanwhile waits for its answer, so it
+   * takes back that submission and not the one before it. */
+  hold<T>(submission: Promise<T>): Promise<T> {
+    const answered = submission.then(() => undefined, () => undefined)
+    this.sending.add(answered)
+    void answered.then(() => { this.sending.delete(answered) })
+    return submission
+  }
+
   undo(): Promise<void> { return this.enqueue('undo') }
   redo(): Promise<void> { return this.enqueue('redo') }
 
   private enqueue(direction: Direction): Promise<void> {
-    const run = this.chain.then(() => this.step(direction))
+    const run = this.chain.then(() => Promise.all([...this.sending])).then(() => this.step(direction))
     this.chain = run.catch(() => undefined)
     return run
   }
@@ -194,8 +205,8 @@ export class UndoCoordinator {
     if (entry.kind === 'pending') {
       // not sent yet: taking it out of the queue is the whole undo, no network involved
       try {
-        const operations = await this.session.offline?.discardPending(entry.key)
-        if (operations) to.push({ kind: 'resubmit', operations, label: entry.label })
+        const removed = await this.session.offline?.discardPending(entry.key)
+        if (removed) to.push({ kind: 'resubmit', ...removed, label: entry.label })
         else this.problem = aiwsT(text.notPending, { label: entry.label })
       } catch (error) {
         from.push(entry)
@@ -208,7 +219,7 @@ export class UndoCoordinator {
       this.busy = true
       this.publish()
       try {
-        const outcome = await this.session.commit(entry.operations, { message: entry.label, meta: { label: entry.label } })
+        const outcome = await this.session.commit(entry.operations, { message: entry.label, meta: { label: entry.label }, preconditions: entry.preconditions })
         if (outcome.status === 'saved_locally') to.push({ kind: 'pending', key: outcome.idempotency_key, label: entry.label })
         else if (outcome.status === 'accepted') to.push({ kind: 'commit', commit_id: outcome.commit_id, label: entry.label })
         else {

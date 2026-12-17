@@ -1,13 +1,13 @@
 //! Owner kRPC (`/kapi/homestation`): the application capabilities of §17.4 for the Desktop
 //! app, and the evaluation service for other apps and Agents (§6.4). Method table in
-//! `doc/homestation/HomeStation 协议与实现.md` §4.
+//! `design/homestation/HomeStation 协议与实现.md` §4.
 
 use crate::audience::{AudienceSpec, Reader};
 use crate::auth::Caller;
 use crate::error::{bad, HsError, HsResult};
 use crate::evaluation::{EvalRequest, EvalTarget};
 use crate::protocol::normalize_obj_id;
-use crate::publish::{get_entry, get_head, list_entries, PublishInput};
+use crate::publish::{get_head, list_entries, PublishInput};
 use crate::settings::{CollectorRef, FilterRule, MuteRule, Topic};
 use crate::sources::SourceResolution;
 use crate::Station;
@@ -49,6 +49,11 @@ impl Station {
         if caller.did != self.cfg.owner {
             return Err(HsError::Forbidden("only the HomeStation's user may call this method".into()));
         }
+        Box::pin(self.dispatch(caller, method, params)).await
+    }
+
+    /// The methods themselves: the caller is the owner, or an Agent `Host` admitted for it.
+    pub(crate) async fn dispatch(&self, caller: &Caller, method: &str, params: Value) -> HsResult<Value> {
         let eval_scope = match caller.app_id.as_deref() {
             None => "global".to_string(),
             Some(app) if app.contains("control-panel") || app.contains("homestation") || app.contains("desktop") => "global".to_string(),
@@ -61,8 +66,13 @@ impl Station {
             "prefs.get" => json!(self.settings().await?),
 
             "reading.list" => {
-                let query = opt(p, "query")?.unwrap_or_default();
-                let page = self.list_reading(query, opt(p, "cursor")?, opt::<usize>(p, "limit")?.unwrap_or(8).clamp(1, 50)).await?;
+                let list = opt::<String>(p, "list")?.unwrap_or_else(|| crate::rules::FEED.into());
+                if list != crate::rules::FEED && !self.settings().await?.threads.iter().any(|t| t.id == list) {
+                    return Err(HsError::NotFound(format!("homestation.threads.notFound: {list}")));
+                }
+                let mut query: crate::selection::ReadingQuery = opt(p, "query")?.unwrap_or_default();
+                query.since = opt(p, "since")?;
+                let page = self.list_reading(&list, query, opt(p, "cursor")?, opt::<usize>(p, "limit")?.unwrap_or(8).clamp(1, 50)).await?;
                 let cards = self.cards(page.obj_ids.clone(), Reader::Owner).await?;
                 let mut v = json!(page);
                 v["cards"] = json!(cards);
@@ -71,9 +81,60 @@ impl Station {
             "reading.summary" => {
                 let mut query: crate::selection::ReadingQuery = opt(p, "query")?.unwrap_or_default();
                 query.show_filtered = false;
-                let page = self.list_reading(query, None, 10_000).await?;
-                json!({ "visible": page.total, "hiddenByRules": page.hidden_by_rules, "hiddenByMute": page.hidden_by_mute })
+                let page = self.list_reading(crate::rules::FEED, query, None, 10_000).await?;
+                json!({ "visible": page.total - page.own, "hiddenByRules": page.hidden_by_rules, "hiddenByMute": page.hidden_by_mute })
             }
+            "reading.opened" => json!({ "opened_at": self.reading_opened(&arg::<String>(p, "obj_id")?).await? }),
+            "inbox.search" => self.inbox_search(opt(p, "query")?, opt(p, "since")?, opt::<usize>(p, "limit")?.unwrap_or(20).clamp(1, 100)).await?,
+            "capture.put" => self.capture_put(arg(p, "object")?, arg(p, "spider")?, opt(p, "wrapped")?).await?,
+            "capture.held" => json!({ "held": self.capture_held(arg(p, "obj_ids")?).await? }),
+
+            "rules.list" => json!({ "rules": self.list_rules(opt(p, "list")?).await? }),
+            "rules.put" => {
+                let by = if caller.did == self.cfg.owner { "user" } else { "agent" };
+                let (rule, backfilled) = self.put_rule(arg(p, "rule")?, by).await?;
+                json!({ "rule": rule, "backfilled": backfilled })
+            }
+            "rules.delete" => {
+                self.delete_rule(&arg::<String>(p, "id")?).await?;
+                json!({ "ok": true })
+            }
+            "rules.test" => self.test_rule(arg(p, "rule")?).await?,
+
+            "threads.list" => self.list_threads().await?,
+            "threads.get" => self.get_thread(&arg::<String>(p, "id")?).await?,
+            "threads.recommended" => self.recommended_topics(),
+            "threads.draft" => self.draft_thread(opt(p, "query")?, opt(p, "topic")?, opt(p, "lang")?).await?,
+            "threads.create" => {
+                let rule: Value = arg(p, "rule")?;
+                let when: crate::rules::RuleWhen = arg(&rule, "when")?;
+                let by = if caller.did == self.cfg.owner { "wizard" } else { "agent" };
+                self.create_thread(arg(p, "query")?, opt(p, "name")?, when, opt(&rule, "scan")?, by).await?
+            }
+            "threads.set_follow" => {
+                let id: String = arg(p, "id")?;
+                let thread = match (p.get("follow"), p.get("patch")) {
+                    (Some(_), None) => self.set_follow(&id, opt(p, "follow")?).await?,
+                    (None, Some(_)) => self.patch_follow(&id, arg(p, "patch")?).await?,
+                    _ => return Err(bad("homestation.threads.follow: give follow (an object, or null to stop) or patch")),
+                };
+                json!({ "thread": thread })
+            }
+            "threads.update" => json!({ "thread": self.update_thread(&arg::<String>(p, "id")?, opt(p, "name")?, opt(p, "query")?).await? }),
+            "threads.delete" => {
+                self.delete_thread(&arg::<String>(p, "id")?).await?;
+                json!({ "ok": true })
+            }
+            "threads.remove_item" => {
+                self.remove_thread_item(&arg::<String>(p, "id")?, &arg::<String>(p, "obj_id")?).await?;
+                json!({ "ok": true })
+            }
+
+            "scan.pending" => self.scan_pending(opt::<usize>(p, "limit")?.unwrap_or(30)).await?,
+            "scan.put" => self.scan_put(opt(p, "verdicts")?.unwrap_or_default(), opt(p, "seen")?.unwrap_or_default()).await?,
+            "relations.put" => self.relations_put(arg(p, "relations")?, &caller.did).await?,
+            "events.put" => self.events_put(arg(p, "events")?, &caller.did).await?,
+
             "candidates.list" => {
                 let page = self
                     .list_followed_candidates(opt(p, "cursor")?, opt(p, "includeRead")?.unwrap_or(false), opt::<usize>(p, "limit")?.unwrap_or(8).clamp(1, 50))
@@ -93,6 +154,7 @@ impl Station {
             "item.get" => json!(self.card(&arg::<String>(p, "objId")?, reader_of(p, &self.cfg.owner)?).await?),
             "item.cards" => json!(self.cards(arg(p, "objIds")?, reader_of(p, &self.cfg.owner)?).await?),
             "item.wrapped_body" => self.wrapped_body(&arg::<String>(p, "objId")?).await?,
+            "item.versions" => json!(self.list_versions(&arg::<String>(p, "objId")?).await?),
             "item.retry_resources" => json!(self.retry_resources(&arg::<String>(p, "objId")?).await?.as_str()),
             "item.fetch" => {
                 let obj_id: String = arg(p, "objId")?;
@@ -125,11 +187,13 @@ impl Station {
                     Some(a) => a,
                     None => self.settings().await?.default_audience,
                 };
-                let published = self.quote(&arg::<String>(p, "objId")?, &arg::<String>(p, "text")?, audience).await?;
+                let mentions: Vec<String> = opt(p, "mentions")?.unwrap_or_default();
+                let published = self.quote(&arg::<String>(p, "objId")?, &arg::<String>(p, "text")?, audience, &mentions).await?;
                 self.task_view_for(&published.entry, published.obj_id.clone(), &format!("quote-{}", published.obj_id.clone().unwrap_or_default())).await?
             }
             "interact.comment" => {
-                let (published, audience) = self.comment(&arg::<String>(p, "objId")?, &arg::<String>(p, "text")?).await?;
+                let mentions: Vec<String> = opt(p, "mentions")?.unwrap_or_default();
+                let (published, audience) = self.comment(&arg::<String>(p, "objId")?, &arg::<String>(p, "text")?, &mentions).await?;
                 let task = self.task_view_for(&published.entry, published.obj_id.clone(), &format!("comment-{}", published.obj_id.clone().unwrap_or_default())).await?;
                 json!({ "task": task, "audience": audience })
             }
@@ -138,7 +202,21 @@ impl Station {
                 self.withdraw(&arg::<String>(p, "entry")?).await?;
                 json!({ "ok": true })
             }
-            "entry.edit" => json!(self.edit(&arg::<String>(p, "entry")?, &arg::<String>(p, "text")?).await?.obj_id),
+            "entry.edit" => {
+                let entry: String = arg(p, "entry")?;
+                let published = match opt::<crate::publish::ContentInput>(p, "input")? {
+                    Some(input) => {
+                        let public_history = match opt::<String>(p, "history")?.as_deref() {
+                            None | Some("public") => true,
+                            Some("private") => false,
+                            Some(other) => return Err(bad(format!("history is public or private, not {other}"))),
+                        };
+                        self.edit_post(&entry, input, public_history).await?
+                    }
+                    None => self.edit(&entry, &arg::<String>(p, "text")?).await?,
+                };
+                json!(published.obj_id)
+            }
             "entry.set_audience" => {
                 self.set_audience(&arg::<String>(p, "entry")?, arg(p, "audience")?).await?;
                 json!({ "ok": true })
@@ -151,7 +229,7 @@ impl Station {
             "object.upload_target" => self.upload_target(p.get("name").and_then(Value::as_str).unwrap_or_default())?,
             "object.register" => {
                 let key = p.get("key").and_then(Value::as_str);
-                self.register_object(&arg::<String>(p, "objId")?, p.get("metadata").cloned().unwrap_or_else(|| json!({})), key).await?
+                self.register_object(&arg::<String>(p, "objId")?, key).await?
             }
             "publish.create" => {
                 let key: String = arg(p, "key")?;
@@ -159,14 +237,16 @@ impl Station {
                 let row = self.publish(&key, input).await?;
                 self.task_json(row).await?
             }
+            "publish.footprint" => self.publish_footprint(opt(p, "object")?, opt(p, "footprint_id")?, opt(p, "audience")?).await?,
             "publish.retry" => {
                 let row = self.retry_publish(&arg::<String>(p, "key")?).await?;
                 self.task_json(row).await?
             }
             "publish.share_capture" => {
-                let row = self.share_capture(&arg::<String>(p, "objId")?).await?;
+                let row = self.share_capture(&arg::<String>(p, "capture_id")?, &arg::<String>(p, "text")?, opt(p, "full")?.unwrap_or(false), opt(p, "audience")?).await?;
                 self.task_json(row).await?
             }
+            "publish.share_target" => json!(self.share_target(&arg::<String>(p, "capture_id")?).await?),
             "publish.task" => {
                 let key: String = arg(p, "key")?;
                 let row = self.db.call(move |c| crate::publish::get_task(c, &key)).await?.map(|(r, _)| r);
@@ -177,8 +257,32 @@ impl Station {
             }
             "publish.link_preview" => {
                 let preview = self.link_preview(&arg::<String>(p, "url")?).await?;
-                json!({ "title": preview.title, "summary": preview.summary })
+                crate::projection::without_nulls(json!({ "title": preview.title, "summary": preview.summary, "cover": preview.cover }))
             }
+
+            "drafts.save" => json!(self.save_draft(opt(p, "id")?, arg(p, "draft")?).await?),
+            "drafts.list" => json!(self.list_drafts().await?),
+            "drafts.get" => json!(self.get_draft(&arg::<String>(p, "id")?).await?),
+            "drafts.delete" => {
+                self.delete_draft(&arg::<String>(p, "id")?).await?;
+                json!({ "ok": true })
+            }
+            "drafts.publish" => {
+                let row = self.publish_draft(&arg::<String>(p, "id")?, None).await?;
+                self.task_json(row).await?
+            }
+
+            "terms.accept" => {
+                let version: u32 = arg(p, "version")?;
+                if version == 0 {
+                    return Err(bad("terms version starts at 1"));
+                }
+                let terms = crate::settings::TermsAcceptance { version, accepted_at: crate::now_ms() };
+                let accepted = terms.clone();
+                self.update_settings(move |s| s.terms = Some(accepted)).await?;
+                json!(terms)
+            }
+            "mentions.list" => self.list_mentions(opt(p, "cursor")?, opt::<usize>(p, "limit")?.unwrap_or(8).clamp(1, 50)).await?,
 
             "saved.list" => self.list_saved(&arg::<String>(p, "kind")?).await?,
 
@@ -207,6 +311,7 @@ impl Station {
             }
 
             "sources.list" => self.list_sources().await?,
+            "sources.items" => self.source_items(arg(p, "source")?, opt(p, "cursor")?, opt::<usize>(p, "limit")?.unwrap_or(20).clamp(1, 50)).await?,
             "sources.resolve" => json!(self.resolve_source_input(&arg::<String>(p, "kind")?, &arg::<String>(p, "text")?).await?),
             "sources.follow" => json!(self.follow_resolution(arg::<SourceResolution>(p, "resolution")?).await?),
             "sources.unfollow" => json!(self.unfollow(&arg::<String>(p, "sourceId")?).await?),
@@ -287,6 +392,11 @@ impl Station {
                 self.update_settings(move |s| s.comments_open = open).await?;
                 json!({ "ok": true })
             }
+            "prefs.set_forward_full_text" => {
+                let on: bool = arg(p, "on")?;
+                self.update_settings(move |s| s.forward_full_text = on).await?;
+                json!({ "ok": true })
+            }
             "prefs.mark_less_like" => {
                 self.record_event(&arg::<String>(p, "objId")?, "less_like", None).await?;
                 json!({ "ok": true })
@@ -341,6 +451,7 @@ impl Station {
                         json!({ "admitted": self.run_selection().await? })
                     }
                     "comments" => json!({ "synced": self.sync_tracked().await? }),
+                    "drafts" => json!({ "published": self.publish_due_drafts().await? }),
                     "friends" => {
                         self.sync_friends().await?;
                         self.sync_zone_relations().await?;
@@ -369,7 +480,7 @@ impl Station {
         }
         let groups: Vec<Value> = groups.into_iter().map(|(id, members)| json!({ "id": id, "name": id, "members": members })).collect();
         let friends: Vec<String> = contacts.iter().filter(|c| c.friend && c.did != self.cfg.owner).map(|c| c.did.clone()).collect();
-        let summary = self.list_reading(crate::selection::ReadingQuery::default(), None, 10_000).await?;
+        let summary = self.list_reading(crate::rules::FEED, crate::selection::ReadingQuery::default(), None, 10_000).await?;
         let candidates = self.list_followed_candidates(None, false, 10_000).await?;
         let preparing = candidates.entries.iter().filter(|e| e.selection == "preparing" || e.resources == "preparing").count();
         let (sources, failing): (i64, i64) = self
@@ -382,8 +493,25 @@ impl Station {
                 )?)
             })
             .await?;
+        let spider: i64 = self
+            .db
+            .call(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(DISTINCT candidates.obj_id) FROM candidates, json_each(candidates.source_paths) p
+                     WHERE candidates.owner=?1 AND candidates.selection!='dropped' AND json_extract(p.value, '$.transport')='spider'",
+                    [c.owner],
+                    |r| r.get(0),
+                )?)
+            })
+            .await?;
         let ctx = self.view_ctx(Reader::Owner).await?;
-        let identities: Vec<Value> = ctx.names.keys().map(|did| crate::projection::identity_view(&ctx, did)).collect();
+        let recent_people = self.recent_people().await?;
+        let identities: Vec<Value> = ctx
+            .names
+            .keys()
+            .chain(recent_people.iter().filter(|did| !ctx.names.contains_key(*did)))
+            .map(|did| crate::projection::identity_view(&ctx, did))
+            .collect();
         let followers = self.active_followers().await?;
         let following: Vec<Value> = self
             .db
@@ -404,6 +532,7 @@ impl Station {
             "groups": groups,
             "friends": friends,
             "identities": identities,
+            "recentPeople": recent_people,
             "topics": self.topic_views().await?,
             "syncStatus": {
                 "candidates": candidates.entries.len(),
@@ -411,6 +540,7 @@ impl Station {
                 "lastFetchAt": candidates.last_fetch_at,
                 "sources": sources,
                 "failingSources": failing,
+                "spider": spider,
             },
             "hiddenSummary": { "hiddenByRules": summary.hidden_by_rules, "hiddenByMute": summary.hidden_by_mute },
             "versions": self.versions(),
@@ -431,6 +561,8 @@ impl Station {
             "delivery": delivery,
             "error": row.error,
             "createdAt": row.created_at,
+            "scheduledAt": row.scheduled_at,
+            "delayed": row.delayed.then_some(true),
         })))
     }
 
@@ -458,7 +590,8 @@ impl Station {
         let ctx2 = ctx.clone();
         self.db
             .call(move |c| {
-                let Some(row) = get_entry(c, &entry)? else { return Ok(None) };
+                let Some(row) = crate::publish::get_entry(c, &entry)? else { return Ok(None) };
+                let entry = row.entry.clone();
                 if !crate::audience::allows(&row.audience, &ctx2.reader, &ctx2.rel) {
                     return Ok(None);
                 }

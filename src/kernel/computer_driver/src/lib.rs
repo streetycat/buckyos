@@ -1,6 +1,6 @@
 //! The desktop ComputerUse Driver (macOS 14+, Windows) shared by the
 //! standalone Agent Daemon (form B) and node-daemon's desktop mode (form
-//! A-desktop, doc/arch/node_exector.md §4.2): one implementation, one
+//! A-desktop, design/arch/node_exector.md §4.2): one implementation, one
 //! input-coordination lock per user session, so both daemons on the same
 //! machine exclude each other instead of each driving the desktop.
 //! Linux has no desktop Driver: `capabilities()` reports unsupported.
@@ -12,11 +12,13 @@ pub mod windows;
 
 #[cfg(any(target_os = "macos", windows))]
 mod desktop;
+#[cfg(any(target_os = "macos", windows))]
+mod semantic;
 
 #[cfg(any(target_os = "macos", windows))]
 pub use desktop::{capabilities, driver};
 #[cfg(target_os = "macos")]
-pub use desktop::request_access;
+pub use desktop::{initialize_desktop, request_access};
 
 /// Whether this build carries a desktop Driver.
 pub const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));

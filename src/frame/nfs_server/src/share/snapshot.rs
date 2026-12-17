@@ -16,8 +16,8 @@ use crate::state::AppState;
 use crate::types::Locator;
 use named_store::NamedDataMgr;
 use ndn_lib::{
-    load_named_obj, ChunkHasher, ChunkId, ChunkList, DirObject, FileObject, NamedObject, ObjId, SimpleMapItem,
-    CHUNK_DEFAULT_SIZE, OBJ_TYPE_DIR, OBJ_TYPE_FILE,
+    load_named_obj, ChunkHasher, ChunkId, ChunkList, DirObject, FileObject, NamedObject, NdnError, ObjId,
+    SimpleMapItem, CHUNK_DEFAULT_SIZE, OBJ_TYPE_DIR, OBJ_TYPE_FILE,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -172,9 +172,15 @@ impl AppState {
                 e
             }
         })?;
+        if let Node::Archive(_) = &node {
+            return Err(crate::archive::read_only());
+        }
         let Node::Native { root, rel, meta, .. } = &node else {
             return Err(reason(ErrorCode::Unsupported, "source_unsupported", "only files and folders can be shared"));
         };
+        if root == crate::acl::HOST_ROOT {
+            return Err(reason(ErrorCode::Unsupported, "source_unsupported", "files on this computer cannot be shared; copy them into the Zone first"));
+        }
         let cfg = self.config.root(root).ok_or_else(|| stale("root gone"))?;
         let disk = join_root(&cfg.path, rel);
         let name = node.display_name();
@@ -283,7 +289,7 @@ pub(crate) async fn store_file(
         chunk_ids[0].to_string()
     };
     let mut obj = FileObject::new(name.to_string(), size, content);
-    obj.meta.insert("mime".into(), json!(base_mime(name)));
+    obj.apply_media_meta(&ndn_lib::probe_local_file_media_meta(disk, name, Some(&base_mime(name))).await);
     let (obj_id, obj_str) = obj.gen_obj_id();
     store.put_object(&obj_id, &obj_str).await.map_err(ndn_err)?;
     Ok((obj, obj_id, changed))
@@ -313,9 +319,11 @@ fn store_dir<'a>(
                 }
             }
         }
-        let (dir_id, _) = dir.gen_obj_id().map_err(ndn_err)?;
-        let body = serde_json::to_string(&dir)?;
-        store.put_object(&dir_id, &body).await.map_err(ndn_err)?;
+        let (dir_id, dir_str) = dir.gen_obj_id().map_err(ndn_err)?;
+        match store.put_object(&dir_id, &dir_str).await {
+            Ok(()) | Err(NdnError::AlreadyExists(_)) => {}
+            Err(e) => return Err(ndn_err(e)),
+        }
         Ok((dir, dir_id, changed))
     })
 }
@@ -398,19 +406,19 @@ pub async fn resolve(store: &NamedDataMgr, root: &str, segments: &[String]) -> N
 pub async fn list_dir(store: &NamedDataMgr, dir: &DirObject) -> Vec<Value> {
     let mut out = Vec::new();
     for (name, item) in dir.iter() {
-        match item_to_resolved(item) {
-            Ok((_, Some(Resolved::File(f)))) => {
+        let Ok((id, embedded)) = item_to_resolved(item) else { continue };
+        let resolved = match embedded {
+            Some(r) => Ok(r),
+            None => load(store, &id).await,
+        };
+        match resolved {
+            Ok(Resolved::File(f)) => {
                 let mime = f.meta.get("mime").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| base_mime(name));
                 out.push(json!({"name": name, "kind": "file", "size": f.size, "mime": mime}));
             }
-            Ok((id, None)) if id.is_dir_object() => {
-                let size = match load(store, &id).await {
-                    Ok(Resolved::Dir(d)) => d.total_size,
-                    _ => 0,
-                };
-                out.push(json!({"name": name, "kind": "dir", "size": size}));
-            }
-            _ => {}
+            Ok(Resolved::Dir(d)) => out.push(json!({"name": name, "kind": "dir", "size": d.total_size})),
+            Err(_) if id.is_dir_object() => out.push(json!({"name": name, "kind": "dir", "size": 0})),
+            Err(_) => {}
         }
     }
     out.sort_by(|a, b| {

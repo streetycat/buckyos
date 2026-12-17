@@ -1,30 +1,60 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { useMediaQuery } from '@mui/material'
-import { CheckCheck, ChevronRight, House, ImagePlay, LogIn, MessageSquare, MessageSquarePlus, PanelLeftClose, SquarePen, Users } from 'lucide-react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { CheckCheck, ChevronRight, House, X, ImagePlay, LogIn, MessageSquare, MessageSquarePlus, PanelLeftClose, SquarePen, Users } from 'lucide-react'
 import './messagehub.css'
+import { useZoneReachable } from '../../api/useZoneReachable'
 import { useI18n } from '../../i18n/provider'
 import { ConversationView } from './ConversationView'
-import { ForwardMessageForm } from './ForwardDialog'
-import { InMemoryConversationMessageReader } from './conversation/history/data-source'
-import { useMessageMediaHost } from './conversation/media/context'
-import { MessageMediaHost } from './conversation/media/MessageMediaHost'
-import type { ConversationComposerSubmitPayload } from './conversation/input/ConversationComposer'
+import { ForwardMessageForm, PickEntityForm } from './ForwardDialog'
+import { InMemoryConversationMessageReader } from '../../components/conversation/history/data-source'
+import type { ConversationMessageReader } from '../../components/conversation/history/types'
+import type { MessageObject } from '../../components/conversation/model/msgobj'
+import { useMessageMediaHost } from '../../components/conversation/media/context'
+import { MessageMediaHost } from '../../components/conversation/media/MessageMediaHost'
+import { ConversationWindowContext } from '../../components/conversation/transferTarget'
 import { EntityDetails } from './EntityDetails'
+import { AgentSessionPanel } from './agentpanel/AgentSessionPanel'
+import { GoalList } from './agentpanel/GoalList'
+import { GoalConversation } from '../../components/conversation/goals/GoalConversation'
+import type { ShareRequest } from 'buckyos/content'
+import type { Goal } from '../../components/conversation/goals/model'
+import { AgentWorklog } from '../../components/conversation/worklog/AgentWorklog'
+import { filesFromInputList } from '../../components/conversation/input/attachmentDraft'
+import { conversationInputState } from '../../components/conversation/input/inputState'
+import { useSwipe } from '../../components/conversation/swipe'
 import { MessageDetails } from './MessageDetails'
-import { messageObjId } from './conversation/history/relations'
+import type { WorklogDestination } from '../../components/conversation/worklog/model'
+import { messageObjId } from '../../components/conversation/history/relations'
 import { friendlyDidName } from './api/projection'
 import { EntityList, type EntityPreferencePatch } from './EntityList'
 import type { HeaderMenuItem, HubIdentity } from './EntityListHeader'
 import { CreateGroupForm } from './GroupDialogs'
 import { resolveMessageHubContext, type MessageHubContextRequest, type SharedLaunch } from './launch'
 import { ShareIntake } from './ShareIntake'
-import { useMessageHubStore, useMessageHubReady, useMessageHubRuntime, type OutgoingPayload } from './store'
-import { creationReason, viewerSessionKey } from './sessionModel'
+import { useMessageHubStore, useMessageHubReady, useMessageHubRuntime } from './store'
+import { AgentControlsContext } from '../../components/conversation/agentControls'
+import { ConversationClockContext } from '../../components/conversation/clock'
+import { getAgentPanelSource } from './agentpanel/source'
+import { messageHubClock } from './conversationSource'
+import { loadSources, sessionSource } from '../../components/conversation/agentSessions'
+import { channelAccess, creationReason, isChannelSession, latestActiveSession, readingContext, sessionDescription, sortSessions, viewerSessionKey } from './sessionModel'
 import { usePaneResizer } from './paneResize'
 import { WindowDialogProvider, useWindowDialog } from '../../desktop/windows/dialogs'
+import { useMobileBackHandler } from '../../desktop/windows/MobileNavContext'
+import { useAppPath } from '../pathContext'
+import { appPath } from '../standalone/address'
+import { useStandalonePage } from '../standalone/context'
+import { standaloneFrame } from '../standalone/frame'
+import { readShareFiles, shareErrorText, shareSummary, shareText, useReceivedShare } from '../standalone/share'
 import { SessionDetails } from './SessionDetails'
-import { CreateSessionForm, ManageSessionForm, hubButtonClass } from './SessionDialogs'
-import type { MessageHubContext, Session } from './types'
+import { confirmDefaultChange } from './defaultChange'
+import { CreateSessionForm, ManageSessionForm } from './SessionDialogs'
+import { hubButtonClass } from '../../components/conversation/DialogFocus'
+import { NewChatForm, type NewChatDraft, type NewChatTarget } from './NewChatDialog'
+import { ProfileDetails } from './ProfileDetails'
+import { HubProfileContext } from './hubProfile'
+import { confirmGroupAction } from '../../components/conversation/confirmDialog'
+import { ENTITY_INFO_DIALOG_PATH, useSystemDialog, type EntityInfoDialogParams } from '../../sysdlg'
+import type { Entity, MessageHubContext, Session } from './types'
 import { SessionSidebar } from './SessionSidebar'
 import { useNetworkDialogs } from '../../components/network/dialogs'
 import {
@@ -45,9 +75,21 @@ import type {
 } from './types'
 import { didDisplayName } from '../../presentation/model'
 import { useCurrentUser } from '../../presentation/currentUser'
+import { useFormFactor } from '../../models/DesktopUIDataModel'
+import { INSET_TOP, useInsetBottom } from './phoneChrome'
 
 const EMPTY_READER = InMemoryConversationMessageReader.empty()
+/** The Agent panel is a little wider than the other details: its work tree has controls on every row. */
+const AGENT_PANEL_WIDTH = 380
+const AGENT_PANEL_KEY = 'buckyos.messagehub.agentPanelOpen.v1'
+/** Whether the viewer left the Agent panel open on the desktop layout the last time (it never opens by itself otherwise). */
+const agentPanelRemembered = () => { try { return localStorage.getItem(AGENT_PANEL_KEY) === '1' } catch { return false } }
+const rememberAgentPanel = (open: boolean) => { try { if (open) localStorage.setItem(AGENT_PANEL_KEY, '1'); else localStorage.removeItem(AGENT_PANEL_KEY) } catch { /* this page only */ } }
+type DetailsTarget = 'entity' | 'session' | 'message' | 'profile' | 'agent' | 'worklog' | 'goals' | 'goal'
+/** What opens from the Agent panel lies over it and goes back to it. */
+const AGENT_TARGETS: readonly (DetailsTarget | null)[] = ['agent', 'worklog', 'goals', 'goal']
 const EMPTY_SESSIONS: Session[] = []
+const EMPTY_TIMELINE: readonly MessageObject[] = []
 const noConfirmation = () => undefined
 
 interface MessageHubViewProps {
@@ -72,7 +114,8 @@ export function MessageHubView({ initialEntityId = null, initialSessionId = null
   const { t } = useI18n()
   const [exitFrom, setExitFrom] = useState<string | null>(null)
   const { status, retry } = useMessageHubReady()
-  const isDesktop = useMediaQuery('(min-width: 769px)')
+  // Phone or desktop as the shell (or a page of its own, when it started) decided it.
+  const isDesktop = useFormFactor() !== 'mobile'
   if (status !== 'ready') return <div className="flex h-full items-center justify-center gap-3"><p role="status">{t(status === 'loading' ? 'messagehub.loading' : 'messagehub.loadFailed')}</p>{status === 'error' && <button type="button" className={hubButtonClass} onClick={retry}>{t('messagehub.retry')}</button>}</div>
   const exit = (value: string | null) => { setExitFrom(value); onExitObserver?.() }
   return <MessageHubOwnerGate initialEntityId={initialEntityId} initialSessionId={initialSessionId} initialMessageId={initialMessageId} linkedMessageDetails={linkedMessageDetails} initialShare={initialShare} contextRequest={contextRequest} exitFrom={exitFrom} onExit={exit} isDesktop={isDesktop} windowId={windowId} onHome={onHome} />
@@ -89,6 +132,9 @@ function MessageHubOwnerGate({ initialEntityId, initialSessionId, initialMessage
   const ownerStatus = store.ownerStatus(context)
   const isOwn = context.mode === 'self' && context.ownerDid === context.viewerDid
   const [selfRetry, setSelfRetry] = useState(0)
+  // A share is sent from the user's own conversations.
+  const leavesObserver = !!useReceivedShare() && context.mode === 'observe'
+  useEffect(() => { if (leavesObserver) onExit(JSON.stringify(requested)) }, [leavesObserver]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (store.canView(context)) void store.ensureOwner(context) }, [store, context.ownerDid, context.mode, context.viewerDid]) // eslint-disable-line react-hooks/exhaustive-deps
   // Permission for a new account's own mailbox reaches msg-center a little
   // after the account itself; the own view retries on a backoff instead of
@@ -109,23 +155,11 @@ function MessageHubOwnerGate({ initialEntityId, initialSessionId, initialMessage
   if (!store.canView(context)) return <div role="alert" className="flex h-full flex-col items-center justify-center gap-3 p-6"><p>{t('messagehub.reason.permission_denied')}</p>{context.mode === 'observe' && <button type="button" className={hubButtonClass} onClick={() => onExit(JSON.stringify(requested))}>{t('messagehub.exitObserver')}</button>}</div>
   if (ownerStatus.phase === 'loading' || ownerStatus.phase === 'idle') return <div className="flex h-full items-center justify-center"><p role="status">{t('messagehub.loading')}</p></div>
   if (ownerStatus.phase === 'error') return <div role="alert" className="flex h-full flex-col items-center justify-center gap-3 p-6"><p>{t('messagehub.loadFailed')}</p><p className="max-w-md break-words text-xs text-[color:var(--cp-muted)]">{ownerStatus.message}</p><button type="button" className={hubButtonClass} onClick={() => void store.ensureOwner(context, true)}>{t('messagehub.retry')}</button></div>
+  const observed = context.mode === 'observe'
   return <div className="relative flex h-full min-h-0 flex-col text-[color:var(--cp-text)]">
-    {context.mode === 'observe' && <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[color:var(--cp-border)] p-2 text-xs" data-testid="owner-banner"><span>{t('messagehub.observing')} · {didDisplayName(context.ownerDid)} · {t('messagehub.readOnly')}</span><button type="button" className={hubButtonClass} onClick={() => onExit(JSON.stringify(requested))}>{t('messagehub.exitObserver')}</button></div>}
-    <div className="relative min-h-0 flex-1"><MessageMediaHost windowId={windowId}><WindowDialogProvider key={JSON.stringify(context)} surface={isDesktop ? 'desktop' : 'mobile'} permissions={{ fullscreen: false }}>{initialShare && context.mode === 'self' ? <ShareIntake context={context} share={initialShare} confirmationFor={noConfirmation} /> : null}<MessageHubContent key={`${JSON.stringify(context)}:${initialEntityId}:${initialSessionId}:${initialMessageId}`} initialEntityId={initialEntityId} initialSessionId={initialSessionId} initialMessageId={initialMessageId} linkedMessageDetails={linkedMessageDetails} context={context} onHome={onHome} /></WindowDialogProvider></MessageMediaHost></div>
+    {observed && <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[color:var(--cp-border)] p-2 text-xs" style={isDesktop ? undefined : { paddingTop: `calc(${INSET_TOP} + 8px)` }} data-testid="owner-banner"><span>{t('messagehub.observing')} · {didDisplayName(context.ownerDid)} · {t('messagehub.readOnly')}</span><button type="button" className={hubButtonClass} onClick={() => onExit(JSON.stringify(requested))}>{t('messagehub.exitObserver')}</button></div>}
+    <div className="relative min-h-0 flex-1" style={observed && !isDesktop ? { '--buckyos-inset-top': '0px' } as CSSProperties : undefined}><ConversationClockContext.Provider value={messageHubClock(store)}><AgentControlsContext.Provider value={getAgentPanelSource()}><MessageMediaHost windowId={windowId}><WindowDialogProvider key={JSON.stringify(context)} surface={isDesktop ? 'desktop' : 'mobile'} permissions={{ fullscreen: false }}>{initialShare && context.mode === 'self' ? <ShareIntake context={context} share={initialShare} confirmationFor={noConfirmation} /> : null}<ConversationWindowContext.Provider value={windowId}><MessageHubContent key={`${JSON.stringify(context)}:${initialEntityId}:${initialSessionId}:${initialMessageId}`} initialEntityId={initialEntityId} initialSessionId={initialSessionId} initialMessageId={initialMessageId} linkedMessageDetails={linkedMessageDetails} context={context} onHome={onHome} /></ConversationWindowContext.Provider></WindowDialogProvider></MessageMediaHost></AgentControlsContext.Provider></ConversationClockContext.Provider></div>
   </div>
-}
-
-const subscribeNetwork = (listener: () => void) => {
-  window.addEventListener('online', listener)
-  window.addEventListener('offline', listener)
-  return () => {
-    window.removeEventListener('online', listener)
-    window.removeEventListener('offline', listener)
-  }
-}
-
-function useNetworkOnline() {
-  return useSyncExternalStore(subscribeNetwork, () => navigator.onLine)
 }
 
 /** The signed-in user's own name and picture, or the observed owner's. */
@@ -134,20 +168,22 @@ function useHubIdentity(context: MessageHubContext): HubIdentity {
   const me = useCurrentUser()
   if (context.mode === 'observe') {
     const entity = store.findEntity(store.defaultContext(), context.ownerDid)
-    return { type: entity?.type ?? 'agent', name: entity?.name ?? didDisplayName(context.ownerDid), avatar: entity?.avatar }
+    return { type: entity?.type ?? 'agent', did: context.ownerDid, name: entity?.name ?? didDisplayName(context.ownerDid), avatar: entity?.avatar }
   }
-  return { type: 'person', name: me?.displayName || didDisplayName(context.ownerDid), avatar: me?.avatarUrl ?? store.avatarOf(context, context.ownerDid) }
+  return { type: 'person', did: context.ownerDid, name: me?.displayName || didDisplayName(context.ownerDid), avatar: me?.avatarUrl ?? store.avatarOf(context, context.ownerDid) }
 }
 
 function MessageHubContent({ initialEntityId, initialSessionId, initialMessageId, linkedMessageDetails, context, onHome }: { initialEntityId: string | null; initialSessionId: string | null; initialMessageId: string | null; linkedMessageDetails: boolean; context: MessageHubContext; onHome?: () => void }) {
   const { t } = useI18n()
-  const isDesktop = useMediaQuery('(min-width: 769px)')
+  const isDesktop = useFormFactor() !== 'mobile'
+  const insetBottom = useInsetBottom()
   const store = useMessageHubStore()
   const dialog = useWindowDialog()
   const dialogs = useNetworkDialogs()
+  const systemDialog = useSystemDialog()
   const mediaHost = useMessageMediaHost()
   const identity = useHubIdentity(context)
-  const networkOnline = useNetworkOnline()
+  const zoneReachable = useZoneReachable()
   useMessageHubRuntime()
   // Without an explicit entity the most recent one opens (pinned first), which
   // is what the mock route did with the CodeAssistant seed.
@@ -178,13 +214,16 @@ function MessageHubContent({ initialEntityId, initialSessionId, initialMessageId
     () => findRequestedSession(resolvedInitialEntityId)?.id ?? getDefaultSessionId(resolvedInitialEntityId),
   )
   const [defaultSessionError, setDefaultSessionError] = useState(false)
+  const [defaultSessionPending, setDefaultSessionPending] = useState(false)
   const resolveDefaultSession = useCallback((entityId: string, epoch: number) => {
+    setDefaultSessionPending(true)
     void store.ensureDefaultSession(context, entityId).then(session => {
       if (contextEpoch.current === epoch) {
         setSelectedSessionId(session?.id ?? null)
         setDefaultSessionError(false)
+        setDefaultSessionPending(false)
       }
-    }).catch(() => { if (contextEpoch.current === epoch) setDefaultSessionError(true) })
+    }).catch(() => { if (contextEpoch.current === epoch) { setDefaultSessionError(true); setDefaultSessionPending(false) } })
   }, [store, context.ownerDid, context.viewerDid, context.mode]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!resolvedInitialEntityId) return
@@ -193,14 +232,31 @@ function MessageHubContent({ initialEntityId, initialSessionId, initialMessageId
   }, [resolvedInitialEntityId, resolveDefaultSession]) // eslint-disable-line react-hooks/exhaustive-deps
   const [filter, setFilter] = useState<EntityFilter>('all')
   const [searchQuery, setSearchQuery] = useState('')
+  const standalone = useStandalonePage()
+  const inTab = standalone?.presentation === 'tab'
   const [mobileView, setMobileView] = useState<MobileView>(
-    () => (!isDesktop && resolvedInitialEntityId ? 'conversation' : 'entity-list'),
+    // A tab of the client starts on the list, unless it was opened on a conversation.
+    () => (!isDesktop && resolvedInitialEntityId && (!inTab || initialEntityId || initialSessionId) ? 'conversation' : 'entity-list'),
   )
   const [showSessionSidebar, setShowSessionSidebar] = useState(false)
   // A message link only applies to the session it names: without that session the message is not looked up elsewhere.
   const [linkedMessageId] = useState(() => initialMessageId && findRequestedSession(resolvedInitialEntityId) ? initialMessageId : null)
-  const [detailsTarget, setDetailsTarget] = useState<'entity' | 'session' | 'message' | null>(() => linkedMessageId && isDesktop && linkedMessageDetails ? 'message' : null)
+  /** The Agent panel a conversation with one of the viewer's own Agents opens with on the desktop layout, when it was left open. */
+  const restingDetails = (entityId: string | null): DetailsTarget | null => isDesktop && entityId && agentPanelRemembered() && store.isOwnAgent(context, entityId) ? 'agent' : null
+  const [detailsTarget, setDetailsTarget] = useState<DetailsTarget | null>(() => linkedMessageId && isDesktop && linkedMessageDetails ? 'message' : restingDetails(resolvedInitialEntityId))
+  const [panelWorklog, setPanelWorklog] = useState<(WorklogDestination & { request: number; from: 'agent' | 'goal' }) | null>(null)
+  const [panelGoal, setPanelGoal] = useState<Goal | null>(null)
+  /** A text put into the composer of a session: each one mounts the conversation again, with the saved draft. */
+  const [prefill, setPrefill] = useState({ sessionId: '', request: 0 })
+  const share = useReceivedShare()
+  /** The share last asked about, and the session whose draft has it. */
+  const askedShare = useRef('')
+  const draftedShare = useRef<{ requestId: string; sessionId: string } | null>(null)
+  const [rotating, setRotating] = useState(false)
+  const [locateMessageId, setLocateMessageId] = useState<string | null>(null)
+  const [profile, setProfile] = useState<EntityInfoDialogParams | null>(null)
   const [detailMessageId, setDetailMessageId] = useState<string | null>(linkedMessageId)
+  const [detailWorklog, setDetailWorklog] = useState<(WorklogDestination & { request: number }) | null>(null)
   const showDetails = detailsTarget !== null
   const [entityListDrilldownPath, setEntityListDrilldownPath] = useState<string[]>([])
   const [entityListWidth, setEntityListWidth] = useState(ENTITY_LIST_DEFAULT_WIDTH)
@@ -257,47 +313,99 @@ function MessageHubContent({ initialEntityId, initialSessionId, initialMessageId
     return null
   }
   const selectedEntity = findProjectedEntity(selectedEntityId)
+  // An open entity that leaves the list (its contact and conversations were deleted) closes its view.
+  const [shownEntityId, setShownEntityId] = useState<string | null>(null)
+  if (selectedEntity && shownEntityId !== selectedEntity.id) setShownEntityId(selectedEntity.id)
+  if (!selectedEntity && selectedEntityId && shownEntityId === selectedEntityId && store.ownerStatus(context).phase === 'ready') {
+    setShownEntityId(null); setSelectedEntityId(null); setSelectedSessionId(null); setDetailsTarget(null); setShowSessionSidebar(false)
+    if (!isDesktop) setMobileView('entity-list')
+  }
   // Without a selected entity nothing is rendered, so no session may become
   // active (an empty entity id would otherwise return every session).
-  const sessions = useMemo(() => selectedEntityId ? store.sessions(context, selectedEntityId, archived ? 'archived' : 'active') : EMPTY_SESSIONS, [store, snapshot, selectedEntityId, archived, context.ownerDid, context.mode, context.viewerDid]) // eslint-disable-line react-hooks/exhaustive-deps
-  const activeSession = sessions.find(session => session.id === selectedSessionId) ?? (archived ? sessions[0] : selectedEntityId ? store.defaultSession(context, selectedEntityId) : null) ?? null
-  const messageReader = activeSession ? store.reader(context, activeSession.id) : EMPTY_READER
+  const sessions = useMemo(() => {
+    if (!selectedEntityId) return EMPTY_SESSIONS
+    const own = store.sessions(context, selectedEntityId, archived ? 'archived' : 'active')
+    const channels = archived ? EMPTY_SESSIONS : store.channelSessions(context, selectedEntityId)
+    return channels.length > 0 ? sortSessions([...own, ...channels], id => store.preferences(context, id)) : own
+  }, [store, snapshot, selectedEntityId, archived, context.ownerDid, context.mode, context.viewerDid]) // eslint-disable-line react-hooks/exhaustive-deps
+  const defaultSession = selectedEntityId ? store.defaultSession(context, selectedEntityId) : null
+  // An archived default shows once entering has restored it.
+  const activeSession = sessions.find(session => session.id === selectedSessionId) ?? (archived ? sessions[0] : defaultSession?.lifecycle === 'active' ? defaultSession : null) ?? null
+  const channel = !!activeSession && isChannelSession(context, activeSession)
+  const reading = activeSession ? readingContext(context, activeSession) : context
+  const messageReader = activeSession ? store.reader(reading, activeSession.id) : EMPTY_READER
   const entityDetail = selectedEntity ? store.entityDetail(context, selectedEntity.id) : null
   const confirmed = !!activeSession && writeConfirmations[activeSession.id] === JSON.stringify(activeSession.binding)
-  const access = activeSession ? store.access(context, activeSession, confirmed) : null
+  const access = !activeSession ? null : channel ? channelAccess : store.access(context, activeSession, confirmed)
   const canManage = context.mode === 'self' && context.viewerDid === context.ownerDid
   const activeSessionId = activeSession?.id ?? null
   const archivedSessions = selectedEntityId ? store.sessions(context, selectedEntityId, 'archived') : EMPTY_SESSIONS
   const otherSessionsUnread = selectedEntityId ? store.sessions(context, selectedEntityId).reduce((sum, session) => session.id === activeSessionId ? sum : sum + session.unreadCount, 0) : 0
-  useEffect(() => store.startSync(context, activeSessionId), [store, context.ownerDid, context.mode, context.viewerDid, activeSessionId]) // eslint-disable-line react-hooks/exhaustive-deps
+  const ownSessionId = channel ? null : activeSessionId
+  const peerDid = selectedEntity?.id
+  useEffect(() => store.startSync(context, ownSessionId, peerDid), [store, context.ownerDid, context.mode, context.viewerDid, ownSessionId, peerDid]) // eslint-disable-line react-hooks/exhaustive-deps
+  // A conversation on a channel is followed in the Agent's mailbox.
+  useEffect(() => channel ? store.startSync(reading, activeSessionId) : undefined, [store, channel, reading.ownerDid, reading.viewerDid, activeSessionId]) // eslint-disable-line react-hooks/exhaustive-deps
+  const selectedAgentId = canManage && selectedEntity?.type === 'agent' ? selectedEntity.id : null
+  // However the Agent was entered, its default and its conversations on channels are known.
+  useEffect(() => { if (selectedAgentId) void store.loadConversations(context, selectedAgentId) }, [store, context.ownerDid, context.viewerDid, context.mode, selectedAgentId]) // eslint-disable-line react-hooks/exhaustive-deps
   const selectedGroupId = selectedEntity?.type === 'group' ? selectedEntity.id : null
   useEffect(() => { if (selectedGroupId) void store.ensureGroup(context, selectedGroupId) }, [store, context.ownerDid, context.mode, context.viewerDid, selectedGroupId]) // eslint-disable-line react-hooks/exhaustive-deps
   const createReason = selectedEntity ? (() => {
     const choices = store.connections(context, selectedEntity.id)
-    return choices.some(choice => !creationReason(context, selectedEntity, store.policy(context, selectedEntity.id), choice.binding)) ? undefined : creationReason(context, selectedEntity, store.policy(context, selectedEntity.id), choices[0]?.binding)
+    return choices.some(choice => !creationReason(context, selectedEntity, choice.binding)) ? undefined : creationReason(context, selectedEntity, choices[0]?.binding)
   })() : undefined
-  const openCreate = (entityId: string | null = selectedEntityId) => {
+  const openCreate = () => {
+    const entity = selectedEntity
+    if (!entity) return
     const epoch = ++contextEpoch.current, trigger = document.activeElement
-    setDefaultSessionError(false)
-    void dialog.open({ title: t('messagehub.newSession'), size: 'sm', dismissible: false, renderBody: controls => <CreateSessionForm context={context} entityId={entityId} onCancel={() => { contextEpoch.current++; controls.close() }} onCreated={session => {
+    setDefaultSessionError(false); setDefaultSessionPending(false)
+    void dialog.open({ title: `${t('messagehub.newSession')}: ${entity.name}`, size: 'sm', presentation: 'page', dismissible: false, renderBody: controls => <CreateSessionForm context={context} entityId={entity.id} onCancel={() => { contextEpoch.current++; controls.close() }} onCreated={session => {
       controls.close()
       if (contextEpoch.current !== epoch) return
-      setSelectedEntityId(session.entityId); setSelectedSessionId(session.id); setArchived(false); setDetailsTarget(null); setMobileView('conversation')
+      setSelectedEntityId(session.entityId); setSelectedSessionId(session.id); setArchived(false); setDetailsTarget(restingDetails(session.entityId)); setMobileView('conversation')
+      // The touch layout's session list covers the conversation the new session opens in.
+      if (!isDesktop) setShowSessionSidebar(false)
     }} /> }).then(() => { if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus() })
   }
+  /** `/new` in a chat the viewer started with an Agent: a new chat becomes the default and opens; the text is not sent. */
+  const startNewChat = async (session: Session) => {
+    const epoch = ++contextEpoch.current
+    try {
+      if (sessionSource(session.id) === undefined) await loadSources([session.id])
+      if (typeof sessionSource(session.id) === 'string') { await store.send(context, session.id, { content: '/new', attachments: [] }, undefined); return }
+      const setDefault = await confirmDefaultChange(dialog, t, store, context, session.entityId)
+      const created = await store.create(context, { entityId: session.entityId, title: '', connection: 'native', setDefault })
+      if (contextEpoch.current !== epoch) return
+      setSelectedSessionId(created.id); setArchived(false); setDetailsTarget(restingDetails(created.entityId)); setMobileView('conversation')
+    } catch {
+      reportFailure(t('messagehub.newSession'), t('messagehub.operationFailed'))
+    }
+  }
+  const ownChat = !!activeSession && !channel && selectedAgentId !== null && activeSession.origin === 'manual' && activeSession.binding.kind === 'native' && access?.mode === 'read_write'
+  const commands = ownChat && typeof sessionSource(activeSession.id) !== 'string' ? { '/new': () => { void startNewChat(activeSession) } } : undefined
   const openManage = (session: Session) => {
     const epoch = contextEpoch.current, trigger = document.activeElement
-    void dialog.open({ title: `${t('messagehub.manageSession')}: ${store.title(context, session)}`, size: 'sm', dismissible: false, renderBody: controls => <ManageSessionForm context={context} session={session} onCancel={() => controls.close()} onDone={() => {
+    void dialog.open({ title: `${t('messagehub.manageSession')}: ${store.title(context, session)}`, size: 'sm', presentation: 'page', dismissible: false, renderBody: controls => <ManageSessionForm context={context} session={session} onCancel={() => controls.close()} onDone={action => {
       controls.close()
       if (contextEpoch.current !== epoch) return
-      if (session.id === activeSession?.id) { setSelectedSessionId(getDefaultSessionId(session.entityId)); setArchived(false); setDetailsTarget(null); setMobileView('conversation') }
+      if (session.id === activeSession?.id) {
+        const preferred = store.defaultSession(context, session.entityId)
+        const next = preferred?.lifecycle === 'active' ? preferred : latestActiveSession(store.sessions(context, session.entityId))
+        setSelectedSessionId(next?.id ?? null)
+        // An Agent's default deleted with nothing else to show: the main entry is entered again.
+        if (!next && action === 'delete' && session.entityId === selectedAgentId) resolveDefaultSession(session.entityId, epoch)
+        setArchived(false); setDetailsTarget(null); setMobileView('conversation')
+      }
     }} /> }).then(() => { if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus() })
   }
   const sidebarProps = {
-    onCreate: () => openCreate(), onManage: openManage, onToggleArchived: () => { contextEpoch.current++; setArchived(value => !value); setSelectedSessionId(null); setDetailsTarget(null); setDefaultSessionError(false) }, archived,
+    onCreate: openCreate, onManage: openManage, onToggleArchived: () => { contextEpoch.current++; setArchived(value => !value); setSelectedSessionId(null); setDetailsTarget(null); setDefaultSessionError(false); setDefaultSessionPending(false) }, archived,
     archivedCount: archivedSessions.length, archivedUnread: archivedSessions.reduce((sum, session) => sum + session.unreadCount, 0), canManage, creationReason: createReason, titleFor: (session: Session) => store.title(context, session),
-    statusFor: (session: Session) => store.runtimeFor(context, session.id).map(state => t(`messagehub.runtime.${state.status}`)).join(' · '),
-    badgeFor: (session: Session) => selectedEntity?.type === 'group' && store.groupSession(context, selectedEntity.id, session.id)?.hasGuests ? t('messagehub.group.hasGuests') : undefined,
+    manageable: (session: Session) => !isChannelSession(context, session),
+    statusFor: (session: Session) => store.runtimeFor(readingContext(context, session), session.id).map(state => t(`messagehub.runtime.${state.status}`)).join(' · '),
+    descriptionFor: (session: Session) => sessionDescription(session, store.preferences(context, session.id)) || (selectedEntity?.type === 'group' ? store.groupSession(context, selectedEntity.id, session.id)?.description ?? '' : ''),
+    badgeFor: (session: Session) => selectedAgentId && session.id === defaultSession?.id ? t('messagehub.defaultSession.badge') : selectedEntity?.type === 'group' && store.groupSession(context, selectedEntity.id, session.id)?.hasGuests ? t('messagehub.group.hasGuests') : undefined,
   }
 
   const handleSelectEntity = (
@@ -308,7 +416,7 @@ function MessageHubContent({ initialEntityId, initialSessionId, initialMessageId
       setSelectedSessionId(getDefaultSessionId(id))
       setDefaultSessionError(false)
       resolveDefaultSession(id, epoch)
-      setDetailsTarget(null)
+      setDetailsTarget(restingDetails(id))
       setShowSessionSidebar(false)
 
       if (!isDesktop) {
@@ -317,9 +425,36 @@ function MessageHubContent({ initialEntityId, initialSessionId, initialMessageId
     }
   )
 
+  /** Opens an entity on the session that saw its latest activity; its default session when it has none yet. */
+  const enterEntity = (id: string) => {
+    const epoch = ++contextEpoch.current
+    const latest = latestActiveSession(store.sessions(context, id, 'active'))
+    setArchived(false)
+    setSelectedEntityId(id)
+    setSelectedSessionId(latest?.id ?? null)
+    setDefaultSessionError(false)
+    setDefaultSessionPending(false)
+    if (!latest) resolveDefaultSession(id, epoch)
+    setDetailsTarget(restingDetails(id))
+    setShowSessionSidebar(false)
+    if (!isDesktop) setMobileView('conversation')
+  }
+
+  const openNewChat = () => {
+    const trigger = document.activeElement
+    const draft: NewChatDraft = { query: '', picked: null }
+    void dialog.open<NewChatTarget>({ title: t('messagehub.newChat'), size: 'sm', presentation: 'page', dismissible: false, renderBody: controls => <NewChatForm context={context} draft={draft} onCancel={() => controls.close()} onEnter={target => controls.close(target)} /> }).then((target) => {
+      if (!target) { if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus(); return }
+      if (!target.listed) store.addPeer(context, target.id, { name: target.name, type: target.type === 'agent' ? 'agent' : 'person' })
+      setSearchQuery('')
+      setFilter('all')
+      enterEntity(target.id)
+    })
+  }
+
   const openCreateGroup = (members: string[] = []) => {
     const trigger = document.activeElement
-    void dialog.open({ title: t('messagehub.group.create'), size: 'md', dismissible: false, renderBody: controls => <CreateGroupForm context={context} initialMembers={members} onCancel={() => controls.close()} onCreated={groupDid => {
+    void dialog.open({ title: t('messagehub.group.create'), size: 'md', presentation: 'page', dismissible: false, renderBody: controls => <CreateGroupForm context={context} initialMembers={members} onCancel={() => controls.close()} onCreated={groupDid => {
       controls.close()
       setSearchQuery('')
       setFilter(current => current === 'groups' || current === 'all' ? current : 'all')
@@ -345,23 +480,64 @@ function MessageHubContent({ initialEntityId, initialSessionId, initialMessageId
     setShowSessionSidebar(false)
   }, [])
 
+  // In a conversation with one of the viewer's own Agents the picture, the name and the subtitle all open the Agent panel.
   const handleOpenDetails = (target: 'entity' | 'session' = 'entity') => {
-    setDetailsTarget(target)
+    const agent = target === 'entity' && !!selectedEntityId && store.isOwnAgent(context, selectedEntityId)
+    setDetailsTarget(agent ? 'agent' : target)
+    if (agent && isDesktop) rememberAgentPanel(true)
     if (!isDesktop) setMobileView('details')
   }
 
-  const handleCloseDetails = useCallback(() => {
+  const handleCloseDetails = () => {
+    // What was opened from the Agent panel goes back the way it came.
+    if (detailsTarget === 'worklog') { setDetailsTarget(panelWorklog?.from ?? 'agent'); return }
+    if (detailsTarget === 'goal') { setDetailsTarget('goals'); return }
+    if (detailsTarget === 'goals') { setDetailsTarget('agent'); return }
     if (isDesktop) {
+      if (detailsTarget === 'agent') rememberAgentPanel(false)
       setDetailsTarget(null)
       return
     }
 
+    if (detailsTarget === 'agent') setDetailsTarget(null)
     setMobileView('conversation')
-  }, [isDesktop])
+  }
+
+  // Back of the phone's title row (and the system key): the details, then the session list, then the conversation.
+  const closeSessionSidebar = useCallback(() => setShowSessionSidebar(false), [])
+  useMobileBackHandler(isDesktop || mobileView === 'entity-list' ? null : mobileView === 'details' ? handleCloseDetails : showSessionSidebar ? closeSessionSidebar : handleBack)
+  const shown = isDesktop || mobileView !== 'entity-list'
+  const observed = context.mode === 'observe'
+  useAppPath(appPath('', { entityId: shown ? selectedEntityId : null, sessionId: shown ? selectedSessionId : null, ownerDid: observed ? context.ownerDid : null, mode: observed ? 'observe' : null }))
+
+  const toggleAgentPanel = () => {
+    if (AGENT_TARGETS.includes(detailsTarget)) { rememberAgentPanel(false); setDetailsTarget(null) }
+    else handleOpenDetails('entity')
+  }
+
+  /** A participant's profile: a details page on the touch layout, the system's entity info dialog on the desktop one. */
+  const openProfile = (did: string, name: string) => {
+    const entity = store.findEntity(context, did)
+    const type = entity?.type ?? 'person'
+    const params: EntityInfoDialogParams = { did, name: entity?.name ?? name, avatar: did === context.ownerDid ? identity.avatar ?? store.avatarOf(context, did) : store.avatarOf(context, did), kind: type === 'agent' ? 'agent' : type === 'group' ? 'group' : 'user', canMessage: canManage && did !== context.ownerDid && (Boolean(entity) || canOpenPeer(did)) }
+    if (!isDesktop) { setProfile(params); setDetailsTarget('profile'); setMobileView('details'); return }
+    const trigger = document.activeElement
+    void systemDialog.open(ENTITY_INFO_DIALOG_PATH, params).then((result) => {
+      if (result.action === 'message') messageProfile(result.person.did, result.person.name, result.person.kind === 'agent' ? 'agent' : type)
+      else if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus()
+    })
+  }
+  const profileContext = { selfAvatar: identity.avatar, openProfile }
+  const messageProfile = (did: string, name: string, type: Entity['type']) => {
+    if (!store.findEntity(context, did)) store.addPeer(context, did, { name, type: type === 'agent' ? 'agent' : 'person' })
+    handleSelectEntity(did)
+  }
 
   const handleSelectSession = (id: string) => {
-    contextEpoch.current++; setSelectedSessionId(id); setDefaultSessionError(false)
+    contextEpoch.current++; setSelectedSessionId(id); setDefaultSessionError(false); setDefaultSessionPending(false)
     if (detailsTarget === 'message') setDetailsTarget(null)
+    if (detailsTarget === 'worklog') setDetailsTarget(panelWorklog?.from ?? 'agent')
+    setLocateMessageId(null)
     if (!isDesktop) setShowSessionSidebar(false)
   }
 
@@ -396,86 +572,181 @@ function MessageHubContent({ initialEntityId, initialSessionId, initialMessageId
   const isResizingEntityList = entityListResizer.active
   const isResizingSessionSidebar = sessionSidebarResizer.active
 
-  const toOutgoing = (payload: ConversationComposerSubmitPayload): OutgoingPayload => ({ content: payload.content, signal: payload.signal, attachments: payload.attachments.map(({ file, relativePath, directory }) => ({ file, relativePath, directory })), ...(payload.relatesTo ? { relatesTo: payload.relatesTo } : {}), ...(payload.mentions ? { mentions: payload.mentions } : {}), ...(payload.machine ? { machine: payload.machine } : {}), ...(payload.voice ? { voice: payload.voice } : {}), ...(payload.localId ? { localId: payload.localId, submittedAt: payload.submittedAt } : {}) })
-  const handleSendMessage = async (payload: ConversationComposerSubmitPayload) => {
-    if (!activeSession || !selectedEntityId) throw Error('session_missing')
-    await store.send(context, activeSession.id, toOutgoing(payload), writeConfirmations[activeSession.id])
+  const openForward = (message: import('../../components/conversation/model/msgobj').MessageObject) => {
+    void dialog.open({ title: t('messagehub.forward.title'), size: 'sm', presentation: 'page', dismissible: false, renderBody: controls => <ForwardMessageForm context={context} message={message} confirmationFor={sessionId => writeConfirmations[sessionId]} onCancel={() => controls.close()} onDone={() => controls.close()} /> })
   }
-  const handleQueueChange = (queued: ConversationComposerSubmitPayload[]) => {
-    if (activeSession) store.stageOutgoing(context, activeSession.id, queued.map(toOutgoing))
-  }
-  const handleResend = async (message: import('./protocol/msgobj').MessageObject) => {
-    if (!activeSession) throw Error('session_missing')
-    await store.resend(context, activeSession.id, message, writeConfirmations[activeSession.id])
-  }
-  const openForward = (message: import('./protocol/msgobj').MessageObject) => {
-    void dialog.open({ title: t('messagehub.forward.title'), size: 'sm', dismissible: false, renderBody: controls => <ForwardMessageForm context={context} message={message} confirmationFor={sessionId => writeConfirmations[sessionId]} onCancel={() => controls.close()} onDone={() => controls.close()} /> })
-  }
-  const openMessageDetails = (message: import('./protocol/msgobj').MessageObject) => {
+  const openMessageDetails = (message: import('../../components/conversation/model/msgobj').MessageObject, worklog?: WorklogDestination) => {
     const id = messageObjId(message)
     if (!id) return
     setDetailMessageId(id)
+    setDetailWorklog(previous => worklog ? { ...worklog, request: (previous?.request ?? 0) + 1 } : null)
     setDetailsTarget('message')
     if (!isDesktop) setMobileView('details')
   }
+  const conversationKey = activeSession ? `${viewerSessionKey(context, activeSession.id)}${activeSession.id === prefill.sessionId ? `:${prefill.request}` : ''}` : selectedEntityId
   const conversationProps = {
-    onResend: handleResend,
     onOpenMessage: openMessageDetails,
-    focusMessageId: activeSession && activeSession.id === initialSessionId ? linkedMessageId : null,
+    focusMessageId: locateMessageId ?? (activeSession && activeSession.id === initialSessionId ? linkedMessageId : null),
+    agentPanel: selectedEntityId && store.isOwnAgent(context, selectedEntityId) ? { open: AGENT_TARGETS.includes(detailsTarget), onToggle: toggleAgentPanel } : undefined,
+    sendBlockedReason: rotating ? t('messagehub.agentPanel.newConversationPending') : undefined,
     onForward: openForward,
-    context, access, title: activeSession ? store.title(context, activeSession) : '', onCreate: () => openCreate(), creationReason: createReason,
+    context, confirmation: activeSession ? writeConfirmations[activeSession.id] : undefined, confirmed,
+    title: activeSession ? store.title(context, activeSession) : '', creationReason: createReason,
+    muted: activeSession ? store.preferences(context, activeSession.id).muted : false,
+    commands,
+    onToggleMute: canManage && !channel ? () => { void toggleMute() } : undefined,
+    onClearHistory: canManage && !channel ? () => { void clearHistory() } : undefined,
+    onOpenProfile: openProfile,
+    defaultSessionPending: defaultSessionPending && !activeSession,
     defaultSessionError, onRetryDefaultSession: () => { if (selectedEntityId) handleSelectEntity(selectedEntityId) },
-    historyStatus: activeSession ? store.historyStatus(context, activeSession.id) : 'ready' as const,
-    hasOlder: activeSession ? store.hasOlder(context, activeSession.id) : false,
-    onLoadOlder: () => activeSession ? store.loadOlder(context, activeSession.id) : Promise.resolve(false),
-    onVisibleMessages: (recordIds: string[]) => { if (activeSession) void store.markRead(context, activeSession.id, recordIds) },
+    onSent: (sessionId: string) => {
+      const drafted = draftedShare.current
+      if (drafted?.sessionId !== sessionId) return
+      draftedShare.current = null
+      standaloneFrame.settleShare(drafted.requestId, 'done')
+    },
     onOpenEntity: handleSelectEntity,
     onOpenSessionDetails: () => handleOpenDetails('session'), onOpenDetails: () => handleOpenDetails('entity'),
-    draft: activeSession ? store.draft(context, activeSession.id) : '',
-    draftAttachments: activeSession ? store.attachments(context, activeSession.id) : [],
-    onAttachmentsChange: (attachments: import('./conversation/input/attachmentDraft').ComposerAttachmentInput[]) => activeSession ? store.saveAttachments(context, activeSession.id, attachments) : undefined,
-    onDraftChange: (value: string) => { if (activeSession) return store.saveDraft(context, activeSession.id, value) },
-    showActions: activeSession ? store.preferences(context, activeSession.id).showActions : true,
   }
-  const detailsPane = detailsTarget === 'message' && activeSession && selectedEntity && detailMessageId ? <MessageDetails key={`${viewerSessionKey(context, activeSession.id)}:${detailMessageId}`} context={context} entityId={selectedEntity.id} sessionId={activeSession.id} messageId={detailMessageId} reader={messageReader} displayName={did => did === context.ownerDid ? t('messagehub.you') : store.findEntity(context, did)?.name ?? friendlyDidName(did, false)} onClose={handleCloseDetails} /> : detailsTarget === 'session' && activeSession && selectedEntity && access ? <SessionDetails key={viewerSessionKey(context, activeSession.id)} session={activeSession} entity={selectedEntity} context={context} access={access} showActions={conversationProps.showActions} onShowActions={async showActions => { await store.updatePreferences(context, activeSession.id, { showActions }) }} onClose={handleCloseDetails} onManage={() => openManage(activeSession)} onWrite={enabled => setWriteConfirmations(previous => ({ ...previous, [activeSession.id]: enabled ? JSON.stringify(activeSession.binding) : '' }))} /> : detailsTarget === 'entity' && entityDetail ? <EntityDetails entity={entityDetail} context={context} onClose={handleCloseDetails} onCreateGroup={canManage ? openCreateGroup : undefined} /> : null
+  // Pinning the entity's default session is enough to lift the entity and leaves its other sessions' order alone;
+  // unpinning and muting cover every session, as the entity is pinned while any of them is and muted while all are.
+  const pinTarget = (entityId: string) => {
+    const session = store.defaultSession(context, entityId)
+    return session && !isChannelSession(context, session) ? session : store.sessions(context, entityId)[0]
+  }
+  const updateEntityPreferences = async (entityIds: string[], patch: EntityPreferencePatch) => {
+    const targets = entityIds.flatMap(id => 'pinned' in patch && patch.pinned ? [pinTarget(id)].filter((session): session is Session => Boolean(session)) : store.sessions(context, id))
+    await Promise.all(targets.map(session => store.updatePreferences(context, session.id, patch)))
+  }
+  const sessionDetailsProps = activeSession && selectedEntity && access ? { session: activeSession, entity: selectedEntity, context, access, showActions: store.preferences(reading, activeSession.id).showActions, onShowActions: async (showActions: boolean) => { await store.updatePreferences(reading, activeSession.id, { showActions }) }, onClose: handleCloseDetails, onManage: () => openManage(activeSession), onWrite: (enabled: boolean) => setWriteConfirmations(previous => ({ ...previous, [activeSession.id]: enabled ? JSON.stringify(activeSession.binding) : '' })) } : null
+  const timeline = (messageReader as ConversationMessageReader).timeline ?? EMPTY_TIMELINE
+  const openPanelWorklog = (destination: WorklogDestination, from: 'agent' | 'goal') => {
+    setPanelWorklog(previous => ({ ...destination, from, request: (previous?.request ?? 0) + 1 }))
+    setDetailsTarget('worklog')
+    if (!isDesktop) setMobileView('details')
+  }
+  /** A goal is asked for in the default conversation with the Agent: its composer gets the beginning of the request. */
+  const startGoal = async (agentDid: string) => {
+    const epoch = ++contextEpoch.current
+    setDefaultSessionError(false); setDefaultSessionPending(false)
+    const session = await store.ensureDefaultSession(context, agentDid, { writable: true })
+    if (!session) throw Error('session_missing')
+    const text = t('messagehub.goals.newDraft')
+    const draft = store.draft(context, session.id)
+    if (!draft.includes(text.trim())) await store.saveDraft(context, session.id, draft.trim() ? `${draft.trimEnd()}\n${text}` : text)
+    if (contextEpoch.current !== epoch) return
+    openPrefilled(agentDid, session.id)
+  }
+  const openPrefilled = (entityId: string, sessionId: string) => {
+    setPrefill(previous => ({ sessionId, request: previous.request + 1 }))
+    setSelectedEntityId(entityId); setSelectedSessionId(sessionId); setArchived(false); setDetailsTarget(restingDetails(entityId)); setShowSessionSidebar(false); setMobileView('conversation')
+  }
+  /** What another App shared goes into the composer of whoever is picked; the user sends it. */
+  const draftShare = async (received: ShareRequest, entity: Entity) => {
+    const epoch = ++contextEpoch.current
+    setDefaultSessionError(false); setDefaultSessionPending(false)
+    const session = await store.ensureDefaultSession(context, entity.id, { writable: true })
+    if (!session) throw Error('session_missing')
+    const files = await readShareFiles(received)
+    const text = shareText(received), draft = store.draft(context, session.id).trimEnd()
+    if (text) await store.saveDraft(context, session.id, `${draft ? `${draft}\n` : ''}${text}\n`)
+    if (files.length) await store.saveAttachments(context, session.id, [...store.attachments(context, session.id), ...filesFromInputList(files)])
+    draftedShare.current = { requestId: received.requestId, sessionId: session.id }
+    if (contextEpoch.current === epoch) openPrefilled(entity.id, session.id)
+  }
+  useEffect(() => {
+    if (!share || !canManage || askedShare.current === share.requestId) return
+    askedShare.current = share.requestId
+    void dialog.open({ title: t('messagehub.share.title'), size: 'sm', presentation: 'page', dismissible: false, renderBody: controls => <ReceivedShareForm
+      context={context}
+      share={share}
+      onPick={entity => draftShare(share, entity)}
+      onClose={() => controls.close()}
+    /> })
+  }, [share, canManage]) // eslint-disable-line react-hooks/exhaustive-deps
+  const agentPane = AGENT_TARGETS.includes(detailsTarget) && entityDetail ? <AgentSessionPanel
+    key={activeSession ? viewerSessionKey(context, activeSession.id) : entityDetail.id}
+    entity={entityDetail} session={activeSession} context={context}
+    answering={!channel && conversationInputState(timeline, context.ownerDid).mode === 'answer'}
+    timeline={channel ? EMPTY_TIMELINE : timeline}
+    onClose={handleCloseDetails}
+    onEntityPreferences={canManage ? updateEntityPreferences : undefined}
+    onOpenWorklog={destination => openPanelWorklog(destination, 'agent')}
+    onOpenGoals={() => setDetailsTarget('goals')}
+    onLocateMessage={id => { setLocateMessageId(id); if (!isDesktop) setMobileView('conversation') }}
+    onForward={openForward}
+    onRotating={setRotating}
+    sessionDetails={sessionDetailsProps ? <SessionDetails key={viewerSessionKey(context, sessionDetailsProps.session.id)} {...sessionDetailsProps} embedded /> : null}
+    entityDetails={<EntityDetails entity={entityDetail} context={context} onClose={handleCloseDetails} onCreateGroup={canManage ? openCreateGroup : undefined} embedded />}
+  /> : null
+  const worklogPane = detailsTarget === 'worklog' && panelWorklog ? <section className="flex h-full flex-col bg-[color:var(--cp-surface)]" data-testid="agent-panel-worklog">
+    <header className="flex shrink-0 items-center justify-between border-b border-[color:var(--cp-border)] py-1 pl-4 pr-1"><h2 className="min-w-0 truncate text-sm font-medium">{panelWorklog.title}</h2><button type="button" className="flex min-h-11 min-w-11 items-center justify-center" aria-label={t('messagehub.close')} title={t('messagehub.close')} onClick={handleCloseDetails}><X size={18} /></button></header>
+    <AgentWorklog key={panelWorklog.request} initial={panelWorklog} onExit={handleCloseDetails} />
+  </section> : null
+  const overGoal = detailsTarget === 'worklog' && panelWorklog?.from === 'goal'
+  const goalPane = (detailsTarget === 'goal' || overGoal) && panelGoal && entityDetail ? <GoalConversation key={panelGoal.goal_id} agentDid={entityDetail.id} agentName={entityDetail.name} goalId={panelGoal.goal_id} title={panelGoal.title} viewerDid={context.viewerDid} active={!overGoal} onBack={handleCloseDetails} onOpenWorklog={destination => openPanelWorklog(destination, 'goal')} /> : null
+  const goalsPane = (detailsTarget === 'goals' || goalPane) && entityDetail ? <GoalList key={entityDetail.id} agentDid={entityDetail.id} active={detailsTarget === 'goals'} onBack={handleCloseDetails} onOpen={goal => { setPanelGoal(goal); setDetailsTarget('goal') }} onNew={() => startGoal(entityDetail.id)} /> : null
+  // What lies under the topmost pane stays mounted, so going back finds it as it was left.
+  const agentLayers = [['agent', agentPane], ['goals', goalsPane], ['goal', goalPane], ['worklog', worklogPane]] as const
+  const topLayer = agentLayers.findLast(([, pane]) => pane)?.[0]
+  const agentDetails = agentPane ? <div className="relative h-full" data-testid="agent-details">{agentLayers.map(([id, pane]) => pane ? <div key={id} className="absolute inset-0" hidden={id !== topLayer} inert={id !== topLayer}>{pane}</div> : null)}</div> : null
+  const detailsPane = agentDetails ?? (detailsTarget === 'profile' && profile ? <ProfileDetails key={profile.did} params={{ canMessage: true, ...profile }} onMessage={profile.canMessage === false ? undefined : person => messageProfile(person.did, person.name, person.kind === 'agent' ? 'agent' : 'person')} onClose={handleCloseDetails} /> : detailsTarget === 'message' && activeSession && selectedEntity && detailMessageId ? <MessageDetails key={`${viewerSessionKey(context, activeSession.id)}:${detailMessageId}`} context={reading} entityId={selectedEntity.id} sessionId={activeSession.id} messageId={detailMessageId} initialWorklog={detailWorklog ?? undefined} reader={messageReader} displayName={did => did === context.ownerDid ? t('messagehub.you') : store.findEntity(context, did)?.name ?? friendlyDidName(did, false)} onClose={handleCloseDetails} /> : detailsTarget === 'session' && sessionDetailsProps ? <SessionDetails key={viewerSessionKey(context, sessionDetailsProps.session.id)} {...sessionDetailsProps} /> : detailsTarget === 'entity' && entityDetail ? <EntityDetails entity={entityDetail} context={context} onClose={handleCloseDetails} onCreateGroup={canManage ? openCreateGroup : undefined} onEntityPreferences={canManage ? updateEntityPreferences : undefined} /> : null)
   const entityListExtras = { hasMore: store.hasMoreEntities(context), onLoadMore: () => store.loadMoreEntities(context), onCreateGroup: canManage ? () => openCreateGroup() : undefined }
-  const newSessionLabel = t('messagehub.newSession')
+  const newChatLabel = t('messagehub.newChat')
   const newGroupLabel = t('messagehub.group.create')
   const createItems: HeaderMenuItem[] = [
-    { key: 'session', label: newSessionLabel, icon: <MessageSquarePlus size={16} />, onSelect: () => openCreate(null), disabled: !canManage, testId: 'new-session' },
-    { key: 'group', label: newGroupLabel, icon: <Users size={16} />, onSelect: () => openCreateGroup(), disabled: !canManage, testId: 'new-group' },
-    { key: 'join', label: t('messagehub.group.joinGroup'), icon: <LogIn size={16} />, onSelect: () => { void openJoinGroup() }, disabled: !canManage, testId: 'join-group' },
+    { key: 'chat', label: newChatLabel, icon: <MessageSquarePlus size={16} />, menuIcon: 'new', onSelect: openNewChat, disabled: !canManage, testId: 'new-chat' },
+    { key: 'group', label: newGroupLabel, icon: <Users size={16} />, menuIcon: 'add', onSelect: () => openCreateGroup(), disabled: !canManage, testId: 'new-group' },
+    { key: 'join', label: t('messagehub.group.joinGroup'), icon: <LogIn size={16} />, menuIcon: 'link', onSelect: () => { void openJoinGroup() }, disabled: !canManage, testId: 'join-group' },
   ]
+  const reportFailure = (title: string, body: string) => {
+    if (contextActive.current) void dialog.open({
+      title, size: 'sm',
+      renderBody: () => <p role="alert" className="text-sm">{body}</p>,
+      renderActions: controls => <button type="button" className={hubButtonClass} onClick={() => controls.close()}>{t('messagehub.close')}</button>,
+    })
+  }
+  const toggleMute = async () => {
+    if (!activeSession || !canManage) return
+    const muted = store.preferences(context, activeSession.id).muted
+    try {
+      await store.updatePreferences(context, activeSession.id, { muted: !muted })
+    } catch {
+      reportFailure(t(muted ? 'messagehub.unmute' : 'messagehub.mute'), t('messagehub.sessionMenu.failed'))
+    }
+  }
+  const clearHistory = async () => {
+    const session = activeSession
+    if (!session || !canManage) return
+    const title = t('messagehub.sessionMenu.clearHistory')
+    if (!await confirmGroupAction(dialog, t, { title, body: t('messagehub.sessionMenu.clearHistoryConfirm', undefined, { name: store.title(context, session) }), confirm: title })) return
+    try {
+      await store.clearHistory(context, session.id)
+    } catch {
+      reportFailure(title, t('messagehub.sessionMenu.failed'))
+    }
+  }
   const markAllRead = async () => {
     if (!canManage || markingAllRead) return
     setMarkingAllRead(true)
     try {
       await store.markAllRead(context)
     } catch {
-      if (contextActive.current) void dialog.open({
-        title: t('messagehub.header.markAllRead'), size: 'sm',
-        renderBody: () => <p role="alert" className="text-sm">{t('messagehub.header.markAllReadFailed')}</p>,
-        renderActions: controls => <button type="button" className={hubButtonClass} onClick={() => controls.close()}>{t('messagehub.close')}</button>,
-      })
+      reportFailure(t('messagehub.header.markAllRead'), t('messagehub.header.markAllReadFailed'))
     } finally {
       if (contextActive.current) setMarkingAllRead(false)
     }
   }
   const moreItems: HeaderMenuItem[] = [
-    ...(canManage ? [{ key: 'mark-all-read', label: t(markingAllRead ? 'messagehub.header.markingAllRead' : 'messagehub.header.markAllRead'), icon: <CheckCheck size={16} />, onSelect: () => { void markAllRead() }, disabled: markingAllRead || !networkOnline || (!store.hasMoreEntities(context) && !store.sessions(context).some(session => session.unreadCount > 0)), testId: 'mark-all-read' }] : []),
-    ...(onHome ? [{ key: 'home', label: t('messagehub.home', 'Back to desktop'), icon: <House size={16} />, onSelect: onHome, testId: 'messagehub-home' }] : []),
-    ...(mediaHost ? [{ key: 'media', label: t('messagehub.media.settings', 'Media settings'), icon: <ImagePlay size={16} />, onSelect: () => mediaHost.openSettings(), testId: 'media-settings' }] : []),
+    ...(canManage ? [{ key: 'mark-all-read', label: t(markingAllRead ? 'messagehub.header.markingAllRead' : 'messagehub.header.markAllRead'), icon: <CheckCheck size={16} />, menuIcon: 'check', onSelect: () => { void markAllRead() }, disabled: markingAllRead || (!store.hasMoreEntities(context) && !store.sessions(context).some(session => session.unreadCount > 0)), testId: 'mark-all-read' }] : []),
+    // On a phone the title row's minimize leads to the desktop.
+    ...(onHome && isDesktop ? [{ key: 'home', label: t('messagehub.home', 'Back to desktop'), icon: <House size={16} />, onSelect: onHome, testId: 'messagehub-home' }] : []),
+    ...(mediaHost ? [{ key: 'media', label: t('messagehub.media.settings', 'Media settings'), icon: <ImagePlay size={16} />, menuIcon: 'settings', onSelect: () => mediaHost.openSettings(), testId: 'media-settings' }] : []),
     ...(isDesktop ? [{ key: 'collapse', label: t('messagehub.collapseEntityList', 'Collapse entity list'), icon: <PanelLeftClose size={16} />, onSelect: handleCollapseEntityList, testId: 'collapse-entity-list' }] : []),
   ]
   const ownerStatus = store.ownerStatus(context)
   const refreshing = ownerStatus.phase === 'ready' && ownerStatus.refreshing
-  const syncStatus = !networkOnline ? t('messagehub.sync.offline') : refreshing ? t('states.loading') : store.syncStatus(context) === 'connecting' ? t('messagehub.sync.connecting') : undefined
-  // Pinning the entity's default session is enough to lift the entity and leaves its other sessions' order alone;
-  // unpinning and muting cover every session, as the entity is pinned while any of them is and muted while all are.
-  const updateEntityPreferences = async (entityIds: string[], patch: EntityPreferencePatch) => {
-    const targets = entityIds.flatMap(id => 'pinned' in patch && patch.pinned ? [store.defaultSession(context, id) ?? store.sessions(context, id)[0]].filter((session): session is Session => Boolean(session)) : store.sessions(context, id))
-    await Promise.all(targets.map(session => store.updatePreferences(context, session.id, patch)))
-  }
+  const syncStatus = !zoneReachable ? t('messagehub.sync.offline') : refreshing ? t('states.loading') : store.syncStatus(context) === 'connecting' ? t('messagehub.sync.connecting') : undefined
   const entityListHeader = {
     identity, syncStatus, createItems, moreItems,
     onEntityPreferences: canManage ? updateEntityPreferences : undefined,
@@ -483,17 +754,20 @@ function MessageHubContent({ initialEntityId, initialSessionId, initialMessageId
   }
   const conversationSpace = layoutWidth - (isEntityListCollapsed ? ENTITY_LIST_COLLAPSED_WIDTH : entityListWidth)
   const sessionSidebarInline = conversationSpace - sessionSidebarWidth >= CONVERSATION_MIN_READING_WIDTH
-  const detailsWidth = detailsTarget === 'message' ? 640 : DETAILS_PANEL_WIDTH
+  const detailsWidth = detailsTarget === 'message' || detailsTarget === 'worklog' || detailsTarget === 'goal' ? 640 : detailsTarget === 'agent' || detailsTarget === 'goals' ? AGENT_PANEL_WIDTH : DETAILS_PANEL_WIDTH
   const detailsInline = conversationSpace - (showSessionSidebar && sessionSidebarInline ? sessionSidebarWidth : 0) - detailsWidth >= CONVERSATION_MIN_READING_WIDTH
   const closeDesktopDrawer = (event: React.KeyboardEvent) => {
     if (event.key !== 'Escape' || event.defaultPrevented) return
-    if (showDetails && !detailsInline) { event.preventDefault(); setDetailsTarget(null) }
+    if (showDetails && !detailsInline) { event.preventDefault(); handleCloseDetails() }
     else if (showSessionSidebar && !sessionSidebarInline) { event.preventDefault(); setShowSessionSidebar(false) }
   }
 
+  // On the touch layout a swipe to the right over the Agent panel goes back to the conversation, over its goals one step back.
+  const panelSwipe = useSwipe({ onRight: !isDesktop && (detailsTarget === 'agent' || detailsTarget === 'goals' || detailsTarget === 'goal') ? handleCloseDetails : undefined })
+
   const desktopSessionSidebarPane = showSessionSidebar && !sessionSidebarInline ? (
     <>
-      <div className="absolute inset-0 z-30" style={{ background: 'rgba(15, 23, 42, 0.18)' }} onClick={() => setShowSessionSidebar(false)} />
+      <div className="absolute inset-0 z-30" style={{ background: 'color-mix(in srgb, var(--cp-shadow) 22%, transparent)' }} onClick={() => setShowSessionSidebar(false)} />
       <div
         className="absolute inset-y-0 left-0 z-40"
         style={{
@@ -552,6 +826,7 @@ function MessageHubContent({ initialEntityId, initialSessionId, initialMessageId
 
   if (!isDesktop) {
     return (
+      <HubProfileContext.Provider value={profileContext}>
       <div className="relative h-full w-full" style={{ background: 'var(--cp-bg)', zIndex: 1 }}>
         {mobileView === 'entity-list' ? (
           <EntityList
@@ -569,6 +844,7 @@ function MessageHubContent({ initialEntityId, initialSessionId, initialMessageId
             onSelectEntity={handleSelectEntity}
             onFilterChange={setFilter}
             onSearchChange={setSearchQuery}
+            phone
           />
         ) : null}
 
@@ -576,29 +852,27 @@ function MessageHubContent({ initialEntityId, initialSessionId, initialMessageId
           <div className="relative h-full" inert={mobileView === 'details' && !!detailsPane}>
             <ConversationView
               {...conversationProps}
-              key={activeSession ? viewerSessionKey(context, activeSession.id) : selectedEntityId}
+              key={conversationKey}
               entity={selectedEntity}
               session={activeSession}
-              messageReader={messageReader}
-              selfDid={context.ownerDid}
-              onBack={handleBack}
-              onOpenSessionSidebar={() => setShowSessionSidebar(true)}
-              onSendMessage={handleSendMessage}
-              onQueueChange={handleQueueChange}
-              sessionCount={sessions.length}
+              onOpenSessionSidebar={() => setShowSessionSidebar(value => !value)}
               otherSessionsUnread={otherSessionsUnread}
+              isSessionSidebarOpen={showSessionSidebar}
+              phone
+              covered={mobileView === 'details' && !!detailsPane}
             />
 
             {showSessionSidebar ? (
               <>
                 <div
                   className="absolute inset-0 z-40"
-                  style={{ background: 'rgba(0,0,0,0.3)' }}
+                  style={{ background: 'color-mix(in srgb, var(--cp-shadow) 30%, transparent)' }}
                   onClick={() => setShowSessionSidebar(false)}
                 />
+                {/* Under the title row, whose list button closes it again. */}
                 <div
-                  className="absolute bottom-0 left-0 top-0 z-50"
-                  style={{ width: 280 }}
+                  className="absolute left-0 z-50"
+                  style={{ width: 280, top: INSET_TOP, bottom: 0, paddingBottom: insetBottom, background: 'var(--cp-surface)' }}
                 >
                   <SessionSidebar
           {...sidebarProps}
@@ -614,15 +888,17 @@ function MessageHubContent({ initialEntityId, initialSessionId, initialMessageId
         ) : null}
 
         {mobileView === 'details' && detailsPane ? (
-          <div className="absolute inset-0 z-50 h-full">
+          <div className="absolute inset-x-0 bottom-0 z-50" style={{ top: INSET_TOP, paddingBottom: insetBottom, background: 'var(--cp-surface-opaque)' }} data-testid="mobile-details" {...panelSwipe}>
             {detailsPane}
           </div>
         ) : null}
       </div>
+      </HubProfileContext.Provider>
     )
   }
 
   return (
+    <HubProfileContext.Provider value={profileContext}>
     <div
       ref={desktopLayoutRef}
       className="relative flex h-full w-full"
@@ -642,25 +918,15 @@ function MessageHubContent({ initialEntityId, initialSessionId, initialMessageId
           maxWidth: isEntityListCollapsed ? ENTITY_LIST_COLLAPSED_WIDTH : ENTITY_LIST_MAX_WIDTH,
           borderRight: '1px solid var(--cp-border)',
           background: 'var(--cp-surface)',
-          transition: isResizingEntityList ? 'none' : 'width 220ms var(--cp-ease-emphasis)',
         }}
       >
         {isEntityListCollapsed ? (
-          <div
-            className="flex h-full flex-col items-center gap-3 px-2 py-4"
-            style={{
-              background:
-                'linear-gradient(180deg, color-mix(in srgb, var(--cp-surface) 96%, transparent), color-mix(in srgb, var(--cp-surface-2) 94%, transparent))',
-            }}
-          >
+          <div className="flex h-full flex-col items-center gap-3 px-2 py-4">
             <button
               type="button"
               onClick={handleExpandEntityList}
-              className="flex h-10 w-10 items-center justify-center rounded-2xl"
-              style={{
-                color: 'var(--cp-accent)',
-                background: 'color-mix(in srgb, var(--cp-accent) 12%, transparent)',
-              }}
+              className="flex h-10 w-10 items-center justify-center rounded-lg transition-colors hover:bg-[color:color-mix(in_srgb,var(--cp-text)_6%,transparent)] hover:text-[color:var(--cp-text)]"
+              style={{ color: 'var(--cp-muted)' }}
               aria-label={t('messagehub.expandEntityList', 'Expand entity list')}
               title={t('messagehub.expandEntityList', 'Expand entity list')}
             >
@@ -671,7 +937,7 @@ function MessageHubContent({ initialEntityId, initialSessionId, initialMessageId
               style={{ color: 'var(--cp-muted)' }}
             >
               <span
-                className="text-[11px] font-semibold uppercase tracking-[0.24em]"
+                className="text-[13px] font-medium"
                 style={{ writingMode: 'vertical-rl', textOrientation: 'mixed' }}
               >
                 {t('messagehub.entitiesShort', 'Entities')}
@@ -711,42 +977,26 @@ function MessageHubContent({ initialEntityId, initialSessionId, initialMessageId
         {selectedEntity ? (
           <ConversationView
               {...conversationProps}
-              key={activeSession ? viewerSessionKey(context, activeSession.id) : selectedEntityId}
+              key={conversationKey}
             entity={selectedEntity}
             session={activeSession}
-            messageReader={messageReader}
-            selfDid={context.ownerDid}
-            onBack={handleBack}
             onOpenSessionSidebar={() => setShowSessionSidebar((prev) => !prev)}
-            onSendMessage={handleSendMessage}
-            onQueueChange={handleQueueChange}
-            sessionCount={sessions.length}
             otherSessionsUnread={otherSessionsUnread}
             leadingPane={desktopSessionSidebarPane}
             isSessionSidebarOpen={showSessionSidebar}
           />
         ) : (
-          <EmptyConversation action={<div className="flex flex-wrap justify-center gap-2"><button className={`${hubButtonClass} flex items-center gap-2`} type="button" disabled={!canManage} onClick={() => openCreate(null)}><SquarePen size={16} />{newSessionLabel}</button><button className={`${hubButtonClass} flex items-center gap-2`} type="button" disabled={!canManage} onClick={() => openCreateGroup()}><Users size={16} />{newGroupLabel}</button></div>} />
+          <EmptyConversation action={<div className="flex flex-wrap justify-center gap-2"><button className={`${hubButtonClass} flex items-center gap-2`} type="button" disabled={!canManage} onClick={openNewChat}><SquarePen size={16} />{newChatLabel}</button><button className={`${hubButtonClass} flex items-center gap-2`} type="button" disabled={!canManage} onClick={() => openCreateGroup()}><Users size={16} />{newGroupLabel}</button></div>} />
         )}
       </div>
 
-      {showDetails && entityDetail && detailsInline ? (
-        <div
-          className="h-full flex-shrink-0"
-          style={{
-            width: detailsWidth,
-            borderLeft: '1px solid var(--cp-border)',
-          }}
-        >
-          {detailsPane}
-        </div>
-      ) : null}
-      {showDetails && entityDetail && !detailsInline ? (
+      {/* One element for both placements, so a pane that changes width (a work log opened from the Agent panel) is not mounted again. */}
+      {showDetails && entityDetail ? (
         <>
-          <div className="absolute inset-0 z-40" style={{ background: 'rgba(15, 23, 42, 0.18)' }} onClick={handleCloseDetails} />
+          {detailsInline ? null : <div className="absolute inset-0 z-40" style={{ background: 'color-mix(in srgb, var(--cp-shadow) 22%, transparent)' }} onClick={handleCloseDetails} />}
           <div
-            className="absolute inset-y-0 right-0 z-50"
-            style={{
+            className={detailsInline ? 'h-full flex-shrink-0' : 'absolute inset-y-0 right-0 z-50'}
+            style={detailsInline ? { width: detailsWidth, borderLeft: '1px solid var(--cp-border)' } : {
               width: detailsWidth,
               maxWidth: '90%',
               borderLeft: '1px solid var(--cp-border)',
@@ -759,7 +1009,25 @@ function MessageHubContent({ initialEntityId, initialSessionId, initialMessageId
         </>
       ) : null}
     </div>
+    </HubProfileContext.Provider>
   )
+}
+
+/** Who gets what another App shared. Gone when a later share takes its place. */
+function ReceivedShareForm({ context, share, onPick, onClose }: { context: MessageHubContext; share: ShareRequest; onPick: (entity: Entity) => Promise<void>; onClose: () => void }) {
+  const { t } = useI18n()
+  const current = useReceivedShare()
+  const gone = current?.requestId !== share.requestId
+  const close = useRef(onClose)
+  useEffect(() => { if (gone) close.current() }, [gone])
+  return <PickEntityForm
+    context={context}
+    preview={shareSummary(t, share)}
+    pendingLabel={t('messagehub.share.preparing')}
+    failure={(error, entity) => shareErrorText(t, error) ?? t('messagehub.share.failed', undefined, { name: entity.name })}
+    onPick={async entity => { await onPick(entity); onClose() }}
+    onCancel={() => { standaloneFrame.settleShare(share.requestId, 'canceled'); onClose() }}
+  />
 }
 
 function EmptyConversation({ action }: { action?: React.ReactNode }) {
@@ -814,19 +1082,18 @@ function PaneSplitter({ label, active, disabled = false, value, min, max, onPoin
         marginRight: -(PANEL_SPLITTER_WIDTH / 2),
         cursor: disabled ? 'default' : 'col-resize',
         pointerEvents: disabled ? 'none' : undefined,
-        background: active ? 'color-mix(in srgb, var(--cp-accent) 8%, transparent)' : 'transparent',
+        background: 'transparent',
         zIndex: 10,
         touchAction: 'none',
       }}
     >
       <span
-        className="pointer-events-none absolute inset-y-0 left-1/2 -translate-x-1/2 rounded-full transition-all duration-150"
+        className="pointer-events-none absolute left-1/2 w-px rounded-full transition-[transform,background-color] duration-150"
         style={{
-          width: active ? 3 : 1,
-          top: 18,
-          bottom: 18,
-          background: active ? 'var(--cp-accent)' : 'color-mix(in srgb, var(--cp-border) 92%, transparent)',
-          boxShadow: active ? '0 0 0 4px color-mix(in srgb, var(--cp-accent) 12%, transparent)' : 'none',
+          top: 16,
+          bottom: 16,
+          transform: `translateX(-50%) scaleX(${active ? 3 : 1})`,
+          background: active ? 'var(--cp-accent)' : 'var(--cp-border)',
         }}
       />
     </div>

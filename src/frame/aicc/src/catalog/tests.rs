@@ -14,7 +14,6 @@ fn model_driver(id: &str, models: Value, patterns: Value) -> Value {
         "schema_version": 2,
         "schema_revision": 0,
         "model_driver_id": id,
-        "revision_seq": 7,
         "required_features": [],
         "models": models,
         "patterns": patterns,
@@ -31,7 +30,6 @@ fn provider_rules() -> Value {
         "format": PROVIDER_RULES_FORMAT,
         "schema_version": 1,
         "schema_revision": 0,
-        "revision_seq": 9,
         "provider_profile_id": "openai",
         "model_driver_overrides": {"ark-gpt-special": "openai/gpt-special"},
         "models": [{
@@ -51,18 +49,6 @@ fn provider_rules() -> Value {
             "match": "*",
             "exclude": true
         }],
-        "model_pricing": [{
-            "match": "gpt-*",
-            "pricing": {
-                "currency": "USD",
-                "unit": "request",
-                "amount": 1.0,
-                "rules": [{
-                    "when": {"/quality": "high"},
-                    "amount": 2.0
-                }]
-            }
-        }],
         "variants": [{
             "model_driver": "openai",
             "variant": "reasoning.high",
@@ -77,14 +63,13 @@ fn known_providers() -> Value {
         "format": KNOWN_PROVIDER_FORMAT,
         "schema_version": 1,
         "schema_revision": 0,
-        "revision_seq": 11,
         "catalog_id": "builtin",
         "providers": [{
             "provider_profile_id": "openai",
             "display_name": "OpenAI",
             "base_url": "https://api.openai.com",
             "protocol_adapter_id": "openai-responses",
-            "discovery_behavior_id": "openai-models",
+            "discovery_behavior_id": "standard-models",
             "provider_rules_id": "openai",
             "credential": {"kind": "bearer"},
             "connection": {
@@ -135,8 +120,8 @@ fn current_file_set_builds_immutable_indexes_and_deterministic_snapshot() {
 
     assert_eq!(first.target_revision_seq(), 42);
     assert_eq!(
-        first.model_driver("openai").unwrap().revision_seq,
-        second.model_driver("openai").unwrap().revision_seq
+        first.model_driver("openai").unwrap(),
+        second.model_driver("openai").unwrap()
     );
     assert_eq!(
         first.known_provider("openai"),
@@ -306,7 +291,6 @@ fn known_provider_enumeration_is_read_only_and_sorted_by_profile_id() {
             "format": KNOWN_PROVIDER_FORMAT,
             "schema_version": 1,
             "schema_revision": 0,
-            "revision_seq": 11,
             "catalog_id": catalog_id,
             "providers": [{
                 "provider_profile_id": provider_profile_id,
@@ -357,8 +341,6 @@ fn provider_exact_and_ordered_pattern_indexes_preserve_actions() {
     assert_eq!(pattern.action.operations["llm"], "responses.create");
     let high_quality = BTreeMap::from([("/quality".to_owned(), json!("high"))]);
     assert_eq!(pattern.matching_request_rules(&high_quality).len(), 1);
-    assert_eq!(pattern.price_for(&high_quality), Some(2.0));
-    assert_eq!(pattern.price_for(&MatchContext::new()), Some(1.0));
     let variant_context = BTreeMap::from([("provider_model_id".to_owned(), json!("gpt-5-new"))]);
     assert_eq!(
         snapshot
@@ -385,11 +367,23 @@ fn provider_exact_and_ordered_pattern_indexes_preserve_actions() {
 #[test]
 fn schema_revision_required_features_and_references_are_validated() {
     let mut unsupported_schema = model_driver("openai", json!([]), json!([]));
-    unsupported_schema["schema_revision"] = json!(2);
+    unsupported_schema["schema_revision"] = json!(3);
     assert!(matches!(
         build(vec![file(CatalogKind::ModelDriver, unsupported_schema)]),
         Err(CatalogBuildError::UnsupportedSchema { .. })
     ));
+
+    let mut family = model_driver("openai", json!([]), json!([]));
+    family["protocol_family_id"] = json!("openai");
+    assert!(matches!(
+        build(vec![file(CatalogKind::ModelDriver, family.clone())]),
+        Err(CatalogBuildError::InvalidValue { field, .. }) if field == "schema_revision"
+    ));
+    family["schema_revision"] = json!(2);
+    let snapshot = build(vec![file(CatalogKind::ModelDriver, family.clone())]).unwrap();
+    assert_eq!(snapshot.model_protocol_family("openai"), Some("openai"));
+    family["protocol_family_id"] = json!("Open AI");
+    assert!(build(vec![file(CatalogKind::ModelDriver, family)]).is_err());
 
     let mut revision_zero_variant_options = model_driver("openai", json!([]), json!([]));
     revision_zero_variant_options["variants"] = json!([{
@@ -423,20 +417,6 @@ fn schema_revision_required_features_and_references_are_validated() {
         &options,
     )
     .unwrap();
-
-    let future_revision = model_driver("openai", json!([]), json!([]));
-    assert!(matches!(
-        CatalogSnapshot::from_current_files(
-            6,
-            vec![file(CatalogKind::ModelDriver, future_revision)],
-            &CatalogBuildOptions::default(),
-        ),
-        Err(CatalogBuildError::RevisionAheadOfSnapshot {
-            revision_seq: 7,
-            target_revision_seq: 6,
-            ..
-        })
-    ));
 
     let mut revision_zero_static_inventory = provider_rules();
     revision_zero_static_inventory["static_inventory_models"] = json!(["gpt-special"]);
@@ -499,26 +479,66 @@ fn schema_revision_required_features_and_references_are_validated() {
         vec!["claude-special".to_owned()]
     );
 
-    let mut revision_zero_custom_adapters = provider_rules();
-    revision_zero_custom_adapters["custom_provider_adapters"] = json!(["openai-responses"]);
+    let mut custom_adapters = provider_rules();
+    custom_adapters["schema_revision"] = json!(1);
+    custom_adapters["custom_provider_adapters"] = json!(["openai-responses"]);
     let mut files = complete_files();
-    files[1] = file(CatalogKind::ProviderRules, revision_zero_custom_adapters);
+    files[1] = file(CatalogKind::ProviderRules, custom_adapters);
+    assert!(build(files).is_err());
+
+    let known_with = |revision: u64, edit: &dyn Fn(&mut Value)| {
+        let mut known = known_providers();
+        known["schema_revision"] = json!(revision);
+        edit(&mut known["providers"][0]);
+        let mut files = complete_files();
+        files[0] = file(CatalogKind::KnownProvider, known);
+        build(files)
+    };
+    let client_base = |provider: &mut Value| {
+        provider["protocol_adapter_base_url"] = json!("{origin}/v1");
+        provider["extra_protocol_adapters"] =
+            json!([{"id": "claude-messages", "base_url": "{origin}"}]);
+    };
     assert!(matches!(
-        build(files),
+        known_with(2, &client_base),
         Err(CatalogBuildError::InvalidValue { field, .. }) if field == "schema_revision"
     ));
-
-    let mut duplicate_custom_adapters = provider_rules();
-    duplicate_custom_adapters["schema_revision"] = json!(1);
-    duplicate_custom_adapters["custom_provider_adapters"] =
-        json!(["openai-responses", "openai-responses"]);
-    let mut files = complete_files();
-    files[1] = file(CatalogKind::ProviderRules, duplicate_custom_adapters);
+    let snapshot = known_with(3, &client_base).unwrap();
+    let provider = snapshot.known_provider("openai").unwrap();
+    assert_eq!(provider.protocol_adapter_base_url.as_deref(), Some("{origin}/v1"));
+    assert_eq!(
+        provider.extra_protocol_adapters[0].base_url.as_deref(),
+        Some("{origin}")
+    );
+    for template in ["/v1", "{base}?x=1", "ftp://host", "{base}/{origin}", "{host}/v1"] {
+        assert!(
+            known_with(3, &|provider: &mut Value| {
+                provider["protocol_adapter_base_url"] = json!(template)
+            })
+            .is_err(),
+            "{template}"
+        );
+    }
+    let optional = |provider: &mut Value| {
+        provider["credential"] = json!({"kind": "bearer", "required": false});
+    };
     assert!(matches!(
-        build(files),
-        Err(CatalogBuildError::InvalidValue { field, .. })
-            if field == "custom_provider_adapters"
+        known_with(2, &optional),
+        Err(CatalogBuildError::InvalidValue { field, .. }) if field == "schema_revision"
     ));
+    assert!(!known_with(3, &optional)
+        .unwrap()
+        .known_provider("openai")
+        .unwrap()
+        .credential
+        .required);
+    assert!(known_with(3, &|provider: &mut Value| {
+        provider["extra_protocol_adapters"] = json!([{
+            "id": "claude-messages",
+            "credential": {"kind": "named_header", "header_name": "x-api-key", "required": false}
+        }]);
+    })
+    .is_err());
 
     let mut missing_driver_rules = provider_rules();
     missing_driver_rules["model_driver_overrides"] = json!({});
@@ -729,34 +749,26 @@ fn provider_identity_matching_examples_and_boundaries() {
 }
 
 #[test]
-fn exchange_rates_are_effective_only_inside_their_validity_window() {
+fn catalogs_carry_no_exchange_rates_or_static_prices() {
     let mut files = complete_files();
     let mut known = known_providers();
     known["exchange_rates"] = json!({"source_url":"https://rates.example/2026-09-25", "observed_at_ms":100, "expires_at_ms":200, "usd_per_unit":{"CNY":0.14}});
     files[0] = file(CatalogKind::KnownProvider, known);
-    let catalog = build(files).unwrap();
-    assert_eq!(
-        catalog
-            .cost_in_usd(buckyos_api::Money::new(1.0, "CNY"), 150)
-            .unwrap()
-            .amount,
-        0.14
-    );
-    for time in [99, 200, 201] {
-        assert!(catalog
-            .cost_in_usd(buckyos_api::Money::new(1.0, "CNY"), time)
-            .is_none());
-    }
-    assert!(catalog
-        .cost_in_usd(buckyos_api::Money::new(1.0, "EUR"), 150)
-        .is_none());
-    assert_eq!(
-        catalog
-            .cost_in_usd(buckyos_api::Money::new(1.0, "USD"), 201)
-            .unwrap()
-            .amount,
-        1.0
-    );
+    assert!(matches!(build(files), Err(CatalogBuildError::InvalidJson { .. })));
+    let mut rules = provider_rules();
+    rules["model_pricing"] =
+        json!([{"id":"gpt-special","pricing":{"currency":"USD","unit":"request","amount":0.25}}]);
+    let mut files = complete_files();
+    let position = files
+        .iter()
+        .position(|file| file.kind == CatalogKind::ProviderRules)
+        .unwrap();
+    files[position] = file(CatalogKind::ProviderRules, rules.clone());
+    assert!(matches!(build(files), Err(CatalogBuildError::InvalidJson { .. })));
+    assert!(build(complete_files())
+        .unwrap()
+        .with_instance_catalog("one", &rules)
+        .is_err());
 }
 
 #[test]
@@ -781,31 +793,22 @@ fn removed_provider_fields_and_nested_invalid_prices_are_rejected() {
 }
 
 #[test]
-fn output_price_ratios_allow_500_and_require_explanations_above_it() {
-    for output in [205.28, 500.0, 501.0] {
+fn output_price_ratios_do_not_require_explanations() {
+    for output in [205.28, 500.0, 501.0, 971.43, 10000.0] {
         for value in [
             json!({"currency":"USD","input_token":1.0,"output_token":output}),
             json!({"currency":"USD","input_token":1.0,"tiers":{"dimension":"input_tokens","steps":[{"output_token":output}]}}),
             json!({"currency":"USD","input_token":1.0,"time_windows":[{"from":"00:00","to":"12:00","output_token":output}]}),
             json!({"currency":"USD","input_token":1.0,"rules":[{"when":{},"amount":0.0,"output_token":output}]}),
         ] {
-            let mut price: Pricing = serde_json::from_value(value).unwrap();
-            let result = validate_pricing("test", &price);
-            if output <= 500.0 {
-                result.unwrap();
-            } else {
-                let error = result.unwrap_err().to_string();
-                assert!(error.contains("output/input token price ratio 501.00 exceeds 500"));
-                assert!(error.contains("ratio_exception"));
-                price.ratio_exception = Some("provider-reported specialized output rate".into());
-                validate_pricing("test", &price).unwrap();
-            }
+            let price: Pricing = serde_json::from_value(value).unwrap();
+            validate_pricing("test", &price).unwrap();
         }
     }
 }
 
 #[test]
-fn channel_capacity_ceilings_only_narrow_existing_model_facts() {
+fn channel_capacity_ceilings_narrow_existing_facts_and_bound_unspecified_limits() {
     let rule: ProviderExactRule = serde_json::from_value(json!({
         "id":"typesafe/jev-1.13", "capability_limits":{"max_context_tokens":32000,"decision.max_input_bytes":32000,"decision.max_options":300,"decision.max_levels":10}
     })).unwrap();
@@ -820,7 +823,7 @@ fn channel_capacity_ceilings_only_narrow_existing_model_facts() {
     assert_eq!(narrowed.capabilities["max_context_tokens"], 32000);
     assert_eq!(narrowed.capabilities["decision.max_input_bytes"], 32000);
     assert_eq!(narrowed.capabilities["decision.max_options"], 255);
-    assert!(!narrowed.capabilities.contains_key("decision.max_levels"));
+    assert_eq!(narrowed.capabilities["decision.max_levels"], 10);
     assert_eq!(narrowed.capabilities["decision.choice"], true);
 }
 
@@ -845,8 +848,6 @@ fn instance_catalogs_are_isolated_and_override_per_model_variants() {
     let mut value = provider_rules();
     value["models"] =
         json!([{"id":"gpt-special","operations":{"image.txt2img":"images.generate"}}]);
-    value["model_pricing"] =
-        json!([{"id":"gpt-special","pricing":{"currency":"USD","unit":"request","amount":0.25}}]);
     value["model_variants"] = json!({"gpt-special":[]});
     let snapshot = base.with_instance_catalog("one", &value).unwrap();
     let id = CatalogSnapshot::instance_rules_id("one");
@@ -856,7 +857,6 @@ fn instance_catalogs_are_isolated_and_override_per_model_variants() {
         .unwrap()
         .unwrap();
     assert_eq!(rule.action.operations["image.txt2img"], "images.generate");
-    assert_eq!(rule.action.pricing.unwrap().amount, Some(0.25));
     assert!(snapshot
         .matching_provider_variants_for_model(&id, &context)
         .unwrap()
@@ -888,6 +888,111 @@ fn instance_catalogs_are_isolated_and_override_per_model_variants() {
             .variant,
         "custom-high"
     );
-    value["model_pricing"][0]["pricing"]["amount"] = json!(-1);
+    value["model_variants"]["gpt-special"][0]["model_driver"] = json!("");
     assert!(changed.with_instance_catalog("one", &value).is_err());
+}
+
+#[test]
+fn image_count_capacity_is_positive_and_channel_limits_only_narrow() {
+    for limit in [json!(0), json!(-1), json!(1.5), json!("1"), json!(true)] {
+        let model = model_driver(
+            "openai",
+            json!([{"id":"image","capabilities":{"max_images":limit}}]),
+            json!([]),
+        );
+        assert!(build(vec![file(CatalogKind::ModelDriver, model)]).is_err());
+    }
+    let model = model_driver(
+        "openai",
+        json!([{"id":"image","capabilities":{"max_images":1}}]),
+        json!([]),
+    );
+    build(vec![file(CatalogKind::ModelDriver, model)]).unwrap();
+    let provider = json!({
+        "format": PROVIDER_RULES_FORMAT, "schema_version": 1, "schema_revision": 0,
+        "provider_profile_id": "openai",
+        "models": [{"id":"image","capability_limits":{"max_images":4}}]
+    });
+    build(vec![file(CatalogKind::ProviderRules, provider)]).unwrap();
+    let rule: ProviderExactRule =
+        serde_json::from_value(json!({"id":"image","capability_limits":{"max_images":4}})).unwrap();
+    let action = provider_rule_action!(rule);
+    assert_eq!(
+        action
+            .narrow(
+                &BTreeSet::new(),
+                &BTreeMap::from([("max_images".into(), json!(1))])
+            )
+            .capabilities["max_images"],
+        1
+    );
+    assert_eq!(
+        action
+            .narrow(
+                &BTreeSet::new(),
+                &BTreeMap::from([("max_images".into(), json!(8))])
+            )
+            .capabilities["max_images"],
+        4
+    );
+}
+
+#[test]
+fn input_ceilings_are_positive_and_mime_lists_name_their_kind() {
+    for capabilities in [
+        json!({"audio.max_input_bytes": 0}),
+        json!({"video.max_input_duration_seconds": "60"}),
+        json!({"document.max_input_pages": 1.5}),
+        json!({"audio.mime_types": []}),
+        json!({"audio.mime_types": ["video/mp4"]}),
+        json!({"image.mime_types": ["image/PNG"]}),
+        json!({"image.mime_types": "image/png"}),
+    ] {
+        let model = model_driver(
+            "openai",
+            json!([{"id":"media","capabilities":capabilities.clone()}]),
+            json!([]),
+        );
+        assert!(
+            build(vec![file(CatalogKind::ModelDriver, model)]).is_err(),
+            "{capabilities}"
+        );
+    }
+    let model = model_driver(
+        "openai",
+        json!([{"id":"media","capabilities":{
+            "audio_understand": true,
+            "audio.max_input_bytes": 1000,
+            "audio.mime_types": ["audio/wav"],
+            "document.mime_types": ["application/pdf", "text/plain"]
+        }}]),
+        json!([]),
+    );
+    build(vec![file(CatalogKind::ModelDriver, model)]).unwrap();
+
+    // A channel narrows the media ceilings like any capacity.
+    let provider = json!({
+        "format": PROVIDER_RULES_FORMAT, "schema_version": 1, "schema_revision": 0,
+        "provider_profile_id": "openai",
+        "models": [{"id":"media","capability_limits":{"request.max_input_bytes": 500, "audio.max_input_bytes": 200}}]
+    });
+    build(vec![file(CatalogKind::ProviderRules, provider)]).unwrap();
+    let unknown = json!({
+        "format": PROVIDER_RULES_FORMAT, "schema_version": 1, "schema_revision": 0,
+        "provider_profile_id": "openai",
+        "models": [{"id":"media","capability_limits":{"audio.max_bitrate": 500}}]
+    });
+    assert!(build(vec![file(CatalogKind::ProviderRules, unknown)]).is_err());
+    let rule: ProviderExactRule = serde_json::from_value(
+        json!({"id":"media","capability_limits":{"request.max_input_bytes": 500, "audio.max_input_bytes": 200}}),
+    )
+    .unwrap();
+    let narrowed = provider_rule_action!(rule)
+        .narrow(
+            &BTreeSet::new(),
+            &BTreeMap::from([("audio.max_input_bytes".into(), json!(1000))]),
+        )
+        .capabilities;
+    assert_eq!(narrowed["audio.max_input_bytes"], 200);
+    assert_eq!(narrowed["request.max_input_bytes"], 500);
 }

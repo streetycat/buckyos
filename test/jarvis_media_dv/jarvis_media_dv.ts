@@ -1,4 +1,7 @@
+// @ts-types="./node_modules/buckyos/dist/node.d.ts"
+import type { ndn } from "buckyos";
 import {
+  ASSET_DESCRIPTION,
   ASSET_ENV,
   ASSET_FILE,
   ASSET_LABEL,
@@ -54,6 +57,7 @@ type NdmProxyClient = {
     body: ReadableStream<Uint8Array> | null;
     totalSize: number | null;
   }>;
+  putObject: (request: { obj_id: string; obj_data: string }) => Promise<unknown>;
   removeChunk: (request: { chunk_id: string }) => Promise<unknown>;
   removeObject: (request: { obj_id: string }) => Promise<unknown>;
 };
@@ -63,29 +67,6 @@ type PasswordLoginResponse = {
   user_info?: { user_id?: unknown };
 };
 
-type RefItem = {
-  role: string;
-  target: { type: string; obj_id?: string };
-  label?: string;
-};
-
-type MsgObject = {
-  from: string;
-  source?: string;
-  to: string[];
-  kind: string;
-  /** MsgObject v2: named session under `to[0]`; omitted = default session. */
-  to_session?: string;
-  thread?: { topic?: string; reply_to?: string; correlation_id?: string };
-  created_at_ms: number;
-  content: {
-    format?: string;
-    content: string;
-    refs?: RefItem[];
-  };
-  [key: string]: unknown;
-};
-
 type SessionMessageItem = {
   record_id: string;
   msg_id: string;
@@ -93,7 +74,7 @@ type SessionMessageItem = {
   sort_key: number;
   from: string;
   to: string;
-  msg?: MsgObject | null;
+  msg?: ndn.MsgObject | null;
 };
 
 type SessionMessagePage = {
@@ -147,7 +128,7 @@ export type StepResult = {
   attachment?: AssetKey;
   attachments?: AssetKey[];
   reply_texts: string[];
-  reply_refs: RefItem[];
+  reply_refs: ndn.RefItem[];
   artifact_audits?: ArtifactAudit[];
   automatic_checks: string[];
   review: string[];
@@ -338,6 +319,8 @@ const FLAG_TO_ASSET: Record<string, AssetKey> = {
   "image-ocr-id": "image_ocr",
   "audio-sfx-id": "audio_sfx",
   "audio-speech-id": "audio_speech",
+  "voice-webm-id": "voice_webm",
+  "voice-m4a-id": "voice_m4a",
   "video-fresh-id": "video_fresh",
   "video-subtitle-id": "video_subtitle",
   "document-facts-id": "document_facts",
@@ -360,6 +343,8 @@ const FLAG_TO_TELEGRAM_ASSET: Record<string, AssetKey> = {
   "image-ocr-file": "image_ocr",
   "audio-sfx-file": "audio_sfx",
   "audio-speech-file": "audio_speech",
+  "voice-webm-file": "voice_webm",
+  "voice-m4a-file": "voice_m4a",
   "video-fresh-file": "video_fresh",
   "video-subtitle-file": "video_subtitle",
   "document-facts-file": "document_facts",
@@ -871,6 +856,8 @@ Options:
   --image-ocr-id <obj_id>
   --audio-sfx-id <obj_id>
   --audio-speech-id <obj_id>
+  --voice-webm-id <obj_id>
+  --voice-m4a-id <obj_id>
   --video-fresh-id <obj_id>
   --document-facts-id <obj_id>
   --archive-mixed-id <obj_id>
@@ -879,6 +866,8 @@ Options:
   --image-ocr-file <path>
   --audio-sfx-file <path>
   --audio-speech-file <path>
+  --voice-webm-file <path>
+  --voice-m4a-file <path>
   --video-fresh-file <path>
   --document-facts-file <path>
   --archive-mixed-file <path>
@@ -948,11 +937,11 @@ function deriveJarvisDid(zoneDid: string): string {
   return `did:${match[1]}:jarvis.${match[2]}`;
 }
 
-function assetRef(asset: AssetKey, objectId: string): RefItem {
+function assetRef(asset: AssetKey, objectId: string, label = ASSET_LABEL[asset]): ndn.RefItem {
   return {
     role: "input",
     target: { type: "data_obj", obj_id: objectId },
-    label: ASSET_LABEL[asset],
+    label,
   };
 }
 
@@ -978,6 +967,15 @@ async function providerBaselineRevision(): Promise<string> {
   }
 }
 
+/** An input of the scenario as the judge is told it: what the asset is, and
+ * a small text asset's own text. */
+async function groundTruth(asset: AssetKey): Promise<string> {
+  const file = ASSET_FILE[asset];
+  if (!/\.(md|txt|vtt|csv)$/.test(file)) return `${asset}: ${ASSET_DESCRIPTION[asset]}`;
+  const text = await Deno.readTextFile(new URL(file, import.meta.url));
+  return `${asset}: ${ASSET_DESCRIPTION[asset]}; its text:\n${text.slice(0, 4000)}`;
+}
+
 function stepAssetKeys(step: ScenarioStep): AssetKey[] {
   return step.attachments ?? (step.attachment ? [step.attachment] : []);
 }
@@ -993,9 +991,11 @@ function makeMessage(input: {
   sourceDid?: string;
   replyTo?: string;
   attachments?: { asset: AssetKey; objectId: string }[];
-}): MsgObject {
+  voice?: ScenarioStep["voice"];
+}): ndn.MsgObject {
+  const voice = input.attachments?.length === 1 ? input.voice : undefined;
   const refs = input.attachments?.length
-    ? input.attachments.map((item) => assetRef(item.asset, item.objectId))
+    ? input.attachments.map((item) => assetRef(item.asset, item.objectId, voice?.fileName))
     : undefined;
   return {
     from: input.userDid,
@@ -1014,6 +1014,7 @@ function makeMessage(input: {
       content: input.prompt,
       ...(refs ? { refs } : {}),
     },
+    ...(voice ? { voice: { duration_ms: voice.durationMs, waveform: [] } } : {}),
     dv_trace_id: input.traceId,
   };
 }
@@ -1034,14 +1035,27 @@ async function listSession(
   return Array.isArray(raw.items) ? raw.items as SessionMessageItem[] : [];
 }
 
+/** What Jarvis posts while a Turn is worked on (`outbound.accepted` of its
+ * texts): not a reply. The reply replaces it, or follows it. */
+const PLACEHOLDER_TEXTS: Set<string> = await (async () => {
+  const dir = new URL("../../src/apps/jarvis_agent/agent/i18n/", import.meta.url);
+  const texts = new Set<string>();
+  for await (const entry of Deno.readDir(dir)) {
+    if (!entry.name.endsWith(".toml")) continue;
+    const accepted = parseToml(await Deno.readTextFile(new URL(entry.name, dir)))["outbound.accepted"];
+    if (typeof accepted === "string") texts.add(accepted.trim());
+  }
+  return texts;
+})();
+
 function replyTexts(items: SessionMessageItem[], jarvisDid: string): string[] {
   return items
     .filter((item) => item.direction === "in" && item.from === jarvisDid)
     .map((item) => item.msg?.content?.content?.trim() ?? "")
-    .filter(Boolean);
+    .filter((text) => text && !PLACEHOLDER_TEXTS.has(text));
 }
 
-function replyRefs(items: SessionMessageItem[], jarvisDid: string): RefItem[] {
+function replyRefs(items: SessionMessageItem[], jarvisDid: string): ndn.RefItem[] {
   return items
     .filter((item) => item.direction === "in" && item.from === jarvisDid)
     .flatMap((item) => item.msg?.content?.refs ?? []);
@@ -1080,13 +1094,15 @@ function artifactMatches(label: string | undefined, prefix: string): boolean {
   if (prefix === "image/") return /\.(png|jpe?g|webp|gif)$/.test(value);
   if (prefix === "audio/") return /\.(wav|mp3|ogg|aac|flac)$/.test(value);
   if (prefix === "video/") return /\.(mp4|webm|mov|mkv)$/.test(value);
+  // A report the user may get as Markdown or PDF.
+  if (prefix === "document/") return /\.(md|markdown|txt|pdf)$/.test(value);
   return false;
 }
 
 function evaluateAutomatic(
   step: ScenarioStep,
   texts: string[],
-  refs: RefItem[],
+  refs: ndn.RefItem[],
 ): { ready: boolean; failures: string[]; checks: string[] } {
   const combined = texts.join("\n");
   const failures: string[] = [];
@@ -1213,7 +1229,7 @@ function cleanSessionId(items: SessionMessageItem[], jarvisDid: string): string 
 
 async function postMessage(
   msgCenter: RpcClient,
-  msg: MsgObject,
+  msg: ndn.MsgObject,
   idempotencyKey: string,
 ): Promise<string | undefined> {
   const result = await msgCenter.call("msg.post_send", {
@@ -1259,7 +1275,7 @@ function responseText(value: unknown, depth = 0): string[] {
   }
   if (typeof object.content === "string") values.push(object.content);
   for (const [key, nested] of Object.entries(object)) {
-    if (["text", "output_text", "content"].includes(key)) continue;
+    if (["text", "output_text"].includes(key) || (key === "content" && typeof nested === "string")) continue;
     values.push(...responseText(nested, depth + 1));
   }
   return [...new Set(values.filter(Boolean))];
@@ -1307,8 +1323,10 @@ async function judgeStep(input: {
   traceId: string;
   step: ScenarioStep;
   texts: string[];
-  refs: RefItem[];
+  refs: ndn.RefItem[];
   resourceBlocks?: Array<Record<string, unknown>>;
+  /** What the user sent in this conversation so far, as ground truth. */
+  inputs?: string[];
 }): Promise<{ taskId: string; passed: boolean; score: number; reason: string }> {
   const rubric = input.step.review.join("\n- ");
   const observed = JSON.stringify({
@@ -1317,7 +1335,7 @@ async function judgeStep(input: {
   });
   const judgeContent: Array<Record<string, unknown>> = [{
     type: "text",
-    text: `You are a strict test judge using rubric version ${T3_JUDGE_RUBRIC_VERSION}. Evaluate only the supplied observations and attached outputs against every rubric item. Return JSON only: {"pass":boolean,"score":number,"reason":string}. score must be between 0 and 1, and pass must be false below 0.7.\nRubric:\n- ${rubric}\nObservations:\n${observed}`,
+    text: `You are a strict test judge using rubric version ${T3_JUDGE_RUBRIC_VERSION}. Evaluate only the supplied observations and attached outputs against every rubric item. Return JSON only: {"pass":boolean,"score":number,"reason":string}. score must be between 0 and 1, and pass must be false below 0.7.\nRubric:\n- ${rubric}\n${input.inputs?.length ? `What the user sent in this conversation (ground truth, the judge does not get the files themselves):\n- ${input.inputs.join("\n- ")}\n` : ""}Observations:\n${observed}`,
   }];
   for (const ref of input.refs) {
     if (!ref.target.obj_id || ref.target.obj_id.startsWith("telegram:")) continue;
@@ -1338,17 +1356,19 @@ async function judgeStep(input: {
     max_output_tokens: 256,
     response_format: {
       type: "json_schema",
-      name: "aicc_t3_judge_verdict",
-      strict: true,
-      schema: {
-        type: "object",
-        properties: {
-          pass: { type: "boolean" },
-          score: { type: "number", minimum: 0, maximum: 1 },
-          reason: { type: "string" },
+      json_schema: {
+        name: "aicc_t3_judge_verdict",
+        strict: true,
+        schema: {
+          type: "object",
+          properties: {
+            pass: { type: "boolean" },
+            score: { type: "number", minimum: 0, maximum: 1 },
+            reason: { type: "string" },
+          },
+          required: ["pass", "score", "reason"],
+          additionalProperties: false,
         },
-        required: ["pass", "score", "reason"],
-        additionalProperties: false,
       },
     },
     idempotency_key: `${input.traceId}:judge`,
@@ -1691,6 +1711,10 @@ async function runMsgCenter(
   const generatedArtifactIds = new Set<string>();
   const createdSessionIds = new Set<string>();
   const defaultAssets = selectedAssets(scenarios).filter((asset) => !options.assets[asset]);
+  const voiceNotes = new Map<AssetKey, string>();
+  for (const step of scenarios.flatMap((scenario) => scenario.steps)) {
+    if (step.voice && step.attachment) voiceNotes.set(step.attachment, step.voice.fileName);
+  }
   if (defaultAssets.length > 0) {
     for (const asset of defaultAssets) {
       const path = ASSET_FILE[asset];
@@ -1707,6 +1731,21 @@ async function runMsgCenter(
         await ndmProxy.putChunk(objId, bytes);
         uploadedFixtureIds.push(objId);
         options.assets[asset] = objId;
+        // MessageHub sends an attachment as a file object whose meta carries
+        // the type the SDK found in it, not as bare bytes; msg-center reads
+        // only those. A voice note keeps its recorder's file name.
+        const fileName = voiceNotes.get(asset) ?? path.split("/").pop()!;
+        const mime = ASSET_LABEL[asset];
+        const meta = await ndn.probeFileMeta(new Blob([bytes], { type: mime }), {
+          name: fileName,
+          declaredMime: mime,
+        });
+        const [fileId, fileData] = ndn.buildFileObject(fileName, bytes.byteLength, objId, meta)
+          .genObjId();
+        await ndmProxy.putObject({ obj_id: fileId.toString(), obj_data: fileData });
+        uploadedFixtureIds.push(fileId.toString());
+        options.assets[asset] = fileId.toString();
+        console.log(`[asset] file ${asset}: ${fileName} (${meta.mime}) -> ${fileId}`);
         options.parameterSources[`msg:${asset}`] = `project asset:${path}`;
         console.log(`[asset] uploaded ${asset}: ${path} -> ${objId}`);
       } catch (error) {
@@ -1791,6 +1830,7 @@ async function runMsgCenter(
     const topic = scenario.requiresGroup ? options.groupDid! : await createScenarioSession(scenario);
     console.log(`[session] ${scenario.id}: ${topic}`);
 
+    const sentAssets: AssetKey[] = [];
     for (const step of scenario.steps) {
       const started = Date.now();
       const traceId = `${report.run_id}:msg-center:${scenario.id}:${step.id}`;
@@ -1798,6 +1838,7 @@ async function runMsgCenter(
       const afterSortKey = maxSortKey(before);
       console.log(`[send] ${scenario.id}/${step.id}: ${step.prompt}`);
       const stepAssets = stepAssetKeys(step);
+      sentAssets.push(...stepAssets.filter((asset) => !sentAssets.includes(asset)));
       const attachments = stepAssets.map((asset) => ({
         asset,
         objectId: options.assets[asset],
@@ -1822,6 +1863,7 @@ async function runMsgCenter(
         sourceDid: step.sourceDid,
         replyTo,
         attachments,
+        voice: step.voice,
       });
       const sentMsgId = await postMessage(msgCenter, outboundMessage, traceId);
       if (step.duplicateInbound) {
@@ -1923,6 +1965,7 @@ async function runMsgCenter(
             step,
             texts,
             refs,
+            inputs: await Promise.all(sentAssets.map(groundTruth)),
           });
           report.judge.task_ids.push(verdict.taskId);
           judge = {
@@ -2027,7 +2070,8 @@ async function runMsgCenter(
   const residual: string[] = [];
   for (const objId of uploadedFixtureIds) {
     try {
-      await ndmProxy.removeChunk({ chunk_id: objId });
+      if (objId.startsWith("cyfile:")) await ndmProxy.removeObject({ obj_id: objId });
+      else await ndmProxy.removeChunk({ chunk_id: objId });
       removedFixtures.push(objId);
     } catch {
       residual.push(objId);
@@ -2095,7 +2139,7 @@ function telegramTexts(messages: TelegramObservedMessage[]): string[] {
   return messages.map((message) => message.text.trim()).filter(Boolean);
 }
 
-function telegramRefs(messages: TelegramObservedMessage[]): RefItem[] {
+function telegramRefs(messages: TelegramObservedMessage[]): ndn.RefItem[] {
   return messages.flatMap((message) => message.media
     ? [{
       role: "output",
@@ -2218,7 +2262,7 @@ async function runTelegram(
         }
         continue;
       }
-      if (scenario.requiresGroup || scenario.steps.some((step) => step.sourceDid)) {
+      if (scenario.requiresGroup || scenario.steps.some((step) => step.sourceDid || step.voice)) {
         for (const step of scenario.steps) {
           report.results.push({
             transport: "telegram",
@@ -2236,6 +2280,8 @@ async function runTelegram(
             review: step.review,
             notes: scenario.requiresGroup
               ? "Telegram DV is configured for a direct bot dialog; no parameterized group chat target is available"
+              : scenario.steps.some((step) => step.voice)
+              ? "a MessageHub voice note is sent through msg-center only"
               : "Telegram client submission does not expose a deterministic original forward source in this runner",
           });
         }

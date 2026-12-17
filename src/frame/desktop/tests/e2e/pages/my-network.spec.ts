@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
+import { openFromAllApps } from '../fixtures/desktop'
 
 function trackConsole(page: Page) {
   const errors: string[] = []
@@ -12,7 +13,7 @@ function trackConsole(page: Page) {
 async function openMyNetwork(page: Page, query = '') {
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto(`/?scenario=normal${query}`)
-  await page.getByTestId('desktop-app-my-network').click()
+  await openFromAllApps(page, 'my-network')
   const win = page.getByTestId('window-my-network')
   await expect(win.getByTestId('my-network-home')).toBeVisible()
   return win
@@ -40,7 +41,7 @@ async function openJoinGroup(win: Locator) {
 }
 
 async function previewGroup(dialog: Locator, input: string) {
-  await dialog.getByLabel('Group DID or invite link').fill(input)
+  await dialog.getByLabel('Group name, domain, DID or invite link').fill(input)
   await dialog.getByRole('button', { name: 'Find', exact: true }).click()
   await expect(dialog.getByTestId('join-group-preview')).toBeVisible()
 }
@@ -188,7 +189,85 @@ test.describe('My Network', () => {
     expect(errors).toEqual([])
   })
 
-  test('join group: joined, pending approval, invite required and other Zone', async ({ page }) => {
+  test('add friend by name or domain: the picked one of two similar people is the one asked; a domain is its did:web', async ({ page }) => {
+    const errors = trackConsole(page)
+    const win = await openMyNetwork(page)
+    const dialog = await openAddFriend(win)
+
+    // Two people of this Zone not yet added match a partial name; each row shows its DID.
+    await dialog.getByLabel('Find people').fill('dav')
+    const rows = dialog.getByTestId('find-people-result')
+    await expect(rows.filter({ hasText: 'did:bns:dave' })).toHaveCount(1)
+    await expect(rows.filter({ hasText: 'did:bns:davis' })).toHaveCount(1)
+    await rows.filter({ hasText: 'did:bns:davis' }).getByRole('button', { name: 'View', exact: true }).click()
+    await expect(dialog.getByTestId('network-profile-card')).toContainText('did:bns:davis')
+    await dialog.getByTestId('add-friend-send').click()
+    await expect(dialog.getByTestId('add-friend-outcome-text')).toContainText('Davis is in your Zone')
+    await dialog.getByRole('button', { name: 'Done', exact: true }).click()
+    await expect(win.getByTestId('contact-detail')).toHaveAttribute('data-did', 'did:bns:davis')
+
+    // A bare domain and the full DID find the same person.
+    const again = await openAddFriend(win)
+    for (const input of ['sam.example.org', 'did:web:sam.example.org']) {
+      await again.getByLabel('Find people').fill(input)
+      await expect(again.getByTestId('find-people-result')).toHaveCount(1)
+      await expect(again.getByTestId('find-people-result')).toContainText('Sam')
+      await expect(again.getByTestId('find-people-result')).toContainText('did:web:sam.example.org')
+    }
+    expect(errors).toEqual([])
+  })
+
+  test('join group by name: similar groups are listed with their DIDs, the picked one is joined with its passphrase', async ({ page }) => {
+    const errors = trackConsole(page)
+    const win = await openMyNetwork(page)
+    const dialog = await openJoinGroup(win)
+    const input = dialog.getByLabel('Group name, domain, DID or invite link')
+
+    // A partial name lists every group of this Zone it matches, each with its DID.
+    await input.fill('readi')
+    await dialog.getByRole('button', { name: 'Find', exact: true }).click()
+    const candidates = dialog.getByTestId('join-group-candidate')
+    await expect(candidates).toHaveCount(2)
+    await expect(candidates.filter({ hasText: 'did:bns:reading-club' })).toContainText('Reading Club')
+    await expect(candidates.filter({ hasText: 'did:bns:reading-circle' })).toContainText('Reading Circle')
+    await page.screenshot({ path: 'test-results/my-network-join-candidates.png' })
+
+    // The second one is the one previewed and asked: its passphrase expired, so it refuses.
+    await candidates.filter({ hasText: 'did:bns:reading-circle' }).getByRole('button').first().click()
+    const preview = dialog.getByTestId('join-group-preview')
+    await expect(preview).toContainText('did:bns:reading-circle')
+    await expect(preview).toContainText('Join with a passphrase')
+    await dialog.getByTestId('join-group-passphrase').fill('verse')
+    await dialog.getByTestId('join-group-submit').click()
+    await expect(dialog.getByTestId('join-group-error')).toContainText('expired')
+
+    // Back to the list: the other one, empty and wrong passphrases are refused, the right one admits.
+    await dialog.getByRole('button', { name: 'Back', exact: true }).click()
+    await candidates.filter({ hasText: 'did:bns:reading-club' }).getByRole('button').first().click()
+    await expect(preview).toContainText('did:bns:reading-club')
+    await dialog.getByTestId('join-group-submit').click()
+    await expect(dialog.getByTestId('join-group-error')).toContainText('Enter the group’s passphrase')
+    await dialog.getByTestId('join-group-passphrase').fill('wrong')
+    await dialog.getByTestId('join-group-submit').click()
+    await expect(dialog.getByTestId('join-group-error')).toContainText('passphrase is wrong')
+    await dialog.getByTestId('join-group-passphrase').fill('pages-2026')
+    await dialog.getByTestId('join-group-submit').click()
+    await expect(dialog.getByTestId('join-group-outcome')).toHaveAttribute('data-outcome', 'active')
+    await dialog.getByRole('button', { name: 'Done', exact: true }).click()
+
+    // A full DID goes straight to its group; a name that matches nothing is an empty result.
+    const again = await openJoinGroup(win)
+    await again.getByLabel('Group name, domain, DID or invite link').fill('did:bns:reading-circle')
+    await again.getByRole('button', { name: 'Find', exact: true }).click()
+    await expect(again.getByTestId('join-group-preview')).toContainText('did:bns:reading-circle')
+    await again.getByLabel('Group name, domain, DID or invite link').fill('no such group here')
+    await again.getByRole('button', { name: 'Find', exact: true }).click()
+    await expect(again.getByTestId('join-group-lookup-error')).toHaveText('No group matches.')
+    await expect(again.getByTestId('join-group-candidate')).toHaveCount(0)
+    expect(errors).toEqual([])
+  })
+
+  test('join group: joined, pending approval, invite required and another Zone\'s group', async ({ page }) => {
     const errors = trackConsole(page)
     const win = await openMyNetwork(page)
 
@@ -213,9 +292,12 @@ test.describe('My Network', () => {
 
     dialog = await openJoinGroup(win)
     await previewGroup(dialog, 'did:bns:garden.eve')
-    await expect(dialog.getByTestId('join-group-remote')).toContainText('not supported yet')
-    await expect(dialog.getByTestId('join-group-submit')).toHaveCount(0)
-    await dialog.getByRole('button', { name: 'Close', exact: true }).click()
+    await expect(dialog.getByTestId('join-group-preview')).toContainText('Hosted by another Zone')
+    await expect(dialog.getByTestId('join-group-preview')).toContainText('Anyone can join')
+    await dialog.getByTestId('join-group-submit').click()
+    await expect(dialog.getByTestId('join-group-outcome')).toHaveAttribute('data-outcome', 'active')
+    await dialog.getByRole('button', { name: 'Done', exact: true }).click()
+    await expect(win.getByTestId('group-detail')).toHaveAttribute('data-did', 'did:bns:garden.eve')
 
     dialog = await openJoinGroup(win)
     await previewGroup(dialog, 'did:bns:book-club')
@@ -228,9 +310,9 @@ test.describe('My Network', () => {
     await expect(detail).toHaveAttribute('data-did', 'did:bns:book-club')
     await expect(detail).toContainText('Hosted by this Zone')
     await expect(detail.getByTestId('group-open-messagehub')).toBeVisible()
-    await expect(win.getByTestId('my-network-group')).toHaveCount(6)
+    await expect(win.getByTestId('my-network-group')).toHaveCount(7)
     await expect(win.getByTestId('my-network-group').filter({ hasText: 'Design Guild' })).toContainText('Waiting for approval')
-    await expect(win.getByTestId('nav-groups')).toContainText('5')
+    await expect(win.getByTestId('nav-groups')).toContainText('6')
 
     await win.getByRole('button', { name: 'Project Alpha', exact: true }).click()
     await win.getByTestId('group-leave').click()
@@ -310,7 +392,8 @@ test.describe('My Network', () => {
     await win.getByTestId('relation-actions').getByRole('button', { name: 'Delete contact' }).click()
     let confirm = win.getByRole('dialog', { name: 'Delete Heidi from contacts?' })
     await expect(confirm.getByTestId('network-confirm')).toHaveAttribute('data-strength', 'explicit')
-    await expect(confirm).toContainText('Message history is kept')
+    await expect(confirm).toContainText('kept unless you delete them below')
+    await expect(confirm.getByLabel('Also delete my conversations with this contact')).not.toBeChecked()
     await confirm.getByTestId('network-confirm-submit').click()
     await expect(win.getByRole('button', { name: 'Heidi', exact: true })).toHaveCount(0)
     await expect(win.getByTestId('my-network-person')).toHaveCount(11)
@@ -371,13 +454,7 @@ test.describe('My Network mobile', () => {
   test('mobile: views stack and the add friend dialog is a sheet', async ({ page }) => {
     const errors = trackConsole(page)
     await page.goto('/?scenario=normal')
-    const app = page.getByRole('button', { name: 'My Network' }).first()
-    await app.scrollIntoViewIfNeeded()
-    const box = await app.boundingBox()
-    const x = (box?.x ?? 0) + (box?.width ?? 0) / 2
-    const y = (box?.y ?? 0) + (box?.height ?? 0) / 2
-    await app.dispatchEvent('pointerdown', { bubbles: true, clientX: x, clientY: y, pointerId: 7, pointerType: 'touch' })
-    await page.locator('body').dispatchEvent('pointerup', { bubbles: true, clientX: x + 4, clientY: y + 4, pointerId: 7, pointerType: 'touch' })
+    await openFromAllApps(page, 'my-network')
 
     const shell = page.getByTestId('my-network')
     await expect(shell).toHaveAttribute('data-stage', 'nav')
@@ -389,11 +466,77 @@ test.describe('My Network mobile', () => {
     await expect(page.getByTestId('contact-detail')).toBeVisible()
     await page.getByRole('button', { name: 'Back', exact: true }).click()
     await page.getByRole('button', { name: 'Back', exact: true }).click()
-    await page.getByTestId('my-network-add-friend').click()
+    // The nav's actions are in the title row's menu.
+    await page.getByTestId('mobile-header-more').click()
+    await page.getByRole('menuitem', { name: 'Add Friend', exact: true }).click()
     await expect(page.getByRole('dialog', { name: 'Add Friend / Contact' })).toBeVisible()
 
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)
     expect(overflow).toBeFalsy()
+    expect(errors).toEqual([])
+  })
+})
+
+/** The phone's one title row is the shell's: nothing of the App's own above its content, which starts below the row. */
+async function expectOneTitleRow(page: Page, first: Locator) {
+  const header = page.getByTestId('mobile-app-header')
+  await expect(header).toHaveCount(1)
+  await expect(header).toHaveAttribute('data-kind', 'immersive')
+  await expect(page.locator('[data-window-content]').locator('header, [role=banner]')).toHaveCount(0)
+  await expect(first).toBeVisible()
+  await expect.poll(async () => {
+    const row = (await header.boundingBox())!
+    return (await first.boundingBox())!.y - (row.y + row.height)
+  }).toBeGreaterThanOrEqual(0)
+}
+
+test.describe('My Network: the phone title row', () => {
+  test.use({ viewport: { width: 375, height: 812 } })
+
+  test('a list’s name, count, search and actions are the row’s; the filters stay in the page', async ({ page }) => {
+    const errors = trackConsole(page)
+    await page.goto('/?scenario=normal')
+    await openFromAllApps(page, 'my-network')
+    const content = page.locator('[data-window-content]')
+    const title = page.getByTestId('mobile-header-title')
+    await expect(title).toHaveText('My Network')
+    // The nav has no heading or buttons of its own: its actions are in the menu.
+    await expect(content.getByTestId('my-network-add-friend')).toHaveCount(0)
+    await expect(content.getByTestId('my-network-join-group')).toHaveCount(0)
+    await expectOneTitleRow(page, content.getByTestId('nav-home'))
+    await page.getByTestId('mobile-header-more').click()
+    await expect(page.getByRole('menuitem', { name: 'Join Group', exact: true })).toBeVisible()
+    await expect(page.getByRole('menuitem', { name: 'New collection', exact: true })).toBeVisible()
+    await page.keyboard.press('Escape')
+
+    await content.getByTestId('nav-contacts').click()
+    await expect(title).toHaveText('Contacts')
+    await expect(page.getByTestId('mobile-header-subtitle')).toHaveText(/^\d+ items$/)
+    await expect(content.getByTestId('my-network-list-title')).toHaveCount(0)
+    await expect(content.getByRole('searchbox')).toHaveCount(0)
+    await expect(content.getByTestId('my-network-filters')).toBeVisible()
+    await expectOneTitleRow(page, content.getByTestId('my-network-list').locator('p').first())
+    await page.getByTestId('mobile-header-search-button').click()
+    await page.getByRole('searchbox', { name: 'Search Contacts…' }).fill('eve')
+    await expect(content.getByRole('button', { name: 'Eve', exact: true })).toBeVisible()
+    await expect(content.getByTestId('my-network-person').filter({ hasText: 'Alice Chen' })).toHaveCount(0)
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await page.getByRole('button', { name: 'Back', exact: true }).click()
+
+    // A collection of one's own: its actions are in the menu.
+    await content.getByTestId('nav-collection-Project Alpha Team').click()
+    await expect(title).toHaveText('Project Alpha Team')
+    await expect(content.getByTestId('collection-rename')).toHaveCount(0)
+    await page.getByTestId('mobile-header-more').click()
+    await expect(page.getByRole('menuitem', { name: 'Add members', exact: true })).toBeVisible()
+    await expect(page.getByRole('menuitem', { name: 'Rename', exact: true })).toBeVisible()
+    await expect(page.getByRole('menuitem', { name: 'Delete collection', exact: true })).toBeVisible()
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: 'Back', exact: true }).click()
+
+    await content.getByTestId('nav-requests').click()
+    await expect(title).toHaveText('Requests')
+    await expectOneTitleRow(page, content.getByTestId('my-network-requests').locator('p').first())
     expect(errors).toEqual([])
   })
 })

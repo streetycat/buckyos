@@ -36,7 +36,8 @@ test('a group is created from picked contacts and opens on its own conversation'
   await expect(dialog).toHaveCount(0)
 
   const groupDid = await page.evaluate(context => window.__messageHubMock.entities(context).find(entity => entity.name === 'Launch crew')?.id, OWN)
-  expect(groupDid).toMatch(/^did:buckyos:group:/)
+  // The short DID the name suggested (messagehub-ux-todo §2).
+  expect(groupDid).toBe('did:web:launch-crew.zone.example')
   await expect(page.getByRole('button', { name: 'Entity details: Launch crew' }).last()).toBeVisible()
   await expect(page.getByTestId('action-message')).toHaveText(['You created the group', 'You invited Alice Chen', 'You invited Bob Zhang'])
 
@@ -62,6 +63,7 @@ test('a group is created from picked contacts and opens on its own conversation'
   const aliceRow = invite.getByTestId('people-picker-row').filter({ hasText: 'Alice Chen' })
   await expect(aliceRow).toContainText('Member')
   await expect(aliceRow.getByRole('button', { name: 'Alice Chen', exact: true })).toHaveCount(0)
+  await expect(invite.getByTestId('people-picker-row').filter({ hasText: 'Bob Zhang' }).getByRole('button', { name: 'Bob Zhang', exact: true })).toHaveCount(1)
   await invite.getByRole('button', { name: 'Dave Li', exact: true }).click()
   await invite.getByRole('button', { name: 'Invite', exact: true }).click()
   await expect(invite).toHaveCount(0)
@@ -126,14 +128,22 @@ test('an invitation card joins the group and opens it; an admin manages the seed
   await page.getByRole('dialog', { name: 'Remove from group' }).getByRole('button', { name: 'Remove from group' }).click()
   await expect(panel.locator('li', { hasText: 'Dave Li' })).toHaveCount(0)
   expect(await page.evaluate(({ context, group }) => window.__messageHubMock.group(context, group)?.members?.find(member => member.did === 'did:buckyos:entity:person-dave')?.state, { context: OWN, group: TEAM })).toBe('removed')
+
+  await expect(panel.locator(`li[data-member-did="${ERIN}"]`)).toContainText('Waiting for approval')
+  await expect(panel.locator(`li[data-member-did="${ERIN}"]`).getByRole('button', { name: /^Cancel invitation/ })).toHaveCount(0)
+  await panel.getByRole('button', { name: 'Cancel invitation: DocWriter' }).click()
+  await page.getByRole('dialog', { name: 'Cancel invitation' }).getByRole('button', { name: 'Cancel invitation' }).click()
+  await expect(panel.locator('li', { hasText: 'DocWriter' })).toHaveCount(0)
+  expect(await page.evaluate(({ context, group }) => window.__messageHubMock.group(context, group)?.members?.find(member => member.did === 'did:buckyos:entity:agent-writer')?.state, { context: OWN, group: TEAM })).toBe('revoked')
 })
 
 test('group creation is a full-height sheet-friendly dialog on a phone', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 })
   await page.goto('/messagehub')
-  await page.getByRole('button', { name: 'Back to conversation list', exact: true }).click()
-  await page.getByTestId('hub-create-menu').click()
-  await page.getByTestId('new-group').click()
+  // A phone: the title row's Back leads to the list, whose entries are in the title row's menu.
+  await page.getByTestId('mobile-header-back').click()
+  await page.getByTestId('mobile-header-more').click()
+  await page.getByRole('menuitem', { name: 'New group', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: 'New group' })
   await expect(dialog.getByTestId('people-picker')).toBeVisible()
   const box = await dialog.boundingBox()
@@ -148,14 +158,16 @@ const DAVE = 'did:buckyos:entity:person-dave'
 const BOOK = 'did:buckyos:group:book-club'
 const ERIN = 'did:buckyos:person:erin'
 
-test('notification cards: an auto-accepted invite shows joined, a join request is approved, an owner transfer is accepted', async ({ page }) => {
+test('notification cards: an invite comes from the inviter; a join request and an owner transfer come from the group', async ({ page }) => {
   await openHub(page, ALICE)
   const invite = page.locator('[data-testid="group-notice"][data-action="invite"]')
   await expect(invite).toHaveAttribute('data-state', 'joined')
   await expect(invite).toContainText('Joined')
   await expect(invite.getByRole('button', { name: 'Join group' })).toHaveCount(0)
   await expect(invite).toContainText('Role: Admin')
+  await expect(page.locator('[data-testid="group-notice"][data-action="owner_transfer"]')).toHaveCount(0)
 
+  await openHub(page, TEAM)
   const approval = page.locator('[data-testid="group-notice"][data-action="pending_approval"]')
   await expect(approval).toContainText('asked to join')
   await approval.getByRole('button', { name: 'Approve' }).click()
@@ -163,12 +175,11 @@ test('notification cards: an auto-accepted invite shows joined, a join request i
   expect(await page.evaluate(({ context, group, member }) => window.__messageHubMock.group(context, group)?.members?.find(item => item.did === member)?.state, { context: OWN, group: TEAM, member: ERIN })).toBe('active')
 
   const transfer = page.locator('[data-testid="group-notice"][data-action="owner_transfer"]')
-  await expect(transfer).toContainText('offers you ownership of')
+  await expect(transfer).toContainText('Alice Chen offers you ownership of')
   await page.screenshot({ path: 'test-results/messagehub-group-notices.png' })
   await transfer.getByRole('button', { name: 'Accept ownership' }).click()
   await expect(transfer).toContainText('You are now the group owner')
   expect(await page.evaluate(({ context, group }) => window.__messageHubMock.group(context, group)?.myRole, { context: OWN, group: TEAM })).toBe('owner')
-  await expect(page.getByTestId('action-message').last()).toHaveCount(0)
 })
 
 test('the owner changes roles, mutes a member, edits the profile and issues an invite link', async ({ page }) => {
@@ -193,8 +204,14 @@ test('the owner changes roles, mutes a member, edits the profile and issues an i
   const form = panel.getByTestId('group-profile-form')
   await form.getByLabel('Group name').fill('Product Team v2')
   await form.getByLabel('Description').fill('Now with a description')
+  const history = form.getByLabel('Earlier messages new members can see')
+  await expect(history).toHaveValue('32')
+  await history.fill('-1')
+  await expect(form.getByRole('button', { name: 'Save' })).toBeDisabled()
+  await history.fill('10')
   await form.getByRole('button', { name: 'Save' }).click()
   await expect(panel.getByTestId('group-profile')).toContainText('Product Team v2')
+  expect(await page.evaluate(group => window.__messageHubMock.getSnapshot().groups[group].historyBeforeJoin, TEAM)).toBe(10)
   await expect(panel.getByTestId('group-profile')).toContainText('Now with a description')
   await expect(page.getByRole('button', { name: 'Entity details: Product Team v2' }).last()).toBeVisible()
 
@@ -211,7 +228,7 @@ test('Join group in the + menu previews the group; an unknown token is rejected,
   await page.getByTestId('hub-create-menu').click()
   await page.getByTestId('join-group').click()
   const dialog = page.getByRole('dialog', { name: 'Join Group' })
-  const input = dialog.getByLabel('Group DID or invite link')
+  const input = dialog.getByLabel('Group name, domain, DID or invite link')
   await input.fill(`${BOOK}?invite=nope`)
   await dialog.getByRole('button', { name: 'Find', exact: true }).click()
   await expect(dialog.getByTestId('join-group-preview')).toContainText('Book Club')
@@ -402,8 +419,10 @@ test('the participants of a named group session are listed and can be removed', 
   await expect(participants.locator('li').first()).toContainText('Owner')
   await expect(participants.locator('li[data-kind="guest"]')).toContainText('Guest')
   // Neither the owner nor the viewer is offered for removal.
-  await expect(participants.locator('li[data-member-did="did:buckyos:person:alice"]').getByRole('button')).toHaveCount(0)
-  await expect(participants.locator(`li[data-member-did="${SELF}"]`).getByRole('button')).toHaveCount(0)
+  await expect(participants.locator('li[data-member-did="did:buckyos:person:alice"]').getByRole('button', { name: /^Remove from session/ })).toHaveCount(0)
+  await expect(participants.locator(`li[data-member-did="${SELF}"]`).getByRole('button', { name: /^Remove from session/ })).toHaveCount(0)
+  // The picture of each participant is their profile (buckyos messagehub-ux-todo §4).
+  await expect(participants.locator('li[data-member-did="did:buckyos:person:alice"]').getByTestId('avatar-profile')).toHaveAccessibleName(/^Profile of /)
   await page.screenshot({ path: 'test-results/messagehub-session-participants.png' })
 
   await participants.getByRole('button', { name: 'Remove from session: Bob Zhang' }).click()
@@ -419,4 +438,27 @@ test('the participants of a named group session are listed and can be removed', 
   await input.pressSequentially('@')
   await expect(page.getByTestId('mention-picker').getByRole('option', { name: 'Bob Zhang' })).toHaveCount(0)
   await expect(page.getByTestId('mention-picker').getByRole('option', { name: 'Dave Li' })).toBeVisible()
+})
+
+test('messages the sync could not verify stay out of the conversation and open from the group details', async ({ page }) => {
+  await openHub(page, TEAM)
+  await page.evaluate(({ group }) => window.__messageHubMock.simulateUnverified(group, [
+    { obj_id: 'msg:older', seq: 2, reason: 'unknown-signing-key', kid: 'did:web:ood1.bob.example#main_key', from: 'did:buckyos:person:bob', created_at_ms: Date.UTC(2026, 9, 28, 12), text: 'Trail map attached', accepted_at_ms: Date.UTC(2026, 9, 28, 12) },
+    { obj_id: 'msg:forged', seq: 5, reason: 'invalid-signature', kid: 'did:web:ood1.bob.example#main_key', from: 'did:buckyos:person:bob', created_at_ms: Date.UTC(2026, 11, 9, 9), text: 'Meet at the north gate', accepted_at_ms: Date.UTC(2026, 11, 9, 9) },
+  ]), { group: TEAM })
+  await expect(page.getByTestId('conversation-history').getByText('Meet at the north gate')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Entity details: Product Team' }).last().click()
+  const section = page.getByTestId('group-panel').getByTestId('group-unverified')
+  await expect(section).toContainText('This group contains messages that could not be verified')
+  await expect(section).toContainText('2 not shown in the conversation')
+  await expect(section.getByTestId('group-unverified-list')).toHaveCount(0)
+  await section.getByRole('switch', { name: 'Show' }).or(section.getByRole('checkbox', { name: 'Show' })).click()
+  const items = section.getByTestId('group-unverified-list').locator('li')
+  await expect(items).toHaveCount(2)
+  // Newest first, with who it claims to be from and why it failed.
+  await expect(items.first()).toContainText('Meet at the north gate')
+  await expect(items.first()).toContainText('Bob Zhang')
+  await expect(items.first()).toContainText("Signature does not match the sender's key")
+  await expect(items.last()).toContainText('Signing key unknown or revoked')
+  await page.screenshot({ path: 'test-results/messagehub-group-unverified.png' })
 })

@@ -23,7 +23,9 @@ import {
 
 const VERIFY_HUB_ENDPOINT = '/kapi/verify-hub'
 const DEFAULT_APP_ID = 'control-panel'
-const SUDO_TOKEN_FALLBACK_TTL_MS = 3 * 60 * 1000
+const DEFAULT_SUDO_SECONDS = 3 * 60
+const MAX_SUDO_SECONDS = 30 * 60
+const SUDO_TOKEN_FALLBACK_TTL_MS = DEFAULT_SUDO_SECONDS * 1000
 
 export type SudoErrorCode =
   | 'missing_account'
@@ -47,6 +49,8 @@ export interface SudoByPasswordParams {
   appid: string
   appInstanceId?: string
   aud?: string
+  /** Requested lifetime; Verify Hub defaults to 3 minutes and caps at 30. */
+  expiresInSecs?: number
 }
 
 export interface SudoGrant {
@@ -64,6 +68,8 @@ export interface SudoDialogOptions {
   appid?: string
   appInstanceId?: string
   aud?: string
+  /** How long the token should live (seconds, up to 30 minutes); default 3 minutes. */
+  expiresInSecs?: number
   title?: string
   description?: string
   reason?: string
@@ -172,12 +178,17 @@ function sudoErrorI18nCode(error: unknown) {
   return error instanceof Error ? error.message : 'request_failed'
 }
 
+export function sudoErrorText(t: (key: string, fallback?: string) => string, error: unknown) {
+  return t(`app22.error.${sudoErrorI18nCode(error)}`, normalizeSudoError(error))
+}
+
 export async function sudoByPassword({
   username,
   password,
   appid,
   appInstanceId,
   aud,
+  expiresInSecs,
 }: SudoByPasswordParams): Promise<SudoGrant> {
   const normalizedUsername = username.trim()
   const normalizedAppId = appid.trim()
@@ -209,6 +220,7 @@ export async function sudoByPassword({
           ? { kind: 'app', app_instance_id: normalizedAppInstanceId }
           : { kind: 'system', service_id: normalizedAppId },
         ...(aud ? { aud } : {}),
+        ...(expiresInSecs ? { expires_in_secs: expiresInSecs } : {}),
         login_nonce: nonce,
       },
     )
@@ -249,6 +261,7 @@ function SudoPasswordForm({
   appid,
   appInstanceId,
   aud,
+  expiresInSecs,
   cancelLabel,
   confirmLabel,
   controls,
@@ -260,6 +273,7 @@ function SudoPasswordForm({
   appid: string
   appInstanceId?: string
   aud?: string
+  expiresInSecs?: number
   cancelLabel: string
   confirmLabel: string
   controls: WindowDialogControls<SudoGrant>
@@ -290,20 +304,21 @@ function SudoPasswordForm({
         appid,
         appInstanceId,
         aud,
+        expiresInSecs,
       })
       setPassword('')
       controls.close(grant)
     } catch (submitError) {
       setPassword('')
-      setError(t(`app22.error.${sudoErrorI18nCode(submitError)}`, normalizeSudoError(submitError)))
+      setError(sudoErrorText(t, submitError))
       setSubmitting(false)
     }
   }
 
   return (
     <form className="space-y-4" onSubmit={(event) => void handleSubmit(event)}>
-      <div className="rounded-[18px] border border-[color:color-mix(in_srgb,var(--cp-border)_76%,transparent)] bg-[color:color-mix(in_srgb,var(--cp-surface-2)_54%,var(--cp-surface))] px-4 py-3">
-        <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[color:var(--cp-muted)]">
+      <div className="rounded-[12px] border border-[color:color-mix(in_srgb,var(--cp-border)_76%,transparent)] bg-[color:color-mix(in_srgb,var(--cp-surface-2)_54%,var(--cp-surface))] px-4 py-3">
+        <p className="text-[12px] font-medium leading-4 text-[color:var(--cp-muted)]">
           {t('sudo.account', 'Account')}
         </p>
         <p className="mt-1 break-all text-sm font-medium text-[color:var(--cp-text)]">
@@ -362,7 +377,8 @@ function SudoPasswordForm({
       <p className="text-xs leading-5 text-[color:var(--cp-muted)]">
         {t(
           'sudo.tokenHint',
-          'The sudo token is returned to this operation only and expires in about 3 minutes.',
+          'The sudo token is returned to this operation only and expires in about {{minutes}} minutes.',
+          { minutes: Math.max(1, Math.round(Math.min(expiresInSecs || DEFAULT_SUDO_SECONDS, MAX_SUDO_SECONDS) / 60)) },
         )}
       </p>
 
@@ -432,6 +448,7 @@ export function useSudoByPassword() {
             appid={appid}
             appInstanceId={appInstanceId}
             aud={options.aud}
+            expiresInSecs={options.expiresInSecs}
             cancelLabel={cancelLabel}
             confirmLabel={confirmLabel}
             controls={controls}

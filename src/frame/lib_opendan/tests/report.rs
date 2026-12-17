@@ -9,7 +9,7 @@ use common::*;
 use libopendan::api::{InputChannel, SessionSpec};
 use libopendan::lock::Acquire;
 use libopendan::protocol::*;
-use libopendan::runner::history::read_window;
+use libopendan::runner::history::{read_window, HistoryShape};
 use libopendan::runner::{drive, DriveResult, StopWhen};
 use libopendan::{SessionDir, SessionTemplate};
 use serde_json::{json, Value};
@@ -119,10 +119,11 @@ fn assert_one_completion(sd: &SessionDir, report: &str, rounds: u64) {
         panic!("finished session is still held");
     };
     let session = sd.load(&lease).unwrap();
-    let history = read_window(&session, &session.summary().unwrap(), 100_000)
-        .unwrap()
-        .lines
-        .join("\n");
+    let history = render(
+        &read_window(&session, &session.summary().unwrap(), HistoryShape::Native, Some(100_000))
+            .unwrap()
+            .messages,
+    );
     assert_eq!(history.matches(report).count(), 1, "{history}");
 }
 
@@ -254,7 +255,7 @@ async fn accepted_final_report_preserves_prior_effects_and_pairs_skipped_calls()
         .load_checked(state.last_run.as_ref().unwrap())
         .unwrap();
     let snapshot = snapshot.unwrap();
-    assert!(snapshot.state.pending_calls().is_empty());
+    assert!(snapshot.state.suspended.is_none());
     assert_one_completion(&sd, "delivered in one round", 1);
 }
 
@@ -347,6 +348,7 @@ async fn final_report_from_sub_context_returns_to_its_parent() {
                 json!({ "command": "echo resumed > parent.marker" }),
             ),
         ]),
+        // The sub context starts right after the call's batch.
         1 => tool_call(
             "child-final",
             "report",
@@ -359,11 +361,11 @@ async fn final_report_from_sub_context_returns_to_its_parent() {
                 "parent progress before delegation"
             );
             assert!(state.final_report.is_none());
-            let child: Value =
-                serde_json::from_str(&has_tool_result(req, "child").unwrap()).unwrap();
-            assert_eq!(child["submission"]["report"], "child found 42");
-            assert_eq!(child["submission"]["result"], json!({ "answer": 42 }));
+            // The child's submission is the result of the call.
+            let result = has_tool_result(req, "child").unwrap();
+            assert!(result.contains("child found 42") && result.contains("answer"), "{result}");
             assert!(has_tool_result(req, "parent-after").is_some());
+            assert!(!render(&req.messages).contains("<process_result"));
             assert!(has_tool_result(req, "child-final").is_none());
             tool_call(
                 "parent-final",
@@ -384,33 +386,29 @@ async fn final_report_from_sub_context_returns_to_its_parent() {
     assert_one_completion(&sd, "parent approved 42", 3);
 }
 
+/// F17: a behavior step with a stage report and no action is a Yield — the
+/// run ends at once. With nothing to wait for and nobody to answer, the
+/// stage report cannot finish a work session: it fails, saying why.
 #[tokio::test]
-async fn behavior_stage_report_continues_until_an_explicit_final_report() {
+async fn behavior_stage_report_is_a_yield_that_ends_the_run() {
     let env = Env::new();
     let mut spec = report_spec("behavior report intent");
     spec.prompt.llm_context["loop_model"] = json!("behavior");
     let sd = env.create_work(spec).await;
-    let session_path = sd.path().to_path_buf();
     let llm = ScriptedLlm::new(move |_, n| match n {
         0 => text("<response><report>stage without end</report></response>"),
-        1 => {
-            let state = SessionDir::open(&session_path).unwrap().state().unwrap();
-            assert_eq!(state.latest_report.unwrap().report, "stage without end");
-            assert!(state.final_report.is_none());
-            text("<response><report end=\"false\">stage with false</report></response>")
-        }
-        2 => {
-            let state = SessionDir::open(&session_path).unwrap().state().unwrap();
-            assert_eq!(state.latest_report.unwrap().report, "stage with false");
-            text("<response><report end=\"true\">behavior delivery</report></response>")
-        }
         _ => panic!("unexpected inference {n}"),
     });
     let result = drive(&sd, &env.deps(llm.clone()), StopWhen::Finished).await;
     assert!(result.is_finished(), "{result:?}");
+    let state = sd.state().unwrap();
+    assert_eq!(llm.count(), 1, "a yield is not inferred on again");
+    assert_eq!(state.latest_report.as_ref().unwrap().report, "stage without end");
+    assert!(state.final_report.is_none());
+    assert!(state.live_run.is_none());
+    assert_eq!(state.outcome, Some(Outcome::Failed));
+    assert_eq!(state.last_error.as_ref().unwrap()["kind"], "missing_end_report");
     assert_eq!(deliveries(&sd, "stage without end"), 0);
-    assert_eq!(deliveries(&sd, "stage with false"), 0);
-    assert_one_completion(&sd, "behavior delivery", 3);
 }
 
 #[tokio::test]
@@ -693,6 +691,29 @@ async fn behavior_artifact_storage_failure_recovers_without_inference_or_reexecu
         assert_eq!(read_worklog(&sd), entries);
         assert_eq!(objects.0.load(Ordering::SeqCst), 2);
     }
+}
+
+#[tokio::test]
+async fn explicit_work_requires_an_outcome_from_a_behavior_end_report() {
+    let env = Env::new();
+    let mut spec = report_spec("verify the output");
+    spec.policy.completion = CompletionPolicy::ExplicitReport;
+    spec.prompt.llm_context["loop_model"] = json!("behavior");
+    let sd = env.create_work(spec).await;
+    let llm = ScriptedLlm::new(|req, n| match n {
+        0 => text(r#"<response><report end="true">Unclassified.</report></response>"#),
+        1 => {
+            assert!(last_user_text(req).contains("outcome"), "{}", render(&req.messages));
+            text(r#"<response><report end="true" outcome="failed">Checksum mismatch.</report></response>"#)
+        }
+        _ => panic!("unexpected inference {n}"),
+    });
+    let result = drive(&sd, &env.deps(llm), StopWhen::Finished).await;
+    assert!(matches!(result, DriveResult::Finished { outcome: Some(Outcome::Failed), .. }), "{result:?}");
+    assert_eq!(deliveries(&sd, "Unclassified."), 0);
+    let report = sd.state().unwrap().final_report.unwrap();
+    assert_eq!(report.report, "Checksum mismatch.");
+    assert_eq!(serde_json::to_value(report).unwrap()["outcome"], "failed");
 }
 
 #[tokio::test]
@@ -1031,13 +1052,14 @@ async fn behavior_final_report_requires_background_tasks_to_be_settled() {
 
 const CRASH_ROOT: &str = "LIBOPENDAN_REPORT_TEST_ROOT";
 const CRASH_SESSION: &str = "LIBOPENDAN_REPORT_TEST_SESSION";
+const CRASH_OUTCOME: &str = "LIBOPENDAN_REPORT_TEST_OUTCOME";
 
-fn crashing_report_script(behavior: bool) -> std::sync::Arc<ScriptedLlm> {
+fn crashing_report_script(behavior: bool, outcome: String) -> std::sync::Arc<ScriptedLlm> {
     ScriptedLlm::new(move |_, n| {
         if behavior {
             return match n {
                 0 => text("<response><actions><shell><![CDATA[echo once >> crash.marker]]></shell></actions></response>"),
-                1 => text("<response><report end=\"true\">crash-safe delivery</report><artifacts>[\"answer.txt\"]</artifacts><result>null</result></response>"),
+                1 => text(&format!(r#"<response><report end="true" outcome="{outcome}">crash-safe delivery</report><artifacts>["answer.txt"]</artifacts><result>null</result></response>"#)),
                 _ => panic!("unexpected inference {n}"),
             };
         }
@@ -1055,6 +1077,7 @@ fn crashing_report_script(behavior: bool) -> std::sync::Arc<ScriptedLlm> {
                     "report": "crash-safe delivery",
                     "artifacts": ["answer.txt"],
                     "result": null,
+                    "outcome": outcome,
                     "is_end": true
                 }),
             ),
@@ -1075,9 +1098,10 @@ async fn report_crash_child_driver() {
     let env = Env::at(Path::new(&root));
     let sd = SessionDir::open(&session).unwrap();
     let xml = sd.config().unwrap().prompt.llm_context["tools"]["tools2actions"] == true;
+    let outcome = std::env::var(CRASH_OUTCOME).unwrap();
     let result = drive(
         &sd,
-        &env.deps(crashing_report_script(xml)),
+        &env.deps(crashing_report_script(xml, outcome)),
         StopWhen::Finished,
     )
     .await;
@@ -1086,7 +1110,12 @@ async fn report_crash_child_driver() {
 
 #[tokio::test]
 async fn final_report_recovers_without_inference_or_duplicate_delivery_at_commit_windows() {
-    for mode in ["function_call", "behavior_xml", "behavior_native"] {
+    for (mode, outcome) in [
+        ("function_call", "succeeded"),
+        ("behavior_xml", "succeeded"),
+        ("behavior_native", "succeeded"),
+        ("function_call", "failed"),
+    ] {
         let behavior = mode != "function_call";
         let xml = mode == "behavior_xml";
         for fault in [
@@ -1097,6 +1126,7 @@ async fn final_report_recovers_without_inference_or_duplicate_delivery_at_commit
         ] {
             let env = Env::new();
             let mut spec = report_spec("recover a submitted final report");
+            spec.policy.completion = CompletionPolicy::ExplicitReport;
             if behavior {
                 spec.prompt.llm_context["loop_model"] = json!("behavior");
                 spec.prompt.llm_context["tools"]["tools2actions"] = json!(xml);
@@ -1112,6 +1142,7 @@ async fn final_report_recovers_without_inference_or_duplicate_delivery_at_commit
                 ])
                 .env(CRASH_ROOT, &env.root)
                 .env(CRASH_SESSION, sd.path())
+                .env(CRASH_OUTCOME, outcome)
                 .env("LIBOPENDAN_FAULT", fault)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1130,8 +1161,8 @@ async fn final_report_recovers_without_inference_or_duplicate_delivery_at_commit
                 tokio::time::sleep(Duration::from_millis(20)).await;
             };
             assert!(!status.success(), "fault not reached: {fault}");
-            let llm = ScriptedLlm::new(|_, n| {
-                panic!("submitted final report must recover without inference: {n}")
+            let llm = ScriptedLlm::new(move |_, n| {
+                panic!("{mode} {fault}: submitted final report must recover without inference: {n}")
             });
             let deps = env.deps(llm.clone());
             let result = drive(&sd, &deps, StopWhen::Finished).await;
@@ -1142,15 +1173,22 @@ async fn final_report_recovers_without_inference_or_duplicate_delivery_at_commit
                 "once\n",
                 "{fault}"
             );
-            assert_one_completion(&sd, "crash-safe delivery", if xml { 2 } else { 1 });
             let state = sd.state().unwrap();
+            if outcome == "failed" {
+                assert_eq!(state.outcome, Some(Outcome::Failed), "{fault}");
+                assert_eq!(deliveries(&sd, "crash-safe delivery"), 1, "{fault}");
+            } else {
+                assert_one_completion(&sd, "crash-safe delivery", if xml { 2 } else { 1 });
+            }
             let record = sd.runs().record(state.last_run.as_ref().unwrap()).unwrap();
             let reports = record.host.as_ref().unwrap().extra["reports"]
                 .as_array()
                 .unwrap();
             assert_eq!(reports.len(), 1, "{fault}");
             let final_report = state.final_report.as_ref().unwrap();
-            assert_eq!(final_report.result, Some(Value::Null), "{fault}");
+            assert_eq!(serde_json::to_value(final_report).unwrap()["outcome"], outcome, "{fault}");
+            // `null` is no result (folded with the XML <artifacts>, it is dropped).
+            assert!(final_report.result.as_ref().is_none_or(Value::is_null), "{fault}");
             assert_eq!(final_report.artifacts.len(), 1);
             assert_eq!(
                 std::fs::read_to_string(sd.path().join(&final_report.artifacts[0].reference))

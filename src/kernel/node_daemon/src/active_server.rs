@@ -3,11 +3,12 @@ use async_trait::async_trait;
 use bns_client::{BnsIndexerApi, BnsIndexerClient};
 use buckyos_api::*;
 use buckyos_http_server::{
-    serve_http_by_rpc_handler, server_err, HttpServer, Runner, ServerError, ServerErrorCode,
-    ServerResult, StreamInfo,
+    serve_http_by_rpc_handler_with_limit, server_err, HttpServer, Runner, ServerError,
+    ServerErrorCode, ServerResult, StreamInfo,
 };
 use buckyos_kit::*;
 use bytes::Bytes;
+use cyfs_dns_provider::SystemDnsLookup;
 use cyfs_gateway_api::{
     SnBnsPublishDocumentContent, SnBnsPublishDocumentReq, SnClient, SnDeviceOnlineReportReq,
     SnZoneInfoResp,
@@ -19,23 +20,38 @@ use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{encode, Algorithm, DecodingKey, EncodingKey, Header};
 use log::*;
 use name_client::{
-    select_authority_current, NameClient, ResolveOpts, Revision, SourceRef, GLOBAL_NAME_CLIENT,
+    select_authority_current, IdentityRoots, NameClient, ResolveOpts, Revision, SourceRef,
+    GLOBAL_NAME_CLIENT,
 };
 use name_lib::*;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::{Debug, Formatter};
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::process::exit;
 use std::result::Result;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::domain::check::{CheckReport, DomainBinding};
+use crate::domain::plan::{validate_public_ips, DomainSetup, NetId, SnNames};
+use crate::domain::remote::{
+    read_owner_document, AccountBinding, BnsOwnerKeys, SnChallenge,
+};
+use crate::domain::service::{
+    credential_of, install_domain, remove_credential, remove_other_credentials, run_challenge,
+    ApplyCredential, ApplyResponse, CertificateTool, CommitRequest, DnsServices, DomainCommit,
+    DomainService, IdentityCertificates, InspectCertificateResponse, InspectDomainResponse,
+    PlanResponse, Trial,
+};
+use crate::domain::DomainError;
 use crate::region_probe::RegionProbeController;
-use crate::sn_zone_info::save_sn_zone_info;
+use crate::sn_zone_info::save_sn_zone_info_in;
+use crate::zone_boot_resolve::replace_last_known_zone_state_in;
 
 const ACTIVE_SERVICE_MAIN_PORT: u16 = 3182;
 const DEFAULT_RTCP_PORT: u32 = 2980;
@@ -43,11 +59,48 @@ const MAX_INLINE_DOCUMENT: usize = 4096;
 const OWNER_DERIVATION_PATH: &str = "m/9777'/0'/0'";
 const EVM_DERIVATION_PATH: &str = "m/44'/60'/0'/0/0";
 const PROJECTION_DEADLINE: Duration = Duration::from_secs(60);
+pub(crate) const START_CONFIG_FILE: &str = "start_config.json";
+const START_CONFIG_OWNER_MNEMONIC: &str = "owner_mnemonic_words";
+/// Certificates travel as base64 in the request.
+const MAX_REQUEST_BODY: usize = 2 * 1024 * 1024;
+const CHECK_TRIAL_WAIT: Duration = Duration::from_secs(8);
+/// A browser gives up on a request after 5 minutes (Firefox): the trials of one
+/// commit stay well below.
+const COMMIT_TRIAL_WAIT: Duration = Duration::from_secs(200);
+const SN_TRIAL_STEP_WAIT: Duration = Duration::from_secs(100);
 
 fn parse_params<T: DeserializeOwned>(value: Value, type_name: &str) -> Result<T, RPCErrors> {
     serde_json::from_value(value).map_err(|error| {
         RPCErrors::ParseRequestError(format!("Failed to parse {}: {}", type_name, error))
     })
+}
+
+/// A type error quotes the value it found; here that may be a secret.
+pub(crate) fn parse_secret_params<T: DeserializeOwned>(
+    value: Value,
+    type_name: &str,
+) -> Result<T, RPCErrors> {
+    serde_json::from_value(value).map_err(|error| {
+        let text = error.to_string();
+        let names_fields = ["missing field", "unknown field", "duplicate field"]
+            .iter()
+            .any(|prefix| text.starts_with(prefix));
+        RPCErrors::ParseRequestError(format!(
+            "Failed to parse {}: {}",
+            type_name,
+            if names_fields { text.as_str() } else { "invalid value" }
+        ))
+    })
+}
+
+macro_rules! impl_from_secret_json {
+    ($type:ty) => {
+        impl $type {
+            pub fn from_json(value: Value) -> Result<Self, RPCErrors> {
+                parse_secret_params(value, stringify!($type))
+            }
+        }
+    };
 }
 
 macro_rules! impl_from_json {
@@ -116,7 +169,8 @@ pub struct GatewayTopology {
     pub rtcp_port: u32,
     #[serde(default = "default_true")]
     pub support_container: bool,
-    pub uses_sn_relay: bool,
+    /// `wan` only: the fixed addresses the owner signs.
+    pub public_ips: Vec<IpAddr>,
     pub sn_url: String,
 }
 
@@ -128,7 +182,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct WebOwnerMaterial {
     pub mnemonic_words: Vec<String>,
     pub owner_public_jwk: Value,
@@ -141,6 +195,19 @@ pub struct WebOwnerMaterial {
 struct ActiveServiceConfig {
     sn_base_host: String,
     http_schema: String,
+    /// ACME directory of custom domains instead of Let's Encrypt production.
+    #[serde(default)]
+    acme_issuer: Option<String>,
+}
+
+impl ActiveServiceConfig {
+    fn sn_url(&self) -> String {
+        format!("{}://sn.{}/kapi/sn", self.http_schema, self.sn_base_host)
+    }
+
+    fn bns_url(&self) -> String {
+        format!("{}://bns.{}/kapi/bns", self.http_schema, self.sn_base_host)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -189,7 +256,7 @@ impl_from_json!(StartRegionProbeReq);
 pub struct GetRegionProbeStatusReq {}
 impl_from_json!(GetRegionProbeStatusReq);
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct DeviceKeyPair {
     pub public_key: Value,
     pub private_key: String,
@@ -215,15 +282,15 @@ pub struct AssembleZoneDocumentReq {
 }
 impl_from_json!(AssembleZoneDocumentReq);
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignWebActiveDocumentsReq {
     pub mnemonic_words: Vec<String>,
     pub prepared: PreparedActiveDocuments,
 }
-impl_from_json!(SignWebActiveDocumentsReq);
+impl_from_secret_json!(SignWebActiveDocumentsReq);
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalSystemSettings {
     pub admin_password_hash: String,
@@ -234,20 +301,33 @@ pub struct LocalSystemSettings {
     #[serde(default)]
     pub enabled_features: Value,
     #[serde(default)]
-    pub ai_provider_config: Value,
-    #[serde(default)]
-    pub owner_telegram_account_id: String,
+    pub host_account: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnCommitConfig {
     pub sn_url: String,
     pub bns_url: String,
     pub access_token: String,
+    /// The region whose relay the account should use. The account's relay is moved there before
+    /// this node registers; when it cannot be, it stays and the response says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_region: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DomainCommitConfig {
+    pub setup: DomainSetup,
+    #[serde(default)]
+    pub credential_id: Option<String>,
+    #[serde(default)]
+    pub certificate_id: Option<String>,
+    pub accept_warnings: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommitActiveReq {
     pub owner_document: OwnerDocument,
@@ -256,13 +336,132 @@ pub struct CommitActiveReq {
     pub device_private_key: String,
     pub system_settings: LocalSystemSettings,
     pub sn: SnCommitConfig,
+    /// Exactly when `names.use_self_domain`.
+    pub domain: Option<DomainCommitConfig>,
+    #[serde(default)]
+    pub owner_mnemonic_words: Option<Vec<String>>,
 }
-impl_from_json!(CommitActiveReq);
+impl_from_secret_json!(CommitActiveReq);
+
+macro_rules! impl_redacted_debug {
+    ($type:ident { $($field:ident),* }) => {
+        impl Debug for $type {
+            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($type))
+                    $(.field(stringify!($field), &self.$field))*
+                    .finish_non_exhaustive()
+            }
+        }
+    };
+}
+
+impl_redacted_debug!(WebOwnerMaterial { owner_public_jwk, evm_address });
+impl_redacted_debug!(DeviceKeyPair { public_key });
+impl_redacted_debug!(SignWebActiveDocumentsReq { prepared });
+impl_redacted_debug!(SignSnOwnerLoginReq { name });
+impl_redacted_debug!(LocalSystemSettings { guest_access, enabled_features, host_account });
+impl_redacted_debug!(SnCommitConfig { sn_url, bns_url, relay_region });
+impl_redacted_debug!(CommitActiveReq { prepared, system_settings, sn, domain });
+impl_redacted_debug!(ApplyDomainRecordsReq { setup, provider, credential_id, confirm });
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeriveWebOwnerMaterialReq {
+    pub mnemonic_words: Vec<String>,
+}
+impl_from_secret_json!(DeriveWebOwnerMaterialReq);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoadOwnerDocumentReq {
+    pub owner_name: String,
+}
+impl_from_json!(LoadOwnerDocumentReq);
+
+/// "I already registered" on the web: the recovery phrase signs the SN
+/// sign-in statement that also sets the account's new password.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignSnOwnerLoginReq {
+    pub mnemonic_words: Vec<String>,
+    pub name: String,
+    pub pwd_hash: String,
+}
+impl_from_secret_json!(SignSnOwnerLoginReq);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListPublicAddressesReq {}
+impl_from_json!(ListPublicAddressesReq);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListDnsProvidersReq {}
+impl_from_json!(ListDnsProvidersReq);
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectDomainReq {
+    pub domain: String,
+    pub net_id: NetId,
+    pub owner_name: String,
+    #[serde(default)]
+    pub access_token: Option<String>,
+}
+impl_from_secret_json!(InspectDomainReq);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanDomainRecordsReq {
+    pub setup: DomainSetup,
+}
+impl_from_json!(PlanDomainRecordsReq);
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyDomainRecordsReq {
+    pub setup: DomainSetup,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub fields: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub credential_id: Option<String>,
+    pub confirm: Vec<String>,
+}
+impl_from_secret_json!(ApplyDomainRecordsReq);
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckDomainRecordsReq {
+    pub setup: DomainSetup,
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default)]
+    pub credential_id: Option<String>,
+    #[serde(default)]
+    pub certificate_id: Option<String>,
+}
+impl_from_secret_json!(CheckDomainRecordsReq);
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectCertificateReq {
+    pub domain: String,
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub pfx_password: Option<String>,
+}
+impl_from_secret_json!(InspectCertificateReq);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CommitActiveResp {
     pub status: String,
     pub access_hostname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_region: Option<crate::sn_relay::RelayRegionOutcome>,
 }
 
 #[derive(Clone)]
@@ -270,19 +469,266 @@ struct ActiveServer {
     device_mini_info: DeviceMiniInfo,
     config: ActiveServiceConfig,
     region_probe: RegionProbeController,
+    domain: Arc<DomainService>,
+    target: ActivationTarget,
+}
+
+/// The services a commit talks to and what it leaves behind.
+#[derive(Clone)]
+struct ActivationTarget {
+    sn_url: String,
+    bns_url: String,
+    paths: ActivationPaths,
+    /// `None`: the process's own.
+    name_client: Option<Arc<NameClient>>,
+    exit_when_done: bool,
+}
+
+impl ActivationTarget {
+    fn local(config: &ActiveServiceConfig, roots: IdentityRoots) -> Self {
+        Self {
+            sn_url: config.sn_url(),
+            bns_url: config.bns_url(),
+            paths: ActivationPaths {
+                etc_dir: get_buckyos_system_etc_dir(),
+                roots,
+            },
+            name_client: None,
+            exit_when_done: true,
+        }
+    }
+
+    fn name_client(&self) -> Option<&NameClient> {
+        self.name_client
+            .as_deref()
+            .or_else(|| GLOBAL_NAME_CLIENT.get())
+    }
+}
+
+fn active_error(error: DomainError) -> RPCErrors {
+    error.into_rpc_error("active")
+}
+
+fn apply_credential(req: &ApplyDomainRecordsReq) -> Result<ApplyCredential, RPCErrors> {
+    match (&req.provider, &req.fields, &req.credential_id) {
+        (Some(provider), Some(fields), None) => Ok(ApplyCredential::New(credential_of(
+            provider.clone(),
+            fields.clone(),
+            req.endpoint.clone(),
+        ))),
+        (None, None, Some(id)) if req.endpoint.is_none() => Ok(ApplyCredential::Known(id.clone())),
+        _ => Err(RPCErrors::ParseRequestError(
+            "apply needs either provider and fields or credential_id".to_string(),
+        )),
+    }
+}
+
+/// Public addresses of this machine's interfaces.
+fn public_addresses() -> Vec<IpAddr> {
+    let mut addresses = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|interface| interface.ip())
+        .filter(is_public_address)
+        .collect::<Vec<_>>();
+    addresses.sort();
+    addresses.dedup();
+    addresses
+}
+
+fn is_public_address(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_multicast()
+                || ip.is_documentation()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (18..20).contains(&b)))
+        }
+        // Global unicast without the documentation prefix.
+        IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            segments[0] & 0xe000 == 0x2000 && !(segments[0] == 0x2001 && segments[1] == 0xdb8)
+        }
+    }
+}
+
+/// `wan_dyn` is named in the mini document: the SN answers the reported
+/// address for it. The others are answered by `gateway_ips` or the relay.
+fn device_mini_document(
+    device_document: &DeviceDocument,
+    net_id: &str,
+    iat: u64,
+) -> DeviceMiniDocument {
+    let mut document = DeviceMiniDocument::new_by_device_document(device_document);
+    document.extra_info.insert("iat".to_string(), json!(iat));
+    if net_id == "wan_dyn" {
+        document
+            .extra_info
+            .insert("net_id".to_string(), json!(net_id));
+    }
+    document
 }
 
 impl ActiveServer {
-    fn new(config: ActiveServiceConfig) -> Self {
-        let sn_url = format!(
-            "{}://sn.{}/kapi/sn",
-            config.http_schema, config.sn_base_host
-        );
+    fn new(
+        config: ActiveServiceConfig,
+        domain: Arc<DomainService>,
+        target: ActivationTarget,
+    ) -> Self {
         Self {
             device_mini_info: DeviceMiniInfo::default(),
+            region_probe: RegionProbeController::new(config.sn_url()),
             config,
-            region_probe: RegionProbeController::new(sn_url),
+            domain,
+            target,
         }
+    }
+
+    fn sn_client(&self, access_token: &str) -> Arc<SnClient> {
+        Arc::new(SnClient::new_krpc(
+            self.target.sn_url.as_str(),
+            Some(access_token.to_string()),
+        ))
+    }
+
+    fn binding(&self, access_token: Option<&str>) -> Option<AccountBinding> {
+        access_token
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(|token| AccountBinding {
+                sn: self.sn_client(token),
+            })
+    }
+
+    async fn inspect_domain(
+        &self,
+        req: InspectDomainReq,
+    ) -> Result<InspectDomainResponse, RPCErrors> {
+        let binding = self.binding(req.access_token.as_deref());
+        self.domain
+            .inspect_domain(
+                &req.domain,
+                req.net_id,
+                &req.owner_name,
+                binding.as_ref().map(|binding| binding as &dyn DomainBinding),
+            )
+            .await
+            .map_err(active_error)
+    }
+
+    async fn plan_domain_records(
+        &self,
+        req: PlanDomainRecordsReq,
+    ) -> Result<PlanResponse, RPCErrors> {
+        self.domain.plan(&req.setup).await.map_err(active_error)
+    }
+
+    async fn apply_domain_records(
+        &self,
+        req: ApplyDomainRecordsReq,
+    ) -> Result<ApplyResponse, RPCErrors> {
+        let credential = apply_credential(&req)?;
+        self.domain
+            .apply(&req.setup, credential, &req.confirm)
+            .await
+            .map_err(active_error)
+    }
+
+    async fn check_domain_records(
+        &self,
+        req: CheckDomainRecordsReq,
+    ) -> Result<CheckReport, RPCErrors> {
+        let binding = self.binding(req.access_token.as_deref());
+        self.domain
+            .check(
+                &req.setup,
+                binding.as_ref().map(|binding| binding as &dyn DomainBinding),
+                req.credential_id.as_deref(),
+                req.certificate_id.as_deref(),
+                Trial::Run(CHECK_TRIAL_WAIT),
+            )
+            .await
+            .map_err(active_error)
+    }
+
+    async fn inspect_certificate(
+        &self,
+        req: InspectCertificateReq,
+    ) -> Result<InspectCertificateResponse, RPCErrors> {
+        self.domain
+            .inspect_certificate(&req.domain, &req.files, req.pfx_password)
+            .await
+            .map_err(active_error)
+    }
+
+    fn derive_web_owner_material(
+        &self,
+        req: DeriveWebOwnerMaterialReq,
+    ) -> Result<WebOwnerMaterial, RPCErrors> {
+        let words = req
+            .mnemonic_words
+            .iter()
+            .map(|word| word.trim().to_lowercase())
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>();
+        web_owner_material(words.join(" ").as_str())
+            .map_err(|_| active_error(DomainError::new("mnemonic_invalid", "")))
+    }
+
+    async fn sign_sn_owner_login(&self, req: SignSnOwnerLoginReq) -> Result<Value, RPCErrors> {
+        if self
+            .target
+            .paths
+            .etc_dir
+            .join("node_identity.json")
+            .exists()
+        {
+            return Err(active_error(DomainError::new("already_activated", "")));
+        }
+        let name = req.name.trim().to_lowercase();
+        if req.pwd_hash.trim().is_empty() {
+            return Err(RPCErrors::ParseRequestError(
+                "pwd_hash is required".to_string(),
+            ));
+        }
+        let owner = read_owner_document(self.target.bns_url.as_str(), name.as_str())
+            .await
+            .map_err(active_error)?
+            .ok_or_else(|| active_error(DomainError::new("owner_not_found", name.clone())))?;
+        let words = req
+            .mnemonic_words
+            .iter()
+            .map(|word| word.trim().to_lowercase())
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>();
+        let signing_key = owner_signing_key(&words, &owner)
+            .map_err(|_| active_error(DomainError::new("mnemonic_owner_mismatch", "")))?;
+        let jwt = sn_owner_login_jwt(
+            &signing_key,
+            &owner,
+            name.as_str(),
+            req.pwd_hash.as_str(),
+            buckyos_get_unix_timestamp(),
+        )?;
+        Ok(json!({ "owner_authorization": jwt }))
+    }
+
+    async fn load_owner_document(&self, req: LoadOwnerDocumentReq) -> Result<Value, RPCErrors> {
+        let owner_name = req.owner_name.trim().to_lowercase();
+        let document = read_owner_document(self.target.bns_url.as_str(), owner_name.as_str())
+            .await
+            .map_err(active_error)?
+            .ok_or_else(|| active_error(DomainError::new("owner_not_found", owner_name)))?;
+        Ok(json!({ "owner_document": document }))
     }
 
     async fn auto_fill_device_mini_info(&mut self) {
@@ -295,20 +741,7 @@ impl ActiveServer {
     fn generate_web_owner_material(&self) -> Result<WebOwnerMaterial, RPCErrors> {
         let mnemonic = generate_buckyos_mnemonic()
             .map_err(|error| RPCErrors::ReasonError(error.to_string()))?;
-        let owner = derive_bucky_key_from_mnemonic(mnemonic.as_str(), None, 0)
-            .map_err(|error| RPCErrors::ReasonError(error.to_string()))?;
-        let evm = derive_evm_key_from_mnemonic(mnemonic.as_str(), None, 0)
-            .map_err(|error| RPCErrors::ReasonError(error.to_string()))?;
-        Ok(WebOwnerMaterial {
-            mnemonic_words: mnemonic
-                .split_whitespace()
-                .map(ToString::to_string)
-                .collect(),
-            owner_public_jwk: owner.public_jwk,
-            owner_derivation_path: OWNER_DERIVATION_PATH.to_string(),
-            evm_address: evm.address,
-            evm_derivation_path: EVM_DERIVATION_PATH.to_string(),
-        })
+        web_owner_material(mnemonic.as_str())
     }
 
     async fn prepare_active_documents(
@@ -333,15 +766,10 @@ impl ActiveServer {
         };
         let ood =
             OODDescriptionString::new("ood1".to_string(), DeviceNodeType::OOD, ood_net_id, None);
-        let sn_relay_host = if req.topology.uses_sn_relay {
-            Some(sn_host_from_url(req.topology.sn_url.as_str())?)
-        } else {
-            None
-        };
         let boot_document = ZoneBootDocument {
             id: Some(req.names.zone_did.clone()),
             oods: vec![ood],
-            sn: sn_relay_host,
+            sn: Some(sn_host_from_url(req.topology.sn_url.as_str())?),
             exp,
             owner: None,
             owner_key: None,
@@ -358,17 +786,15 @@ impl ActiveServer {
         device_document.net_id = Some(req.topology.net_id.clone());
         device_document.rtcp_port = Some(req.topology.rtcp_port);
         device_document.support_container = req.topology.support_container;
-        device_document.ddns_sn_url = if req.topology.uses_sn_relay {
-            Some(req.topology.sn_url.clone())
-        } else {
-            None
-        };
+        device_document.ddns_sn_url = Some(req.topology.sn_url.clone());
+        device_document.ips = req.topology.public_ips.clone();
         device_document.iat = device_iat;
         device_document.exp = exp;
-        let mut device_mini_document = DeviceMiniDocument::new_by_device_document(&device_document);
-        device_mini_document
-            .extra_info
-            .insert("iat".to_string(), json!(device_mini_iat));
+        let device_mini_document = device_mini_document(
+            &device_document,
+            req.topology.net_id.as_str(),
+            device_mini_iat,
+        );
         let mut device_info = DeviceInfo::from_device_doc(&device_document);
         device_info
             .auto_fill_by_system_info()
@@ -402,29 +828,7 @@ impl ActiveServer {
         &self,
         req: SignWebActiveDocumentsReq,
     ) -> Result<SignedActiveDocuments, RPCErrors> {
-        let mnemonic = req.mnemonic_words.join(" ");
-        let owner = derive_bucky_key_from_mnemonic(mnemonic.as_str(), None, 0)
-            .map_err(|error| RPCErrors::ReasonError(error.to_string()))?;
-        let evm = derive_evm_key_from_mnemonic(mnemonic.as_str(), None, 0)
-            .map_err(|error| RPCErrors::ReasonError(error.to_string()))?;
-        let owner_key = req
-            .prepared
-            .owner_document
-            .get_default_key()
-            .ok_or_else(|| RPCErrors::ReasonError("OwnerDocument key is missing".to_string()))?;
-        if serde_json::to_value(owner_key).ok() != Some(owner.public_jwk.clone()) {
-            return Err(RPCErrors::ReasonError(
-                "mnemonic owner key does not match OwnerDocument".to_string(),
-            ));
-        }
-        let wallet = owner_main_wallet(&req.prepared.owner_document)?;
-        if !wallet.address.eq_ignore_ascii_case(evm.address.as_str()) {
-            return Err(RPCErrors::ReasonError(
-                "mnemonic EVM address does not match OwnerDocument".to_string(),
-            ));
-        }
-        let signing_key = EncodingKey::from_ed_pem(owner.private_key_pem.as_bytes())
-            .map_err(|error| RPCErrors::ReasonError(error.to_string()))?;
+        let signing_key = owner_signing_key(&req.mnemonic_words, &req.prepared.owner_document)?;
         let boot_document_jwt = req
             .prepared
             .boot_document
@@ -466,10 +870,32 @@ impl ActiveServer {
 
     async fn commit_active(&self, req: CommitActiveReq) -> Result<CommitActiveResp, RPCErrors> {
         validate_commit_request(&req, &self.config)?;
-        if req.prepared.names.use_self_domain {
-            wait_for_device_authority(&req).await?;
-        }
-        let bns_client = BnsIndexerClient::new_bns_server_url(req.sn.bns_url.as_str(), None);
+        let sn_client = self.sn_client(req.sn.access_token.as_str());
+        let domain_commit = match req.domain.as_ref() {
+            None => None,
+            Some(domain) => {
+                let binding = AccountBinding {
+                    sn: sn_client.clone(),
+                };
+                Some(
+                    self.domain
+                        .prepare_commit(
+                            &CommitRequest {
+                                setup: &domain.setup,
+                                credential_id: domain.credential_id.as_deref(),
+                                certificate_id: domain.certificate_id.as_deref(),
+                                accept_warnings: domain.accept_warnings,
+                            },
+                            Some(&binding),
+                            self.config.acme_issuer.clone(),
+                            Trial::Run(COMMIT_TRIAL_WAIT),
+                        )
+                        .await
+                        .map_err(active_error)?,
+                )
+            }
+        };
+        let bns_client = BnsIndexerClient::new_bns_server_url(self.target.bns_url.as_str(), None);
         let projected = bns_client
             .resolve_document(req.prepared.names.bns_publish_name.as_str(), "owner")
             .await
@@ -485,18 +911,6 @@ impl ActiveServer {
             &req.prepared.names.zone_did,
             req.signed_documents.zone_document.iat,
         )?;
-        let sn_client =
-            SnClient::new_krpc(req.sn.sn_url.as_str(), Some(req.sn.access_token.clone()));
-
-        if req.prepared.names.use_self_domain {
-            let domain = req.prepared.names.access_hostname.as_str();
-            let result = sn_client.bind_domain(domain).await?;
-            if result.domain != domain {
-                return Err(RPCErrors::ReasonError(
-                    "SN verified a different custom domain".to_string(),
-                ));
-            }
-        }
 
         if needs_owner_publish {
             let owner_value = serde_json::to_value(&effective_owner)
@@ -600,7 +1014,23 @@ impl ActiveServer {
             .await?;
         }
 
-        wait_for_device_authority(&req).await?;
+        if req.prepared.device_document.id.method == "bns" {
+            wait_for_device_authority(self.target.name_client(), &req).await?;
+        }
+
+        // Before the node registers: from then on it is admitted by the relay it was given.
+        let relay_region = match req.sn.relay_region.as_deref() {
+            Some(region) => Some(
+                crate::sn_relay::apply_relay_region(
+                    self.target.sn_url.as_str(),
+                    req.owner_document.name.as_str(),
+                    req.system_settings.admin_password_hash.as_str(),
+                    region,
+                )
+                .await,
+            ),
+            None => None,
+        };
 
         let device_key_did = device_key_did_from_doc(&req.prepared.device_document)?;
         sn_client
@@ -612,6 +1042,17 @@ impl ActiveServer {
             .await?;
         let zone_info = sn_client.get_zone_info().await?;
         validate_sn_zone_info(&req, &zone_info)?;
+
+        if let Some(commit) = domain_commit.as_ref() {
+            if commit.hosting.mode == DomainHostingMode::Sn && commit.hosting.uses_acme() {
+                self.check_sn_challenge(
+                    sn_client.clone(),
+                    device_key_did,
+                    commit.hosting.domain.as_str(),
+                )
+                .await?;
+            }
+        }
 
         let owner_value = serde_json::to_value(&effective_owner)
             .map_err(|error| RPCErrors::ReasonError(error.to_string()))?;
@@ -628,9 +1069,21 @@ impl ActiveServer {
             ));
         }
 
-        persist_activation(&req, &effective_owner, &zone_info)?;
+        persist_activation(
+            &self.target.paths,
+            self.domain.certificates(),
+            &req,
+            &effective_owner,
+            &zone_info,
+            domain_commit.as_ref(),
+        )?;
+        crate::host_account::save_in(
+            &self.target.paths.etc_dir,
+            req.system_settings.host_account.as_str(),
+        )
+        .map_err(RPCErrors::ReasonError)?;
 
-        if let Some(name_client) = GLOBAL_NAME_CLIENT.get() {
+        if let Some(name_client) = self.target.name_client() {
             // 激活时签出的 Zone Document 以本机配置 trust 候选投递(不改变 latest)。
             if let Err(error) = name_client
                 .commit_candidate_doc(
@@ -648,20 +1101,60 @@ impl ActiveServer {
             warn!("Name client not initialized; skip activated zone document cache projection");
         }
 
-        tokio::task::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            exit(0);
-        });
+        if self.target.exit_when_done {
+            tokio::task::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                exit(0);
+            });
+        }
 
         Ok(CommitActiveResp {
             status: "completed".to_string(),
             access_hostname: req.prepared.names.access_hostname,
+            relay_region,
         })
+    }
+
+    /// The SN only takes records of a registered device, so the trial of an SN
+    /// hosted domain waits for `device.register`. Nothing of this node's
+    /// identity is written yet.
+    async fn check_sn_challenge(
+        &self,
+        sn: Arc<SnClient>,
+        device_did: String,
+        domain: &str,
+    ) -> Result<(), RPCErrors> {
+        let mut timing = self.domain.timing();
+        timing.authoritative = timing.authoritative.min(SN_TRIAL_STEP_WAIT);
+        timing.public = timing.public.min(SN_TRIAL_STEP_WAIT);
+        let trial = tokio::spawn(run_challenge(
+            self.domain.lookup.clone(),
+            Arc::new(SnChallenge { sn, device_did }),
+            domain.to_string(),
+            vec![self.domain.names.name_server()],
+            timing,
+        ));
+        let failure = match trial.await {
+            Ok(outcome) => outcome.failure,
+            Err(error) => {
+                return Err(active_error(DomainError::new(
+                    "sn_challenge_failed",
+                    error.to_string(),
+                )))
+            }
+        };
+        match failure {
+            None => Ok(()),
+            Some(failure) => Err(active_error(DomainError::new(
+                "sn_challenge_failed",
+                format!("{}: {}", failure.code, failure.detail),
+            ))),
+        }
     }
 
     async fn handle_get_mini_device_info(
         &self,
-        req: http::Request<BoxBody<Bytes, ServerError>>,
+        _req: http::Request<BoxBody<Bytes, ServerError>>,
     ) -> ServerResult<http::Response<BoxBody<Bytes, ServerError>>> {
         let device_info_json = serde_json::to_string(&self.device_mini_info)
             .map_err(|error| server_err!(ServerErrorCode::InvalidData, "{}", error))?;
@@ -675,8 +1168,92 @@ impl ActiveServer {
     }
 }
 
-async fn wait_for_device_authority(req: &CommitActiveReq) -> Result<(), RPCErrors> {
-    let client = GLOBAL_NAME_CLIENT.get().ok_or_else(|| {
+fn web_owner_material(mnemonic: &str) -> Result<WebOwnerMaterial, RPCErrors> {
+    let owner = derive_bucky_key_from_mnemonic(mnemonic, None, 0)
+        .map_err(|error| RPCErrors::ReasonError(error.to_string()))?;
+    let evm = derive_evm_key_from_mnemonic(mnemonic, None, 0)
+        .map_err(|error| RPCErrors::ReasonError(error.to_string()))?;
+    Ok(WebOwnerMaterial {
+        mnemonic_words: mnemonic
+            .split_whitespace()
+            .map(ToString::to_string)
+            .collect(),
+        owner_public_jwk: owner.public_jwk,
+        owner_derivation_path: OWNER_DERIVATION_PATH.to_string(),
+        evm_address: evm.address,
+        evm_derivation_path: EVM_DERIVATION_PATH.to_string(),
+    })
+}
+
+const SN_OWNER_LOGIN_TTL_SECS: u64 = 300;
+
+/// `auth.owner_login` statement (SN-Auth "owner signed sign-in"): signed by
+/// the owner key, `kid` naming its authentication method, valid five minutes
+/// and once; `pwd_hash_sha256` asks SN to set the account password to `pwd_hash`.
+fn sn_owner_login_jwt(
+    signing_key: &EncodingKey,
+    owner: &OwnerDocument,
+    name: &str,
+    pwd_hash: &str,
+    now: u64,
+) -> Result<String, RPCErrors> {
+    let owner_value =
+        serde_json::to_value(owner).map_err(|error| RPCErrors::ReasonError(error.to_string()))?;
+    let kid = owner_value
+        .get("authentication")
+        .and_then(Value::as_array)
+        .and_then(|methods| methods.iter().filter_map(Value::as_str).next())
+        .ok_or_else(|| {
+            RPCErrors::ReasonError("OwnerDocument authentication key is missing".to_string())
+        })?;
+    let claims = json!({
+        "sub": format!("did:bns:{name}"),
+        "aud": "sn",
+        "operation": "auth.owner_login",
+        "name": name,
+        "jti": hex::encode(rand::random::<[u8; 16]>()),
+        "iat": now,
+        "exp": now + SN_OWNER_LOGIN_TTL_SECS,
+        "pwd_hash_sha256": hex::encode(Sha256::digest(pwd_hash.as_bytes())),
+    });
+    let mut header = Header::new(Algorithm::EdDSA);
+    header.typ = None;
+    header.kid = Some(kid.to_string());
+    encode(&header, &claims, signing_key).map_err(|error| RPCErrors::ReasonError(error.to_string()))
+}
+
+fn owner_signing_key(
+    mnemonic_words: &[String],
+    owner_document: &OwnerDocument,
+) -> Result<EncodingKey, RPCErrors> {
+    let mnemonic = mnemonic_words.join(" ");
+    let owner = derive_bucky_key_from_mnemonic(mnemonic.as_str(), None, 0)
+        .map_err(|error| RPCErrors::ReasonError(error.to_string()))?;
+    let evm = derive_evm_key_from_mnemonic(mnemonic.as_str(), None, 0)
+        .map_err(|error| RPCErrors::ReasonError(error.to_string()))?;
+    let owner_key = owner_document
+        .get_default_key()
+        .ok_or_else(|| RPCErrors::ReasonError("OwnerDocument key is missing".to_string()))?;
+    if serde_json::to_value(owner_key).ok() != Some(owner.public_jwk.clone()) {
+        return Err(RPCErrors::ReasonError(
+            "mnemonic owner key does not match OwnerDocument".to_string(),
+        ));
+    }
+    let wallet = owner_main_wallet(owner_document)?;
+    if !wallet.address.eq_ignore_ascii_case(evm.address.as_str()) {
+        return Err(RPCErrors::ReasonError(
+            "mnemonic EVM address does not match OwnerDocument".to_string(),
+        ));
+    }
+    EncodingKey::from_ed_pem(owner.private_key_pem.as_bytes())
+        .map_err(|error| RPCErrors::ReasonError(error.to_string()))
+}
+
+async fn wait_for_device_authority(
+    client: Option<&NameClient>,
+    req: &CommitActiveReq,
+) -> Result<(), RPCErrors> {
+    let client = client.ok_or_else(|| {
         RPCErrors::ReasonError("Device authority validation requires NameClient".into())
     })?;
     let deadline = Instant::now() + PROJECTION_DEADLINE;
@@ -835,12 +1412,8 @@ fn validate_topology(topology: &GatewayTopology) -> Result<(), RPCErrors> {
             "SN control-plane URL is required".to_string(),
         ));
     }
-    if topology.net_id == "wan" && topology.uses_sn_relay {
-        return Err(RPCErrors::ReasonError(
-            "WAN topology cannot use SN relay".to_string(),
-        ));
-    }
-    Ok(())
+    validate_public_ips(topology.net_id.as_str(), &topology.public_ips)
+        .map_err(RPCErrors::ReasonError)
 }
 
 fn validate_prepared_relationships(prepared: &PreparedActiveDocuments) -> Result<(), RPCErrors> {
@@ -888,11 +1461,7 @@ fn validate_prepared_relationships(prepared: &PreparedActiveDocuments) -> Result
         },
         None,
     );
-    let expected_sn = if topology.uses_sn_relay {
-        Some(sn_host_from_url(topology.sn_url.as_str())?)
-    } else {
-        None
-    };
+    let expected_sn = Some(sn_host_from_url(topology.sn_url.as_str())?);
     if boot.oods != vec![expected_ood] || boot.sn != expected_sn {
         return Err(RPCErrors::ReasonError(
             "BootDocument OOD/SN topology mismatch".to_string(),
@@ -900,7 +1469,7 @@ fn validate_prepared_relationships(prepared: &PreparedActiveDocuments) -> Result
     }
     let expected_device_did =
         build_device_did("ood1", &names.zone_did).map_err(RPCErrors::ReasonError)?;
-    let expected_ddns_sn_url = topology.uses_sn_relay.then(|| topology.sn_url.clone());
+    let expected_ddns_sn_url = Some(topology.sn_url.clone());
     if device.id != expected_device_did {
         return Err(RPCErrors::ReasonError(format!(
             "DeviceDocument id mismatch: expected {:?}, got {:?}",
@@ -954,10 +1523,14 @@ fn validate_prepared_relationships(prepared: &PreparedActiveDocuments) -> Result
             expected_ddns_sn_url, device.ddns_sn_url
         )));
     }
-    let mut expected_device_mini = DeviceMiniDocument::new_by_device_document(device);
-    expected_device_mini
-        .extra_info
-        .insert("iat".to_string(), json!(device_mini_iat));
+    if device.ips != topology.public_ips {
+        return Err(RPCErrors::ReasonError(format!(
+            "DeviceDocument ips mismatch: expected {:?}, got {:?}",
+            topology.public_ips, device.ips
+        )));
+    }
+    let expected_device_mini =
+        device_mini_document(device, topology.net_id.as_str(), device_mini_iat);
     if prepared.device_mini_document != expected_device_mini {
         return Err(RPCErrors::ReasonError(
             "DeviceMiniDocument differs from DeviceDocument".to_string(),
@@ -1246,6 +1819,12 @@ fn assemble_zone_document_internal(
     zone_document.owner = prepared.names.owner_did.clone();
     zone_document.iat = next_document_iat("DeviceDocument", prepared.device_document.iat)?;
     zone_document.hostname = prepared.names.access_hostname.clone();
+    if !prepared.topology.public_ips.is_empty() {
+        zone_document.extra_info.insert(
+            "gateway_ips".to_string(),
+            json!(prepared.topology.public_ips),
+        );
+    }
     zone_document.devices.insert(
         prepared.device_document.name.clone(),
         prepared.device_document.clone(),
@@ -1387,6 +1966,7 @@ fn validate_commit_request(
     req.prepared.names.validate(&req.owner_document)?;
     validate_topology(&req.prepared.topology)?;
     validate_commit_endpoints(req, config)?;
+    validate_domain_commit(req)?;
     validate_prepared_relationships(&req.prepared)?;
     verify_signed_documents(&req.prepared, &req.signed_documents)?;
     validate_document_times(&req.prepared)?;
@@ -1394,6 +1974,9 @@ fn validate_commit_request(
         req.device_private_key.as_str(),
         &req.prepared.device_document,
     )?;
+    if let Some(words) = req.owner_mnemonic_words.as_deref() {
+        owner_signing_key(words, &req.owner_document)?;
+    }
     if req.signed_documents.zone_document_jwt.len() >= MAX_INLINE_DOCUMENT {
         return Err(RPCErrors::ReasonError(
             "ZoneDocument JWT exceeds 4KB".to_string(),
@@ -1407,7 +1990,47 @@ fn validate_commit_request(
             "SN access token and endpoints are required".to_string(),
         ));
     }
+    if let Some(region) = req.sn.relay_region.as_deref() {
+        if !crate::sn_relay::is_region_id(region) {
+            return Err(RPCErrors::ReasonError(format!("invalid relay region {region:?}")));
+        }
+    }
+    validate_host_account(
+        req.system_settings.host_account.as_str(),
+        &crate::host_account::available_accounts(),
+    )
+}
+
+fn validate_domain_commit(req: &CommitActiveReq) -> Result<(), RPCErrors> {
+    let names = &req.prepared.names;
+    if req.domain.is_some() != names.use_self_domain {
+        return Err(RPCErrors::ReasonError(
+            "domain goes with use_self_domain, and only with it".to_string(),
+        ));
+    }
+    let Some(setup) = req.domain.as_ref().map(|domain| &domain.setup) else {
+        return Ok(());
+    };
+    let topology = &req.prepared.topology;
+    if setup.domain != names.access_hostname
+        || setup.owner_name != names.owner_name
+        || setup.net_id.as_str() != topology.net_id
+        || setup.public_ips != topology.public_ips
+    {
+        return Err(RPCErrors::ReasonError(
+            "domain setup differs from the prepared documents".to_string(),
+        ));
+    }
     Ok(())
+}
+
+fn validate_host_account(account: &str, available: &[String]) -> Result<(), RPCErrors> {
+    if account.is_empty() || available.iter().any(|name| name == account) {
+        return Ok(());
+    }
+    Err(RPCErrors::ReasonError(format!(
+        "host account `{account}` is not available on this node"
+    )))
 }
 
 fn device_info_report_ip(device_info: &DeviceInfo) -> String {
@@ -1584,8 +2207,13 @@ async fn wait_for_json_projection(
     )))
 }
 
-fn build_start_config(req: &CommitActiveReq, owner_document: &OwnerDocument) -> Value {
-    json!({
+fn build_start_config(
+    req: &CommitActiveReq,
+    owner_document: &OwnerDocument,
+    hosting: Option<&DomainHosting>,
+) -> Value {
+    let mut config = json!({
+        "schema": buckyos_api::START_CONFIG_SCHEMA,
         "user_name": owner_document.name,
         "owner_document": owner_document,
         "zone_name": req.prepared.names.zone_did.to_string(),
@@ -1598,55 +2226,98 @@ fn build_start_config(req: &CommitActiveReq, owner_document: &OwnerDocument) -> 
         "admin_password_hash": req.system_settings.admin_password_hash,
         "guest_access": req.system_settings.guest_access,
         "friend_passcode": req.system_settings.friend_passcode,
-        "enabled_features": req.system_settings.enabled_features,
-        "ai_provider_config": req.system_settings.ai_provider_config,
-        "owner_telegram_account_id": req.system_settings.owner_telegram_account_id.trim()
-    })
+        "enabled_features": req.system_settings.enabled_features
+    });
+    if let Some(hosting) = hosting {
+        config[buckyos_api::START_CONFIG_DOMAIN_HOSTING] = json!(hosting);
+    }
+    if let Some(words) = req.owner_mnemonic_words.as_ref() {
+        config[START_CONFIG_OWNER_MNEMONIC] = json!(words);
+    }
+    config
 }
 
+#[derive(Clone)]
+struct ActivationPaths {
+    etc_dir: PathBuf,
+    roots: IdentityRoots,
+}
+
+/// The credential and the certificate go first, the identity that marks the
+/// node as activated after them.
 fn persist_activation(
+    paths: &ActivationPaths,
+    certificates: &dyn CertificateTool,
     req: &CommitActiveReq,
     effective_owner: &OwnerDocument,
     zone_info: &SnZoneInfoResp,
+    domain: Option<&DomainCommit>,
 ) -> Result<(), RPCErrors> {
-    let etc_dir = get_buckyos_system_etc_dir();
-    let start_config = serde_json::to_vec_pretty(&build_start_config(req, effective_owner))
-        .map_err(|error| RPCErrors::ReasonError(error.to_string()))?;
-    let security_root = identity_roots()
-        .map_err(RPCErrors::ReasonError)?
-        .security_root;
-    atomic_write(
-        security_root.join("start_config.json").as_path(),
-        &start_config,
-    )
-    .map_err(RPCErrors::ReasonError)?;
-    save_sn_zone_info(zone_info).map_err(RPCErrors::ReasonError)?;
-    save_zone_document_jwt(
-        etc_dir.as_path(),
-        req.signed_documents.zone_document_jwt.as_str(),
-    )
-    .map_err(RPCErrors::ReasonError)?;
+    if let Some(domain) = domain {
+        install_domain(&paths.roots.security_root, certificates, domain)
+            .map_err(RPCErrors::ReasonError)?;
+    }
+    let credential_id = domain.and_then(|domain| domain.hosting.credential_id.as_deref());
+    if let Err(error) = write_activation(paths, req, effective_owner, zone_info, domain) {
+        if let Some(id) = credential_id {
+            remove_credential(&paths.roots.security_root, id);
+        }
+        return Err(RPCErrors::ReasonError(error));
+    }
+    remove_other_credentials(&paths.roots.security_root, credential_id);
+    replace_last_known_zone_state_in(
+        paths.etc_dir.as_path(),
+        &req.signed_documents.zone_document,
+    );
+    Ok(())
+}
+
+fn write_activation(
+    paths: &ActivationPaths,
+    req: &CommitActiveReq,
+    effective_owner: &OwnerDocument,
+    zone_info: &SnZoneInfoResp,
+    domain: Option<&DomainCommit>,
+) -> Result<(), String> {
+    let etc_dir = paths.etc_dir.as_path();
+    let start_config = build_start_config(
+        req,
+        effective_owner,
+        domain.map(|domain| &domain.hosting),
+    );
+    let start_config_path = paths.roots.security_root.join(START_CONFIG_FILE);
+    if req.owner_mnemonic_words.is_some() {
+        std::fs::create_dir_all(&paths.roots.security_root)
+            .and_then(|_| crate::boot::write_private_json(&start_config_path, &start_config))
+            .map_err(|error| format!("write {} failed: {error}", start_config_path.display()))?;
+    } else {
+        let content =
+            serde_json::to_vec_pretty(&start_config).map_err(|error| error.to_string())?;
+        atomic_write(start_config_path.as_path(), &content)?;
+    }
+    save_sn_zone_info_in(etc_dir, zone_info)?;
+    save_zone_document_jwt(etc_dir, req.signed_documents.zone_document_jwt.as_str())?;
 
     let device = &req.prepared.device_document;
     let node_identity = LocalNodeIdentityConfig::new(
         req.prepared.names.zone_did.clone(),
         req.prepared.names.owner_did.clone(),
-        effective_owner.get_default_key().ok_or_else(|| {
-            RPCErrors::ReasonError("OwnerDocument default key is missing".to_string())
-        })?,
+        effective_owner
+            .get_default_key()
+            .ok_or_else(|| "OwnerDocument default key is missing".to_string())?,
         device.name.clone(),
         device.id.clone(),
         req.signed_documents.zone_document.iat as u32,
     );
-    save_local_device_identity(
-        etc_dir.as_path(),
+    save_local_device_identity_for_roots(
+        etc_dir,
+        &paths.roots,
         &node_identity,
         device,
         req.signed_documents.device_document_jwt.as_str(),
         req.signed_documents.device_mini_document_jwt.as_str(),
         req.device_private_key.as_str(),
-    )
-    .map_err(RPCErrors::ReasonError)?;
+    )?;
     Ok(())
 }
 
@@ -1681,6 +2352,50 @@ impl RPCHandler for ActiveServer {
                 )
             }
             "get_product_profile" => rpc_success(installed_product()?, seq),
+            "list_host_accounts" => rpc_success(
+                json!({ "accounts": crate::host_account::available_accounts() }),
+                seq,
+            ),
+            "derive_web_owner_material" => {
+                let params = DeriveWebOwnerMaterialReq::from_json(req.params)?;
+                rpc_success(self.derive_web_owner_material(params)?, seq)
+            }
+            "load_owner_document" => {
+                let params = LoadOwnerDocumentReq::from_json(req.params)?;
+                rpc_success(self.load_owner_document(params).await?, seq)
+            }
+            "sign_sn_owner_login" => {
+                let params = SignSnOwnerLoginReq::from_json(req.params)?;
+                rpc_success(self.sign_sn_owner_login(params).await?, seq)
+            }
+            "list_public_addresses" => {
+                ListPublicAddressesReq::from_json(req.params)?;
+                rpc_success(json!({ "addresses": public_addresses() }), seq)
+            }
+            "list_dns_providers" => {
+                ListDnsProvidersReq::from_json(req.params)?;
+                rpc_success(json!({ "providers": DomainService::list_providers() }), seq)
+            }
+            "inspect_domain" => {
+                let params = InspectDomainReq::from_json(req.params)?;
+                rpc_success(self.inspect_domain(params).await?, seq)
+            }
+            "plan_domain_records" => {
+                let params = PlanDomainRecordsReq::from_json(req.params)?;
+                rpc_success(self.plan_domain_records(params).await?, seq)
+            }
+            "apply_domain_records" => {
+                let params = ApplyDomainRecordsReq::from_json(req.params)?;
+                rpc_success(self.apply_domain_records(params).await?, seq)
+            }
+            "check_domain_records" => {
+                let params = CheckDomainRecordsReq::from_json(req.params)?;
+                rpc_success(self.check_domain_records(params).await?, seq)
+            }
+            "inspect_certificate" => {
+                let params = InspectCertificateReq::from_json(req.params)?;
+                rpc_success(self.inspect_certificate(params).await?, seq)
+            }
             "start_region_probe" => {
                 let params = StartRegionProbeReq::from_json(req.params)?;
                 rpc_success(self.region_probe.start(params.force).await, seq)
@@ -1718,7 +2433,7 @@ impl HttpServer for ActiveServer {
         info: StreamInfo,
     ) -> ServerResult<http::Response<BoxBody<Bytes, ServerError>>> {
         if *req.method() == Method::POST {
-            return serve_http_by_rpc_handler(req, info, self).await;
+            return serve_http_by_rpc_handler_with_limit(req, info, self, MAX_REQUEST_BODY).await;
         }
         if *req.method() == Method::GET && req.uri().path() == "/device" {
             return self.handle_get_mini_device_info(req).await;
@@ -1745,7 +2460,7 @@ impl HttpServer for ActiveServer {
 pub async fn start_node_active_service() {
     let active_server_dir = get_buckyos_system_bin_dir().join("node-active");
     let config_path = active_server_dir.join("active_config.json");
-    let config = match std::fs::read(&config_path)
+    let config: ActiveServiceConfig = match std::fs::read(&config_path)
         .map_err(|error| error.to_string())
         .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))
     {
@@ -1759,7 +2474,26 @@ pub async fn start_node_active_service() {
         }
     };
     let runner = Runner::new(ACTIVE_SERVICE_MAIN_PORT);
-    let mut active_server = ActiveServer::new(config);
+    let roots = match identity_roots() {
+        Ok(roots) => roots,
+        Err(error) => {
+            error!("Failed to load identity roots: {}", error);
+            return;
+        }
+    };
+    let domain = Arc::new(DomainService::new(
+        SnNames::new(config.sn_base_host.as_str()),
+        SystemDnsLookup::new(),
+        Arc::new(DnsServices),
+        Arc::new(BnsOwnerKeys {
+            bns_url: config.bns_url(),
+        }),
+        Arc::new(IdentityCertificates {
+            roots: roots.clone(),
+        }),
+    ));
+    let target = ActivationTarget::local(&config, roots);
+    let mut active_server = ActiveServer::new(config, domain, target);
     active_server.auto_fill_device_mini_info().await;
     let active_server = Arc::new(active_server);
     if let Err(error) = runner.add_http_server("/kapi/active".to_string(), active_server.clone()) {
@@ -1777,511 +2511,19 @@ pub async fn start_node_active_service() {
         error!("Failed to add active UI: {}", error);
         return;
     }
-    runner.run().await;
+    if let Err(error) = runner.run().await {
+        error!("active server stopped: {:?}", error);
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[path = "active_commit_tests.rs"]
+mod commit_tests;
 
-    fn owner_document(mnemonic: &str) -> OwnerDocument {
-        let owner_key = derive_bucky_key_from_mnemonic(mnemonic, None, 0).unwrap();
-        let evm_key = derive_evm_key_from_mnemonic(mnemonic, None, 0).unwrap();
-        let mut owner = OwnerDocument::new(
-            DID::new("bns", "alice"),
-            "alice".to_string(),
-            "alice".to_string(),
-            serde_json::from_value(owner_key.public_jwk).unwrap(),
-        );
-        owner.wallets.insert(
-            "main".to_string(),
-            OwnerWallet {
-                wallet_type: "eth".to_string(),
-                address: evm_key.address,
-            },
-        );
-        owner
-    }
+#[cfg(test)]
+#[path = "active_sn_tests.rs"]
+mod sn_tests;
 
-    fn topology() -> GatewayTopology {
-        GatewayTopology {
-            net_id: "nat".to_string(),
-            rtcp_port: DEFAULT_RTCP_PORT,
-            support_container: true,
-            uses_sn_relay: true,
-            sn_url: "https://sn.example.com/kapi/sn".to_string(),
-        }
-    }
-
-    fn active_service_config() -> ActiveServiceConfig {
-        ActiveServiceConfig {
-            sn_base_host: "example.com".to_string(),
-            http_schema: "https".to_string(),
-        }
-    }
-
-    #[tokio::test]
-    #[ignore = "cross-repository BNS/Relay integration fixture export"]
-    async fn export_node_active_authority_fixture() {
-        let path = std::env::var("BUCKYOS_ACTIVE_FIXTURE").expect("fixture output path");
-        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let owner = owner_document(mnemonic);
-        let names = ActiveNameMapping::derive(&owner, "alice.web3.example.com", false);
-        let (_, device_public_key) = generate_ed25519_key_pair();
-        let server = ActiveServer::new(active_service_config());
-        let prepared = server
-            .prepare_active_documents(PrepareActiveDocumentsReq {
-                owner_document: owner,
-                names,
-                topology: topology(),
-                device_public_key,
-            })
-            .await
-            .unwrap();
-        let signed = server
-            .sign_web_active_documents(SignWebActiveDocumentsReq {
-                mnemonic_words: mnemonic
-                    .split_whitespace()
-                    .map(ToString::to_string)
-                    .collect(),
-                prepared: prepared.clone(),
-            })
-            .unwrap();
-        verify_signed_documents(&prepared, &signed).unwrap();
-        std::fs::write(
-            path,
-            serde_json::to_vec(&json!({
-                "owner": prepared.owner_document,
-                "zone_jwt": signed.zone_document_jwt,
-                "device_jwt": signed.device_document_jwt,
-                "device": prepared.device_document
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-    }
-
-
-    #[tokio::test]
-    async fn custom_web_authority_is_available_before_node_boot_and_rejects_stale_artifacts() {
-        use name_client::{CacheBackend, NameClientConfig, WebProvider};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::sync::RwLock;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (pem, public) = generate_ed25519_key_pair();
-        let key = EncodingKey::from_ed_pem(pem.as_bytes()).unwrap();
-        let device_did = DID::new("web", &format!("127.0.0.1%3A{port}"));
-        let mut device = new_device_config_by_jwk_with_did(
-            "ood1", serde_json::from_value(public).unwrap(), &device_did,
-        ).unwrap();
-        device.owner = DID::new("bns", "alice");
-        device.zone_did = Some(DID::new("web", "home.example.com"));
-        let jwt = device.encode(Some(&key)).unwrap().to_string();
-        let published = Arc::new(RwLock::new(Some(jwt.clone())));
-        let state = published.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = vec![0; 8192];
-                let len = stream.read(&mut request).await.unwrap();
-                let request_line = String::from_utf8_lossy(&request[..len]).to_string();
-                assert!(
-                    request_line.starts_with("GET /.well-known/device.json ")
-                        || request_line.starts_with("GET /.well-known/did.json "),
-                    "unexpected request: {request_line}"
-                );
-                let body = state.read().await.clone();
-                let status = if body.is_some() { "200 OK" } else { "404 Not Found" };
-                let body = body.unwrap_or_default();
-                let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/jwt\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                stream.write_all(response.as_bytes()).await.unwrap();
-            }
-        });
-        let client = NameClient::new(NameClientConfig {
-            cache_backend: CacheBackend::Memory, enable_zone_locker: false, ..Default::default()
-        });
-        client.set_method_authority("web", Arc::new(WebProvider::new_with_scheme("http")));
-        check_device_authority(&client, &device, &jwt).await.unwrap();
-        *published.write().await = None;
-        assert!(check_device_authority(&client, &device, &jwt).await.is_err());
-        *published.write().await = Some(device.encode(Some(&key)).unwrap().to_json_value().unwrap().to_string());
-        assert!(check_device_authority(&client, &device, &jwt).await.is_err());
-        let mut replaced = device.clone();
-        replaced.iat += 1;
-        let replacement = replaced.encode(Some(&key)).unwrap().to_string();
-        *published.write().await = Some(replacement.clone());
-        assert!(check_device_authority(&client, &device, &jwt).await.is_err());
-        check_device_authority(&client, &replaced, &replacement).await.unwrap();
-        replaced.exp = buckyos_get_unix_timestamp() - 1;
-        let expired = replaced.encode(Some(&key)).unwrap().to_string();
-        *published.write().await = Some(expired.clone());
-        assert!(check_device_authority(&client, &replaced, &expired).await.is_err());
-        *published.write().await = Some(jwt.clone());
-        check_device_authority(&client, &device, &jwt).await.unwrap();
-        task.abort();
-        let _ = task.await;
-    }
-
-    #[test]
-    fn every_request_struct_has_strict_parsing() {
-        assert!(GenerateWebOwnerMaterialReq::from_json(json!({})).is_ok());
-        assert!(GenerateDeviceKeyPairReq::from_json(json!({})).is_ok());
-        assert!(StartRegionProbeReq::from_json(json!({})).is_ok());
-        assert!(StartRegionProbeReq::from_json(json!({"force": true})).is_ok());
-        assert!(GetRegionProbeStatusReq::from_json(json!({})).is_ok());
-        assert!(GenerateWebOwnerMaterialReq::from_json(json!({"extra": true})).is_err());
-        assert!(StartRegionProbeReq::from_json(json!({"extra": true})).is_err());
-        assert!(GetRegionProbeStatusReq::from_json(json!({"extra": true})).is_err());
-        assert!(PrepareActiveDocumentsReq::from_json(json!({})).is_err());
-        assert!(AssembleZoneDocumentReq::from_json(json!({})).is_err());
-        assert!(SignWebActiveDocumentsReq::from_json(json!({})).is_err());
-        assert!(CommitActiveReq::from_json(json!({})).is_err());
-    }
-
-    #[test]
-    fn active_name_mapping_has_unambiguous_default_and_custom_domain_values() {
-        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let owner = owner_document(mnemonic);
-        let default = ActiveNameMapping::derive(&owner, "alice.web3.example.com", false);
-        assert_eq!(default.owner_name, "alice");
-        assert_eq!(default.owner_did.to_string(), "did:bns:alice");
-        assert_eq!(default.zone_did.to_string(), "did:bns:alice");
-        assert_eq!(default.bns_publish_name, "alice");
-
-        let custom = ActiveNameMapping::derive(&owner, "home.example.com", true);
-        assert_eq!(custom.owner_did.to_string(), "did:bns:alice");
-        assert_eq!(custom.zone_did.to_string(), "did:web:home.example.com");
-        assert_eq!(custom.bns_publish_name, "alice");
-    }
-
-    #[test]
-    fn activation_explicitly_binds_same_name_default_zone_as_v2() {
-        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let owner = owner_document(mnemonic);
-        let (effective, needs_publish) =
-            prepare_owner_binding_for_activation(&owner, &owner, &owner.id, owner.iat).unwrap();
-
-        assert!(needs_publish);
-        let value = serde_json::to_value(&effective).unwrap();
-        assert_eq!(value["zone_binding_model_version"], json!(2));
-        assert_eq!(value["binded_zone_list"], json!(["did:bns:alice"]));
-        assert!(value["service"].as_array().unwrap().iter().any(|service| {
-            service["id"] == "did:bns:alice#lastDoc"
-                && service["serviceEndpoint"] == "https://alice.bns.did/resolve/did:bns:alice"
-        }));
-    }
-
-    #[test]
-    fn activation_promotes_selected_zone_without_losing_other_zones() {
-        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let mut owner = owner_document(mnemonic);
-        let first = DID::new("web", "first.example.com");
-        let selected = DID::new("web", "selected.example.com");
-        owner.set_default_zone_did(first.clone());
-        owner.set_default_zone_did(selected.clone());
-        owner.set_default_zone_did(first);
-
-        let (effective, needs_publish) =
-            prepare_owner_binding_for_activation(&owner, &owner, &selected, owner.iat).unwrap();
-        assert!(needs_publish);
-        assert_eq!(
-            effective
-                .binded_zone_list
-                .iter()
-                .map(DID::to_string)
-                .collect::<Vec<_>>(),
-            vec![
-                "did:web:selected.example.com".to_string(),
-                "did:web:first.example.com".to_string(),
-            ]
-        );
-
-        let (unchanged, needs_publish) = prepare_owner_binding_for_activation(
-            &effective, &effective, &selected, effective.iat + 60,
-        ).unwrap();
-        assert!(!needs_publish);
-        assert_eq!(unchanged, effective);
-    }
-
-    #[test]
-    fn activation_rebind_uses_projected_owner_instead_of_stale_input() {
-        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let mut projected = owner_document(mnemonic);
-        let activation_iat = buckyos_get_unix_timestamp();
-        projected.iat = activation_iat + 60;
-        let mut stale = projected.clone();
-        stale.set_default_zone_did(stale.id.clone());
-        projected.set_default_zone_did(DID::new("web", "other.example.com"));
-        projected.display_name = "Updated remote profile".to_string();
-        let (effective, needs_publish) =
-            prepare_owner_binding_for_activation(&stale, &projected, &stale.id, activation_iat).unwrap();
-        assert!(needs_publish);
-        assert_eq!(effective.display_name, projected.display_name);
-        assert_eq!(effective.iat, projected.iat + 1);
-        let (retry, _) = prepare_owner_binding_for_activation(
-            &stale, &projected, &stale.id, activation_iat,
-        ).unwrap();
-        assert_eq!(retry, effective);
-        assert_eq!(
-            effective.binded_zone_list,
-            vec![stale.id.clone(), DID::new("web", "other.example.com")]
-        );
-        let (unchanged, needs_publish) =
-            prepare_owner_binding_for_activation(&stale, &effective, &stale.id, activation_iat).unwrap();
-        assert!(!needs_publish);
-        assert_eq!(unchanged, effective);
-
-        let mut unbound = owner_document(mnemonic);
-        unbound.iat = activation_iat - 100;
-        let (rebound, needs_publish) =
-            prepare_owner_binding_for_activation(&stale, &unbound, &stale.id, activation_iat).unwrap();
-        assert!(needs_publish);
-        assert_eq!(rebound.binded_zone_list, vec![stale.id.clone()]);
-        assert!(rebound.iat > unbound.iat);
-        assert_eq!(rebound.iat, activation_iat);
-        projected.id = DID::new("bns", "other");
-        assert!(prepare_owner_binding_for_activation(&stale, &projected, &stale.id, activation_iat).is_err());
-    }
-
-    #[test]
-    fn owner_publish_request_id_is_stable_per_attempt_but_fresh_for_rebind() {
-        let owner = br#"{"id":"did:bns:alice","binded_zone_list":["did:bns:alice"]}"#;
-        let first_attempt =
-            content_request_id_with_context("owner", "alice", owner, b"first-zone-document-jwt");
-        let first_retry =
-            content_request_id_with_context("owner", "alice", owner, b"first-zone-document-jwt");
-        let rebind_attempt =
-            content_request_id_with_context("owner", "alice", owner, b"second-zone-document-jwt");
-
-        assert_eq!(first_attempt, first_retry);
-        assert_ne!(first_attempt, rebind_attempt);
-    }
-
-    #[tokio::test]
-    async fn web_signing_round_trip_builds_four_verified_documents() {
-        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let owner = owner_document(mnemonic);
-        let names = ActiveNameMapping::derive(&owner, "alice.web3.example.com", false);
-        let (_, device_public_key) = generate_ed25519_key_pair();
-        let server = ActiveServer::new(active_service_config());
-        let prepared = server
-            .prepare_active_documents(PrepareActiveDocumentsReq {
-                owner_document: owner,
-                names,
-                topology: topology(),
-                device_public_key,
-            })
-            .await
-            .unwrap();
-        let boot_document = serde_json::to_value(&prepared.boot_document).unwrap();
-        assert!(boot_document.get("owner").is_none());
-        assert!(boot_document.get("owner_key").is_none());
-        let boot_iat = boot_document.get("iat").unwrap().as_u64().unwrap();
-        let device_mini_iat = serde_json::to_value(&prepared.device_mini_document)
-            .unwrap()
-            .get("iat")
-            .unwrap()
-            .as_u64()
-            .unwrap();
-        assert_eq!(device_mini_iat, boot_iat + 1);
-        assert_eq!(prepared.device_document.iat, device_mini_iat + 1);
-        let signed = server
-            .sign_web_active_documents(SignWebActiveDocumentsReq {
-                mnemonic_words: mnemonic
-                    .split_whitespace()
-                    .map(ToString::to_string)
-                    .collect(),
-                prepared: prepared.clone(),
-            })
-            .unwrap();
-        verify_signed_documents(&prepared, &signed).unwrap();
-        assert_eq!(signed.zone_document.owner, prepared.names.owner_did);
-        assert_eq!(signed.zone_document.iat, prepared.device_document.iat + 1);
-        assert_eq!(signed.zone_document.boot_jwt, signed.boot_document_jwt);
-        assert_eq!(
-            signed.zone_document.devices.get("ood1"),
-            Some(&signed.device_document)
-        );
-        assert!(signed
-            .zone_document
-            .devices
-            .get("ood1")
-            .unwrap()
-            .device_mini_document_jwt
-            .is_none());
-        assert_eq!(
-            signed.zone_document.mini_device_jwts.get("ood1"),
-            Some(&signed.device_mini_document_jwt)
-        );
-        assert!(signed.zone_document_jwt.len() < MAX_INLINE_DOCUMENT);
-
-        let mut commit_req = CommitActiveReq {
-            owner_document: prepared.owner_document.clone(),
-            prepared: prepared.clone(),
-            signed_documents: signed,
-            device_private_key: "not-persisted-in-start-config".to_string(),
-            system_settings: LocalSystemSettings {
-                admin_password_hash: "required-admin-hash".to_string(),
-                guest_access: false,
-                friend_passcode: String::new(),
-                enabled_features: json!({}),
-                ai_provider_config: json!({}),
-                owner_telegram_account_id: " 10001 ".to_string(),
-            },
-            sn: SnCommitConfig {
-                sn_url: "https://sn.example.com/kapi/sn/".to_string(),
-                bns_url: "https://bns.example.com/kapi/bns".to_string(),
-                access_token: "secret-access-token".to_string(),
-            },
-        };
-        validate_commit_endpoints(&commit_req, &active_service_config()).unwrap();
-        commit_req.sn.sn_url = "https://sn.other.example/kapi/sn".to_string();
-        assert!(
-            validate_commit_endpoints(&commit_req, &active_service_config())
-                .unwrap_err()
-                .to_string()
-                .contains("SN endpoint mismatch")
-        );
-        commit_req.sn.sn_url = "https://sn.example.com/kapi/sn".to_string();
-        commit_req.prepared.names.access_hostname = "other.example.com".to_string();
-        assert!(
-            validate_commit_endpoints(&commit_req, &active_service_config())
-                .unwrap_err()
-                .to_string()
-                .contains("default access hostname mismatch")
-        );
-        commit_req.prepared.names.access_hostname = "alice.web3.example.com".to_string();
-        let config = build_start_config(&commit_req, &prepared.owner_document);
-        let config_text = serde_json::to_string(&config).unwrap();
-        for forbidden in [
-            "mnemonic_words",
-            "device_private_key",
-            "secret-access-token",
-            "pwd_hash",
-        ] {
-            assert!(!config_text.contains(forbidden));
-        }
-        assert_eq!(config["owner_telegram_account_id"], "10001");
-
-        let mut zone_info = SnZoneInfoResp {
-            code: 0,
-            zone: "alice".to_string(),
-            bns_name: "alice".to_string(),
-            relay_sn: Some("relay.example.com".to_string()),
-            self_cert: false,
-            cert_checked_at: None,
-            cert_expires_at: None,
-            source_version: Some("v2".to_string()),
-            updated_at: 1,
-        };
-        validate_sn_zone_info(&commit_req, &zone_info).unwrap();
-        zone_info.relay_sn = None;
-        validate_sn_zone_info(&commit_req, &zone_info).unwrap();
-        zone_info.relay_sn = Some("relay.example.com".to_string());
-        zone_info.zone = "bob".to_string();
-        assert!(validate_sn_zone_info(&commit_req, &zone_info)
-            .unwrap_err()
-            .to_string()
-            .contains("SN zone mismatch"));
-    }
-
-    #[tokio::test]
-    async fn prepared_documents_cannot_change_after_signing() {
-        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let owner = owner_document(mnemonic);
-        let names = ActiveNameMapping::derive(&owner, "alice.web3.example.com", false);
-        let (_, device_public_key) = generate_ed25519_key_pair();
-        let server = ActiveServer::new(active_service_config());
-        let mut prepared = server
-            .prepare_active_documents(PrepareActiveDocumentsReq {
-                owner_document: owner,
-                names,
-                topology: topology(),
-                device_public_key,
-            })
-            .await
-            .unwrap();
-        validate_prepared_relationships(&prepared).unwrap();
-        let device_mini_iat = extra_document_iat(
-            "DeviceMiniDocument",
-            &prepared.device_mini_document.extra_info,
-        )
-        .unwrap();
-        prepared
-            .device_mini_document
-            .extra_info
-            .insert("iat".to_string(), json!(prepared.device_document.iat));
-        assert!(validate_prepared_relationships(&prepared).is_err());
-        prepared
-            .device_mini_document
-            .extra_info
-            .insert("iat".to_string(), json!(device_mini_iat));
-        prepared.device_document.device_mini_document_jwt = Some("mini.jwt.value".to_string());
-        assert!(validate_prepared_relationships(&prepared).is_err());
-        prepared.device_document.device_mini_document_jwt = None;
-        prepared.topology.net_id = "wan".to_string();
-        prepared.topology.uses_sn_relay = false;
-        assert!(validate_prepared_relationships(&prepared).is_err());
-    }
-
-    #[tokio::test]
-    async fn tampered_nested_jwt_is_rejected() {
-        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let owner = owner_document(mnemonic);
-        let names = ActiveNameMapping::derive(&owner, "alice.web3.example.com", false);
-        let (_, device_public_key) = generate_ed25519_key_pair();
-        let server = ActiveServer::new(active_service_config());
-        let prepared = server
-            .prepare_active_documents(PrepareActiveDocumentsReq {
-                owner_document: owner,
-                names,
-                topology: topology(),
-                device_public_key,
-            })
-            .await
-            .unwrap();
-        let mut signed = server
-            .sign_web_active_documents(SignWebActiveDocumentsReq {
-                mnemonic_words: mnemonic
-                    .split_whitespace()
-                    .map(ToString::to_string)
-                    .collect(),
-                prepared: prepared.clone(),
-            })
-            .unwrap();
-        signed.device_mini_document_jwt.push('x');
-        assert!(verify_signed_documents(&prepared, &signed).is_err());
-    }
-
-    #[test]
-    fn owner_document_rejects_sensitive_fields_and_wrong_evm_wallet() {
-        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let mut owner = owner_document(mnemonic);
-        owner
-            .extra_info
-            .insert("email".to_string(), json!("alice@example.com"));
-        assert!(validate_owner_document(&owner).is_err());
-        owner.extra_info.clear();
-        owner.wallets.get_mut("main").unwrap().address = "0x1234".to_string();
-        assert!(validate_owner_document(&owner).is_err());
-    }
-
-    #[test]
-    fn a_product_without_containers_activates_only_without_them() {
-        let lite = ProductProfile::parse(include_str!("../../../product/lite.json")).unwrap();
-        let mut topology = GatewayTopology {
-            net_id: "nat".to_string(),
-            rtcp_port: 2980,
-            support_container: true,
-            uses_sn_relay: true,
-            sn_url: "https://sn.buckyos.ai/kapi/sn".to_string(),
-        };
-        assert!(validate_topology_for_product(&topology, &lite).is_err());
-        assert!(validate_topology_for_product(&topology, &ProductProfile::full()).is_ok());
-        topology.support_container = false;
-        assert!(validate_topology_for_product(&topology, &lite).is_ok());
-    }
-
-}
+#[cfg(test)]
+#[path = "active_server_tests.rs"]
+mod tests;

@@ -5,17 +5,19 @@ import type { Schema } from 'prosemirror-model'
 import type { ReadOk, SubmissionEvent, WorkspaceSession } from '../api/session'
 import { ServiceFailure } from '../api/client'
 import { testHooks } from '../api/testHooks'
-import type { CommitConflict, CommitOutcome, CommitRejected, EntityEnvelope, Json, Operation, Placement, StoredPlacement } from '../api/types'
+import type { CommitConflict, CommitOutcome, CommitRejected, EntityEnvelope, Json, Operation, Placement, QueryParams, SqlParams, StoredPlacement } from '../api/types'
 import type { PendingMeta, PendingRow } from '../offline/protocol'
 import { richTextSchemaDef, type AiwsCore } from '../api/wasm'
 import { aiwsT } from '../i18n'
 import { buildRichTextSchema, type RichTextSchemaDef } from '../richtext/schema'
+import { activityTestHooks } from './activityTestHooks'
 import { EditStore } from './edits'
 import { Emitter, VersionMap } from './emitter'
 import { FreshnessService } from './freshness'
 import { LockManager } from './locks'
 import { OutlineModel } from './outline'
 import { UndoCoordinator } from './undo'
+import { RunModeState } from './runMode'
 import { UserWorkState } from './userState'
 import { WishService } from '../ui/wish/WishService'
 
@@ -40,6 +42,9 @@ export interface SubmitOptions {
   origin?: 'human' | 'agent' | 'program'
   /** The key the submission uses (a form Block's draft protocol, D13). */
   idempotencyKey?: string
+  verifyExisting?: () => Promise<boolean>
+  /** A large Commit goes out in several requests: told before request `part` of `total` (the last one writes). */
+  onPart?: (part: number, total: number) => void
 }
 
 /** An input that is saved nowhere but in this window's memory (storage failure, unknown result): exportable. */
@@ -73,9 +78,12 @@ export class WorkspaceStore {
   readonly freshness: FreshnessService
   /** Wish passes and application (phase two §7). */
   readonly wish: WishService
+  /** Design / run mode of the canvas (扩展控件 P2, Q27): this window's choice, never persisted. */
+  readonly runMode = new RunModeState()
   /** Where the user works on the canvas: the task location a wish run starts from (许愿格 §5.2). The
-   * selection is the last one that was not just a wish Block (clicking the wish must not lose it). */
-  readonly canvasFocus: { surfaceId: string | null; selection: string[]; viewport: Placement | null } = { surfaceId: null, selection: [], viewport: null }
+   * selection is the last one that was not just a wish Block (clicking the wish must not lose it); `current` is the
+   * selection as it is now, a wish included (what the Agent's panel is handed). */
+  readonly canvasFocus: { surfaceId: string | null; selection: string[]; current: string[]; viewport: Placement | null } = { surfaceId: null, selection: [], current: [], viewport: null }
 
   setCanvasFocus(patch: Partial<WorkspaceStore['canvasFocus']>) {
     Object.assign(this.canvasFocus, patch)
@@ -128,7 +136,9 @@ export class WorkspaceStore {
     if (hooks) {
       hooks.replica = offline?.test ?? undefined
       hooks.outline = () => this.outline.all()
+      hooks.tables = { query: (params) => session.query(params as QueryParams), sql: (params) => session.sql(params as SqlParams) }
       hooks.commits = 0
+      hooks.activity = activityTestHooks(this)
     }
     if (offline) {
       // pending submissions of earlier runs of this replica: they are saved on this device, show them again
@@ -209,11 +219,21 @@ export class WorkspaceStore {
     })
   }
 
+  /** A write to a control instance refused because its definition was rebuilt since this client read it (Q29): the
+   * forms follow the new definition once it is read again. Returns whether it was one. */
+  private definitionChanged(conflicts: CommitConflict['conflicts'] | undefined): boolean {
+    const defs = (conflicts ?? []).filter((c) => c.detail === 'read-set precondition failed' && c.entity_id && this.outline.get(c.entity_id)?.type_id === 'buckyos.block-def').map((c) => c.entity_id as string)
+    if (defs.length === 0) return false
+    this.versions.bump(['outline', ...defs.map((id) => `e:${id}`)])
+    return true
+  }
+
   private refusalDetail(result: Json | null): { code: string; detail: string; theirs?: Json; hasTheirs: boolean; currentRev?: number } {
     const outcome = (result ?? {}) as { status?: string; code?: string; sub_code?: string; detail?: string; conflicts?: CommitConflict['conflicts']; errors?: CommitRejected['errors'] }
     const code = typeof outcome.code === 'string' ? outcome.code : 'UNKNOWN'
     if (outcome.status === 'conflict') {
       const first = outcome.conflicts?.[0]
+      if (this.definitionChanged(outcome.conflicts)) return { code, detail: aiwsT('aiworkspace.ext.definitionChanged'), hasTheirs: false }
       return {
         code, detail: aiwsT(code === 'TARGET_DELETED' ? 'aiworkspace.core.store.conflictDeleted' : 'aiworkspace.core.store.conflictChanged', { code }),
         theirs: first?.current_value, hasTheirs: first !== undefined && 'current_value' in first, currentRev: first?.current_rev,
@@ -255,6 +275,7 @@ export class WorkspaceStore {
     }
     if (event.state === 'conflict' || event.state === 'rejected') this.undo.resolvePending(event.key, null)
     this.showPending(event.key, event.state, event.result, event.meta, true)
+    if (event.state === 'conflict' && this.definitionChanged((event.result as { conflicts?: CommitConflict['conflicts'] } | null)?.conflicts)) this.notify('error', aiwsT('aiworkspace.ext.definitionChanged'))
   }
 
   /** Synchronisation stopped for good: what is still queued will not be sent, so it needs the user's attention. */
@@ -314,6 +335,10 @@ export class WorkspaceStore {
         const operations: Operation[] = [current && intent.parentId && current.parent_id !== intent.parentId
           ? { op: 'tree.move', entity_id: entityId, new_parent_id: intent.parentId, order_key: intent.orderKey ?? current.order_key, placement: intent.placement }
           : { op: 'tree.place', entity_id: entityId, placement: intent.placement, ...(intent.orderKey ? { order_key: intent.orderKey } : {}) }]
+        if (intent.placement.viewport || current?.placement?.viewport) {
+          if (!current?.struct_rev) return
+          operations[0] = { ...operations[0], expect: { rev: current.struct_rev } }
+        }
         this.noteLayoutIntent(entityId, intent.placement, intent.orderKey, intent.parentId)
         void this.submit({ editId: `layout:${entityId}`, label: aiwsT('aiworkspace.core.store.reapplyPositionEdit', { label }), operations })
       },
@@ -344,7 +369,7 @@ export class WorkspaceStore {
     const hooks = testHooks()
     if (hooks) hooks.commits = (hooks.commits ?? 0) + 1
     try {
-      outcome = await this.session.commit(options.operations, { message: label, preconditions: options.preconditions, origin: options.origin, idempotencyKey: options.idempotencyKey, meta: { editId, label, mine, hasMine, undoable: options.undoable !== false } })
+      outcome = await this.undo.hold(this.session.commit(options.operations, { message: label, preconditions: options.preconditions, origin: options.origin, idempotencyKey: options.idempotencyKey, onPart: options.onPart, meta: { editId, label, mine, hasMine, undoable: options.undoable !== false } }))
     } catch (error) {
       outcome = { status: 'unknown', idempotency_key: '', detail: error instanceof Error ? error.message : String(error) }
     }
@@ -372,6 +397,9 @@ export class WorkspaceStore {
       this.edits.set({ id: editId, label, state: 'committed' })
       if (options.undoable !== false) this.undo.pushCommit(outcome.commit_id, label)
       await this.session.whenApplied(outcome.seq)
+    } else if (outcome.status === 'conflict' && this.definitionChanged(outcome.conflicts)) {
+      this.edits.set({ id: editId, label, state: 'needs_attention', code: outcome.code, mine, hasMine, detail: aiwsT('aiworkspace.ext.definitionChanged') })
+      this.notify('error', aiwsT('aiworkspace.ext.definitionChanged'))
     } else if (outcome.status === 'conflict') {
       const first = outcome.conflicts?.[0]
       this.edits.set({
@@ -380,6 +408,10 @@ export class WorkspaceStore {
         theirs: first?.current_value, hasTheirs: first !== undefined && 'current_value' in first, currentRev: first?.current_rev,
       })
     } else if (outcome.status === 'rejected') {
+      if (outcome.sub_code === 'ID_CONFLICT' && options.verifyExisting && await options.verifyExisting().catch(() => false)) {
+        this.edits.remove(editId)
+        return outcome
+      }
       const first = outcome.errors?.[0]
       if (outcome.code.startsWith('LOCK_')) {
         const locks = (first?.data?.locks ?? []) as { entity_id?: string; holder?: string }[]
@@ -419,19 +451,23 @@ export class WorkspaceStore {
    * the saves that can still complete. Resolves with what would still be lost. */
   async prepareLeave(timeoutMs = 4000): Promise<{ unsaved: number; attention: number; memoryOnly: number }> {
     const active = document.activeElement
-    if (active instanceof HTMLElement && active !== document.body) active.blur()
+    if (active instanceof HTMLElement && this.root?.contains(active)) active.blur()
     const deadline = Date.now() + timeoutMs
+    let savingUserState = true
+    void this.userState.flush().finally(() => { savingUserState = false })
     await new Promise((resolve) => window.setTimeout(resolve, 50))
-    while (Date.now() < deadline && this.leaveSummary().unsaved > 0 && this.session.status().kind === 'live') {
+    while (Date.now() < deadline && (savingUserState || this.leaveSummary().unsaved > 0) && this.session.status().kind === 'live') {
       await new Promise((resolve) => window.setTimeout(resolve, 100))
     }
     return this.leaveSummary()
   }
 
   private disposed = false
+  private root: HTMLElement | null = null
 
   /** Mount/unmount pairing that survives React's development double-mount: a release is undone by a retain that follows at once. */
-  retain() {
+  retain(root: HTMLElement | null = null) {
+    this.root = root
     if (this.disposeTimer !== null) { window.clearTimeout(this.disposeTimer); this.disposeTimer = null }
   }
 

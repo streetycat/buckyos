@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const APP_REGISTRY_SCHEMA_VERSION: u32 = 1;
 pub const AGENT_SPEC_SCHEMA_VERSION: u32 = 1;
 pub const NODE_EXECUTION_SPEC_SCHEMA_VERSION: u32 = 1;
+pub const AGENT_SETTINGS_SCHEMA_VERSION: u32 = 1;
 pub const APP_REGISTRY_KEY: &str = "system/app_registry";
 pub const ZONE_OWNER_USER_ID_KEY: &str = "system/zone_owner_user_id";
 pub const MAX_ALLOCATABLE_APP_INDEX: u16 = 3470;
@@ -505,8 +506,13 @@ pub struct AgentMsgTunnelSettings {
 
 /// The product runtime id of the owner's desktop host.
 pub const HOST_RUNTIME_ID: &str = "host";
-/// The runtime id of the Agent's own environment (its container).
+/// The runtime id of the Agent's own environment in its settings (`None`
+/// / `container` default). The Agent State projects it as [`PRIVATE_RUNTIME_ID`].
 pub const CONTAINER_RUNTIME_ID: &str = "container";
+/// The Agent's private runtime: the environment its Agent Service runs in
+/// (its container, or the host process when it runs natively). Always
+/// present and usable. The Agent's settings still name it `container`.
+pub const PRIVATE_RUNTIME_ID: &str = "private";
 
 /// Where an execution runtime of an Agent actually runs; resolved when the
 /// runtime is enabled and kept, so a restart or another device coming
@@ -516,30 +522,31 @@ pub const CONTAINER_RUNTIME_ID: &str = "container";
 pub enum AgentRuntimeTarget {
     /// The Node Executor embedded in a node's node-daemon (form A).
     Node { node_id: String, node_did: String },
-    /// A standalone Agent Daemon registered in the control panel (form B).
-    Executor { executor_id: String },
+    /// A standalone Agent Daemon registered in the control panel (form B);
+    /// `profile_id`: the issued profile the Agent logs in with (`None`: the
+    /// executor's only profile).
+    Executor {
+        executor_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<String>,
+    },
 }
 
-/// The owner's choice for one execution runtime of an Agent. The node's
-/// policy (`ExecutorSettings.owner_agents`) says what the node allows; the
-/// scheduler multiplies both into the Agent's profile on that node.
+/// One execution runtime assigned to an Agent: which runtime (`target`) and
+/// whether the Agent uses it now. What the runtime allows (operations,
+/// directories, ComputerUse, term) is the runtime's own
+/// configuration (a node's `owner_agents` policy, a device's issued
+/// profile), never set per Agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentRuntimeSettings {
     pub enabled: bool,
-    #[serde(default)]
-    pub computer: crate::ComputerAccess,
     pub target: AgentRuntimeTarget,
-    /// The environment the owner declares this runtime to provide (`None`:
-    /// standard). Decides which cmd_skills a session on it gets.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub baseline: Option<RuntimeBaseline>,
 }
 
-/// Declared environment baseline of an execution runtime: `standard` has
-/// the core Agent tools and BuckyOS access, `extended` adds build tool
-/// chains and heavy tools. Declared by whoever registers the runtime, never
-/// probed.
+/// The environment a runtime used to be declared to provide. Only read from
+/// stored node policies, executor profiles and describe answers of earlier
+/// releases; nothing decides by it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeBaseline {
@@ -547,22 +554,11 @@ pub enum RuntimeBaseline {
     Extended,
 }
 
-impl RuntimeBaseline {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            RuntimeBaseline::Standard => "standard",
-            RuntimeBaseline::Extended => "extended",
-        }
-    }
-
-    /// Whether an environment of this baseline meets `required`.
-    pub fn meets(self, required: RuntimeBaseline) -> bool {
-        self == RuntimeBaseline::Extended || required == RuntimeBaseline::Standard
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentSettings {
+    /// [`AGENT_SETTINGS_SCHEMA_VERSION`]; read stored settings with [`AgentSettings::decode`].
+    pub schema_version: u32,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default = "default_true")]
@@ -598,11 +594,43 @@ pub struct AgentSettings {
     /// to its HomeStation so other Agents can learn from it.
     #[serde(default = "default_true")]
     pub auto_share_results: bool,
+    /// Group chat, while `allow_group` is on.
+    #[serde(default, skip_serializing_if = "GroupChatSettings::is_default")]
+    pub group_chat: GroupChatSettings,
+    /// Credentials of the Agent's sync tasks (task id → name → value), set
+    /// only by the owner (`sync.set_secret`) and handed to the task's
+    /// program; the Agent can read them too (a known risk).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sync_secrets: BTreeMap<String, BTreeMap<String, String>>,
+    /// How the Agent's `llm_understand_media` treats media; an enterprise
+    /// setting, without a UI yet.
+    #[serde(default, skip_serializing_if = "MediaUnderstandSettings::is_default")]
+    pub media_understand: MediaUnderstandSettings,
+}
+
+/// `AgentSettings.media_understand`: the workflow definition that converts
+/// what the model cannot take as it is, in place of the system
+/// `media.understand`, and whether every input goes through it, even one the
+/// model takes as it is (notepads/llm-understand-media-upgrade-todo.md U7).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaUnderstandSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub always_workflow: bool,
+}
+
+impl MediaUnderstandSettings {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 impl Default for AgentSettings {
     fn default() -> Self {
         Self {
+            schema_version: AGENT_SETTINGS_SCHEMA_VERSION,
             enabled: true,
             auto_start: true,
             allow_other_users: false,
@@ -615,11 +643,66 @@ impl Default for AgentSettings {
             default_runtime_id: None,
             homestation: true,
             auto_share_results: true,
+            group_chat: GroupChatSettings::default(),
+            sync_secrets: BTreeMap::new(),
+            media_understand: MediaUnderstandSettings::default(),
         }
     }
 }
 
+/// How far back a request in a group reads unless set otherwise.
+pub const DEFAULT_GROUP_CONTEXT: u32 = 20;
+pub const MAX_GROUP_CONTEXT: u32 = 200;
+
+/// What starts a turn of an Agent in a group and what it reads. Read again
+/// for every group message.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupChatSettings {
+    /// Conditions, any one of which lets a message start a turn:
+    /// `{"type"?: "message", "who": "owner" | "everyone" | [member DIDs],
+    /// "how": "mention" | "reply"}`. Entries the host does not know are never
+    /// met. Missing: the owner's mention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triggers: Option<Vec<serde_json::Value>>,
+    /// How many of the group's latest messages a request takes along
+    /// (default [`DEFAULT_GROUP_CONTEXT`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_messages: Option<u32>,
+}
+
+impl GroupChatSettings {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn context_messages(&self) -> usize {
+        self.context_messages.unwrap_or(DEFAULT_GROUP_CONTEXT).min(MAX_GROUP_CONTEXT) as usize
+    }
+}
+
 impl AgentSettings {
+    /// Stored settings (`users/<owner>/agents/<agent_id>/settings`). Another
+    /// `schema_version`, or none, is a pre-release build's.
+    pub fn decode(raw: &str) -> Result<Self, String> {
+        Self::decode_value(
+            serde_json::from_str(raw).map_err(|error| format!("invalid Agent settings: {error}"))?,
+        )
+    }
+
+    /// [`AgentSettings::decode`] of a JSON value.
+    pub fn decode_value(value: serde_json::Value) -> Result<Self, String> {
+        let found = value.get("schema_version");
+        if found.and_then(serde_json::Value::as_u64) != Some(AGENT_SETTINGS_SCHEMA_VERSION.into()) {
+            return Err(crate::completed_install::pre_release_data(
+                "Agent settings",
+                found.map_or_else(|| "no schema_version".to_string(), |v| format!("schema_version {v}")),
+                format!("schema_version {AGENT_SETTINGS_SCHEMA_VERSION}"),
+            ));
+        }
+        serde_json::from_value(value).map_err(|error| format!("invalid Agent settings: {error}"))
+    }
+
     /// Whether the Agent publishes to its HomeStation on its own.
     pub fn shares_results(&self) -> bool {
         self.enabled && self.homestation && self.auto_share_results
@@ -652,8 +735,9 @@ impl AgentSettings {
             || self.runtimes.get(runtime_id).is_some_and(|r| r.enabled)
     }
 
-    /// The default runtime for new sessions: the configured one when it is
-    /// enabled, else the container.
+    /// The owner's default runtime: the configured one while it is enabled,
+    /// else the container. A disabled default keeps its place in
+    /// `default_runtime_id` and counts again once it is enabled.
     pub fn effective_default_runtime(&self) -> &str {
         match self.default_runtime_id.as_deref() {
             Some(id) if self.runtime_enabled(id) => id,
@@ -682,7 +766,7 @@ impl AgentSettings {
                         return Err(format!("runtime `{id}`: target node is incomplete"));
                     }
                 }
-                AgentRuntimeTarget::Executor { executor_id } => {
+                AgentRuntimeTarget::Executor { executor_id, .. } => {
                     if executor_id.trim().is_empty() {
                         return Err(format!("runtime `{id}`: target executor is incomplete"));
                     }
@@ -698,9 +782,9 @@ impl AgentSettings {
             }
         }
         if let Some(default) = &self.default_runtime_id {
-            if !self.runtime_enabled(default) {
+            if default != CONTAINER_RUNTIME_ID && !self.runtimes.contains_key(default) {
                 return Err(format!(
-                    "default runtime `{default}` is not an enabled runtime"
+                    "default runtime `{default}` is not one of the Agent's runtimes"
                 ));
             }
         }
@@ -712,22 +796,29 @@ impl AgentSettings {
 /// (AppId == AgentId) chose as its default: its Agent Service runs natively
 /// there instead of in a paios container (native-agent-service TODO §2).
 /// `input` is the system-config view the scheduler works on. `None`: the
-/// Agent belongs to another user, its default runtime is not a node runtime,
-/// or that node is not open to the owner's Agents.
+/// product has containers (an Agent's private runtime is then always its
+/// container), the Agent belongs to another user, its default runtime is
+/// not a node runtime, or that node is not open to the owner's Agents.
 pub fn native_agent_node(
     input: &std::collections::HashMap<String, String>,
     owner_user_id: &str,
     app_id: &AppId,
 ) -> Option<String> {
-    let zone_owner = input.get(ZONE_OWNER_USER_ID_KEY).map(|raw| {
-        serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.trim().trim_matches('"').to_string())
-    })?;
+    if crate::ProductProfile::from_system_config(input).map_or(true, |p| p.container_enabled()) {
+        return None;
+    }
+    let zone_owner = crate::validate_zone_owner_user_id(input.get(ZONE_OWNER_USER_ID_KEY)?).ok()?;
     if zone_owner != owner_user_id {
         return None;
     }
     let agent_id = AgentId::parse(app_id.as_str()).ok()?;
-    let settings: AgentSettings =
-        serde_json::from_str(input.get(&agent_settings_key(owner_user_id, &agent_id))?).ok()?;
+    let settings = match AgentSettings::decode(input.get(&agent_settings_key(owner_user_id, &agent_id))?) {
+        Ok(settings) => settings,
+        Err(error) => {
+            log::warn!("Agent {agent_id} of {owner_user_id} is not run natively: {error}");
+            return None;
+        }
+    };
     let runtime = settings.runtimes.get(settings.effective_default_runtime())?;
     let AgentRuntimeTarget::Node { node_id, .. } = &runtime.target else {
         return None;
@@ -792,6 +883,9 @@ pub struct AgentTemplateRecord {
     pub bucket_key: String,
     pub bucket_version: u64,
     pub installed_at: u64,
+    /// Rule 3 (design/pikg/types.md): who approved it, the levels, the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pikg: Option<crate::pikg_trust::PikgInstallRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -863,9 +957,7 @@ mod tests {
         let agent = AgentId::parse("jarvis.test.buckyos.io").unwrap();
         let host = |enabled: bool| AgentRuntimeSettings {
             enabled,
-            computer: crate::ComputerAccess::None,
             target: AgentRuntimeTarget::Node { node_id: "ood1".into(), node_did: "did:web:ood1.test.buckyos.io".into() },
-            baseline: None,
         };
         let node = |open: bool| {
             serde_json::json!({"executor": {"enabled": true, "owner_agents": {"enabled": open, "workdir_roots": ["/home/u"]}}}).to_string()
@@ -875,12 +967,16 @@ mod tests {
                 (ZONE_OWNER_USER_ID_KEY.to_string(), "\"devtest\"".to_string()),
                 (agent_settings_key("devtest", &agent), serde_json::to_string(&settings).unwrap()),
                 (crate::node_settings_key("ood1"), node(open)),
+                (crate::PRODUCT_PROFILE_KEY.to_string(), include_str!("../../../product/lite.json").to_string()),
             ])
         };
         let mut on_host = AgentSettings::default();
         on_host.runtimes.insert(HOST_RUNTIME_ID.into(), host(true));
         on_host.default_runtime_id = Some(HOST_RUNTIME_ID.into());
         assert_eq!(native_agent_node(&input(on_host.clone(), true), "devtest", &app).as_deref(), Some("ood1"));
+        let mut full = input(on_host.clone(), true);
+        full.remove(crate::PRODUCT_PROFILE_KEY);
+        assert_eq!(native_agent_node(&full, "devtest", &app), None, "a product with containers keeps the Agent in its container");
         assert_eq!(native_agent_node(&input(on_host.clone(), false), "devtest", &app), None, "node closed");
         assert_eq!(native_agent_node(&input(on_host.clone(), true), "alice", &app), None, "not the zone owner");
         let mut enabled_only = on_host.clone();
@@ -888,7 +984,29 @@ mod tests {
         assert_eq!(native_agent_node(&input(enabled_only, true), "devtest", &app), None, "container is the default");
         let mut disabled = on_host;
         disabled.runtimes.insert(HOST_RUNTIME_ID.into(), host(false));
-        assert_eq!(native_agent_node(&input(disabled, true), "devtest", &app), None, "host switched off");
+        assert!(disabled.validate_runtimes().is_ok(), "a disabled default keeps its place");
+        assert_eq!(disabled.effective_default_runtime(), CONTAINER_RUNTIME_ID);
+        assert_eq!(native_agent_node(&input(disabled.clone(), true), "devtest", &app), None, "host switched off");
+        disabled.runtimes.remove(HOST_RUNTIME_ID);
+        assert!(disabled.validate_runtimes().is_err(), "the default names a runtime the Agent has");
+    }
+
+    #[test]
+    fn agent_settings_carry_their_schema_version() {
+        let stored = serde_json::to_string(&AgentSettings::default()).unwrap();
+        assert!(stored.contains(r#""schema_version":1"#), "{stored}");
+        assert_eq!(AgentSettings::decode(&stored).unwrap(), AgentSettings::default());
+        for (raw, found) in [
+            (r#"{"enabled":true}"#, "found no schema_version"),
+            (r#"{"schema_version":2}"#, "found schema_version 2"),
+        ] {
+            let error = AgentSettings::decode(raw).unwrap_err();
+            assert!(error.contains(found) && error.contains(crate::completed_install::PRE_RELEASE_DATA_HINT), "{error}");
+        }
+        let error = AgentSettings::decode(r#"{"schema_version":1,"enabled":true,"sync_secret":{}}"#).unwrap_err();
+        assert!(error.contains("unknown field"), "{error}");
+        assert!(AgentSettings::decode(r#"{"schema_version":1,"group_chat":{"context":5}}"#).is_err());
+        assert!(AgentSettings::decode(r#"{"schema_version":1}"#).unwrap().enabled);
     }
 
     fn reserved() -> BTreeSet<String> {

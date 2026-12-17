@@ -1,23 +1,33 @@
 import clsx from 'clsx'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
+  ArrowDown,
+  ArrowUp,
   CheckCircle2,
   Circle,
   CornerUpRight,
   FolderClosed,
+  Layers,
   Library,
+  Lock,
+  LockOpen,
   MoreVertical,
-  Sparkles,
   Upload,
-  Wand2,
 } from 'lucide-react'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useI18n } from '../../i18n/provider'
 import type { FileItemList } from './data/FileItemList'
 import type { FileItem } from './data/FolderReader'
 import { COLLECTION_SCHEME, displayPath } from './data/urls'
-import { formatBytes, formatDate, kindIcon } from './fileDisplay'
+import { entryKindLabel, fileIcon, formatBytes, formatDate } from './fileDisplay'
+import { FileRatingBadge } from './FileRating'
+import { FileThumb } from '../../components/preview/FileThumb'
+import type { ContentRef } from '../../components/preview/types'
+import { ICON_GRID, useIconSize } from './data/iconSize'
+import { isSudoRequired } from './data/hostRealm'
 import type { ViewMode, SortKey, SortDir } from './types'
+import '../../components/preview/files.css'
+import './filebrowser.css'
 
 /** A list item is a reference when it's a link entry or a collection member (not a group). */
 function isReferenceItem(item: FileItem): boolean {
@@ -27,6 +37,28 @@ function isReferenceItem(item: FileItem): boolean {
 
 function isBrokenItem(item: FileItem): boolean {
   return !!item.ref?.broken || !!item.entry.link?.broken
+}
+
+/** What the Kind column says for a mount: it is a link to another address, and whether that address answers. */
+function mountKindLabel(mount: NonNullable<FileItem['entry']['mount']>, t: ReturnType<typeof useI18n>['t']): string {
+  const label = t('filebrowser.mount.label', 'Mount')
+  return mount.state === 'offline' ? `${label} · ${t('filebrowser.mount.offline', 'Not connected')}` : label
+}
+
+/** A folder or file on the computer that its OS account cannot open. */
+function isLockedEntry(entry: FileItem['entry']): boolean {
+  return entry.accessLevel === 'none' && entry.path.startsWith('device://')
+}
+
+function entryIcon(entry: FileItem['entry'], size: number, t: ReturnType<typeof useI18n>['t']) {
+  return isLockedEntry(entry)
+    ? <Lock size={size} className="text-[color:var(--cp-muted)]" aria-label={t('filebrowser.host.locked')} data-locked="true" />
+    : fileIcon(entry, size)
+}
+
+/** The signature dot: the AI pipeline is working on this entry. */
+function AiDot({ title }: { title: string }) {
+  return <span className="files-dot" title={title} aria-label={title} role="img" data-testid="ai-active" />
 }
 
 /** Finder-alias style corner badge for reference items. */
@@ -60,6 +92,8 @@ interface PresentationProps {
   onClearSelection?: () => void
   scroll?: number
   onScroll?: (scroll: number) => void
+  /** The list's scroller once it is shown, null when it goes (the phone's title row follows it). */
+  onScroller?: (element: HTMLElement | null) => void
   revealIndex?: number | null
   cutIds?: ReadonlySet<string>
   onSelectLoaded?: () => void
@@ -67,6 +101,16 @@ interface PresentationProps {
   sortKey?: SortKey
   sortDir?: SortDir
   onSortChange?: (key: SortKey, dir: SortDir) => void
+  /** Where the icon view's thumbnails read an entry's content (null = icon only). */
+  thumbnailSource?: (entry: FileItem['entry']) => ContentRef | null
+  /** The location is the locked computer: offer BuckyOS sudo. */
+  onUnlock?: () => void
+  /** The location is an archive whose names are encrypted (7z `-mhe`): offer its password. */
+  onArchivePassword?: () => void
+  /** The host's own empty state (an archive is not a folder you upload into). */
+  emptyState?: { title: string; body?: string; icon?: React.ReactNode }
+  /** The host's wording for a read-only location (default: "Read-only folder"). */
+  readOnlyNote?: string
 }
 interface MainContentProps extends PresentationProps {
   list: FileItemList
@@ -223,32 +267,34 @@ export function MainContent({
   }
 
   const openItem = (item: FileItem) => {
-    if (item.entry.kind === 'folder') onOpenFolder(item.entry.path)
-    else onOpenFile?.(item)
+    if (item.entry.kind === 'folder') {
+      // The computer's account cannot open it (shown with a lock).
+      if (!isLockedEntry(item.entry)) onOpenFolder(item.entry.path)
+    } else onOpenFile?.(item)
   }
 
   // ─── Location banner (views & collections — replaces the old topic banner) ───
   const banner =
     capabilities.kind !== 'folder' && meta ? (
-      <div className="flex items-center gap-3 border-b border-[color:color-mix(in_srgb,var(--cp-border)_60%,transparent)] bg-[color:color-mix(in_srgb,var(--cp-accent-soft)_14%,var(--cp-surface))] px-4 py-2.5">
+      <div className="flex items-center gap-3 border-b border-[color:var(--files-hairline)] px-4 py-3">
         {capabilities.kind === 'collection' ? (
-          <Library size={16} className="text-[color:var(--cp-accent)]" />
+          <Library size={16} className="shrink-0 text-[color:var(--cp-muted)]" />
         ) : (
-          <Sparkles size={16} className="text-[color:var(--cp-accent)]" />
+          <Layers size={16} className="shrink-0 text-[color:var(--cp-muted)]" />
         )}
         <div className="min-w-0 flex-1">
-          <div className="text-sm font-semibold text-[color:var(--cp-text)]">
+          <div className="truncate text-[14px] font-medium text-[color:var(--cp-text)]">
             {capabilities.kind === 'collection'
               ? `${t('filebrowser.collection.badge', 'Collection')}: ${meta.title}`
               : `${t('filebrowser.view.badge', 'View')}: ${meta.title}`}
           </div>
           {meta.description ? (
-            <div className="mt-0.5 line-clamp-1 text-[11px] text-[color:var(--cp-muted)]">
+            <div className="mt-0.5 line-clamp-1 text-[12px] text-[color:var(--cp-muted)]">
               {meta.description}
             </div>
           ) : null}
         </div>
-        <span className="rounded-full bg-[color:color-mix(in_srgb,var(--cp-surface)_86%,transparent)] px-2 py-0.5 text-[11px] font-semibold text-[color:var(--cp-muted)]">
+        <span className="shrink-0 text-[12px] tabular-nums text-[color:var(--cp-muted)]">
           {capabilities.kind === 'collection'
             ? t('filebrowser.collection.itemCount', '{{count}} items · originals stay in place', {
                 count: list.totalCount ?? '…',
@@ -260,14 +306,46 @@ export function MainContent({
 
   // ─── Error / initial loading / empty states ───
   let body: React.ReactNode
-  if (list.status === 'error') {
+  if (list.status === 'error' && isSudoRequired(list.error)) {
+    body = (
+      <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-10 text-center text-[color:var(--cp-muted)]" data-testid="filebrowser-host-locked">
+        <Lock size={32} strokeWidth={1.5} />
+        <p className="mt-2 text-[16px] font-medium text-[color:var(--cp-text)]">{t('filebrowser.host.lockedTitle', 'This computer is locked')}</p>
+        <p className="max-w-sm text-[14px] leading-6">{t('filebrowser.host.lockedBody', 'Confirm your password to see every folder on this computer. The unlock lasts 30 minutes, or until this window closes.')}</p>
+        {presentation.onUnlock ? (
+          <button
+            type="button"
+            onClick={presentation.onUnlock}
+            className="files-btn files-btn-primary files-btn-lg mt-2"
+          >
+            <LockOpen size={16} /> {t('filebrowser.host.unlock', 'Unlock')}
+          </button>
+        ) : null}
+      </div>
+    )
+  } else if (list.status === 'error' && presentation.onArchivePassword && (list.error as { code?: unknown } | null)?.code === 'PASSWORD_REQUIRED') {
+    body = (
+      <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-10 text-center text-[color:var(--cp-muted)]" data-testid="filebrowser-archive-locked">
+        <Lock size={32} strokeWidth={1.5} />
+        <p className="mt-2 text-[16px] font-medium text-[color:var(--cp-text)]">{t('archive.locked.title', 'This archive is encrypted')}</p>
+        <p className="max-w-sm text-[14px] leading-6">{t('archive.locked.body', 'Even the names inside are encrypted. Enter the password to see them.')}</p>
+        <button
+          type="button"
+          onClick={presentation.onArchivePassword}
+          className="files-btn files-btn-primary files-btn-lg mt-2"
+        >
+          <LockOpen size={16} /> {t('archive.password.enter', 'Enter password')}
+        </button>
+      </div>
+    )
+  } else if (list.status === 'error') {
     body = (
       <div className="flex h-full w-full flex-col items-center justify-center gap-3 p-10 text-center text-[color:var(--cp-muted)]">
-        <p className="text-sm">{list.error?.message ?? t('filebrowser.error', 'Failed to load')}</p>
+        <p className="text-[14px]">{list.error?.message ?? t('filebrowser.error', 'Failed to load')}</p>
         <button
           type="button"
           onClick={() => list.reload()}
-          className="rounded-full border border-[color:var(--cp-border)] px-4 py-1.5 text-sm text-[color:var(--cp-text)] hover:border-[color:var(--cp-accent)]"
+          className="files-btn"
         >
           {t('filebrowser.retry', 'Retry')}
         </button>
@@ -281,13 +359,21 @@ export function MainContent({
       <div className="flex-1 overflow-hidden px-4 py-3" data-testid="filebrowser-skeleton">
         {Array.from({ length: 12 }, (_, i) => (
           <div key={i} className="flex items-center gap-3 py-2.5">
-            <span className="h-5 w-5 animate-pulse rounded-md bg-[color:color-mix(in_srgb,var(--cp-border)_55%,transparent)]" />
+            <span className="h-4 w-4 animate-pulse rounded-[4px] bg-[color:color-mix(in_srgb,var(--cp-border)_55%,transparent)]" />
             <SkeletonBar width={`${36 - (i % 4) * 6}%`} />
             <span className="flex-1" />
             <SkeletonBar width="48px" />
             <SkeletonBar width="96px" />
           </div>
         ))}
+      </div>
+    )
+  } else if (virtualCountOf(list) === 0 && list.status === 'ready' && presentation.emptyState) {
+    body = (
+      <div className="flex h-full w-full flex-col items-center justify-center p-10 text-center text-[color:var(--cp-muted)]" data-testid="filebrowser-empty">
+        {presentation.emptyState.icon ?? <FolderClosed size={32} strokeWidth={1.5} />}
+        <p className="mt-4 text-[16px] font-medium text-[color:var(--cp-text)]">{presentation.emptyState.title}</p>
+        {presentation.emptyState.body ? <p className="mt-1 max-w-sm text-[14px] leading-6">{presentation.emptyState.body}</p> : null}
       </div>
     )
   } else if (virtualCountOf(list) === 0 && list.status === 'ready') {
@@ -297,20 +383,20 @@ export function MainContent({
         onContextMenu={handleViewContextMenu}
       >
         {capabilities.kind === 'collection' ? (
-          <Library size={40} className="opacity-50" />
+          <Library size={32} strokeWidth={1.5} />
         ) : capabilities.kind === 'view' ? (
-          <Sparkles size={40} className="opacity-50" />
+          <Layers size={32} strokeWidth={1.5} />
         ) : (
-          <FolderClosed size={40} className="opacity-50" />
+          <FolderClosed size={32} strokeWidth={1.5} />
         )}
-        <p className="mt-3 font-display text-lg text-[color:var(--cp-text)]">
+        <p className="mt-4 text-[16px] font-medium text-[color:var(--cp-text)]">
           {capabilities.kind === 'collection'
             ? t('filebrowser.empty.collectionTitle', 'This collection is empty')
             : capabilities.kind === 'view'
               ? t('filebrowser.empty.viewTitle', 'Nothing here')
               : t('filebrowser.empty.title', 'This folder is empty')}
         </p>
-        <p className="mt-1 max-w-sm text-sm leading-6">
+        <p className="mt-1 max-w-sm text-[14px] leading-6">
           {capabilities.kind === 'collection'
             ? t(
                 'filebrowser.empty.collectionBody',
@@ -327,9 +413,9 @@ export function MainContent({
           <button
             type="button"
             onClick={onUpload}
-            className="mt-4 inline-flex items-center gap-2 rounded-full border border-[color:var(--cp-border)] px-4 py-1.5 text-sm text-[color:var(--cp-text)] hover:border-[color:var(--cp-accent)]"
+            className="files-btn mt-4"
           >
-            <Upload size={14} /> {t('filebrowser.actions.upload', 'Upload')}
+            <Upload size={16} /> {t('filebrowser.actions.upload', 'Upload')}
           </button>
         ) : null}
       </div>
@@ -375,6 +461,7 @@ export function MainContent({
         selectionMode={isMobile ? selectionMode : false}
         onItemMenu={isMobile ? onItemMenu : undefined}
         onLongPress={isMobile ? onLongPress : undefined}
+        isMobile={isMobile}
       />
     )
   }
@@ -382,8 +469,8 @@ export function MainContent({
   return (
     <div className="fb-content flex h-full w-full flex-col">
       {banner}
-      {list.capabilities.availability === 'loading' && <p role="status" className="px-3 py-1 text-xs">{t('filebrowser.operation.permissionsLoading', 'Permissions are loading')}</p>}
-      {list.capabilities.kind === 'folder' && !list.capabilities.acceptsContent && list.capabilities.availability !== 'loading' && <p className="px-3 py-1 text-xs">{t('filebrowser.operation.readOnly', 'Read-only folder')}</p>}
+      {list.capabilities.availability === 'loading' && <p role="status" className="border-b border-[color:var(--files-hairline)] px-4 py-2 text-[12px] text-[color:var(--cp-muted)]">{t('filebrowser.operation.permissionsLoading', 'Permissions are loading')}</p>}
+      {list.capabilities.kind === 'folder' && !list.capabilities.acceptsContent && list.capabilities.availability !== 'loading' && <p className="border-b border-[color:var(--files-hairline)] px-4 py-2 text-[12px] text-[color:var(--cp-muted)]" data-testid="filebrowser-read-only">{presentation.readOnlyNote ?? t('filebrowser.operation.readOnly', 'Read-only folder')}</p>}
       {body}
     </div>
   )
@@ -393,25 +480,25 @@ export function MainContent({
 
 function useScrollState(parent: React.RefObject<HTMLDivElement | null>, settings: PresentationProps, revealTop: number | null) {
   const onScroll = useRef(settings.onScroll)
+  const onScroller = useRef(settings.onScroller)
   const [initialScroll] = useState(settings.scroll ?? 0)
-  useLayoutEffect(() => { onScroll.current = settings.onScroll })
+  useLayoutEffect(() => { onScroll.current = settings.onScroll; onScroller.current = settings.onScroller })
   useLayoutEffect(() => {
     const el = parent.current
     if (!el) return
     el.scrollTo({ top: initialScroll })
     const listener = () => onScroll.current?.(el.scrollTop)
     el.addEventListener('scroll', listener)
-    return () => el.removeEventListener('scroll', listener)
+    onScroller.current?.(el)
+    return () => {
+      el.removeEventListener('scroll', listener)
+      onScroller.current?.(null)
+    }
   }, [parent, initialScroll])
   useEffect(() => { if (revealTop !== null && parent.current) parent.current.scrollTo({ top: revealTop }) }, [parent, revealTop])
 }
 
-function EntryThumbnail({ entry, size }: { entry: FileItem['entry']; size: number }) {
-  const [failed, setFailed] = useState(false)
-  return entry.thumbnailUrl && !failed ? <img src={entry.thumbnailUrl} loading="lazy" alt="" className="h-full w-full rounded-xl object-cover" onError={() => setFailed(true)} /> : kindIcon(entry.kind, size)
-}
-
-const LIST_ROW_HEIGHT = 37
+const LIST_ROW_HEIGHT = 36
 
 function DesktopListView({
   presentation,
@@ -434,7 +521,7 @@ function DesktopListView({
   handleViewContextMenu: (event: React.MouseEvent) => void
   handleBlankClick: (event: React.MouseEvent) => void
 }) {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
   const parentRef = useRef<HTMLDivElement>(null)
   const count = virtualCountOf(list)
   const rowHeight = presentation.density === 'comfortable' ? 48 : LIST_ROW_HEIGHT
@@ -464,9 +551,15 @@ function DesktopListView({
     setFocusIndex(null)
   }, [focusIndex, list, list.snapshot, onSelect])
   const gridTemplateColumns = undefined
+  const sortMark = (key: SortKey) => presentation.sortKey === key
+    ? presentation.sortDir === 'desc' ? <ArrowDown size={12} className="shrink-0" aria-hidden /> : <ArrowUp size={12} className="shrink-0" aria-hidden />
+    : null
+  const sortButton = (label: string, key: SortKey) => (
+    <button type="button" className="inline-flex items-center gap-1 rounded-[4px] hover:text-[color:var(--cp-text)] disabled:hover:text-inherit" disabled={!list.capabilities.sortKeys.includes(key)} onClick={() => presentation.onSortChange?.(key, presentation.sortKey === key && presentation.sortDir === 'asc' && (list.capabilities.sortDirs?.includes('desc') ?? true) ? 'desc' : 'asc')}>{label}{sortMark(key)}</button>
+  )
   const headerCell = (label: string, column: string, key?: SortKey) => (
-    <div role="columnheader" className={`fb-column-${column} px-2 py-2 font-medium`} aria-sort={key && presentation.sortKey === key ? presentation.sortDir === 'desc' ? 'descending' : 'ascending' : undefined}>
-      {key ? <button disabled={!list.capabilities.sortKeys.includes(key)} onClick={() => presentation.onSortChange?.(key, presentation.sortKey === key && presentation.sortDir === 'asc' && (list.capabilities.sortDirs?.includes('desc') ?? true) ? 'desc' : 'asc')}>{label}{presentation.sortKey === key ? presentation.sortDir === 'desc' ? ' ↓' : ' ↑' : ''}</button> : label}
+    <div role="columnheader" className={`fb-column-${column} flex h-8 items-center px-2`} aria-sort={key && presentation.sortKey === key ? presentation.sortDir === 'desc' ? 'descending' : 'ascending' : undefined}>
+      {key ? sortButton(label, key) : label}
     </div>
   )
 
@@ -477,15 +570,15 @@ function DesktopListView({
       onContextMenu={handleViewContextMenu}
       onClick={handleBlankClick}
     >
-      <div role="table" className={clsx("fb-table w-full select-none text-sm", isPublic && "fb-public", presentation.fullColumns && "fb-full")} style={presentation.fullColumns ? { minWidth: (presentation.nameWidth ?? 260) + 459 + (isPublic ? 160 : 0), '--fb-name-width': `${presentation.nameWidth ?? 260}px` } as React.CSSProperties : undefined}>
+      <div role="table" className={clsx("fb-table w-full select-none text-sm", isPublic && "fb-public", presentation.fullColumns && "fb-full")} style={presentation.fullColumns ? { minWidth: (presentation.nameWidth ?? 260) + 462 + (isPublic ? 160 : 0), '--fb-name-width': `${presentation.nameWidth ?? 260}px` } as React.CSSProperties : undefined}>
         <div
           role="row"
-          className="fb-list-row sticky top-0 z-10 grid bg-[color:color-mix(in_srgb,var(--cp-surface)_92%,transparent)] text-left text-[11px] uppercase tracking-wider text-[color:var(--cp-muted)] backdrop-blur"
+          className="fb-list-row fb-list-head sticky top-0 z-10 grid items-center border-b border-[color:var(--files-hairline)] bg-[color:var(--cp-surface-opaque)] text-left text-[12px] font-medium text-[color:var(--cp-muted)]"
           style={{ gridTemplateColumns }}
         >
-          <div role="columnheader" className="relative flex items-center gap-2 py-2 pl-3 pr-2 font-medium" aria-sort={presentation.sortKey === 'name' ? presentation.sortDir === 'desc' ? 'descending' : 'ascending' : undefined}>
+          <div role="columnheader" className="relative flex h-8 items-center gap-2 pl-4 pr-2" aria-sort={presentation.sortKey === 'name' ? presentation.sortDir === 'desc' ? 'descending' : 'ascending' : undefined}>
             <input type="checkbox" aria-label={t('filebrowser.menu.selectLoaded', 'Select loaded {{count}} items', { count: list.loadedKeys().length })} checked={list.loadedKeys().length > 0 && list.loadedKeys().every((key) => selectedKeys.has(key))} ref={(el) => { if (el) el.indeterminate = selectedKeys.size > 0 && !list.loadedKeys().every((key) => selectedKeys.has(key)) }} onChange={(event) => event.target.checked ? presentation.onSelectLoaded?.() : presentation.onClearSelection?.()} />
-            <button disabled={!list.capabilities.sortKeys.includes('name')} onClick={() => presentation.onSortChange?.('name', presentation.sortKey === 'name' && presentation.sortDir === 'asc' && (list.capabilities.sortDirs?.includes('desc') ?? true) ? 'desc' : 'asc')}>{t('filebrowser.column.name', 'Name')}{presentation.sortKey === 'name' ? presentation.sortDir === 'desc' ? ' ↓' : ' ↑' : ''}</button>
+            {sortButton(t('filebrowser.column.name', 'Name'), 'name')}
             {presentation.fullColumns && <span role="separator" aria-label={t('filebrowser.view.resizeName', 'Resize name column')} aria-orientation="vertical" tabIndex={0} className="absolute inset-y-0 right-0 w-2 cursor-col-resize touch-none border-r border-[color:var(--cp-border)]" onPointerDown={(event) => { resizeStart.current = { x: event.clientX, width: presentation.nameWidth ?? 260 }; event.currentTarget.setPointerCapture(event.pointerId) }} onPointerMove={(event) => { if (resizeStart.current) presentation.onNameWidthChange?.(Math.max(160, Math.min(600, resizeStart.current.width + event.clientX - resizeStart.current.x))) }} onPointerUp={() => { resizeStart.current = null }} onPointerCancel={() => { resizeStart.current = null }} onKeyDown={(event) => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); event.stopPropagation(); presentation.onNameWidthChange?.(Math.max(160, Math.min(600, (presentation.nameWidth ?? 260) + (event.key === 'ArrowLeft' ? -20 : 20)))) } }} />}
           </div>
           {headerCell(t('filebrowser.column.kind', 'Kind'), 'kind', 'kind')}
@@ -516,7 +609,7 @@ function DesktopListView({
                 <div
                   key={`skeleton-${virtualRow.index}`}
                   role="row"
-                  className="grid items-center border-b border-[color:color-mix(in_srgb,var(--cp-border)_40%,transparent)]"
+                  className="fb-list-row grid items-center"
                   style={rowStyle}
                 >
                   <div className="py-2 pl-4 pr-2">
@@ -544,10 +637,7 @@ function DesktopListView({
                 key={item.key}
                 role="row"
                 className={clsx(
-                  'fb-list-row grid cursor-pointer items-center border-b border-[color:color-mix(in_srgb,var(--cp-border)_40%,transparent)] transition',
-                  selected
-                    ? 'bg-[color:color-mix(in_srgb,var(--cp-accent-soft)_26%,var(--cp-surface))]'
-                    : 'hover:bg-[color:color-mix(in_srgb,var(--cp-accent-soft)_10%,transparent)]',
+                  'fb-list-row fb-row grid cursor-default items-center text-[13px]',
                   (broken || presentation.cutIds?.has(entry.id)) && 'opacity-50',
                 )}
                 style={rowStyle}
@@ -571,42 +661,33 @@ function DesktopListView({
                 onDoubleClick={() => openItem(item)}
                 onContextMenu={handleItemContextMenu(item)}
               >
-                <div role="cell" aria-label={entry.name} className="min-w-0 py-2 pl-4 pr-2">
-                  <div className="flex items-center gap-2">
+                <div role="cell" aria-label={entry.name} className="min-w-0 pl-4 pr-2">
+                  <div className="flex items-center gap-2.5">
                     <input type="checkbox" aria-label={t('filebrowser.operation.selectName', 'Select {{name}}', { name: entry.name })} checked={selected} onClick={(event) => event.stopPropagation()} onChange={() => onSelect(item, { toggle: true })} />
                     <span className="relative inline-flex shrink-0">
-                      {kindIcon(entry.kind, 16)}
+                      {entryIcon(entry, 16, t)}
                       {isReferenceItem(item) ? <LinkBadge size={8} /> : null}
                     </span>
-                    <span className="truncate font-medium text-[color:var(--cp-text)]">
+                    <span className="truncate text-[14px] text-[color:var(--cp-text)]">
                       {entry.name}
                     </span>
-                    {entry.triggersActive ? (
-                      <span
-                        title={t('filebrowser.status.aiActive', 'AI pipeline active')}
-                        className="inline-flex items-center rounded-full bg-[color:color-mix(in_srgb,var(--cp-accent-soft)_26%,var(--cp-surface))] px-1.5 py-0.5 text-[10px] font-semibold text-[color:var(--cp-accent)]"
-                      >
-                        <Wand2 size={10} className="mr-1" /> AI
-                      </span>
-                    ) : null}
+                    {entry.triggersActive ? <AiDot title={t('filebrowser.status.aiActive', 'AI pipeline active')} /> : null}
+                    <FileRatingBadge entry={entry} />
                   </div>
                 </div>
-                <div role="cell" className="fb-column-kind px-2 py-2 capitalize text-[color:var(--cp-muted)]">
-                  {t(`filebrowser.kind.${entry.kind}`, entry.kind)}
+                <div role="cell" className="fb-column-kind truncate px-2 capitalize text-[color:var(--cp-muted)]">
+                  {entry.mount ? mountKindLabel(entry.mount, t) : entryKindLabel(entry, t)}
                 </div>
-                <div role="cell" className="fb-column-size px-2 py-2 text-[color:var(--cp-muted)]">
-                  {entry.kind === 'folder' ? t('filebrowser.meta.notCalculated', 'Not calculated') : formatBytes(entry.sizeBytes)}
+                <div role="cell" className="fb-column-size px-2 text-[color:var(--cp-muted)]">
+                  {entry.kind === 'folder' ? <span title={t('filebrowser.meta.notCalculated', 'Not calculated')}>—</span> : formatBytes(entry.sizeBytes, locale)}
                 </div>
-                <div role="cell" className="fb-column-modified truncate px-2 py-2 text-[color:var(--cp-muted)]">
-                  {formatDate(entry.modifiedAt)}
+                <div role="cell" className="fb-column-modified truncate px-2 text-[color:var(--cp-muted)]">
+                  {formatDate(entry.modifiedAt, locale)}
                 </div>
-                <div role="cell" className="fb-column-tags min-w-0 px-2 py-2">
-                  <div className="flex min-w-0 gap-1 overflow-hidden">
+                <div role="cell" className="fb-column-tags min-w-0 px-2">
+                  <div className="flex min-w-0 gap-2 overflow-hidden text-[12px] text-[color:var(--cp-muted)]">
                     {entry.tags?.slice(0, 2).map((tag) => (
-                      <span
-                        key={tag}
-                        className="min-w-0 truncate rounded-full bg-[color:color-mix(in_srgb,var(--cp-accent-soft)_16%,var(--cp-surface))] px-2 py-0.5 text-[10px] text-[color:var(--cp-muted)]"
-                      >
+                      <span key={tag} className="min-w-0 truncate">
                         #{tag}
                       </span>
                     ))}
@@ -615,7 +696,7 @@ function DesktopListView({
                 {isPublic ? (
                   <div
                     role="cell"
-                    className="truncate px-2 py-2 font-mono text-[10px] text-[color:var(--cp-accent)]"
+                    className="fb-column-url truncate px-2 font-[family-name:var(--files-mono)] text-[12px] text-[color:var(--cp-muted)]"
                   >
                     {entry.publicUrl ?? '—'}
                   </div>
@@ -629,10 +710,10 @@ function DesktopListView({
   )
 }
 
-// ─── Icon grid (virtualized by row, column count tracks container width) ───
+// ─── Icon grid (virtualized by row; three icon sizes — desktop by cell width, phones by columns) ───
 
-const GRID_CELL_WIDTH = 172
-const GRID_ROW_HEIGHT = 160
+const GRID_GAP = 12
+const GRID_PADDING = 32
 
 function IconGridView({
   presentation,
@@ -646,6 +727,7 @@ function IconGridView({
   selectionMode = false,
   onItemMenu,
   onLongPress,
+  isMobile = false,
 }: {
   presentation: PresentationProps
   list: FileItemList
@@ -658,31 +740,43 @@ function IconGridView({
   selectionMode?: boolean
   onItemMenu?: (item: FileItem) => void
   onLongPress?: (item: FileItem) => void
+  isMobile?: boolean
 }) {
   const parentRef = useRef<HTMLDivElement>(null)
-  const [columns, setColumns] = useState(4)
+  const [width, setWidth] = useState(0)
+  const iconSize = useIconSize()
+  const metrics = ICON_GRID[iconSize]
 
   useEffect(() => {
     const element = parentRef.current
     if (!element) return
-    const compute = () =>
-      setColumns(Math.max(1, Math.floor((element.clientWidth - 32) / GRID_CELL_WIDTH)))
+    const compute = () => setWidth(element.clientWidth)
     compute()
     const observer = new ResizeObserver(compute)
     observer.observe(element)
     return () => observer.disconnect()
   }, [])
 
+  const inner = Math.max(0, width - GRID_PADDING)
+  const columns = isMobile ? metrics.columns : Math.max(1, Math.floor((inner + GRID_GAP) / (metrics.cell + GRID_GAP)))
+  const cellWidth = columns > 0 ? (inner - GRID_GAP * (columns - 1)) / columns : metrics.cell
+  // The cell pads 12px on each side; the box never outgrows a narrow cell.
+  const box = Math.max(48, Math.min(metrics.box, Math.floor(cellWidth - 24)))
+  const rowHeight = box + 96
+
   const count = virtualCountOf(list)
   const rowCount = Math.ceil(count / columns)
-  useScrollState(parentRef, presentation, presentation.revealIndex != null ? Math.floor(presentation.revealIndex / columns) * GRID_ROW_HEIGHT : null)
+  useScrollState(parentRef, presentation, presentation.revealIndex != null ? Math.floor(presentation.revealIndex / columns) * rowHeight : null)
 
   const virtualizer = useVirtualizer({
     count: rowCount,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => GRID_ROW_HEIGHT,
-    overscan: 6,
+    estimateSize: () => rowHeight,
+    overscan: 4,
   })
+  useLayoutEffect(() => {
+    virtualizer.measure()
+  }, [virtualizer, rowHeight, columns])
   const virtualRows = virtualizer.getVirtualItems()
   const firstIndex = (virtualRows[0]?.index ?? 0) * columns
   const lastIndex = ((virtualRows[virtualRows.length - 1]?.index ?? 0) + 1) * columns - 1
@@ -694,6 +788,9 @@ function IconGridView({
       className="flex-1 overflow-y-auto p-4"
       onContextMenu={handleViewContextMenu}
       onClick={handleBlankClick}
+      data-testid="icon-grid"
+      data-icon-size={iconSize}
+      data-columns={columns}
     >
       <div
         className="relative w-full select-none"
@@ -709,11 +806,12 @@ function IconGridView({
           return (
             <div
               key={virtualRow.index}
-              className="absolute left-0 grid w-full gap-3"
+              className="absolute left-0 grid w-full"
               style={{
                 top: 0,
                 transform: `translateY(${virtualRow.start}px)`,
                 height: virtualRow.size,
+                columnGap: GRID_GAP,
                 gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`,
               }}
             >
@@ -723,9 +821,9 @@ function IconGridView({
                   return (
                     <div
                       key={`skeleton-${index}`}
-                      className="flex flex-col items-center gap-2 rounded-[18px] p-3"
+                      className="flex flex-col items-center gap-2 rounded-[12px] p-3"
                     >
-                      <span className="h-16 w-16 animate-pulse rounded-[16px] bg-[color:color-mix(in_srgb,var(--cp-border)_45%,transparent)]" />
+                      <span className="animate-pulse rounded-[8px] bg-[color:color-mix(in_srgb,var(--cp-border)_45%,transparent)]" style={{ width: box, height: box }} />
                       <SkeletonBar width="70%" />
                     </div>
                   )
@@ -734,6 +832,8 @@ function IconGridView({
                   <IconGridCell
                     key={item.key}
                     item={item}
+                    box={box}
+                    thumbnailSource={presentation.thumbnailSource}
                     cut={presentation.cutIds?.has(item.entry.id)}
                     selected={selectedKeys.has(item.key)}
                     selectionMode={selectionMode}
@@ -754,7 +854,7 @@ function IconGridView({
 }
 
 function IconGridCell({
-  item, cut,
+  item, cut, box, thumbnailSource,
   selected,
   selectionMode,
   onSelect,
@@ -764,6 +864,8 @@ function IconGridCell({
   onLongPress,
 }: {
   cut?: boolean
+  box: number
+  thumbnailSource?: (entry: FileItem['entry']) => ContentRef | null
   item: FileItem
   selected: boolean
   selectionMode: boolean
@@ -773,10 +875,11 @@ function IconGridCell({
   onMenu?: () => void
   onLongPress?: () => void
 }) {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
   const { handlers, consumeLongPress } = useLongPress(onLongPress)
   const { entry } = item
   const broken = isBrokenItem(item)
+  const source = useMemo(() => thumbnailSource?.(entry) ?? null, [thumbnailSource, entry])
   return (
     <div className="relative min-w-0">
       <button
@@ -797,26 +900,29 @@ function IconGridCell({
           }
           onContextMenu(event)
         }}
+        data-selected={selected}
         className={clsx(
-          'flex h-full w-full flex-col items-center gap-2 rounded-[18px] border border-transparent p-3 text-center transition',
-          selected
-            ? 'border-[color:var(--cp-accent)] bg-[color:color-mix(in_srgb,var(--cp-accent-soft)_26%,var(--cp-surface))]'
-            : 'hover:border-[color:color-mix(in_srgb,var(--cp-border)_70%,transparent)] hover:bg-[color:color-mix(in_srgb,var(--cp-accent-soft)_8%,transparent)]',
+          'fb-row flex h-full w-full flex-col items-center gap-2 rounded-[12px] border border-transparent p-3 text-center',
+          selected && 'border-[color:var(--files-selected-line)]',
           (broken || cut) && 'opacity-50',
         )}
       >
-        <div className="relative flex h-16 w-16 items-center justify-center rounded-[16px] bg-[color:color-mix(in_srgb,var(--cp-surface-2)_86%,transparent)]">
-          <EntryThumbnail entry={entry} size={28} />
+        <div className="relative shrink-0" style={{ width: box, height: box }}>
+          <div className="flex size-full items-center justify-center overflow-hidden rounded-[8px] border border-[color:var(--files-hairline)] bg-[color:var(--cp-surface-2-opaque)]">
+            {isLockedEntry(entry) ? entryIcon(entry, Math.round(Math.min(56, box * 0.42)), t) : <FileThumb entry={entry} source={source} iconSize={Math.round(Math.min(56, box * 0.42))} box={box} marks />}
+          </div>
           {isReferenceItem(item) ? <LinkBadge /> : null}
         </div>
         <span
           title={entry.name}
-          className="line-clamp-2 w-full break-words text-[12px] font-medium text-[color:var(--cp-text)]"
+          className="line-clamp-2 w-full break-words text-[13px] leading-[18px] text-[color:var(--cp-text)]"
         >
           {entry.name}
+          {entry.triggersActive ? <span className="ml-1.5 inline-block align-middle"><AiDot title={t('filebrowser.status.aiActive', 'AI pipeline active')} /></span> : null}
         </span>
-        <span className="text-[10px] text-[color:var(--cp-muted)]">
-          {entry.kind === 'folder' ? t('filebrowser.meta.notCalculated', 'Not calculated') : formatBytes(entry.sizeBytes)}
+        <span className="inline-flex items-center gap-1.5 text-[12px] tabular-nums text-[color:var(--cp-muted)]">
+          {entry.kind === 'folder' ? '\u00a0' : formatBytes(entry.sizeBytes, locale)}
+          <FileRatingBadge entry={entry} />
         </span>
       </button>
       {selectionMode ? (
@@ -826,7 +932,7 @@ function IconGridCell({
             selected ? 'text-[color:var(--cp-accent)]' : 'text-[color:var(--cp-muted)]',
           )}
         >
-          {selected ? <CheckCircle2 size={18} /> : <Circle size={18} />}
+          {selected ? <CheckCircle2 size={20} /> : <Circle size={20} />}
         </span>
       ) : onMenu ? (
         <button
@@ -836,9 +942,9 @@ function IconGridCell({
             event.stopPropagation()
             onMenu()
           }}
-          className="absolute right-0.5 top-0.5 flex h-11 w-11 items-center justify-center rounded-full text-[color:var(--cp-muted)] active:bg-[color:color-mix(in_srgb,var(--cp-accent-soft)_18%,transparent)]"
+          className="absolute right-0.5 top-0.5 flex h-11 w-11 items-center justify-center rounded-full text-[color:var(--cp-muted)] active:bg-[color:var(--files-pressed)]"
         >
-          <MoreVertical size={16} />
+          <MoreVertical size={20} />
         </button>
       ) : null}
     </div>
@@ -900,10 +1006,10 @@ function MobileListView({
             return (
               <div
                 key={`skeleton-${virtualRow.index}`}
-                className="flex items-center gap-3 px-2.5 py-2"
+                className="flex items-center gap-3 px-2 py-2"
                 style={rowStyle}
               >
-                <span className="h-12 w-12 shrink-0 animate-pulse rounded-[14px] bg-[color:color-mix(in_srgb,var(--cp-border)_45%,transparent)]" />
+                <span className="h-11 w-11 shrink-0 animate-pulse rounded-[10px] bg-[color:color-mix(in_srgb,var(--cp-border)_45%,transparent)]" />
                 <div className="flex min-w-0 flex-1 flex-col gap-1.5">
                   <SkeletonBar width="48%" />
                   <SkeletonBar width="32%" />
@@ -949,19 +1055,20 @@ function MobileListRow({
   onMenu?: () => void
   onLongPress?: () => void
 }) {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
   const { handlers, consumeLongPress } = useLongPress(onLongPress)
   const { entry } = item
   const broken = isBrokenItem(item)
   const meta =
     entry.kind === 'folder'
-      ? `${t('filebrowser.kind.folder', 'Folder')} · ${formatDate(entry.modifiedAt)}`
-      : `${formatBytes(entry.sizeBytes)} · ${formatDate(entry.modifiedAt)}`
+      ? `${entry.mount ? mountKindLabel(entry.mount, t) : t('filebrowser.kind.folder', 'Folder')} · ${formatDate(entry.modifiedAt, locale)}`
+      : `${formatBytes(entry.sizeBytes, locale)} · ${formatDate(entry.modifiedAt, locale)}`
   return (
     <div
       role="button"
       tabIndex={0}
       style={style}
+      data-item-key={item.key}
       {...handlers}
       onClick={() => {
         if (consumeLongPress()) return
@@ -974,39 +1081,33 @@ function MobileListRow({
         // Mobile long-press is selection mode, not the browser menu.
         if (onLongPress) event.preventDefault()
       }}
+      data-selected={selected}
       className={clsx(
-        'flex select-none items-center gap-3 rounded-[14px] px-2.5 py-2 text-left transition',
-        selected
-          ? 'bg-[color:color-mix(in_srgb,var(--cp-accent-soft)_26%,var(--cp-surface))]'
-          : 'hover:bg-[color:color-mix(in_srgb,var(--cp-accent-soft)_10%,transparent)]',
+        'fb-row flex select-none items-center gap-3 rounded-[12px] px-2 py-2 text-left active:bg-[color:var(--files-pressed)]',
         broken && 'opacity-50',
       )}
     >
-      <div className="relative flex h-12 w-12 shrink-0 items-center justify-center rounded-[14px] bg-[color:color-mix(in_srgb,var(--cp-surface-2)_86%,transparent)]">
-        {kindIcon(entry.kind, 26)}
+      <div className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-[10px] bg-[color:var(--cp-surface-2-opaque)]">
+        {entryIcon(entry, 24, t)}
         {isReferenceItem(item) ? <LinkBadge /> : null}
       </div>
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1.5">
-          <span className="truncate text-[13px] font-medium text-[color:var(--cp-text)]">
+        <div className="flex items-center gap-2">
+          <span className="truncate text-[15px] leading-5 text-[color:var(--cp-text)]">
             {entry.name}
           </span>
-          {entry.triggersActive ? (
-            <span
-              title={t('filebrowser.status.aiActive', 'AI pipeline active')}
-              className="inline-flex shrink-0 items-center rounded-full bg-[color:color-mix(in_srgb,var(--cp-accent-soft)_26%,var(--cp-surface))] px-1.5 py-0.5 text-[9px] font-semibold text-[color:var(--cp-accent)]"
-            >
-              <Wand2 size={9} className="mr-1" /> AI
-            </span>
-          ) : null}
+          {entry.triggersActive ? <AiDot title={t('filebrowser.status.aiActive', 'AI pipeline active')} /> : null}
         </div>
-        <div className="mt-0.5 truncate text-[11px] text-[color:var(--cp-muted)]">
+        <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[13px] leading-[18px] tabular-nums text-[color:var(--cp-muted)]">
+          <span className="min-w-0 truncate">
           {meta}
           {isPublic && entry.publicUrl ? (
-            <span className="ml-1 font-mono text-[color:var(--cp-accent)]">
+            <span className="ml-1 font-[family-name:var(--files-mono)]">
               · {entry.publicUrl}
             </span>
           ) : null}
+          </span>
+          <FileRatingBadge entry={entry} className="text-[13px]" />
         </div>
       </div>
       {selectionMode ? (
@@ -1026,9 +1127,9 @@ function MobileListRow({
             event.stopPropagation()
             onMenu()
           }}
-          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[color:var(--cp-muted)] active:bg-[color:color-mix(in_srgb,var(--cp-accent-soft)_18%,transparent)]"
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[color:var(--cp-muted)] active:bg-[color:var(--files-pressed)]"
         >
-          <MoreVertical size={18} />
+          <MoreVertical size={20} />
         </button>
       ) : null}
     </div>

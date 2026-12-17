@@ -1,16 +1,23 @@
-import { useContext, useState, type CSSProperties, type ReactNode } from 'react'
+import { useContext, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { Bell, Circle, CircleDot, ExternalLink, MessageCircleQuestion, RefreshCw } from 'lucide-react'
+import { notificationTarget } from '../../../shared/activity/notifies'
+import { notifyPath } from '../../../shared/activity/model'
 import { useI18n } from '../../../i18n/provider'
 import { friendlyDidName } from '../api/projection'
-import { ConversationMessageActionsContext } from '../conversation/history/actions'
-import { messageObjId } from '../conversation/history/relations'
-import type { MessageObject, NotifyMessageData, NotifyStatus } from '../protocol/msgobj'
+import { ConversationMessageActionsContext } from '../../../components/conversation/history/actions'
+import { LinkifiedText } from '../../../components/conversation/history/MessageMarkdown'
+import { messageObjId } from '../../../components/conversation/history/relations'
+import type { NotifyMessageData, NotifyStatus } from 'buckyos'
+import type { MessageObject } from '../../../components/conversation/model/msgobj'
+import { openAgentBrowserLink } from '../../agent-browser/launch'
+import { openAppLink } from '../../openApp'
 import { committedApp, isNotifyClosed, promptOptions, promptTextInput, resultOption, resultText, type NotifyAnswer, type NotifyView } from './model'
-import { getNotifyWatch, useNotifyEntry } from './index'
+import { getNotifyWatch, NotificationArrival, useNotifyEntry } from './index'
 
 /** Links an App may put on a notification: web pages and paths of this zone. */
 function safeLink(link: string | undefined): string | undefined {
   if (!link) return undefined
+  if (/[\\\u0000-\u001f]/.test(link)) return undefined
   if (link.startsWith('/') && !link.startsWith('//')) return link
   try { return ['http:', 'https:'].includes(new URL(link).protocol) ? link : undefined } catch { return undefined }
 }
@@ -47,7 +54,26 @@ export function NotifyCard({ message, data, className, style, footer }: { messag
   const [error, setError] = useState('')
   const [lost, setLost] = useState(false)
   const [text, setText] = useState('')
+  const arrival = useContext(NotificationArrival)
+  const card = useRef<HTMLDivElement>(null)
   const view: NotifyView | undefined = entry?.view
+  useEffect(() => {
+    const element = card.current
+    if (!element || !arrival || !handleNotify || arrival !== messageObjId(message) || view?.home?.msg_id !== arrival ||
+        view.status !== 'open' || view.kind !== 'notice' || entry?.stale || notificationTarget(view).href !== notifyPath(view.notify_id)) return
+    const observer = new IntersectionObserver(([item]) => {
+      if (!item.isIntersecting || document.visibilityState !== 'visible' || !document.hasFocus() || watch !== getNotifyWatch()) return
+      const rect = item.intersectionRect
+      if (!element.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2))) return
+      observer.disconnect()
+      void watch.ack(view.notify_id).catch(() => setError(t('messagehub.notify.failed')))
+    })
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [arrival, handleNotify, message, view, entry?.stale, watch, t])
+  if (message.kind === 'chat' && (!view?.question || view.question.msg_id !== messageObjId(message))) {
+    return <div className={className} style={style}>{message.content.content}</div>
+  }
   const kind = view?.kind ?? data.kind
   const prompt = view?.prompt ?? data.prompt
   const source = view?.source ?? data.source
@@ -98,6 +124,7 @@ export function NotifyCard({ message, data, className, style, footer }: { messag
 
   return (
     <div
+      ref={card}
       className={`mh-bubble mh-notify ${className}`}
       style={style}
       data-testid="notify-card"
@@ -112,14 +139,15 @@ export function NotifyCard({ message, data, className, style, footer }: { messag
         <div className="min-w-0 flex-1">
           <p className="truncate text-[12px] font-medium" style={{ color: 'var(--cp-muted)' }} data-testid="notify-source" title={source.agent_did ?? source.app_id}>{sourceName}{context ? ` · ${context}` : ''}</p>
           <div className="mt-0.5 flex flex-wrap items-center gap-1">
-            <span className="mh-notify-chip" data-level={level} data-testid="notify-level" title={t('messagehub.notify.levelHint')}>{t(`messagehub.notify.level.${level}`)}</span>
+            {/* Only a level above normal is worth a tag; every other card would carry the same "Normal". */}
+            {level !== 'normal' ? <span className="mh-notify-chip" data-level={level} data-testid="notify-level" title={t('messagehub.notify.levelHint')}>{t(`messagehub.notify.level.${level}`)}</span> : null}
             <span className="mh-notify-chip" style={{ '--mh-chip': status ? statusTone[status] : 'var(--cp-muted)' } as CSSProperties} data-testid="notify-status">{status ? t(`messagehub.notify.status.${kind === 'notice' && status === 'open' ? 'unread' : status}`) : t(entry?.status === 'loading' || !entry ? 'messagehub.notify.status.loading' : `messagehub.notify.state.${entry.status}`)}</span>
           </div>
         </div>
       </div>
-      {prompt.title ? <p className="mt-2 break-words text-[15px] font-semibold leading-snug" data-testid="notify-title">{prompt.title}</p> : null}
-      {prompt.message ? <p className="mt-1 whitespace-pre-wrap break-words text-[14px] leading-[1.45]" data-testid="notify-message">{prompt.message}</p> : null}
-      {link ? <a className="mt-1.5 inline-flex items-center gap-1 text-[13px] underline underline-offset-2" style={{ color: 'var(--cp-accent)' }} href={link} target={link.startsWith('/') ? undefined : '_blank'} rel="noreferrer" data-testid="notify-link"><ExternalLink size={13} aria-hidden />{t('messagehub.notify.openLink')}</a> : null}
+      {prompt.title ? <p className="mt-2 break-words text-[15px] font-medium leading-snug" data-testid="notify-title">{prompt.title}</p> : null}
+      {prompt.message ? <p className="mt-1 whitespace-pre-wrap break-words text-[14px] leading-[1.45]" data-testid="notify-message"><LinkifiedText text={prompt.message} /></p> : null}
+      {link ? <a className="mt-1.5 inline-flex items-center gap-1 text-[13px] underline underline-offset-2" style={{ color: 'var(--cp-accent)' }} href={link} target={link.startsWith('/') ? undefined : '_blank'} rel="noreferrer" onClick={event => { if (openAgentBrowserLink(link)) event.preventDefault(); else openAppLink(event) }} data-testid="notify-link"><ExternalLink size={13} aria-hidden />{t('messagehub.notify.openLink')}</a> : null}
 
       {canAct && kind === 'input' ? (
         <div className="mt-3 flex flex-col gap-1.5" data-testid="notify-controls" data-no-details>
@@ -136,7 +164,7 @@ export function NotifyCard({ message, data, className, style, footer }: { messag
             <textarea id={`notify-text-${data.notify_id}-${messageObjId(message)}`} className="mh-notify-input" rows={textInput.multiline === false ? 1 : 2} value={text} placeholder={textInput.placeholder ?? t(options.length ? 'messagehub.notify.textOther' : 'messagehub.notify.textPlaceholder')} disabled={!!pending} onChange={event => setText(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && text.trim()) { event.preventDefault(); answer('text', { text }) } }} data-testid="notify-text" />
             <div className="flex justify-end"><button type="submit" className="mh-notify-primary" disabled={!!pending || !text.trim()} data-testid="notify-submit">{t(pending === 'text' ? 'messagehub.notify.submitting' : 'messagehub.notify.submit')}</button></div>
           </form> : null}
-          <div className="flex justify-end"><button type="button" className="mh-answer-action" disabled={!!pending} onClick={() => answer('dismiss', { dismiss: true })} data-testid="notify-dismiss">{t('messagehub.notify.dismiss')}</button></div>
+          <div className="flex justify-end"><button type="button" className="mh-answer-action" disabled={!!pending} onClick={() => { if (window.confirm(t('messagehub.notify.endQuestion'))) answer('dismiss', { dismiss: true }) }} data-testid="notify-dismiss">{t('messagehub.notify.dismiss')}</button></div>
         </div>
       ) : null}
       {canAct && kind === 'notice' ? (

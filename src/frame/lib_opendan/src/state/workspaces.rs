@@ -317,7 +317,7 @@ impl FsWorkspaces {
     }
 
     fn runtime_record(&self, runtime_id: &str) -> Result<Option<RuntimeRecord>> {
-        fsutil::read_json_opt::<RuntimeRecord>(&self.layout.runtime_entry(canonical_runtime(runtime_id)))
+        super::runtimes::FsRuntimes::new(self.layout.clone()).resolve(runtime_id)
     }
 
     /// Whether the runtime a location names is configured and usable now:
@@ -325,7 +325,7 @@ impl FsWorkspaces {
     /// switch), or an enabled node runtime.
     fn runtime_available(&self, runtime_id: &str) -> Result<bool> {
         let registered = self.runtime_record(runtime_id)?;
-        if is_native_runtime(runtime_id) {
+        if is_private_runtime(runtime_id) || registered.as_ref().is_some_and(RuntimeRecord::is_private) {
             if registered.is_some_and(|r| r.availability != RuntimeAvailability::Available) {
                 return Ok(false);
             }
@@ -335,14 +335,39 @@ impl FsWorkspaces {
                 .join(".local-unavailable.json")
                 .exists());
         }
-        Ok(registered.is_some_and(|r| {
-            r.kind.is_node() && r.exec.is_some() && r.availability == RuntimeAvailability::Available
-        }))
+        Ok(registered.is_some_and(|r| r.connector.is_node() && r.usable()))
+    }
+
+    /// A workspace is kept and written to: the runtime it is created on has
+    /// to take writes and must not have a term.
+    fn hosts_workspaces(&self, runtime_id: &str) -> Result<()> {
+        if let Some(record) = self.runtime_record(runtime_id)? {
+            if let Some(why) = record.grant.no_workspace() {
+                return Err(invalid(
+                    "runtime_no_workspace",
+                    format!(
+                        "{}: {why}; keep the workspace on a lasting runtime (the private one, or the owner's `host`) and move files with `agent-session copy`",
+                        record.runtime_id
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Count a workspace that was not registered before in its runtime's usage.
+    async fn note_created(&self, fresh: bool, record: &WorkspaceRecord) {
+        if fresh {
+            let runtimes = super::runtimes::FsRuntimes::new(self.layout.clone());
+            if let Err(e) = super::RuntimeRegistry::note_usage(&runtimes, &record.location.runtime_id, &RuntimeUsageEvent::Workspace).await {
+                log::warn!("workspace {}: usage of runtime {} not recorded: {e}", record.workspace_id, record.location.runtime_id);
+            }
+        }
     }
 
     fn unavailable(&self, runtime_id: &str) -> OpenDanError {
         match self.runtime_record(runtime_id).ok().flatten() {
-            None if !is_native_runtime(runtime_id) => invalid(
+            None if !is_private_runtime(runtime_id) => invalid(
                 "runtime_unavailable",
                 format!("{runtime_id}: not a runtime of this agent (see `runtime list`)"),
             ),
@@ -361,7 +386,7 @@ impl FsWorkspaces {
         if !self.runtime_available(runtime_id)? {
             return Err(self.unavailable(runtime_id));
         }
-        if is_native_runtime(runtime_id) {
+        if is_private_runtime(runtime_id) || self.runtime_record(runtime_id)?.is_some_and(|r| r.is_private()) {
             return Ok(Target::Local);
         }
         let record = self
@@ -369,7 +394,7 @@ impl FsWorkspaces {
             .ok_or_else(|| self.unavailable(runtime_id))?;
         let ops_dir = self.layout.workspaces_dir().join(".remote_ops");
         match crate::runtime::open_node_target(&record, &ops_dir).await {
-            Ok(target) => Ok(Target::Node(target)),
+            Ok(target) => Ok(Target::Node(target.into_inner())),
             Err(e) => Err(invalid("runtime_unavailable", format!("{runtime_id}: {e}"))),
         }
     }
@@ -380,7 +405,9 @@ impl FsWorkspaces {
         Ok((
             target,
             WorkspaceLocation {
-                runtime_id: location.runtime_id.clone(),
+                runtime_id: if is_private_runtime(&location.runtime_id) { location.runtime_id.clone() } else {
+                    self.runtime_record(&location.runtime_id)?.map(|r| r.runtime_id).unwrap_or_else(|| location.runtime_id.clone())
+                },
                 directory,
             },
         ))
@@ -388,11 +415,12 @@ impl FsWorkspaces {
 
     fn read(&self, id: &str) -> Result<Option<WorkspaceRecord>> {
         validate_workspace_id(id)?;
-        let record = fsutil::read_json_opt::<WorkspaceRecord>(&self.layout.workspace_entry(id))?;
-        if record
-            .as_ref()
-            .is_some_and(|r| r.workspace_id != id || r.version != WORKSPACE_RECORD_VERSION)
-        {
+        let record = fsutil::read_marked_json_opt::<WorkspaceRecord>(
+            &self.layout.workspace_entry(id),
+            fsutil::FormatMark::Version(WORKSPACE_RECORD_VERSION.into()),
+            OpenDanError::Other,
+        )?;
+        if record.as_ref().is_some_and(|r| r.workspace_id != id) {
             return Err(invalid("invalid_registration", id));
         }
         Ok(record)
@@ -417,12 +445,8 @@ impl FsWorkspaces {
                 continue;
             }
             if let Some(id) = name.strip_suffix(".json") {
-                match self.read(id) {
-                    Ok(Some(record)) => records.push(record),
-                    Ok(None) => {}
-                    // One unreadable registration (an older record version)
-                    // does not hide the others; it is reported where it is read.
-                    Err(e) => log::warn!("workspace registration {name}: {e}"),
+                if let Some(record) = self.read(id)? {
+                    records.push(record);
                 }
             }
         }
@@ -508,13 +532,8 @@ impl FsWorkspaces {
             for run_id in runs.list()? {
                 let run = runs.record(&run_id)?;
                 unresolved |= run.status == agent_tool::xllm::RunStatus::Running
-                    || !run.inflight.is_empty()
-                    || run
-                        .host
-                        .as_ref()
-                        .and_then(|h| h.extra.get("tasks"))
-                        .and_then(|tasks| tasks.as_array())
-                        .is_some_and(|tasks| !tasks.is_empty());
+                    || runs.in_flight(&run_id)?.is_some()
+                    || !runs.unsettled_tasks(&run).is_empty();
             }
             if unresolved {
                 sessions.push(session.session_id);
@@ -786,6 +805,11 @@ impl FsWorkspaces {
 #[async_trait]
 impl WorkspaceManager for FsWorkspaces {
     async fn create(&self, request: &WorkspaceCreate, who: &str) -> Result<WorkspaceRecord> {
+        let mut request = request.clone();
+        if let Some(record) = self.runtime_record(&request.location.runtime_id)?.filter(|_| !is_private_runtime(&request.location.runtime_id)) {
+            request.location.runtime_id = record.runtime_id;
+        }
+        self.hosts_workspaces(&request.location.runtime_id)?;
         let _lock = self.lock()?;
         let id = self.operation_id(&request.operation_id, who)?;
         let url = request_url(&request.url)?;
@@ -922,20 +946,25 @@ impl WorkspaceManager for FsWorkspaces {
                 "another operation initialized this directory",
             ));
         }
-        self.register_metadata(
-            &metadata,
-            location,
-            None,
-            who,
-            "created",
-            request.usage,
-            request.source_session.clone(),
-            request.policy_ref.clone(),
-        )
-        .await
+        let fresh = self.read(&metadata.workspace_id)?.is_none();
+        let record = self
+            .register_metadata(
+                &metadata,
+                location,
+                None,
+                who,
+                "created",
+                request.usage,
+                request.source_session.clone(),
+                request.policy_ref.clone(),
+            )
+            .await?;
+        self.note_created(fresh, &record).await;
+        Ok(record)
     }
 
     async fn import(&self, request: &WorkspaceImport, who: &str) -> Result<WorkspaceRecord> {
+        self.hosts_workspaces(&request.location.runtime_id)?;
         let _lock = self.lock()?;
         let id = self.operation_id(&request.operation_id, who)?;
         let url = request_url(&request.url)?;
@@ -974,17 +1003,21 @@ impl WorkspaceManager for FsWorkspaces {
                 .await?
             }
         };
-        self.register_metadata(
-            &metadata,
-            location,
-            request.expected_revision,
-            who,
-            "imported",
-            request.usage,
-            request.source_session.clone(),
-            request.policy_ref.clone(),
-        )
-        .await
+        let fresh = self.read(&metadata.workspace_id)?.is_none();
+        let record = self
+            .register_metadata(
+                &metadata,
+                location,
+                request.expected_revision,
+                who,
+                "imported",
+                request.usage,
+                request.source_session.clone(),
+                request.policy_ref.clone(),
+            )
+            .await?;
+        self.note_created(fresh, &record).await;
+        Ok(record)
     }
 
     async fn discover(&self, request: &WorkspaceDiscover, who: &str) -> Result<WorkspaceRecord> {
@@ -1125,7 +1158,7 @@ impl WorkspaceManager for FsWorkspaces {
         _who: &str,
     ) -> Result<Vec<WorkspaceRecord>> {
         let _lock = self.lock()?;
-        if !is_native_runtime(runtime_id) {
+        if !is_private_runtime(runtime_id) {
             return Err(invalid("unsupported_runtime", runtime_id));
         }
         let marker = self.layout.workspaces_dir().join(".local-unavailable.json");
@@ -1145,13 +1178,13 @@ impl WorkspaceManager for FsWorkspaces {
         }
         let mut records = self.all()?;
         for record in &mut records {
-            if is_native_runtime(&record.location.runtime_id) {
+            if is_private_runtime(&record.location.runtime_id) {
                 self.observe(record).await?;
             }
         }
         Ok(records
             .into_iter()
-            .filter(|r| is_native_runtime(&r.location.runtime_id))
+            .filter(|r| is_private_runtime(&r.location.runtime_id))
             .collect())
     }
 }

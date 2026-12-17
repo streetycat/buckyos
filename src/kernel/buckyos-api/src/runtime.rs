@@ -1,7 +1,7 @@
-#![allow(unused_must_use)]
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -53,8 +53,6 @@ use crate::{
 pub const DEFAULT_NODE_GATEWAY_PORT: u16 = 3180;
 const DEFAULT_AICC_KRPC_TIMEOUT_SECS: u64 = 900;
 const DEFAULT_KRPC_TIMEOUT_SECS: u64 = 15;
-const BUCKYOS_KRPC_TIMEOUT_SECS_ENV: &str = "BUCKYOS_KRPC_TIMEOUT_SECS";
-const BUCKYOS_KRPC_TIMEOUT_SECS_PREFIX: &str = "BUCKYOS_KRPC_TIMEOUT_SECS_";
 const BUCKYOS_HOST_GATEWAY_ENV: &str = "BUCKYOS_HOST_GATEWAY";
 const DEFAULT_DOCKER_HOST_GATEWAY: &str = "host.docker.internal";
 pub const BUCKYOS_APPCLIENT_SESSION_TOKEN_ENV: &str = "BUCKYOS_APPCLIENT_SESSION_TOKEN";
@@ -237,6 +235,44 @@ fn claim_rbac_forced_refresh() -> bool {
             .is_ok()
 }
 
+/// What a caller of [`BuckyOSRuntime::renew_token_from_verify_hub`] needs left of the session.
+const RENEW_MARGIN_SECS: u64 = 30;
+/// A session token this close to expiry is no longer sent.
+const SESSION_USABLE_MARGIN_SECS: u64 = 10;
+const REFRESH_TIMEOUT_SECS: u64 = 10;
+
+tokio::task_local! {
+    /// Set while a task renews the session: the calls it makes on the way go out with the
+    /// token as it is instead of waiting for the renewal they are part of.
+    static RENEWING: ();
+}
+
+/// Expiry of a session token Verify Hub issued; `None` for a LoginAssertion still to exchange.
+fn verify_hub_session_expiry(session_token: &str) -> Option<u64> {
+    let token = RPCSessionToken::from_string(session_token).ok()?;
+    token
+        .exp
+        .filter(|_| token.iss.as_deref() == Some(VERIFY_HUB_TOKEN_ISSUER))
+}
+
+/// How long before expiry the background renewal starts: a third of a session, plus up to a
+/// sixth more drawn from the token's jti, so services that signed in together renew apart.
+/// A family capped short of that, whose refresh token ends with the session, gains nothing.
+fn early_renewal_margin(session_token: &str, refresh_token: &str) -> u64 {
+    let Ok(session) = RPCSessionToken::from_string(session_token) else {
+        return RENEW_MARGIN_SECS;
+    };
+    let refresh_exp = RPCSessionToken::from_string(refresh_token)
+        .ok()
+        .and_then(|token| token.exp);
+    if refresh_exp <= session.exp {
+        return RENEW_MARGIN_SECS;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    session.jti.hash(&mut hasher);
+    SESSION_TOKEN_EXPIRE_SECONDS / 3 + hasher.finish() % (SESSION_TOKEN_EXPIRE_SECONDS / 6)
+}
+
 pub struct BuckyOSRuntime {
     pub app_owner_id: Option<String>,
     pub app_id: String,
@@ -254,6 +290,8 @@ pub struct BuckyOSRuntime {
     pub device_private_key: Option<EncodingKey>,
 
     pub zone_id: DID,
+    /// The Zone this host is a node of (its activated identity).
+    local_node_zone: Option<DID>,
     pub node_gateway_port: u16,
 
     //pub is_token_iss_by_self:bool,
@@ -319,6 +357,7 @@ impl BuckyOSRuntime {
             user_private_key: None,
             user_config: None,
             zone_id: DID::undefined(),
+            local_node_zone: None,
             node_gateway_port: DEFAULT_NODE_GATEWAY_PORT,
             trust_keys: Arc::new(RwLock::new(HashMap::new())),
             last_update_service_info_time: RwLock::new(0),
@@ -364,7 +403,13 @@ impl BuckyOSRuntime {
         }
     }
 
-    pub(crate) fn named_store_base_url(&self) -> String {
+    /// The Zone's named store as nfs-server serves it (`/ndm/proxy/v1` through this node's gateway) with this
+    /// runtime's session, for any runtime type: what another node keeps, as far as nfs-server lets this caller read it.
+    pub fn get_remote_named_store(&self) -> crate::RuntimeNamedStore<'_> {
+        crate::RuntimeNamedStore::remote(self)
+    }
+
+    pub fn named_store_base_url(&self) -> String {
         match self.runtime_type {
             BuckyOSRuntimeType::AppClient => {
                 let url = self.get_appclient_service_url(NFS_SERVER_SERVICE_NAME, self.force_https);
@@ -671,6 +716,11 @@ impl BuckyOSRuntime {
 
         //let zone_config_file;
         if self.runtime_type == BuckyOSRuntimeType::AppClient {
+            self.local_node_zone = load_local_node_identity_config(
+                &self.buckyos_root_dir.join("etc").join("node_identity.json"),
+            )
+            .ok()
+            .map(|identity| identity.zone_did);
             let user_config_file = config_root_dir.join("user_config.json");
             let user_private_key_file = config_root_dir.join("user_private_key.pem");
             if user_config_file.exists() {
@@ -766,7 +816,9 @@ impl BuckyOSRuntime {
                     RuntimeErrorClass::NonRetryable
                 }
             }
-            RPCErrors::Detailed(detail) if detail.code == "runtime_auth_retry_pending" => {
+            RPCErrors::Detailed(detail)
+                if detail.code == "runtime_auth_retry_pending" || is_gateway_failure(detail) =>
+            {
                 RuntimeErrorClass::Retryable
             }
             RPCErrors::InvalidToken(_)
@@ -922,10 +974,6 @@ impl BuckyOSRuntime {
             "NotSupported: runtime_type {:?} does not support {}",
             self.runtime_type, capability
         ))
-    }
-
-    fn not_implemented_error(operation: &str) -> RPCErrors {
-        RPCErrors::ReasonError(format!("NotImplemented: {}", operation))
     }
 
     async fn should_run_background_task(&self, task: RuntimeBackgroundTaskKind, now: u64) -> bool {
@@ -1113,10 +1161,53 @@ impl BuckyOSRuntime {
     }
 
     pub async fn renew_token_from_verify_hub(&self) -> Result<()> {
+        self.renew_token_ahead(RENEW_MARGIN_SECS).await
+    }
+
+    /// [`Self::renew_token_from_verify_hub`], also renewing a Verify Hub session
+    /// token with less than `margin_secs` left: a token lent to a child process
+    /// has to last for the child's work, which the lender cannot renew for it.
+    pub async fn renew_token_ahead(&self, margin_secs: u64) -> Result<()> {
+        if self.session_lasts(margin_secs).await {
+            return Ok(());
+        }
+        Box::pin(self.renew_token(margin_secs, margin_secs)).await
+    }
+
+    /// The keep-alive renewal, [`early_renewal_margin`] ahead of expiry.
+    async fn renew_token_early(&self) -> Result<()> {
+        let session_token = self.session_token.read().await.clone();
+        let refresh_token = self.refresh_token.read().await.clone();
+        self.renew_token(
+            RENEW_MARGIN_SECS,
+            early_renewal_margin(&session_token, &refresh_token),
+        )
+        .await
+    }
+
+    /// Whether the current Verify Hub session serves `margin_secs` more as it is.
+    async fn session_lasts(&self, margin_secs: u64) -> bool {
+        if self.authentication.read().await.is_terminal() {
+            return false;
+        }
+        verify_hub_session_expiry(&self.session_token.read().await).is_some_and(|expires| {
+            buckyos_get_unix_timestamp() < expires.saturating_sub(margin_secs)
+        })
+    }
+
+    /// Renews when less than `ahead_secs` of the session is left. A retryable failure while
+    /// the session still serves `margin_secs` only defers the next background try.
+    async fn renew_token(&self, margin_secs: u64, ahead_secs: u64) -> Result<()> {
+        RENEWING
+            .scope((), self.renew_token_locked(margin_secs, ahead_secs))
+            .await
+    }
+
+    async fn renew_token_locked(&self, margin_secs: u64, ahead_secs: u64) -> Result<()> {
         let _renewal = self.token_renewal.lock().await;
         let status = self.get_authentication_status().await;
         let now = buckyos_get_unix_timestamp();
-        if status.is_terminal()
+        if (status.is_terminal() && !self.logs_in_with_device_key())
             || status
                 .next_retry_time
                 .map(|retry| now < retry)
@@ -1128,7 +1219,7 @@ impl BuckyOSRuntime {
             .execute_retryable_operation(
                 "renew_token_from_verify_hub",
                 Self::renew_token_retry_policy(),
-                || self.renew_token_from_verify_hub_once(),
+                || self.renew_token_from_verify_hub_once(ahead_secs),
             )
             .await;
         match result {
@@ -1137,9 +1228,19 @@ impl BuckyOSRuntime {
                 let now = buckyos_get_unix_timestamp();
                 let retryable = !matches!(error, RPCErrors::TokenExpired(_))
                     && Self::is_retryable_error(&error);
+                if retryable && self.session_lasts(margin_secs).await {
+                    self.record_background_task_failure(
+                        RuntimeBackgroundTaskKind::RenewToken,
+                        now,
+                        &error,
+                        Some(RuntimeErrorClass::Retryable),
+                    )
+                    .await;
+                    return Ok(());
+                }
                 let denial = AccessDenial::from_rpc_error(&error);
                 let denied = matches!(error, RPCErrors::NoPermission(_)) || denial.is_some();
-                let class = if retryable {
+                let class = if retryable || self.logs_in_with_device_key() {
                     RuntimeErrorClass::Retryable
                 } else {
                     RuntimeErrorClass::NonRetryable
@@ -1183,7 +1284,7 @@ impl BuckyOSRuntime {
         }
     }
 
-    async fn renew_token_from_verify_hub_once(&self) -> Result<bool> {
+    async fn renew_token_from_verify_hub_once(&self, margin_secs: u64) -> Result<bool> {
         let auth_target = self.get_auth_target()?;
         let session_token_str = self.session_token.read().await.clone();
         if session_token_str.is_empty() {
@@ -1193,66 +1294,103 @@ impl BuckyOSRuntime {
         let Some(expires) = real_session_token.exp else {
             return Ok(false);
         };
+        let now = buckyos_get_unix_timestamp();
         let from_verify_hub = real_session_token.iss.as_deref() == Some(VERIFY_HUB_TOKEN_ISSUER);
-        if from_verify_hub && buckyos_get_unix_timestamp() < expires.saturating_sub(30) {
+        if from_verify_hub && now < expires.saturating_sub(margin_secs) {
             return Ok(false);
         }
-        let refresh_token = self.refresh_token.read().await.clone();
-        if from_verify_hub && refresh_token.is_empty() {
-            return Err(RPCErrors::InvalidToken(
-                "refresh token is missing; a new authorized login is required".into(),
-            ));
-        }
+        let assertion_expired = !from_verify_hub && expires <= now;
         let verify_hub_client = self.get_verify_hub_client().await?;
-        let token_pair = if from_verify_hub {
-            let was_pending = {
-                let mut pending = self.pending_refresh.lock().unwrap();
-                if pending
-                    .map(|started| started.elapsed() >= Duration::from_secs(8))
-                    .unwrap_or(false)
-                {
-                    return Err(RPCErrors::InvalidToken("refresh outcome is unknown and the recovery window elapsed; host authorization is required".into()));
-                }
-                let was_pending = pending.is_some();
-                pending.get_or_insert_with(Instant::now);
-                was_pending
-            };
-            let response = tokio::time::timeout(
-                Duration::from_secs(2),
-                verify_hub_client.refresh_token(&refresh_token),
-            )
-            .await
-            .map_err(|_| {
-                RPCErrors::ReasonError(
-                    "token renewal timed out; server rotation outcome is unknown".into(),
-                )
-            })?;
-            if !was_pending
-                && matches!(
-                    &response,
-                    Err(RPCErrors::Detailed(_))
-                        | Err(RPCErrors::NoPermission(_))
-                        | Err(RPCErrors::InvalidToken(_))
-                        | Err(RPCErrors::TokenExpired(_))
-                )
-            {
-                *self.pending_refresh.lock().unwrap() = None;
-            }
-            response?
+        let presented = if from_verify_hub {
+            self.refresh_token_pair(&verify_hub_client).await
+        } else if assertion_expired {
+            Err(RPCErrors::InvalidToken("LoginAssertion expired".into()))
         } else {
-            let assertion = if expires <= buckyos_get_unix_timestamp() {
-                self.create_local_login_jwt().await?.0
-            } else {
-                session_token_str
-            };
             verify_hub_client
-                .login_by_jwt(&assertion, auth_target)
-                .await?
+                .login_by_jwt(&session_token_str, auth_target.clone())
+                .await
+        };
+        let token_pair = match presented {
+            Err(error)
+                if Self::is_credential_ended(&error)
+                    && (assertion_expired || self.logs_in_with_device_key()) =>
+            {
+                warn!(
+                    "{} cannot renew its session ({}), log in with a new assertion",
+                    self.app_id, error
+                );
+                self.refresh_token.write().await.clear();
+                *self.pending_refresh.lock().unwrap() = None;
+                let (assertion, _) = self.create_local_login_jwt().await?;
+                verify_hub_client
+                    .login_by_jwt(&assertion, auth_target)
+                    .await?
+            }
+            presented => presented?,
         };
         self.validate_token_pair(&token_pair)?;
         self.commit_token_pair(token_pair).await?;
         info!("renew session-token success");
         Ok(true)
+    }
+
+    async fn refresh_token_pair(&self, verify_hub_client: &VerifyHubClient) -> Result<TokenPair> {
+        let refresh_token = self.refresh_token.read().await.clone();
+        if refresh_token.is_empty() {
+            return Err(RPCErrors::InvalidToken(
+                "refresh token is missing; a new authorized login is required".into(),
+            ));
+        }
+        let recovery = Duration::from_secs(REFRESH_RECOVERY_SECONDS);
+        let (was_pending, started) = {
+            let mut pending = self.pending_refresh.lock().unwrap();
+            if pending
+                .map(|started| started.elapsed() >= recovery)
+                .unwrap_or(false)
+            {
+                return Err(RPCErrors::InvalidToken("refresh outcome is unknown and the recovery window elapsed; host authorization is required".into()));
+            }
+            let was_pending = pending.is_some();
+            (was_pending, *pending.get_or_insert_with(Instant::now))
+        };
+        // Past the recovery window Verify Hub may take the old refresh token as reused.
+        let response = tokio::time::timeout(
+            Duration::from_secs(REFRESH_TIMEOUT_SECS)
+                .min(recovery.saturating_sub(started.elapsed())),
+            verify_hub_client.refresh_token(&refresh_token),
+        )
+        .await
+        .map_err(|_| {
+            RPCErrors::ReasonError(
+                "token renewal timed out; server rotation outcome is unknown".into(),
+            )
+        })?;
+        if !was_pending && response.as_ref().is_err_and(is_refresh_unrotated) {
+            *self.pending_refresh.lock().unwrap() = None;
+        }
+        response
+    }
+
+    /// The node's own services prove themselves with the device key. An App
+    /// has no key: node-daemon signs its LoginAssertion when it starts it.
+    fn logs_in_with_device_key(&self) -> bool {
+        matches!(
+            self.runtime_type,
+            BuckyOSRuntimeType::Kernel
+                | BuckyOSRuntimeType::KernelService
+                | BuckyOSRuntimeType::FrameService
+        )
+    }
+
+    /// Only a new login helps: the presented credential itself is over.
+    fn is_credential_ended(error: &RPCErrors) -> bool {
+        match AccessDenial::from_rpc_error(error) {
+            Some(denial) => denial.reason == DenyReason::CredentialState,
+            None => matches!(
+                error,
+                RPCErrors::InvalidToken(_) | RPCErrors::TokenExpired(_)
+            ),
+        }
     }
 
     fn validate_token_pair(&self, pair: &TokenPair) -> Result<()> {
@@ -1350,17 +1488,25 @@ impl BuckyOSRuntime {
             }
         }
 
-        if self.device_private_key.is_some() && self.device_config.is_some() {
-            let device_private_key = self.device_private_key.as_ref().unwrap();
-            let device_config = self.device_config.as_ref().unwrap();
-            let subject_id = self.device_signed_login_subject(device_config.name.as_str())?;
-            let (jwt, token) = generate_service_login_assertion(
-                subject_id,
-                self.app_id.as_str(),
-                device_config.name.as_str(),
-                device_private_key,
-            )?;
-            return Ok((jwt, token));
+        if let Some(device_config) = self.device_config.as_ref() {
+            let device_private_key = match &self.device_private_key {
+                Some(key) => Some(key.clone()),
+                None if self.logs_in_with_device_key() => Some(
+                    load_local_device_private_key(&device_config.id)
+                        .map_err(RPCErrors::InvalidToken)?,
+                ),
+                None => None,
+            };
+            if let Some(device_private_key) = device_private_key {
+                let subject_id = self.device_signed_login_subject(device_config.name.as_str())?;
+                let (jwt, token) = generate_service_login_assertion(
+                    subject_id,
+                    self.app_id.as_str(),
+                    device_config.name.as_str(),
+                    &device_private_key,
+                )?;
+                return Ok((jwt, token));
+            }
         }
 
         Err(RPCErrors::InvalidToken(
@@ -1385,7 +1531,7 @@ impl BuckyOSRuntime {
             .should_run_background_task(RuntimeBackgroundTaskKind::RenewToken, now)
             .await
         {
-            let _ = buckyos_api_runtime.renew_token_from_verify_hub().await;
+            let _ = buckyos_api_runtime.renew_token_early().await;
         }
 
         if buckyos_api_runtime
@@ -1518,7 +1664,9 @@ impl BuckyOSRuntime {
             }
         }
 
-        init_name_lib(&self.web3_bridges).await;
+        if let Err(error) = init_name_lib(&self.web3_bridges).await {
+            warn!("name lib init failed: {error}");
+        }
 
         // AppService processes receive a device-signed LoginAssertion from
         // node-daemon. Exchange it before the first system-config request;
@@ -1722,10 +1870,10 @@ impl BuckyOSRuntime {
             if device_key.is_some() {
                 let kid = device_config.get_id().to_string();
                 let key = device_key.as_ref().unwrap().0.clone();
-                self.set_trust_key(kid.as_str(), &key).await;
+                self.set_trust_key(kid.as_str(), &key).await?;
                 debug!("set trust key - device_config.did: {}", kid);
                 let kid = device_config.name.clone();
-                self.set_trust_key(kid.as_str(), &key).await;
+                self.set_trust_key(kid.as_str(), &key).await?;
                 debug!("set trust key - device_config.name: {}", kid);
             }
         }
@@ -1742,7 +1890,7 @@ impl BuckyOSRuntime {
                 let kid = "verify-hub".to_string();
                 let key = DecodingKey::from_jwk(&verify_hub_info.public_key);
                 if key.is_ok() {
-                    self.set_trust_key(kid.as_str(), &key.unwrap()).await;
+                    self.set_trust_key(kid.as_str(), &key.unwrap()).await?;
                     debug!("set trust key - verify-hub");
                 }
             } else {
@@ -1884,8 +2032,41 @@ impl BuckyOSRuntime {
             .verify_by_key(&decoding_key)
             .map_err(|error| RPCErrors::InvalidToken(format!("JWT decode error: {}", error)))?;
         validate_verify_hub_token_claims(&rpc_token, TokenUse::Session)?;
+        // A token signed for another Zone never passes here, whatever key it verifies with.
+        if let Some(zone) = crate::token_zone(&rpc_token) {
+            let issued_here = DID::from_str(zone).is_ok_and(|zone| {
+                self.zone_id.is_valid() && crate::same_zone(&zone, &self.zone_id)
+            });
+            if !issued_here {
+                return Err(RPCErrors::InvalidToken(
+                    "session token was issued for another Zone".to_string(),
+                ));
+            }
+        }
 
+        if rpc_token.extra.contains_key("resource_share") {
+            let target = crate::token_auth_target(&rpc_token)?;
+            if !self
+                .get_verify_hub_client()
+                .await?
+                .verify_token(token_str, Some(target))
+                .await?
+            {
+                return Err(
+                    crate::AccessDenial::new(crate::DenyReason::ResourceGrantMissing)
+                        .into_rpc_error(),
+                );
+            }
+        }
         Ok(rpc_token)
+    }
+
+    /// This node's device key for signing as the Zone (`<device did>#main_key`); `None` until
+    /// [`Self::load_device_private_key`] ran.
+    pub fn device_signer(&self) -> Option<crate::DeviceSigner> {
+        let key = self.device_private_key.clone()?;
+        let device = self.device_config.as_ref()?.id.clone();
+        Some(crate::DeviceSigner::new(device, key))
     }
 
     pub async fn get_current_rbac_config(&self) -> Result<RbacConfig> {
@@ -2117,8 +2298,23 @@ impl BuckyOSRuntime {
         if self.authentication.read().await.is_terminal() {
             return String::new();
         }
-        let session_token = self.session_token.read().await;
-        self.usable_session_token(session_token.clone())
+        let session_token = self.session_token_for_call().await;
+        self.usable_session_token(session_token)
+    }
+
+    /// The token a call goes out with. A Verify Hub session that ran out (the machine slept,
+    /// or Verify Hub did not answer in time) is renewed once first, so the call is not refused
+    /// as if it lacked permission.
+    async fn session_token_for_call(&self) -> String {
+        let session_token = self.session_token.read().await.clone();
+        let ran_out = verify_hub_session_expiry(&session_token).is_some_and(|expires| {
+            buckyos_get_unix_timestamp() >= expires.saturating_sub(SESSION_USABLE_MARGIN_SECS)
+        });
+        if !ran_out || RENEWING.try_with(|_| ()).is_ok() {
+            return session_token;
+        }
+        let _ = self.renew_token_from_verify_hub().await;
+        self.session_token.read().await.clone()
     }
 
     fn usable_session_token(&self, session_token_str: String) -> String {
@@ -2135,7 +2331,7 @@ impl BuckyOSRuntime {
         if session_token.exp.is_some() {
             let exp = session_token.exp.unwrap();
             let now = buckyos_get_unix_timestamp();
-            if now < exp.saturating_sub(10) {
+            if now < exp.saturating_sub(SESSION_USABLE_MARGIN_SECS) {
                 return session_token_str;
             } else {
                 if session_token.iss.as_deref() != Some(VERIFY_HUB_TOKEN_ISSUER) {
@@ -2393,11 +2589,17 @@ impl BuckyOSRuntime {
         }
     }
 
+    /// A node of the runtime's Zone answers for the Zone on its own gateway,
+    /// where nothing has to resolve the Zone's host name.
     fn resolve_appclient_gateway_host(&self) -> Option<String> {
         env::var(BUCKYOS_HOST_GATEWAY_ENV)
             .ok()
             .filter(|host| !host.trim().is_empty())
             .map(|host| resolve_container_gateway_host(Some(host.as_str())))
+            .or_else(|| {
+                (self.local_node_zone.as_ref() == Some(&self.zone_id))
+                    .then(|| Ipv4Addr::LOCALHOST.to_string())
+            })
     }
 
     fn get_appclient_service_url(&self, service_name: &str, https_only: bool) -> String {
@@ -2457,8 +2659,7 @@ impl BuckyOSRuntime {
             return Err(authentication.error());
         }
         drop(authentication);
-        let current_token = self.session_token.read().await;
-        let session_token = self.usable_session_token(current_token.clone());
+        let session_token = self.usable_session_token(self.session_token_for_call().await);
         let client = self
             .system_config_client
             .get_or_try_init(|| async {
@@ -2652,10 +2853,9 @@ impl BuckyOSRuntime {
             &format!("/kapi/{}", TASK_MANAGER_SERVICE_NAME),
             &format!("/kapi/{}", TASK_DISPATCHER_SERVICE_NAME),
         );
-        let session_token = self.session_token.read().await;
         let krpc_client = kRPC::new_with_timeout_secs(
             &url,
-            Some(session_token.clone()),
+            Some(self.session_token_for_call().await),
             DEFAULT_KRPC_TIMEOUT_SECS,
         );
         Ok(TaskDispatcherClient::new(krpc_client))
@@ -2774,28 +2974,38 @@ impl BuckyOSRuntime {
     /// Returns a short-session client. Acquire it again from the runtime for
     /// each operation instead of keeping it in long-lived state.
     pub async fn get_verify_hub_client(&self) -> Result<VerifyHubClient> {
-        let krpc_client = if let Some(url) = self.verify_hub_bootstrap_url() {
-            // AppService authentication must not depend on service discovery:
-            // node-daemon may inject ZoneConfig before the LoginAssertion has
-            // been exchanged for a Verify Hub session. Node Gateway exposes
-            // Verify Hub on this canonical route, and login_by_jwt clears any
-            // client session before sending the signed assertion.
-            kRPC::new_with_timeout_secs(&url, None, DEFAULT_KRPC_TIMEOUT_SECS)
+        // Service discovery reads system-config with this runtime's session.
+        // An App has none before its first exchange, and nobody has one once
+        // it expired (the machine slept): the NodeGateway route needs neither.
+        let krpc_client = if self.runtime_type == BuckyOSRuntimeType::AppService {
+            self.gateway_verify_hub_client()
         } else {
-            self.get_zone_service_krpc_client("verify-hub").await?
+            match self.get_zone_service_krpc_client("verify-hub").await {
+                Err(error) if self.logs_in_with_device_key() => {
+                    debug!("discover verify-hub failed, use the NodeGateway: {error}");
+                    self.gateway_verify_hub_client()
+                }
+                discovered => discovered?,
+            }
         };
         let client = VerifyHubClient::new(krpc_client);
         Ok(client)
     }
 
-    fn verify_hub_bootstrap_url(&self) -> Option<String> {
-        (self.runtime_type == BuckyOSRuntimeType::AppService).then(|| {
-            format!(
-                "http://{}:{}/kapi/verify-hub",
-                self.resolve_local_service_host(),
-                self.node_gateway_port
-            )
-        })
+    fn gateway_verify_hub_client(&self) -> kRPC {
+        kRPC::new_with_timeout_secs(
+            &self.gateway_verify_hub_url(),
+            None,
+            DEFAULT_KRPC_TIMEOUT_SECS,
+        )
+    }
+
+    fn gateway_verify_hub_url(&self) -> String {
+        format!(
+            "http://{}:{}/kapi/verify-hub",
+            self.resolve_local_service_host(),
+            self.node_gateway_port
+        )
     }
 
     /// Returns a short-session client. Acquire it again from the runtime for
@@ -2816,12 +3026,14 @@ impl BuckyOSRuntime {
         Ok(OpenDanClient::new(krpc_client))
     }
 
-    pub fn get_zone_ndn_base_url(&self) -> String {
-        let mut schema = "http";
-        if self.force_https {
-            schema = "https";
-        }
-        format!("{}://{}/ndn/", schema, self.zone_id.to_host_name())
+    /// The `/ndn/` URL of an object: a process of this Zone reads through its
+    /// NodeGateway; `zone` names another Zone, read at `https://<zone>`.
+    pub fn ndn_read_url(&self, zone: Option<&str>, obj_id: &ndn_lib::ObjId, hint: Option<&ndn_lib::NdnHint>) -> String {
+        let origin = match zone {
+            Some(zone) => format!("https://{zone}"),
+            None => format!("http://{}:{}", self.resolve_local_service_host(), self.node_gateway_port),
+        };
+        crate::ndn_read_url(&origin, &obj_id.to_string(), hint)
     }
 
     //return (url,is_local)
@@ -2876,59 +3088,6 @@ impl BuckyOSRuntime {
             ),
             false,
         ));
-
-        //下面的实现其实永远不会进入，因为cyfs-gateway并不加载buckyos-sdk,而是通过process-chain规则完成下面逻辑
-        //  得到service的provider node列表，并随机选择一个
-        //  根据选择的deivce_id,查表得到forward url
-
-        // let mut total_weight = 0;
-        // for (_node_name, node_info) in service_info.node_list.iter() {
-        //     if node_info.state == ServiceInstanceState::Started {
-        //         total_weight += node_info.weight;
-        //     }
-        // }
-
-        // let mut rng = rand::thread_rng();
-        // let random_num = rng.gen_range(0..total_weight);
-        // let mut current_weight = 0;
-        // let mut last_best_same_lan_node_url = String::new();
-        // let mut last_best_wan_node_url = String::new();
-        // for (_node_name, node_info) in service_info.node_list.iter() {
-        //     if node_info.state == ServiceInstanceState::Started {
-        //         let maybe_port = Self::resolve_service_port(node_info, service_name);
-        //         if maybe_port.is_none() {
-        //             continue;
-        //         }
-        //         let port = maybe_port.unwrap();
-        //         if node_info.node_net_id == self.device_config.as_ref().unwrap().net_id {
-        //             last_best_same_lan_node_url = format!(
-        //                 "rtcp://{}/127.0.0.1:{}",
-        //                 node_info.node_did.to_string(),
-        //                 port
-        //             );
-        //         }
-        //         if node_info.node_net_id == Some("wan".to_string()) {
-        //             last_best_wan_node_url = format!(
-        //                 "rtcp://{}/127.0.0.1:{}",
-        //                 node_info.node_did.to_string(),
-        //                 port
-        //             );
-        //         }
-        //         current_weight += node_info.weight;
-        //         if current_weight >= random_num {
-        //             if last_best_same_lan_node_url.len() > 0 {
-        //                 return Ok((last_best_same_lan_node_url, false));
-        //             }
-        //             if last_best_wan_node_url.len() > 0 {
-        //                 return Ok((last_best_wan_node_url, false));
-        //             }
-        //         }
-        //     }
-        // }
-        // //todo: use wan_node to get the
-        // return Err(RPCErrors::ReasonError(
-        //     "no running instance found".to_string(),
-        // ));
     }
 
     fn resolve_service_port(_node_info: &ServiceNode, _service_name: &str) -> Option<u16> {
@@ -3004,10 +3163,10 @@ impl BuckyOSRuntime {
         let url = self
             .get_zone_service_url(service_name, self.force_https)
             .await?;
-        let session_token = self.session_token.read().await;
+        let session_token = self.session_token_for_call().await;
         let timeout_secs = default_timeout_secs.unwrap_or(DEFAULT_KRPC_TIMEOUT_SECS);
 
-        let client = kRPC::new_with_timeout_secs(&url, Some(session_token.clone()), timeout_secs);
+        let client = kRPC::new_with_timeout_secs(&url, Some(session_token), timeout_secs);
         Ok(client)
     }
 
@@ -3081,6 +3240,29 @@ impl BuckyOSRuntime {
     }
 }
 
+/// The gateway in front of the service answered instead of it.
+fn is_gateway_failure(detail: &RPCErrorDetail) -> bool {
+    detail.code == "http_error"
+        && detail
+            .data
+            .as_ref()
+            .and_then(|data| data["status"].as_u64())
+            .is_some_and(|status| matches!(status, 502..=504))
+}
+
+/// A refresh that failed this way rotated nothing: the server refused it or
+/// was never reached.
+fn is_refresh_unrotated(error: &RPCErrors) -> bool {
+    match error {
+        RPCErrors::HttpTransportError(error) => error.is_connect(),
+        RPCErrors::Detailed(_)
+        | RPCErrors::NoPermission(_)
+        | RPCErrors::InvalidToken(_)
+        | RPCErrors::TokenExpired(_) => true,
+        _ => false,
+    }
+}
+
 fn resolve_container_gateway_host(configured_host: Option<&str>) -> String {
     let host = configured_host
         .map(str::trim)
@@ -3119,1179 +3301,8 @@ fn resolve_host_to_ipv4_literal(host: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn appclient_config_uses_the_owner_canonical_zone() {
-        let _lock = crate::tests::test_env_lock().lock().unwrap();
-        let config_dir = std::env::temp_dir().join(format!(
-            "buckyos-owner-zone-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&config_dir).unwrap();
-        let previous_home =
-            crate::tests::set_env_var("BUCKYOS_DEV_HOME", &config_dir.to_string_lossy());
-        let key = serde_json::from_value(serde_json::json!({
-            "kty": "OKP", "crv": "Ed25519", "x": "qJdNEtscIYwTo-I0K7iPEt_UZdBDRd4r16jdBfNR0tM"
-        }))
-        .unwrap();
-        let alice = DID::new("bns", "alice");
-        let mut owner = OwnerDocument::new(alice.clone(), "alice".into(), "Alice".into(), key);
-        let mut results = Vec::new();
-        for zone in [alice.clone(), DID::new("web", "charlie.me")] {
-            if zone != alice {
-                owner.set_default_zone_did(zone.clone());
-            }
-            std::fs::write(
-                config_dir.join("user_config.json"),
-                serde_json::to_vec(&owner).unwrap(),
-            )
-            .unwrap();
-            let mut runtime = BuckyOSRuntime::new("notes.example", None, BuckyOSRuntimeType::AppClient);
-            let result = runtime.fill_by_load_config().await;
-            results.push((result, runtime.zone_id, zone, runtime.user_id));
-        }
-        crate::tests::restore_env_var("BUCKYOS_DEV_HOME", previous_home);
-        std::fs::remove_dir_all(config_dir).unwrap();
-        for (result, actual_zone, expected_zone, user) in results {
-            result.unwrap();
-            assert_eq!(actual_zone, expected_zone);
-            assert_eq!(user.as_deref(), Some("alice"));
-        }
-    }
-
-    fn appclient_session_token(target: &AuthTarget, token_use: TokenUse) -> String {
-        let (private_pem, _) = generate_ed25519_key_pair();
-        let key = EncodingKey::from_ed_pem(private_pem.as_bytes()).unwrap();
-        let (_, mut token) =
-            RPCSessionToken::generate_jwt_token("bob", target.appid_claim(), None, &key).unwrap();
-        token.iss = Some(VERIFY_HUB_TOKEN_ISSUER.to_string());
-        token
-            .extra
-            .insert("principal_kind".into(), Value::String("user".into()));
-        crate::bind_token_target(&mut token, target, token_use).unwrap();
-        token
-            .generate_jwt(Some(VERIFY_HUB_TOKEN_ISSUER.to_string()), &key)
-            .unwrap()
-    }
-
-    struct RefreshTestEnv {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        gateway: Option<String>,
-    }
-
-    impl RefreshTestEnv {
-        fn new() -> Self {
-            let lock = crate::tests::test_env_lock().lock().unwrap();
-            let gateway = crate::tests::set_env_var(BUCKYOS_HOST_GATEWAY_ENV, "127.0.0.1");
-            Self {
-                _lock: lock,
-                gateway,
-            }
-        }
-    }
-
-    impl Drop for RefreshTestEnv {
-        fn drop(&mut self) {
-            crate::tests::restore_env_var(BUCKYOS_HOST_GATEWAY_ENV, self.gateway.take());
-        }
-    }
-
-    fn refresh_test_pair(generation: &str, expires: u64) -> TokenPair {
-        let target = AuthTarget::app("notes.example.com@alice".parse().unwrap());
-        let make_token = |token_use| {
-            let mut token =
-                RPCSessionToken::from_string(&appclient_session_token(&target, token_use)).unwrap();
-            token.exp = Some(expires);
-            token.sub = Some("alice".into());
-            token.extra.insert("session".into(), serde_json::json!(42));
-            token.jti = Some(generation.into());
-            serde_json::to_string(&token).unwrap()
-        };
-        TokenPair {
-            session_token: make_token(TokenUse::Session),
-            refresh_token: make_token(TokenUse::Refresh),
-        }
-    }
-
-    type RefreshRequest = (Value, tokio::sync::oneshot::Sender<Option<Value>>);
-
-    async fn refresh_test_runtime() -> (
-        BuckyOSRuntime,
-        tokio::sync::mpsc::UnboundedReceiver<RefreshRequest>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (requests, receiver) = tokio::sync::mpsc::unbounded_channel();
-        let server = tokio::spawn(async move {
-            loop {
-                let (stream, _) = listener.accept().await.unwrap();
-                let requests = requests.clone();
-                tokio::spawn(async move {
-                    let mut stream = BufReader::new(stream);
-                    let mut content_length = 0;
-                    loop {
-                        let mut line = String::new();
-                        if stream.read_line(&mut line).await.unwrap_or_default() == 0 {
-                            return;
-                        }
-                        if line == "\r\n" {
-                            break;
-                        }
-                        if let Some((name, value)) = line.split_once(':') {
-                            if name.eq_ignore_ascii_case("content-length") {
-                                content_length = value.trim().parse().unwrap();
-                            }
-                        }
-                    }
-                    let mut body = vec![0; content_length];
-                    stream.read_exact(&mut body).await.unwrap();
-                    let request: Value = serde_json::from_slice(&body).unwrap();
-                    let sequence = request["sys"][0].clone();
-                    let (send_response, response) =
-                        tokio::sync::oneshot::channel::<Option<Value>>();
-                    if requests.send((request, send_response)).is_err() {
-                        return;
-                    }
-                    let Ok(Some(mut response)) = response.await else {
-                        return;
-                    };
-                    response["sys"] = serde_json::json!([sequence]);
-                    let response = response.to_string();
-                    let _ = stream.write_all(format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        response.len(), response
-                    ).as_bytes()).await;
-                });
-            }
-        });
-        let mut runtime = BuckyOSRuntime::new(
-            "notes.example.com",
-            Some("alice".into()),
-            BuckyOSRuntimeType::AppService,
-        );
-        runtime.node_gateway_port = port;
-        runtime
-            .replace_token_pair(refresh_test_pair("old", buckyos_get_unix_timestamp() + 10))
-            .await
-            .unwrap();
-        (runtime, receiver, server)
-    }
-
-    async fn next_refresh(
-        requests: &mut tokio::sync::mpsc::UnboundedReceiver<RefreshRequest>,
-    ) -> RefreshRequest {
-        tokio::time::timeout(Duration::from_secs(8), requests.recv())
-            .await
-            .unwrap()
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn bucket_clients_use_gateway_and_preserve_token_lifecycle() {
-        let _env = RefreshTestEnv::new();
-        let (mut runtime, mut requests, server) = refresh_test_runtime().await;
-        runtime
-            .replace_token_pair(refresh_test_pair("old", buckyos_get_unix_timestamp() + 600))
-            .await
-            .unwrap();
-        let old_token = runtime.get_session_token().await;
-        let old_client = runtime.get_bucket_client().await.unwrap();
-        runtime
-            .replace_token_pair(refresh_test_pair("new", buckyos_get_unix_timestamp() + 600))
-            .await
-            .unwrap();
-        let new_token = runtime.get_session_token().await;
-        assert_ne!(old_token, new_token);
-        let new_client = runtime.get_bucket_client().await.unwrap();
-        for (client, token) in [(old_client, old_token), (new_client, new_token)] {
-            let call = tokio::spawn(async move { client.list(None, None).await });
-            let (request, response) = next_refresh(&mut requests).await;
-            assert_eq!(request["method"], "bucket.list");
-            assert_eq!(request["sys"][1], token);
-            response.send(Some(serde_json::json!({ "result": [] }))).unwrap();
-            assert!(call.await.unwrap().unwrap().is_empty());
-        }
-        for state in [RuntimeAuthState::ReauthorizationRequired, RuntimeAuthState::Unavailable] {
-            runtime.authentication.write().await.state = state;
-            assert!(runtime.get_bucket_client().await.is_err());
-            assert!(requests.try_recv().is_err());
-        }
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn container_nfs_rpc_uses_the_named_store_gateway() {
-        let _env = RefreshTestEnv::new();
-        env::set_var(BUCKYOS_HOST_GATEWAY_ENV, "192.0.2.20");
-        for runtime_type in [BuckyOSRuntimeType::AppService, BuckyOSRuntimeType::FrameService] {
-            for gateway_port in [DEFAULT_NODE_GATEWAY_PORT, 43180] {
-                let mut runtime = BuckyOSRuntime::new("notes.example.com", Some("alice".into()), runtime_type.clone());
-                runtime.node_gateway_port = gateway_port;
-                runtime.device_config = Some(DeviceDocument::new("ood1", "test-key".into()));
-                let expected = format!("http://192.0.2.20:{gateway_port}");
-                assert_eq!(runtime.named_store_base_url(), expected);
-                assert_eq!(
-                    runtime.get_zone_service_url(NFS_SERVER_SERVICE_NAME, false).await.unwrap(),
-                    format!("{expected}/kapi/nfs-server")
-                );
-                assert!(runtime.system_config_client.get().is_none());
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn concurrent_refresh_waiters_share_one_pair_and_next_rotation() {
-        let _env = RefreshTestEnv::new();
-        let (runtime, mut requests, server) = refresh_test_runtime().await;
-        let shared_client = runtime.get_system_config_client().await.unwrap();
-        let old_refresh = runtime.refresh_token.read().await.clone();
-        let runtime = Arc::new(runtime);
-        let barrier = Arc::new(tokio::sync::Barrier::new(17));
-        let mut waiters = Vec::new();
-        for _ in 0..16 {
-            let runtime = runtime.clone();
-            let barrier = barrier.clone();
-            waiters.push(tokio::spawn(async move {
-                barrier.wait().await;
-                runtime.renew_token_from_verify_hub().await.unwrap();
-                (
-                    runtime.get_session_token().await,
-                    runtime.refresh_token.read().await.clone(),
-                )
-            }));
-        }
-        barrier.wait().await;
-        let (request, respond) = next_refresh(&mut requests).await;
-        assert_eq!(request["method"], "refresh_token");
-        assert_eq!(request["params"]["refresh_token"], old_refresh);
-        let pair = refresh_test_pair("new", buckyos_get_unix_timestamp() + 600);
-        respond
-            .send(Some(serde_json::json!({ "result": pair })))
-            .unwrap();
-        for waiter in waiters {
-            let observed = waiter.await.unwrap();
-            assert_eq!(
-                observed,
-                (pair.session_token.clone(), pair.refresh_token.clone())
-            );
-        }
-        assert!(requests.try_recv().is_err());
-        assert_eq!(
-            shared_client.get_session_token().await.as_deref(),
-            Some(pair.session_token.as_str())
-        );
-        let expiring = refresh_test_pair("new", buckyos_get_unix_timestamp() + 10);
-        *runtime.session_token.write().await = expiring.session_token;
-        let next_runtime = runtime.clone();
-        let next = tokio::spawn(async move { next_runtime.renew_token_from_verify_hub().await });
-        let (request, respond) = next_refresh(&mut requests).await;
-        assert_eq!(request["params"]["refresh_token"], pair.refresh_token);
-        let second_pair = refresh_test_pair("second", buckyos_get_unix_timestamp() + 600);
-        respond
-            .send(Some(serde_json::json!({ "result": second_pair })))
-            .unwrap();
-        next.await.unwrap().unwrap();
-        assert_eq!(runtime.get_session_token().await, second_pair.session_token);
-        assert_eq!(
-            runtime.get_authentication_status().await.state,
-            RuntimeAuthState::Ready
-        );
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn lost_refresh_response_retries_the_same_credential_within_grace() {
-        let _env = RefreshTestEnv::new();
-        let (runtime, mut requests, server) = refresh_test_runtime().await;
-        let old = runtime.refresh_token.read().await.clone();
-        let runtime = Arc::new(runtime);
-        let operation_runtime = runtime.clone();
-        let operation =
-            tokio::spawn(async move { operation_runtime.renew_token_from_verify_hub().await });
-        let started = std::time::Instant::now();
-        let (request, response) = next_refresh(&mut requests).await;
-        assert_eq!(request["params"]["refresh_token"], old);
-        response.send(None).unwrap();
-        let (retry, response) = next_refresh(&mut requests).await;
-        assert_eq!(retry["params"]["refresh_token"], old);
-        assert!(started.elapsed() < Duration::from_secs(10));
-        let pair = refresh_test_pair(
-            "rotated-on-first-request",
-            buckyos_get_unix_timestamp() + 600,
-        );
-        response
-            .send(Some(serde_json::json!({ "result": pair })))
-            .unwrap();
-        operation.await.unwrap().unwrap();
-        assert_eq!(
-            runtime.refresh_token.read().await.as_str(),
-            pair.refresh_token
-        );
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn cancelled_refresh_releases_lock_and_preserves_pair() {
-        let _env = RefreshTestEnv::new();
-        let (runtime, mut requests, server) = refresh_test_runtime().await;
-        let old_session = runtime.session_token.read().await.clone();
-        let old_refresh = runtime.refresh_token.read().await.clone();
-        let runtime = Arc::new(runtime);
-        let first_runtime = runtime.clone();
-        let first = tokio::spawn(async move { first_runtime.renew_token_from_verify_hub().await });
-        let (_, stalled) = next_refresh(&mut requests).await;
-        first.abort();
-        assert!(first.await.unwrap_err().is_cancelled());
-        assert_eq!(*runtime.session_token.read().await, old_session);
-        assert_eq!(*runtime.refresh_token.read().await, old_refresh);
-        drop(stalled);
-        let second_runtime = runtime.clone();
-        let second =
-            tokio::spawn(async move { second_runtime.renew_token_from_verify_hub().await });
-        let (request, response) = next_refresh(&mut requests).await;
-        assert_eq!(request["params"]["refresh_token"], old_refresh);
-        let pair = refresh_test_pair("recovered", buckyos_get_unix_timestamp() + 600);
-        response
-            .send(Some(serde_json::json!({ "result": pair })))
-            .unwrap();
-        second.await.unwrap().unwrap();
-        assert_eq!(runtime.get_session_token().await, pair.session_token);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn cancelled_refresh_outside_grace_never_replays_old_credential() {
-        let _env = RefreshTestEnv::new();
-        let (runtime, mut requests, server) = refresh_test_runtime().await;
-        let runtime = Arc::new(runtime);
-        let first_runtime = runtime.clone();
-        let first = tokio::spawn(async move { first_runtime.renew_token_from_verify_hub().await });
-        let (_, stalled) = next_refresh(&mut requests).await;
-        first.abort();
-        assert!(first.await.unwrap_err().is_cancelled());
-        *runtime.pending_refresh.lock().unwrap() = Some(Instant::now() - Duration::from_secs(11));
-        assert!(runtime.renew_token_from_verify_hub().await.is_err());
-        assert_eq!(
-            runtime.get_authentication_status().await.state,
-            RuntimeAuthState::Unavailable
-        );
-        assert!(requests.try_recv().is_err());
-        assert!(runtime.renew_token_from_verify_hub().await.is_err());
-        drop(stalled);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn cancelled_pair_commit_never_publishes_half_a_pair() {
-        let mut runtime = BuckyOSRuntime::new(
-            "notes.example.com",
-            Some("alice".into()),
-            BuckyOSRuntimeType::AppService,
-        );
-        let old = refresh_test_pair("old", buckyos_get_unix_timestamp() + 600);
-        runtime.replace_token_pair(old.clone()).await.unwrap();
-        let refresh = runtime.refresh_token.write().await;
-        let mut commit = Box::pin(
-            runtime.commit_token_pair(refresh_test_pair("new", buckyos_get_unix_timestamp() + 600)),
-        );
-        assert!(futures_util::poll!(&mut commit).is_pending());
-        assert!(runtime.session_token.try_read().is_err());
-        drop(commit);
-        assert_eq!(*runtime.session_token.read().await, old.session_token);
-        assert_eq!(*refresh, old.refresh_token);
-    }
-
-    #[tokio::test]
-    async fn cancelled_commit_finishes_cached_client_sync_and_auth_recovery() {
-        let mut runtime = BuckyOSRuntime::new(
-            "notes.example.com",
-            Some("alice".into()),
-            BuckyOSRuntimeType::AppService,
-        );
-        let old = refresh_test_pair("old", buckyos_get_unix_timestamp() + 600);
-        runtime.replace_token_pair(old).await.unwrap();
-        let client = runtime.get_system_config_client().await.unwrap();
-        runtime.authentication.write().await.state = RuntimeAuthState::RetryPending;
-        *runtime.pending_refresh.lock().unwrap() = Some(Instant::now());
-        let pair = refresh_test_pair("recovered", buckyos_get_unix_timestamp() + 600);
-        let mut commit = Box::pin(runtime.commit_token_pair(pair.clone()));
-        assert!(futures_util::poll!(&mut commit).is_pending());
-        assert!(runtime.session_token.try_read().is_err());
-        drop(commit);
-        assert_eq!(runtime.get_authentication_status().await.state, RuntimeAuthState::Ready);
-        assert!(runtime.pending_refresh.lock().unwrap().is_none());
-        let session = tokio::time::timeout(Duration::from_secs(5), runtime.get_session_token()).await.unwrap();
-        assert_eq!(session, pair.session_token);
-        assert_eq!(*runtime.refresh_token.read().await, pair.refresh_token);
-        assert_eq!(client.get_session_token().await.as_deref(), Some(pair.session_token.as_str()));
-    }
-
-    #[tokio::test]
-    async fn refresh_timeout_has_bounded_retries_and_shared_backoff() {
-        let _env = RefreshTestEnv::new();
-        let (runtime, mut requests, server) = refresh_test_runtime().await;
-        let original = runtime.session_token.read().await.clone();
-        let runtime = Arc::new(runtime);
-        let operation_runtime = runtime.clone();
-        let operation =
-            tokio::spawn(async move { operation_runtime.renew_token_from_verify_hub().await });
-        let mut pending = Vec::new();
-        for _ in 0..3 {
-            let (_, response) = next_refresh(&mut requests).await;
-            pending.push(response);
-        }
-        assert!(operation.await.unwrap().is_err());
-        assert_eq!(*runtime.session_token.read().await, original);
-        let status = runtime.get_authentication_status().await;
-        assert_eq!(status.state, RuntimeAuthState::RetryPending);
-        assert!(status.next_retry_time.is_some());
-        assert!(runtime.renew_token_from_verify_hub().await.is_err());
-        assert!(requests.try_recv().is_err());
-        let mut fresh = RPCSessionToken::from_string(&original).unwrap();
-        fresh.exp = Some(buckyos_get_unix_timestamp() + 600);
-        *runtime.session_token.write().await = serde_json::to_string(&fresh).unwrap();
-        runtime.authentication.write().await.next_retry_time = None;
-        runtime.renew_token_from_verify_hub().await.unwrap();
-        assert_eq!(
-            runtime.get_authentication_status().await.state,
-            RuntimeAuthState::RetryPending
-        );
-        let health = runtime.get_runtime_health_snapshot().await;
-        assert_eq!(
-            health
-                .tasks
-                .iter()
-                .find(|task| task.task == RuntimeBackgroundTaskKind::RenewToken)
-                .unwrap()
-                .consecutive_failures,
-            1
-        );
-        drop(pending);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn refresh_denial_is_terminal_and_preserves_authorization_reason() {
-        let _env = RefreshTestEnv::new();
-        for reason in [
-            DenyReason::CredentialState,
-            DenyReason::AccountState,
-            DenyReason::SourceRevoked,
-            DenyReason::EntryUnavailable,
-        ] {
-            let (runtime, mut requests, server) = refresh_test_runtime().await;
-            let runtime = Arc::new(runtime);
-            let operation_runtime = runtime.clone();
-            let operation =
-                tokio::spawn(async move { operation_runtime.renew_token_from_verify_hub().await });
-            let (_, response) = next_refresh(&mut requests).await;
-            let denial = AccessDenial::new(reason).with_detail("refresh_session_invalidated");
-            let error = denial.clone().into_rpc_error();
-            let detail = error.detail().unwrap();
-            response.send(Some(serde_json::json!({ "error": detail.message, "code": detail.code, "data": detail.data }))).unwrap();
-            assert!(operation.await.unwrap().is_err());
-            for _ in 0..4 {
-                let error = runtime.renew_token_from_verify_hub().await.unwrap_err();
-                assert_eq!(AccessDenial::from_rpc_error(&error), Some(denial.clone()));
-            }
-            assert!(requests.try_recv().is_err());
-            assert_eq!(
-                runtime.get_authentication_status().await.state,
-                RuntimeAuthState::ReauthorizationRequired
-            );
-            assert!(runtime.get_session_token().await.is_empty());
-            assert!(
-                !runtime
-                    .should_run_background_task(RuntimeBackgroundTaskKind::RenewToken, u64::MAX)
-                    .await
-            );
-            server.abort();
-        }
-    }
-
-    #[tokio::test]
-    async fn missing_refresh_marks_auth_unavailable_without_reusing_login_assertion() {
-        let mut runtime = BuckyOSRuntime::new(
-            "notes.example.com",
-            Some("alice".into()),
-            BuckyOSRuntimeType::AppService,
-        );
-        let pair = refresh_test_pair("expired", buckyos_get_unix_timestamp() - 1);
-        *runtime.session_token.write().await = pair.session_token;
-        assert!(matches!(
-            runtime.renew_token_from_verify_hub().await,
-            Err(RPCErrors::InvalidToken(_))
-        ));
-        assert_eq!(
-            runtime.get_authentication_status().await.state,
-            RuntimeAuthState::Unavailable
-        );
-        let pair = refresh_test_pair("authorized-new-login", buckyos_get_unix_timestamp() + 600);
-        runtime.replace_token_pair(pair.clone()).await.unwrap();
-        assert_eq!(
-            runtime.get_authentication_status().await.state,
-            RuntimeAuthState::Ready
-        );
-        assert_eq!(runtime.get_session_token().await, pair.session_token);
-    }
-
-    #[tokio::test]
-    async fn appclient_session_login_bootstraps_identity_from_token() {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::TcpListener;
-
-        for (target, supplied_zone) in [
-            (AuthTarget::app("notes.example.com@alice".parse().unwrap()), true),
-            (AuthTarget::system("control-panel".parse().unwrap()), true),
-            (AuthTarget::app("notes.example.com@alice".parse().unwrap()), false),
-            (AuthTarget::system("control-panel".parse().unwrap()), false),
-        ] {
-            let (_, public_key) = generate_ed25519_key_pair();
-            let zone_doc = ZoneDocument::new(
-                DID::new("web", "review.invalid"),
-                DID::new("web", "alice.invalid"),
-                serde_json::from_value(public_key).unwrap(),
-            );
-            let zone_config = ZoneConfig::from_zone_document(&zone_doc, None).unwrap();
-            let response_config = serde_json::to_string(&zone_config).unwrap();
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let gateway_port = listener.local_addr().unwrap().port();
-            let server = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut stream = BufReader::new(stream);
-                let mut request_line = String::new();
-                stream.read_line(&mut request_line).await.unwrap();
-                assert!(request_line.starts_with("POST /kapi/system_config "));
-                let mut content_length = None;
-                loop {
-                    let mut line = String::new();
-                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some((name, value)) = line.split_once(':') {
-                        if name.eq_ignore_ascii_case("content-length") {
-                            content_length = Some(value.trim().parse::<usize>().unwrap());
-                        }
-                    }
-                }
-                let mut body = vec![0; content_length.unwrap()];
-                stream.read_exact(&mut body).await.unwrap();
-                let request: Value = serde_json::from_slice(&body).unwrap();
-                let response = serde_json::json!({
-                    "sys": [request["sys"][0]],
-                    "result": {"value": response_config, "version": 1},
-                })
-                .to_string();
-                stream.write_all(format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    response.len(), response
-                ).as_bytes()).await.unwrap();
-                request
-            });
-            let session_token = appclient_session_token(&target, TokenUse::Session);
-            let _lock = crate::tests::test_env_lock().lock().unwrap();
-            let previous_gateway =
-                crate::tests::set_env_var(BUCKYOS_HOST_GATEWAY_ENV, " localhost ");
-            let mut runtime = {
-                let previous_token =
-                    crate::tests::set_env_var(BUCKYOS_APPCLIENT_SESSION_TOKEN_ENV, &session_token);
-                let previous_zone = env::var("BUCKYOS_ZONE_CONFIG").ok();
-                if supplied_zone {
-                    env::set_var("BUCKYOS_ZONE_CONFIG", serde_json::to_string(&zone_config).unwrap());
-                } else {
-                    env::remove_var("BUCKYOS_ZONE_CONFIG");
-                }
-                let mut device_doc = DeviceDocument::new("ood1", "test-key".to_string());
-                device_doc.device_type = "ood".to_string();
-                let previous_device = env::var("BUCKYOS_THIS_DEVICE").ok();
-                if supplied_zone {
-                    env::set_var("BUCKYOS_THIS_DEVICE", serde_json::to_string(&device_doc).unwrap());
-                } else {
-                    env::remove_var("BUCKYOS_THIS_DEVICE");
-                }
-                let result = crate::init_buckyos_api_runtime(
-                    target.appid_claim(),
-                    None,
-                    BuckyOSRuntimeType::AppClient,
-                )
-                .await;
-                crate::tests::restore_env_var(BUCKYOS_APPCLIENT_SESSION_TOKEN_ENV, previous_token);
-                crate::tests::restore_env_var("BUCKYOS_ZONE_CONFIG", previous_zone);
-                crate::tests::restore_env_var("BUCKYOS_THIS_DEVICE", previous_device);
-                result.unwrap()
-            };
-            runtime.node_gateway_port = gateway_port;
-            assert_eq!(runtime.get_auth_target().unwrap(), target);
-            assert!(runtime.get_authenticated_user_id().is_none());
-            assert_eq!(runtime.is_ood(), supplied_zone);
-            assert_eq!(runtime.zone_id.is_valid(), supplied_zone);
-            assert!(runtime.system_config_client.get().is_none());
-
-            let login = tokio::time::timeout(Duration::from_secs(5), runtime.login()).await;
-            crate::tests::restore_env_var(BUCKYOS_HOST_GATEWAY_ENV, previous_gateway);
-            if !matches!(&login, Ok(Ok(()))) {
-                server.abort();
-            }
-            login.unwrap().unwrap();
-            let request = tokio::time::timeout(Duration::from_secs(5), server)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(request["method"], "sys_config_get");
-            assert_eq!(request["params"]["key"], "boot/config");
-            assert_eq!(request["sys"][1], session_token);
-            assert_eq!(runtime.get_auth_target().unwrap(), target);
-            assert_eq!(runtime.zone_id, zone_doc.id);
-            assert_eq!(runtime.zone_config.as_ref(), Some(&zone_config));
-            assert_eq!(runtime.get_authenticated_user_id().as_deref(), Some("bob"));
-            match &target {
-                AuthTarget::App { .. } => {
-                    assert_eq!(runtime.app_owner_id.as_deref(), Some("alice"));
-                    assert_eq!(runtime.user_id.as_deref(), Some("alice"));
-                    assert_eq!(runtime.app_host_perfix, "notes.example.com-alice");
-                }
-                AuthTarget::System { .. } => assert!(runtime.app_owner_id.is_none()),
-            }
-            assert!(runtime.device_private_key.is_none());
-            assert!(runtime.user_private_key.is_none());
-        }
-    }
-
-    #[tokio::test]
-    async fn appclient_session_login_without_zone_requires_a_gateway_and_valid_identity() {
-        let _env = RefreshTestEnv::new();
-        let target = AuthTarget::app("notes.example.com@alice".parse().unwrap());
-        let token = appclient_session_token(&target, TokenUse::Session);
-        for (runtime_type, gateway, session_token) in [
-            (BuckyOSRuntimeType::AppClient, None, token.as_str()),
-            (BuckyOSRuntimeType::AppClient, Some(" "), token.as_str()),
-            (BuckyOSRuntimeType::AppClient, Some("127.0.0.1"), ""),
-            (BuckyOSRuntimeType::AppService, Some("127.0.0.1"), token.as_str()),
-        ] {
-            match gateway {
-                Some(host) => env::set_var(BUCKYOS_HOST_GATEWAY_ENV, host),
-                None => env::remove_var(BUCKYOS_HOST_GATEWAY_ENV),
-            }
-            let mut runtime = BuckyOSRuntime::new("notes.example.com", None, runtime_type);
-            *runtime.session_token.write().await = session_token.to_string();
-            let error = runtime.login_once().await.unwrap_err();
-            assert!(error.to_string().contains("Zone id is not valid"), "{error}");
-            assert!(runtime.system_config_client.get().is_none());
-        }
-
-        env::set_var(BUCKYOS_HOST_GATEWAY_ENV, "127.0.0.1");
-        for (app_id, session_token, expected_error) in [
-            ("other.example.com", token, "Session token is not valid"),
-            (
-                "notes.example.com",
-                appclient_session_token(&target, TokenUse::Refresh),
-                "token_use mismatch",
-            ),
-        ] {
-            let mut runtime = BuckyOSRuntime::new(app_id, None, BuckyOSRuntimeType::AppClient);
-            *runtime.session_token.write().await = session_token;
-            let error = runtime.login_once().await.unwrap_err();
-            assert!(error.to_string().contains(expected_error), "{error}");
-            assert!(runtime.system_config_client.get().is_none());
-            assert!(runtime.get_authenticated_user_id().is_none());
-        }
-    }
-
-    #[tokio::test]
-    async fn appclient_session_login_rejects_identity_conflicts_and_refresh_tokens() {
-        let target = AuthTarget::app("notes.example.com@alice".parse().unwrap());
-        for (app_id, owner, token_use, expected_error) in [
-            (
-                "other.example.com",
-                None,
-                TokenUse::Session,
-                "Session token is not valid",
-            ),
-            (
-                "notes.example.com",
-                Some("mallory"),
-                TokenUse::Session,
-                "owner_user_id",
-            ),
-            (
-                "notes.example.com",
-                None,
-                TokenUse::Refresh,
-                "token_use mismatch",
-            ),
-        ] {
-            let mut runtime = BuckyOSRuntime::new(
-                app_id,
-                owner.map(str::to_string),
-                BuckyOSRuntimeType::AppClient,
-            );
-            runtime.zone_id = DID::new("web", "review.invalid");
-            *runtime.session_token.write().await = appclient_session_token(&target, token_use);
-            let error = runtime.login().await.unwrap_err();
-            assert!(error.to_string().contains(expected_error), "{error}");
-            assert!(runtime.system_config_client.get().is_none());
-            assert!(runtime.get_authenticated_user_id().is_none());
-            assert_eq!(runtime.app_owner_id.as_deref(), owner);
-        }
-    }
-
-    #[tokio::test]
-    async fn appclient_session_login_rejects_inconsistent_instance_claims() {
-        let target = AuthTarget::app("notes.example.com@alice".parse().unwrap());
-        let mut token =
-            RPCSessionToken::from_string(&appclient_session_token(&target, TokenUse::Session))
-                .unwrap();
-        token
-            .extra
-            .insert("app_owner_user_id".into(), Value::String("mallory".into()));
-        let mut runtime =
-            BuckyOSRuntime::new("notes.example.com", None, BuckyOSRuntimeType::AppClient);
-        runtime.zone_id = DID::new("web", "review.invalid");
-        *runtime.session_token.write().await = serde_json::to_string(&token).unwrap();
-
-        let error = runtime.login().await.unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("app_owner_user_id and app_instance_id claims do not match"));
-        assert!(runtime.app_owner_id.is_none());
-        assert!(runtime.system_config_client.get().is_none());
-    }
-
-    #[tokio::test]
-    async fn appclient_session_login_preserves_bound_target() {
-        for (initial, replacement) in [
-            (
-                AuthTarget::app("notes.example.com@alice".parse().unwrap()),
-                AuthTarget::app("notes.example.com@mallory".parse().unwrap()),
-            ),
-            (
-                AuthTarget::system("control-panel".parse().unwrap()),
-                AuthTarget::app("control-panel@alice".parse().unwrap()),
-            ),
-        ] {
-            let mut runtime =
-                BuckyOSRuntime::new(initial.appid_claim(), None, BuckyOSRuntimeType::AppClient);
-            runtime.resolve_appclient_identity(&initial).unwrap();
-            runtime.zone_id = DID::new("web", "review.invalid");
-            *runtime.session_token.write().await =
-                appclient_session_token(&replacement, TokenUse::Session);
-
-            let error = runtime.login().await.unwrap_err();
-            assert!(error.to_string().contains("does not match runtime target"));
-            assert_eq!(runtime.get_auth_target().unwrap(), initial);
-            assert!(runtime.system_config_client.get().is_none());
-        }
-        let mut runtime = BuckyOSRuntime::new(
-            "control-panel",
-            Some("alice".to_string()),
-            BuckyOSRuntimeType::AppClient,
-        );
-        runtime.zone_id = DID::new("web", "review.invalid");
-        *runtime.session_token.write().await = appclient_session_token(
-            &AuthTarget::system("control-panel".parse().unwrap()),
-            TokenUse::Session,
-        );
-        let error = runtime.login().await.unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("does not match runtime application owner"));
-        assert_eq!(runtime.app_owner_id.as_deref(), Some("alice"));
-        assert!(runtime.system_config_client.get().is_none());
-    }
-
-    #[tokio::test]
-    async fn service_instance_reports_use_canonical_runtime_identity() {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::TcpListener;
-
-        for (app_id, owner, runtime_type, expected_service_id) in [
-            (
-                "jarvis.buckyos.bns.did",
-                Some("devtest"),
-                BuckyOSRuntimeType::AppService,
-                "jarvis.buckyos.bns.did@devtest",
-            ),
-            (
-                "jarvis.buckyos.bns.did",
-                Some("alice"),
-                BuckyOSRuntimeType::AppService,
-                "jarvis.buckyos.bns.did@alice",
-            ),
-            ("aicc", None, BuckyOSRuntimeType::FrameService, "aicc"),
-            (
-                "scheduler",
-                None,
-                BuckyOSRuntimeType::KernelService,
-                "scheduler",
-            ),
-        ] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!(
-                "http://{}/kapi/system_config",
-                listener.local_addr().unwrap()
-            );
-            let server = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut stream = BufReader::new(stream);
-                let mut content_length = None;
-                loop {
-                    let mut line = String::new();
-                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some((name, value)) = line.split_once(':') {
-                        if name.eq_ignore_ascii_case("content-length") {
-                            content_length = Some(value.trim().parse::<usize>().unwrap());
-                        }
-                    }
-                }
-                let mut body = vec![0; content_length.unwrap()];
-                stream.read_exact(&mut body).await.unwrap();
-                let request: Value = serde_json::from_slice(&body).unwrap();
-                let response = serde_json::json!({
-                    "sys": [request["sys"][0]],
-                    "result": 0,
-                })
-                .to_string();
-                stream
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            response.len(), response
-                        )
-                        .as_bytes(),
-                    )
-                    .await
-                    .unwrap();
-                request
-            });
-            let mut runtime = BuckyOSRuntime::new(app_id, owner.map(str::to_string), runtime_type);
-            runtime.device_config = Some(DeviceDocument::new("ood1", "test-key".to_string()));
-            *runtime.main_service_port.write().await = 10032;
-            assert!(runtime
-                .system_config_client
-                .set(Arc::new(SystemConfigClient::new(Some(&url), None)))
-                .is_ok());
-
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                runtime.update_service_instance_info(),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            let request = tokio::time::timeout(Duration::from_secs(5), server)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(request["method"], "sys_config_set");
-            assert_eq!(
-                request["params"]["key"],
-                format!("services/{expected_service_id}/instances/ood1")
-            );
-            let report: ServiceInstanceReportInfo =
-                serde_json::from_str(request["params"]["value"].as_str().unwrap()).unwrap();
-            assert_eq!(report.node_id, "ood1");
-            assert_eq!(report.service_ports["www"], 10032);
-            assert!(*runtime.last_update_service_info_time.read().await > 0);
-        }
-    }
-
-    #[tokio::test]
-    async fn app_service_instance_report_requires_owner() {
-        let mut runtime = BuckyOSRuntime::new(
-            "jarvis.buckyos.bns.did",
-            None,
-            BuckyOSRuntimeType::AppService,
-        );
-        runtime.device_config = Some(DeviceDocument::new("ood1", "test-key".to_string()));
-
-        let error = runtime.update_service_instance_info().await.unwrap_err();
-        assert!(error.to_string().contains("owner_user_id is required"));
-        assert!(runtime.system_config_client.get().is_none());
-        assert_eq!(*runtime.last_update_service_info_time.read().await, 0);
-    }
-
-    #[test]
-    fn device_signed_login_subject_depends_on_runtime_type() {
-        let kernel = BuckyOSRuntime::new("node-daemon", None, BuckyOSRuntimeType::Kernel);
-        assert_eq!(kernel.device_signed_login_subject("ood1").unwrap(), "ood1");
-
-        let app = BuckyOSRuntime::new(
-            "demo-app",
-            Some("alice".to_string()),
-            BuckyOSRuntimeType::AppService,
-        );
-        assert_eq!(app.device_signed_login_subject("ood1").unwrap(), "alice");
-    }
-
-    #[tokio::test]
-    async fn reuses_shared_system_config_client_and_syncs_token() {
-        let runtime = BuckyOSRuntime::new("system_config_test", None, BuckyOSRuntimeType::Kernel);
-
-        {
-            let mut session_token = runtime.session_token.write().await;
-            *session_token = "token-a".to_string();
-        }
-        let client_a = runtime
-            .get_system_config_client()
-            .await
-            .expect("get shared client");
-
-        {
-            let mut session_token = runtime.session_token.write().await;
-            *session_token = "token-b".to_string();
-        }
-        let client_b = runtime
-            .get_system_config_client()
-            .await
-            .expect("reuse shared client");
-
-        assert!(Arc::ptr_eq(&client_a, &client_b));
-        assert_eq!(
-            client_b.get_session_token().await,
-            Some("token-b".to_string())
-        );
-    }
-
-    #[tokio::test]
-    async fn background_tasks_can_be_disabled_and_reenabled() {
-        let runtime = BuckyOSRuntime::new("demo", None, BuckyOSRuntimeType::KernelService);
-        let now = buckyos_get_unix_timestamp();
-
-        assert!(
-            runtime
-                .should_run_background_task(
-                    RuntimeBackgroundTaskKind::UpdateServiceInstanceInfo,
-                    now
-                )
-                .await
-        );
-
-        runtime
-            .set_background_task_enabled(
-                RuntimeBackgroundTaskKind::UpdateServiceInstanceInfo,
-                false,
-            )
-            .await;
-        assert!(
-            !runtime
-                .should_run_background_task(
-                    RuntimeBackgroundTaskKind::UpdateServiceInstanceInfo,
-                    now
-                )
-                .await
-        );
-
-        runtime
-            .set_background_task_enabled(RuntimeBackgroundTaskKind::UpdateServiceInstanceInfo, true)
-            .await;
-        assert!(
-            runtime
-                .should_run_background_task(
-                    RuntimeBackgroundTaskKind::UpdateServiceInstanceInfo,
-                    now
-                )
-                .await
-        );
-    }
-
-    #[test]
-    fn classify_errors_for_retry_policy() {
-        assert_eq!(
-            BuckyOSRuntime::classify_error(&RPCErrors::ReasonError(
-                "connection refused".to_string()
-            )),
-            RuntimeErrorClass::Retryable
-        );
-        assert_eq!(
-            BuckyOSRuntime::classify_error(&RPCErrors::ParseRequestError(
-                "bad payload".to_string()
-            )),
-            RuntimeErrorClass::NonRetryable
-        );
-        assert_eq!(
-            BuckyOSRuntime::classify_error(&RPCErrors::ReasonError(
-                "NotImplemented: demo".to_string()
-            )),
-            RuntimeErrorClass::NonRetryable
-        );
-        assert_eq!(
-            BuckyOSRuntime::classify_error(&RPCErrors::S2sPermanentError(
-                "invalid key".to_string()
-            )),
-            RuntimeErrorClass::NonRetryable
-        );
-        assert_eq!(
-            BuckyOSRuntime::classify_error(&RPCErrors::S2sTransientError(
-                "connection reset".to_string()
-            )),
-            RuntimeErrorClass::Retryable
-        );
-    }
-
-    #[test]
-    fn unsupported_folder_apis_return_error_instead_of_panicking() {
-        let runtime = BuckyOSRuntime::new("demo", None, BuckyOSRuntimeType::AppClient);
-        let data_dir = runtime.get_data_folder();
-        let cache_dir = runtime.get_cache_folder();
-        let local_cache_dir = runtime.get_local_cache_folder();
-
-        assert!(data_dir.is_err());
-        assert!(cache_dir.is_err());
-        assert!(local_cache_dir.is_err());
-    }
-
-    #[test]
-    fn container_gateway_host_prefers_ipv4_literals() {
-        assert_eq!(
-            resolve_container_gateway_host(Some("127.0.0.1")),
-            "127.0.0.1"
-        );
-        assert_eq!(
-            resolve_container_gateway_host(Some("localhost")),
-            "127.0.0.1"
-        );
-    }
-
-    #[tokio::test]
-    async fn appclient_service_urls_use_explicit_gateway_or_zone() {
-        let _lock = crate::tests::test_env_lock().lock().unwrap();
-        for (configured_host, expected_host) in [
-            (None, None),
-            (Some(""), None),
-            (Some(" \t "), None),
-            (Some(" 192.0.2.20 "), Some("192.0.2.20")),
-            (Some("localhost"), Some("127.0.0.1")),
-        ] {
-            let previous_gateway = env::var(BUCKYOS_HOST_GATEWAY_ENV).ok();
-            match configured_host {
-                Some(host) => env::set_var(BUCKYOS_HOST_GATEWAY_ENV, host),
-                None => env::remove_var(BUCKYOS_HOST_GATEWAY_ENV),
-            }
-            for device_type in [None, Some("ood"), Some("node")] {
-                for https_only in [false, true] {
-                    for gateway_port in [DEFAULT_NODE_GATEWAY_PORT, 43180] {
-                        let mut runtime = BuckyOSRuntime::new(
-                            "notes.example.com",
-                            Some("alice".to_string()),
-                            BuckyOSRuntimeType::AppClient,
-                        );
-                        runtime.zone_id = DID::new("web", "review.invalid");
-                        runtime.force_https = https_only;
-                        runtime.node_gateway_port = gateway_port;
-                        runtime.device_config = device_type.map(|device_type| {
-                            let mut device_doc =
-                                DeviceDocument::new("node1", "test-key".to_string());
-                            device_doc.device_type = device_type.to_string();
-                            device_doc
-                        });
-                        assert_eq!(
-                            runtime.resolve_local_service_host(),
-                            expected_host.unwrap_or("127.0.0.1")
-                        );
-                        for service_name in ["system_config", "aicc", "verify-hub", NFS_SERVER_SERVICE_NAME] {
-                            let expected_url = match expected_host {
-                                Some(host) => format!(
-                                    "http://{}:{}/kapi/{}",
-                                    host, gateway_port, service_name
-                                ),
-                                None => format!(
-                                    "{}://review.invalid/kapi/{}",
-                                    if https_only { "https" } else { "http" },
-                                    service_name
-                                ),
-                            };
-                            assert_eq!(
-                                runtime
-                                    .get_zone_service_url(service_name, https_only)
-                                    .await
-                                    .unwrap(),
-                                expected_url,
-                                "gateway={configured_host:?}, device={device_type:?}"
-                            );
-                            if service_name == "system_config" {
-                                assert_eq!(runtime.get_system_config_url(), expected_url);
-                            }
-                        }
-                    }
-                }
-            }
-            crate::tests::restore_env_var(BUCKYOS_HOST_GATEWAY_ENV, previous_gateway);
-        }
-    }
-
-    #[test]
-    fn service_runtime_system_config_routes_are_unchanged() {
-        let _lock = crate::tests::test_env_lock().lock().unwrap();
-        let previous_gateway = crate::tests::set_env_var(BUCKYOS_HOST_GATEWAY_ENV, "192.0.2.20");
-        for runtime_type in [
-            BuckyOSRuntimeType::AppService,
-            BuckyOSRuntimeType::FrameService,
-            BuckyOSRuntimeType::Kernel,
-            BuckyOSRuntimeType::KernelService,
-        ] {
-            for device_type in ["ood", "node"] {
-                let mut runtime = BuckyOSRuntime::new("demo", None, runtime_type.clone());
-                let mut device_doc = DeviceDocument::new("node1", "test-key".to_string());
-                device_doc.device_type = device_type.to_string();
-                runtime.device_config = Some(device_doc);
-                let expected_url = match runtime_type {
-                    BuckyOSRuntimeType::AppService | BuckyOSRuntimeType::FrameService => {
-                        "http://192.0.2.20:3180/kapi/system_config"
-                    }
-                    _ if device_type == "ood" => "http://127.0.0.1:3200/kapi/system_config",
-                    _ => "http://127.0.0.1:3180/kapi/system_config",
-                };
-                assert_eq!(runtime.get_system_config_url(), expected_url);
-            }
-        }
-        crate::tests::restore_env_var(BUCKYOS_HOST_GATEWAY_ENV, previous_gateway);
-    }
-
-    #[test]
-    fn app_service_uses_node_gateway_for_verify_hub_before_zone_bootstrap() {
-        let app = BuckyOSRuntime::new(
-            "jarvis.buckyos.bns.did",
-            Some("devtest".to_string()),
-            BuckyOSRuntimeType::AppService,
-        );
-        let expected_url = format!(
-            "http://{}:{}/kapi/verify-hub",
-            app.resolve_local_service_host(),
-            DEFAULT_NODE_GATEWAY_PORT
-        );
-        assert_eq!(
-            app.verify_hub_bootstrap_url().as_deref(),
-            Some(expected_url.as_str())
-        );
-
-        let kernel = BuckyOSRuntime::new("node-daemon", None, BuckyOSRuntimeType::Kernel);
-        assert_eq!(kernel.verify_hub_bootstrap_url(), None);
-    }
-
-    #[test]
-    fn kevent_daemon_endpoint_prefers_explicit_deployment_value() {
-        assert_eq!(
-            resolve_kevent_daemon_endpoint(Some(" host.docker.internal:43183 "), "127.0.0.1"),
-            "host.docker.internal:43183"
-        );
-        assert_eq!(
-            resolve_kevent_daemon_endpoint(Some("  "), "127.0.0.1"),
-            "127.0.0.1:3183"
-        );
-    }
-}
+#[path = "runtime_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "named_store_tests.rs"]

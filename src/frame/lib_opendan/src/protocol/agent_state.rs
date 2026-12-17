@@ -36,13 +36,21 @@ pub struct SessionStatus {
     pub report_brief: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_decision: Option<Value>,
-    /// What a waiting session waits for (a parent tells "needs input" from
-    /// "waits for a tool / its own sub sessions").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waiting_for: Option<super::state::WaitingKind>,
+    /// It waits and only someone's input can move it (a parent tells "asks
+    /// for an answer" from "waits for its own tasks / sub sessions").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_input: bool,
     /// A Turn is open (work in progress, or waiting inside it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub turn_open: bool,
+    /// Paused: it infers no more until resumed. The value says why
+    /// ([`super::state::PauseSource`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<super::state::PauseSource>,
+    /// Backing off after retryable errors: it infers again from then on
+    /// (epoch ms; [`super::state::SessionState::retry`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_not_before_ms: Option<u64>,
     #[serde(default)]
     pub activity: Activity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,8 +82,10 @@ impl SessionStatus {
             one_line_status: String::new(),
             report_brief: String::new(),
             pending_decision: None,
-            waiting_for: None,
+            needs_input: false,
             turn_open: false,
+            paused: None,
+            retry_not_before_ms: None,
             activity: Activity::default(),
             last_runner: None,
             last_error: None,
@@ -116,33 +126,47 @@ pub struct RegistryEntry {
     pub artifact_id: Option<String>,
     #[serde(default)]
     pub objective: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// Initial activity declaration copied from the session scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<super::config::Scope>,
     /// The Goal a Goal Session works for, or that created a Work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_id: Option<String>,
+    /// The runtime the session was frozen to (where its `shell` runs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_id: Option<String>,
     pub status: SessionStatus,
     /// `verify` marks entries whose location disappeared (never deleted).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unreachable: bool,
+    /// The session is not finished and its runtime cannot be used now
+    /// (switched off, removed, expired, not answering): why. The session is
+    /// never moved to another runtime; the mark goes when the runtime is
+    /// usable again or the session ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_unavailable: Option<String>,
     /// Location changes (session moved); last write wins, driver only.
     #[serde(default)]
     pub location_rev: u64,
 }
 
+/// The kind of every perception record.
+pub const PERCEPTION_KIND: &str = "observation";
+
 /// One line of `state/perception/<sid>.jsonl` (Memory requirements A.5).
 ///
-/// Runtime records (`run_digest`, `task_outcome`, `task_discarded`) only feed
-/// consolidation; `observation` records are what Sessions write. After a
-/// consolidation disposes a record, cleanup keeps the line with its identity,
-/// key, source and `cleared` marker and drops the body.
+/// Sessions write `observation` records (`ctl perceive`); progress stays in
+/// the Task / Goal. After a consolidation disposes a record, cleanup keeps
+/// the line with its identity, key, source and `cleared` marker and drops
+/// the body.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PerceptionRecord {
     pub seq: u64,
     pub at_ms: u64,
     pub session_id: String,
-    /// `run_digest | observation | task_outcome | task_discarded`.
+    /// [`PERCEPTION_KIND`].
     pub kind: String,
     /// `session | self`.
     #[serde(default = "session_source")]
@@ -189,9 +213,6 @@ pub struct PerceptionRecord {
     /// Raw mentions and the candidates the component found for them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<Mention>,
-    /// Synthesized later (a missing run digest), not an original observation.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub backfilled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleared: Option<ClearedMarker>,
 }
@@ -242,10 +263,6 @@ impl PerceptionRecord {
         format!("{}:{}", self.session_id, self.seq)
     }
 
-    /// Written by the Runtime, not observed by a Session (A.9).
-    pub fn is_runtime(&self) -> bool {
-        matches!(self.kind.as_str(), "run_digest" | "task_outcome" | "task_discarded")
-    }
 }
 
 fn session_source() -> String {
@@ -338,6 +355,9 @@ pub struct RegistryQuery {
     /// Sessions of a Goal: its Goal Sessions (every epoch) and its Work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_id: Option<String>,
+    /// Sessions frozen to this runtime (an alias names the same runtime).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_id: Option<String>,
 }
 
 impl Default for RegistryQuery {
@@ -350,6 +370,7 @@ impl Default for RegistryQuery {
             artifact_id: None,
             pending_decision: None,
             goal_id: None,
+            runtime_id: None,
         }
     }
 }

@@ -61,8 +61,6 @@ pub struct BehaviorPromptConfig {
     pub on_input: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_context_switch: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub semi_subscription_snapshot: Option<String>,
     /// Goal Sessions: template of the Goal header (variable `goal`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_activation: Option<String>,
@@ -82,6 +80,29 @@ pub struct BehaviorCapabilities {
     /// why the call is made now and what it should yield.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub call_intent: bool,
+    /// The access a session entered with this behavior takes to its
+    /// workspace (`None`: what its creator asked). A plan reads the
+    /// workspace; the work sessions of its Todos write it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<super::config::WorkspaceAccess>,
+    /// What a session entered with this behavior does with the manuals named for it: `frozen` (default) takes them
+    /// into its prompt; `candidates` (a plan) only sees their names, to choose from for its Todos.
+    #[serde(default, skip_serializing_if = "CmdSkillsUse::is_frozen")]
+    pub cmd_skills: CmdSkillsUse,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CmdSkillsUse {
+    #[default]
+    Frozen,
+    Candidates,
+}
+
+impl CmdSkillsUse {
+    fn is_frozen(&self) -> bool {
+        *self == CmdSkillsUse::Frozen
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -97,6 +118,11 @@ pub struct BehaviorBudget {
     pub max_completion_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_wallclock_ms: Option<u64>,
+    /// Functions still offered once `max_tool_iterations` is used up
+    /// (`None`: `report` / `ask_user` of an explicit-report session; `[]`:
+    /// none). Calling them costs no iteration, at most 2 batches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap_up_tools: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -119,11 +145,6 @@ pub struct BehaviorEntryConfig {
     pub mode: Option<ContextMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherit: Option<InheritMode>,
-    /// A hand-over to this behavior (`next_behavior`) executes the session's
-    /// next serial Todo: the host admits it and hands its body over as the
-    /// sub task (`create_sub_context` only).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub todo: bool,
 }
 
 /// `[tool]`: a sub context behavior offered to its callers as a named
@@ -160,10 +181,26 @@ pub const BEHAVIOR_TOOL_PREFIX: &str = "behavior:";
 pub struct BehaviorReply {
     /// JSON Schema of the reply (an object schema).
     pub schema: Value,
-    /// An array field of the reply that must list every question the
-    /// context asked the user (`agent-session ask-user`), one entry each.
+    /// The element the host hands back beside the reply: every question the
+    /// context asked the user (`ask_user`) with the user's answer, as the
+    /// notification holds them, as `<{asks_field}>` after the
+    /// `<process_result>` (not inside the reply). The schema does not declare
+    /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asks_field: Option<String>,
+    /// Checks of the reply a schema cannot state, by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<ReplyContract>,
+}
+
+/// Host checks of a reply beyond its schema (`[reply] contract`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyContract {
+    /// The result of an intent analysis: a report, and with each outcome
+    /// what it claims — the work session this context created, a goal there
+    /// is, the goal or plan the request was handed to.
+    IntentAnalysis,
 }
 
 impl BehaviorReply {
@@ -174,13 +211,9 @@ impl BehaviorReply {
             ));
         }
         if let Some(f) = &self.asks_field {
-            let declared = self
-                .schema
-                .pointer(&format!("/properties/{f}/type"))
-                .and_then(Value::as_str);
-            if declared != Some("array") {
+            if self.schema.pointer(&format!("/properties/{f}")).is_some() {
                 return Err(format!(
-                    "behavior `{behavior}`: [reply] asks_field `{f}` must be an array property of the schema"
+                    "behavior `{behavior}`: [reply] asks_field `{f}` is filled by the host, the schema must not declare it"
                 ));
             }
         }
@@ -192,38 +225,134 @@ impl BehaviorReply {
 pub const MAX_CMD_SKILLS: usize = 8;
 
 /// `prompt.frozen.cmd_skills[]`: a command manual of the session, frozen
-/// with its behaviors (`cmd_skills/<name>.md` without its front matter).
+/// with its behaviors (`cmd_skills/<name>/SKILL.md` without its front matter).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CmdSkill {
     pub name: String,
     pub text: String,
 }
 
-/// Kind of an installed skill: a command manual (`cmd_skills/`) or a
-/// method a Goal uses (`goal_skills/`).
+/// Kind of a skill: a manual a work or UI session is given (`cmd_skills/`), a method a plan reads (`plan_skills/`), or
+/// a method a Goal uses (`goal_skills/`). Each skill is `<dir>/<name>/SKILL.md` with optional `references/`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillKind {
     #[default]
-    Cmd,
+    Work,
+    Plan,
     Goal,
 }
 
+/// The manual file of a skill inside its directory.
+pub const SKILL_MANUAL: &str = "SKILL.md";
+/// Files a manual points at, read on demand.
+pub const SKILL_REFERENCES: &str = "references";
+
 impl SkillKind {
+    pub const ALL: [SkillKind; 3] = [SkillKind::Work, SkillKind::Plan, SkillKind::Goal];
+
     pub fn as_str(self) -> &'static str {
         match self {
-            SkillKind::Cmd => "cmd",
+            SkillKind::Work => "work",
+            SkillKind::Plan => "plan",
             SkillKind::Goal => "goal",
         }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == text)
     }
 
     /// Directory of the AgentRoot holding skills of this kind.
     pub fn dir(self) -> &'static str {
         match self {
-            SkillKind::Cmd => "cmd_skills",
+            SkillKind::Work => "cmd_skills",
+            SkillKind::Plan => "plan_skills",
             SkillKind::Goal => "goal_skills",
         }
     }
+
+    /// AgentRoot-relative path of the manual of skill `name`.
+    pub fn manual(self, name: &str) -> String {
+        format!("{}/{name}/{SKILL_MANUAL}", self.dir())
+    }
+}
+
+/// Which sessions a work skill is for (front matter `scope`): work sessions (`--cmd-skill`, a Todo's `--skill`), UI
+/// sessions (the owner's UI set), or both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum SkillScope {
+    #[default]
+    #[serde(rename = "work")]
+    Work,
+    #[serde(rename = "ui")]
+    Ui,
+    #[serde(rename = "ui,work")]
+    UiWork,
+}
+
+impl SkillScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SkillScope::Work => "work",
+            SkillScope::Ui => "ui",
+            SkillScope::UiWork => "ui,work",
+        }
+    }
+
+    pub fn ui(self) -> bool {
+        self != SkillScope::Work
+    }
+
+    pub fn work(self) -> bool {
+        self != SkillScope::Ui
+    }
+
+    fn is_work(&self) -> bool {
+        *self == SkillScope::Work
+    }
+}
+
+/// Why and by whom a skill was disabled (`.meta/skills_state.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SkillDisabled {
+    #[serde(default)]
+    pub at_ms: u64,
+    #[serde(default)]
+    pub by: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
+/// How often sessions were created with a manual (`usage["none"]`: work created without any).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SkillUsage {
+    #[serde(default)]
+    pub frozen: u64,
+    #[serde(default)]
+    pub last_ms: u64,
+    /// The latest sessions, newest last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_sessions: Vec<String>,
+}
+
+/// What the owner accepted when a skill went in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SkillRiskAccepted {
+    pub level: String,
+    #[serde(default)]
+    pub accepted_by: String,
+    #[serde(default)]
+    pub accepted_at_ms: u64,
+    #[serde(default)]
+    pub plan_digest: String,
+}
+
+/// `.meta/skills_state.json` `install[<kind>:<name>]`: what the owner accepted when the skill was installed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SkillInstallState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<SkillRiskAccepted>,
 }
 
 /// A skill as `skill list` shows it: the front matter of its manual and
@@ -232,47 +361,72 @@ impl SkillKind {
 pub struct SkillMeta {
     pub kind: SkillKind,
     pub name: String,
+    /// Work skills: the sessions it is for (front matter `scope`).
+    #[serde(default, skip_serializing_if = "SkillScope::is_work")]
+    pub scope: SkillScope,
     /// What the skill is for (front matter `description`).
     #[serde(default)]
     pub description: String,
     /// What it needs before it works (front matter `requires`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub requires: String,
-    /// `package` (the agent package) | `installed` (`skills.install`).
+    /// `package` (the agent package) | `installed` (a skill package) | `imported` (a draft the owner installed) |
+    /// `local` (a file on the AgentRoot nothing records).
     #[serde(default)]
     pub origin: String,
     /// An installed skill: the package it came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install: Option<SkillInstallRecord>,
-    /// Commands it brings (`tools/<name>/bin`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tools: Vec<String>,
-    /// The environment it works in (front matter `baseline`): a session
-    /// whose session-runtime declares less does not take it.
-    #[serde(default = "standard_baseline")]
-    pub baseline: buckyos_api::RuntimeBaseline,
     /// Platforms it works on (front matter `platforms`, comma separated:
-    /// `linux`, `macos`, `windows`); empty: all.
+    /// `linux`, `macos`, `windows`); empty: all. The only thing a session
+    /// matches a manual against: a session whose runtime is on another
+    /// platform does not take it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub platforms: Vec<String>,
+    /// Commands the manual relies on (front matter `commands`, comma separated). Never checked: they tell the owner
+    /// which extension package each one comes from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
+    /// Bytes of the manual's body: what a session that takes it carries in its prompt.
+    #[serde(default)]
+    pub size: u64,
+    /// Files under `references/`, read on demand.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<String>,
+    /// Off: no new session takes it (the owner disabled it).
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<SkillDisabled>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<SkillUsage>,
+    /// An installed skill: what the owner accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_state: Option<SkillInstallState>,
 }
 
-fn standard_baseline() -> buckyos_api::RuntimeBaseline {
-    buckyos_api::RuntimeBaseline::Standard
+fn yes() -> bool {
+    true
 }
 
 impl Default for SkillMeta {
     fn default() -> Self {
         Self {
-            kind: SkillKind::Cmd,
+            kind: SkillKind::Work,
             name: String::new(),
+            scope: SkillScope::Work,
             description: String::new(),
             requires: String::new(),
             origin: String::new(),
             install: None,
-            tools: Vec::new(),
-            baseline: standard_baseline(),
             platforms: Vec::new(),
+            commands: Vec::new(),
+            size: 0,
+            references: Vec::new(),
+            enabled: true,
+            disabled: None,
+            usage: None,
+            install_state: None,
         }
     }
 }
@@ -281,69 +435,114 @@ impl Default for SkillMeta {
 pub const SKILL_PLATFORMS: &[&str] = &["linux", "macos", "windows"];
 
 impl SkillMeta {
-    /// Why this skill does not work on a runtime of `baseline` and
-    /// `platform` (`None`: it does). `platform` empty: unknown, not checked.
-    pub fn unmet_on(&self, baseline: buckyos_api::RuntimeBaseline, platform: &str) -> Option<String> {
-        if !baseline.meets(self.baseline) {
-            return Some(format!(
-                "needs an {} environment; the session-runtime is {}",
-                self.baseline.as_str(),
-                baseline.as_str()
-            ));
-        }
+    /// Why this skill does not work on a runtime of `platform` (`None`: it
+    /// does). `platform` empty: unknown, not checked.
+    pub fn unmet_on(&self, platform: &str) -> Option<String> {
         if !platform.is_empty() && !self.platforms.is_empty() && !self.platforms.iter().any(|p| p == platform) {
-            return Some(format!(
-                "runs on {}; the session-runtime is {platform}",
-                self.platforms.join(", ")
-            ));
+            return Some(format!("runs on {}", self.platforms.join(", ")));
         }
         None
     }
 }
 
-/// The `baseline` and `platforms` of a skill's front matter; an error names
-/// the value that is not one of the fixed words.
-pub fn skill_requirements(
-    fields: &BTreeMap<String, String>,
-) -> std::result::Result<(buckyos_api::RuntimeBaseline, Vec<String>), String> {
-    let baseline = match fields.get("baseline").map(|s| s.trim()) {
-        None | Some("") | Some("standard") => buckyos_api::RuntimeBaseline::Standard,
-        Some("extended") => buckyos_api::RuntimeBaseline::Extended,
-        Some(other) => return Err(format!("baseline `{other}` is not standard | extended")),
-    };
-    let mut platforms = Vec::new();
+impl SkillMeta {
+    /// Why no new session takes this skill (`None`: it may).
+    pub fn why_off(&self) -> Option<String> {
+        if self.enabled {
+            return None;
+        }
+        Some(match &self.disabled {
+            Some(d) if !d.reason.is_empty() => format!("disabled by owner: {}", d.reason),
+            _ => "disabled by owner".to_string(),
+        })
+    }
+}
+
+/// The `scope` of a work skill's front matter: `work` (default) | `ui` | `ui,work`.
+pub fn skill_scope(fields: &BTreeMap<String, String>) -> std::result::Result<SkillScope, String> {
+    let (mut ui, mut work) = (false, false);
+    for word in fields.get("scope").map(String::as_str).unwrap_or_default().split(',') {
+        match word.trim() {
+            "" => {}
+            "ui" => ui = true,
+            "work" => work = true,
+            other => return Err(format!("scope `{other}` is not ui | work")),
+        }
+    }
+    Ok(match (ui, work) {
+        (true, true) => SkillScope::UiWork,
+        (true, false) => SkillScope::Ui,
+        _ => SkillScope::Work,
+    })
+}
+
+/// What the front matter of a manual of `kind` must hold: fixed words only, and what only a work skill may declare.
+pub fn check_front_matter(kind: SkillKind, fields: &BTreeMap<String, String>) -> std::result::Result<(), String> {
+    skill_platforms(fields)?;
+    skill_scope(fields)?;
+    if kind != SkillKind::Work {
+        for key in ["scope", "commands"] {
+            if fields.get(key).is_some_and(|v| !v.trim().is_empty()) {
+                return Err(format!("a {} skill declares no `{key}`: it names no commands and is read, not frozen", kind.as_str()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The `platforms` of a skill's front matter as they are written: a value
+/// that is not a platform name matches no platform.
+fn platforms_of(fields: &BTreeMap<String, String>) -> Vec<String> {
+    let mut platforms: Vec<String> = Vec::new();
     for p in fields.get("platforms").map(String::as_str).unwrap_or_default().split(',') {
         let p = p.trim();
-        if p.is_empty() {
-            continue;
-        }
-        if !SKILL_PLATFORMS.contains(&p) {
-            return Err(format!("platform `{p}` is not one of {}", SKILL_PLATFORMS.join(", ")));
-        }
-        if !platforms.iter().any(|x| x == p) {
+        if !p.is_empty() && !platforms.iter().any(|x| x == p) {
             platforms.push(p.to_string());
         }
     }
-    Ok((baseline, platforms))
+    platforms
+}
+
+/// The `platforms` of a skill's front matter; an error names the value that
+/// is not one of [`SKILL_PLATFORMS`]. A `baseline` of earlier manuals is
+/// read and ignored.
+pub fn skill_platforms(fields: &BTreeMap<String, String>) -> std::result::Result<Vec<String>, String> {
+    let platforms = platforms_of(fields);
+    if let Some(p) = platforms.iter().find(|p| !SKILL_PLATFORMS.contains(&p.as_str())) {
+        return Err(format!("platform `{p}` is not one of {}", SKILL_PLATFORMS.join(", ")));
+    }
+    Ok(platforms)
 }
 
 /// Where an installed skill came from (`.meta/skills.json`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SkillInstallRecord {
-    /// The PIKG package (`pkg_name`).
+    /// Name of the package as shown: the App name of a skill PIKG, the directory's, `imported-<slug>` of a draft.
     pub package: String,
     #[serde(default)]
     pub version: String,
     /// Digest of the installed content (`sha256:` over its files).
     #[serde(default)]
     pub digest: String,
-    /// Digest of the `.pikg` file it came from.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pikg_digest: Option<String>,
     #[serde(default)]
     pub installed_at_ms: u64,
     #[serde(default)]
     pub installed_by: String,
+    /// A draft the owner installed (`skill import`, crystallization): what it was made from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_from: Option<serde_json::Value>,
+    /// A skill PIKG: the record every landing side keeps (AppId, version, AppDoc object id, `pikg_digest`, security and
+    /// risk level, who approved it, where it came from). The package's identity is its AppId.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Value>")]
+    pub pikg: Option<buckyos_api::pikg_trust::PikgInstallRecord>,
+}
+
+impl SkillInstallRecord {
+    /// What tells one package from another: the AppId of a skill PIKG, the package name of the others.
+    pub fn identity(&self) -> &str {
+        self.pikg.as_ref().map(|p| p.app_id.as_str()).unwrap_or(&self.package)
+    }
 }
 
 /// Split a skill manual into its front matter (`---` lines around
@@ -379,21 +578,33 @@ pub fn split_front_matter(text: &str) -> (BTreeMap<String, String>, &str) {
 /// The metadata of the manual `text` of skill `name`.
 pub fn skill_meta(kind: SkillKind, name: &str, text: &str) -> SkillMeta {
     let (fields, _) = split_front_matter(text);
-    // A value that is not one of the fixed words never widens where the
-    // skill applies: it counts as extended (installation refuses it).
-    let (baseline, platforms) = skill_requirements(&fields).unwrap_or_else(|e| {
-        log::warn!("skill {name}: {e}; taken as baseline extended");
-        (buckyos_api::RuntimeBaseline::Extended, Vec::new())
-    });
+    let body = split_front_matter(text).1;
     SkillMeta {
         kind,
         name: name.to_string(),
+        scope: if kind == SkillKind::Work { skill_scope(&fields).unwrap_or_default() } else { SkillScope::Work },
+        size: body.len() as u64,
         description: fields.get("description").cloned().unwrap_or_default(),
         requires: fields.get("requires").cloned().unwrap_or_default(),
-        baseline,
-        platforms,
+        platforms: platforms_of(&fields),
+        commands: skill_commands_of(&fields),
         ..Default::default()
     }
+}
+
+/// `commands: ffmpeg, ffprobe` of a manual; what is no command name is left out.
+pub fn skill_commands_of(fields: &BTreeMap<String, String>) -> Vec<String> {
+    let mut commands: Vec<String> = fields
+        .get("commands")
+        .map(String::as_str)
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && !c.starts_with('.') && c.chars().all(|x| x.is_ascii_alphanumeric() || matches!(x, '.' | '_' | '+' | '-')))
+        .map(str::to_string)
+        .collect();
+    commands.dedup();
+    commands
 }
 
 fn valid_function_name(name: &str) -> bool {
@@ -605,7 +816,6 @@ impl BehaviorConfig {
                 on_init: self.prompt.on_init.clone(),
                 on_input: self.prompt.on_input.clone(),
                 on_context_switch: self.prompt.on_context_switch.clone(),
-                semi_subscription_snapshot: self.prompt.semi_subscription_snapshot.clone(),
                 goal_activation: self.prompt.goal_activation.clone(),
             },
             input: self.input,
@@ -615,7 +825,6 @@ impl BehaviorConfig {
                 _ => InheritMode::None,
             }),
             tool: self.tool.clone(),
-            todo: self.entry.todo,
             reply: self.reply.clone(),
             call_intent: self.capabilities.call_intent,
         };
@@ -624,13 +833,12 @@ impl BehaviorConfig {
     }
 }
 
-/// Identity text of the agent (`role.md`, `self.md`, `i18n/`).
+/// Identity text of the agent (`role.md` with the owner's supplement,
+/// `i18n/`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct IdentityText {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub role: String,
-    #[serde(default, rename = "self", skip_serializing_if = "String::is_empty")]
-    pub self_text: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub i18n: BTreeMap<String, String>,
 }
@@ -656,10 +864,21 @@ pub struct FrozenPrompt {
     /// frozen once.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cmd_skills: Vec<CmdSkill>,
-    /// cmd_skills named for the session that its session-runtime does not
-    /// meet (baseline, platform): not frozen, reported with the reason.
+    /// cmd_skills named for the session whose `platforms` do not include its
+    /// session-runtime's: not frozen; a work that names one is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unavailable_cmd_skills: Vec<UnavailableCmdSkill>,
+    /// A plan's candidates: manuals its creator suggests for the Todos. Shown in its first input, never frozen into
+    /// its own prompt and never handed on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_candidates: Vec<SkillCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SkillCandidate {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
 }
 
 /// A cmd_skill a session did not take, and why.
@@ -700,6 +919,20 @@ impl SessionConfig {
                 table[name] = value;
                 Ok(())
             }
+        }
+    }
+
+    pub fn clear_frozen_entries(&mut self, frozen: &FrozenPrompt) {
+        let Some(table) = self
+            .extensions
+            .get_mut("opendan")
+            .and_then(|o| o.get_mut("behaviors"))
+            .and_then(Value::as_object_mut)
+        else {
+            return;
+        };
+        for name in frozen.behaviors.keys() {
+            table.remove(name);
         }
     }
 }

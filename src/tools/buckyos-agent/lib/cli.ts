@@ -38,21 +38,21 @@ const BOOLEAN_FLAGS = new Set(["no-fallback", "json"]);
 
 function parseProfile(value: string): Profile {
   const v = value.toLowerCase();
-  if (v === "cheap" || v === "fast" || v === "balanced" || v === "quality") {
+  if (v === "fast" || v === "balanced" || v === "quality") {
     return v;
   }
   throw new ArgError(
-    `--profile must be cheap|fast|balanced|quality, got ${value}`,
+    `--profile must be fast|balanced|quality, got ${value}`,
   );
 }
 
 export const COMMON_OPTIONS_HELP = `
 Common options:
   --model <alias>                 logical model name or exact model id
-  --profile <balanced|cheap|fast|quality>
+  --profile <balanced|fast|quality>
   --max-cost <usd>                cost ceiling
   --max-latency-ms <ms>           latency ceiling
-  --no-fallback                   disable allow_fallback + runtime_failover
+  --no-fallback                   do not switch models when the usecase's model is unavailable
   --idempotency-key <key>
   --trace-id <id>
   --timeout <seconds>             max wait for AICC task completion
@@ -203,6 +203,30 @@ export function flagBool(
   name: string,
 ): boolean {
   return flags.get(name) === true;
+}
+
+// Removes every `--<name> <value>` of `names` from argv, keeping the order
+// the values were given in; the ordinary parser keeps only the last one.
+export function takeRepeatedFlags(
+  argv: string[],
+  names: readonly string[],
+): { rest: string[]; values: Map<string, string[]> } {
+  const values = new Map<string, string[]>(names.map((name) => [name, []]));
+  const rest: string[] = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    const name = argv[index].startsWith("--") ? argv[index].slice(2) : "";
+    if (!values.has(name)) {
+      rest.push(argv[index]);
+      continue;
+    }
+    const value = argv[index + 1];
+    if (value === undefined || value.startsWith("--")) {
+      throw new ArgError(`--${name} requires a value`);
+    }
+    values.get(name)!.push(value);
+    index += 1;
+  }
+  return { rest, values };
 }
 
 // Drop the known-common flags from the map so commands can detect leftovers.

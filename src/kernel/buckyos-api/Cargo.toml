@@ -1,4 +1,6 @@
 [package]
+license-file.workspace = true
+license.workspace = true
 name = "buckyos-api"
 version.workspace = true
 edition = "2021"
@@ -6,6 +8,7 @@ authors = ["BuckyOS DAO","@waterflier","@alexsunxl"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+dunce = "1.0"
 log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -21,7 +24,7 @@ tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
 jsonwebtoken = { workspace = true }
 openssl = { workspace = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, features = ["socks"] }
 url = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
@@ -36,11 +39,18 @@ memmap2 = "0.9.5"
 libc = "0.2.177"
 rusqlite = { workspace = true }
 sysinfo = { workspace = true }
+zip = { workspace = true }
+flate2 = { workspace = true }
+tar = { workspace = true }
+semver = { workspace = true }
+hex = { workspace = true }
+unicode-normalization = "0.1.22"
 
 buckyos-kit = { workspace = true }
 package-lib = { workspace = true }
 name-lib = { workspace = true }
 name-client = { workspace = true }
+bns-client = { workspace = true }
 buckyos-http-server = { workspace = true }
 kRPC ={ workspace = true }
 rbac = { workspace = true }
@@ -48,5 +58,6 @@ ndn-lib = { workspace = true }
 named_store = { workspace = true }
 bucket_store = { workspace = true }
 ndn-toolkit = { workspace = true }
+config_feed = { path = "../config_feed" }
 
 [dev-dependencies]

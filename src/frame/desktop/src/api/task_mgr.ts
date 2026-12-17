@@ -22,11 +22,13 @@ import type {
   TaskSummary,
   TaskWaitReason,
 } from 'buckyos'
+import { TaskHistory } from './task_history.ts'
 import { isMockRuntime } from '../runtime'
 import { fetchAgentList } from './user_mgr'
 import { getSharedAppServiceStore } from '../app/app-service/hooks/use-app-service-store'
 import type { InstallTask } from '../app/app-service/types'
-import { TaskCenterMockStore } from './task_mgr_mock.ts'
+import { mockAiccTask, TaskCenterMockStore } from './task_mgr_mock.ts'
+import { subscribeZoneEvents } from './zone_link.ts'
 import { createDownloadTask, type CreateDownloadInput } from './downloads.ts'
 import { toProgressPercent } from './task_progress.ts'
 import {
@@ -120,6 +122,13 @@ export interface Task {
   schemaType: string | null
   payload: Record<string, unknown>
   aiccRequest?: { method: string; params: Record<string, unknown> }
+  /**
+   * Present instead of `aiccRequest` when AICC did not store the request
+   * verbatim (over its 256 KiB inline limit): size, fingerprint, message and
+   * tool counts, scalar params. The full context is in the caller's run,
+   * reachable through `traceId`.
+   */
+  aiccRequestSummary?: AiccRequestSummary
   children: Task[]
   /**
    * 2.0 composite state kept alongside the coarse `status`, so the UI can
@@ -196,6 +205,7 @@ export interface TaskCenterFilter {
 }
 
 export interface TaskCenterModel {
+  readonly listState: 'loading' | 'ready' | 'error'
   getSnapshot(): number
   subscribe(listener: () => void): () => void
   refresh(): Promise<void>
@@ -216,7 +226,6 @@ export interface TaskCenterModel {
   getRecentFinishedTasks(): Task[]
   getScheduledTasks(): Task[]
   getTaskById(taskId: string): Task | null
-  filterTasks(opts: TaskCenterFilter): Task[]
   getPendingNotifications(): SystemNotification[]
   handleNotification(id: string, action: string): void
   getEvents(): SystemEvent[]
@@ -234,6 +243,45 @@ export interface TaskCenterModel {
 // only owns the projection from the 2.0 protocol onto the Task Center's view
 // model (coarse status, task type/source buckets, schedule payload).
 
+export interface AiccRequestSummary {
+  method: string
+  bytes: number
+  fingerprint: string | null
+  messages: { count: number; byRole: Record<string, number> }
+  tools: string[]
+  params: Record<string, unknown>
+  providerStateBytes: number | null
+  traceId: string | null
+}
+
+/** `aiccRequest` or `aiccRequestSummary` of an `aicc.compute/v1` task, from its immutable input. */
+function aiccRequestFields(summary: TaskSummary, detail: TaskMgrTask): Pick<Task, 'aiccRequest' | 'aiccRequestSummary'> {
+  const method = summary.name.replace(/^AICC /, '')
+  const request = asRecord(asRecord(detail.input).request)
+  const params = asRecord(request.request)
+  if (Object.keys(params).length > 0) return { aiccRequest: { method, params } }
+  const raw = asRecord(request.request_summary)
+  if (Object.keys(raw).length === 0) return {}
+  const messages = asRecord(raw.messages)
+  const byRole: Record<string, number> = {}
+  for (const [role, count] of Object.entries(asRecord(messages.by_role))) {
+    const n = asNumber(count)
+    if (n !== null) byRole[role] = n
+  }
+  return {
+    aiccRequestSummary: {
+      method,
+      bytes: asNumber(raw.bytes) ?? 0,
+      fingerprint: asString(raw.fingerprint),
+      messages: { count: asNumber(messages.count) ?? 0, byRole },
+      tools: Array.isArray(raw.tools) ? raw.tools.map(asString).filter((name): name is string => name !== null) : [],
+      params: asRecord(raw.params),
+      providerStateBytes: asNumber(raw.provider_state_bytes),
+      traceId: asString(request.trace_id),
+    },
+  }
+}
+
 /** One listed task plus its detail, when the detail read was permitted. */
 interface TaskSnapshot {
   summary: TaskSummary
@@ -241,7 +289,7 @@ interface TaskSnapshot {
 }
 
 interface TaskCenterRpcProvider {
-  listTasks(): Promise<TaskSnapshot[]>
+  listTasks(publish: (snapshots: TaskSnapshot[]) => void, stopped: () => boolean): Promise<TaskSnapshot[]>
   loadDetail(taskId: string): Promise<TaskMgrTask | null>
   handleNotificationAction(task: Task, action: string): Promise<void>
   createDownload(input: CreateDownloadInput): Promise<string>
@@ -498,10 +546,7 @@ export function toTaskCenterTask({ summary, detail }: TaskSnapshot, agentAppIds:
     progress: toProgressPercent(detail?.progress),
     schemaType: summary.schema_id,
     payload: isSchedule ? normalizeSchedulePayload(summary, data, status) : data,
-    ...(summary.schema_id === 'aicc.compute/v1' && detail ? { aiccRequest: {
-      method: summary.name.replace(/^AICC /, ''),
-      params: asRecord(asRecord(asRecord(detail.input).request).request),
-    } } : {}),
+    ...(summary.schema_id === 'aicc.compute/v1' && detail ? aiccRequestFields(summary, detail) : {}),
     children: [],
     phase: summary.phase,
     outcome: summary.outcome ?? null,
@@ -555,21 +600,6 @@ function eventTypeFromTask(task: Task): SystemEventType {
   }
 }
 
-function eventTitle(eventType: SystemEventType, task: Task): string {
-  switch (eventType) {
-    case 'task_completed':
-      return `Task Completed: ${task.title}`
-    case 'task_failed':
-      return `Task Failed: ${task.title}`
-    case 'task_cancelled':
-      return `Task Cancelled: ${task.title}`
-    case 'task_milestone':
-      return `Task Updated: ${task.title}`
-    default:
-      return `Task Created: ${task.title}`
-  }
-}
-
 function deriveEvents(tasks: Task[]): SystemEvent[] {
   const flattened = flattenTasks(tasks)
   return flattened
@@ -581,7 +611,7 @@ function deriveEvents(tasks: Task[]): SystemEvent[] {
         source: task.source,
         relatedRootTaskId: task.rootTaskId,
         relatedTaskId: task.taskId,
-        title: eventTitle(eventType, task),
+        title: task.title,
         summary: task.summary,
         occurredAt: task.updatedAt,
         actionState: 'none' as const,
@@ -666,7 +696,7 @@ function humanCommitResult(
   return { decision, comment: '', acted_at: actedAt, source: 'desktop' }
 }
 
-function matchesTaskFilter(task: Task, opts: TaskCenterFilter): boolean {
+export function matchesTaskFilter(task: Task, opts: TaskCenterFilter): boolean {
   if (opts.status && task.status !== opts.status) return false
   if (opts.type && task.type !== opts.type) return false
   if (opts.source && task.source !== opts.source) return false
@@ -717,7 +747,7 @@ function mockDownloadTaskView(download: MockDownload, now: number): Task {
           : 'running'
   const created = new Date(download.createdAt).toISOString()
   const updated = new Date(state.updatedAt).toISOString()
-  const localPath = state.outcome === 'Succeeded' ? `/home/self/Downloads/${download.filename}` : undefined
+  const localPath = state.outcome === 'Succeeded' ? `${download.dir || '/home/self/Downloads'}/${download.filename}` : undefined
   return {
     rootTaskId: download.taskId,
     taskId: download.taskId,
@@ -799,6 +829,7 @@ export class TaskCenterMockModel
   extends TaskCenterMockStore
   implements TaskCenterModel
 {
+  readonly listState = 'ready' as const
   private readonly subscription = new SubscribableModel()
   private readonly appServiceStore = getSharedAppServiceStore()
   /**
@@ -897,8 +928,13 @@ export class TaskCenterMockModel
     this.syncDownloadTasks()
   }
 
-  async loadTaskDetail(): Promise<void> {
-    // Mock tasks already carry their payload inline.
+  async loadTaskDetail(taskId: string): Promise<void> {
+    if (this.getTaskById(taskId)) return
+    const task = await mockAiccTask(taskId)
+    if (task && !this.getTaskById(taskId)) {
+      this.tasks = [...this.tasks, task]
+      this.subscription.emitChange()
+    }
   }
 
   override handleNotification(id: string, action: string): void {
@@ -916,19 +952,21 @@ export class TaskCenterRpcModel extends SubscribableModel implements TaskCenterM
   private events: SystemEvent[] = []
   private handledNotifications = new Map<string, Pick<SystemNotification, 'handledAction' | 'handledAt'>>()
   private readonly provider: TaskCenterRpcProvider
-  /** The list fetch in flight, so detail loads can wait for it. */
+  /** Polls and user refreshes share a single history traversal. */
   private pendingRefresh: Promise<void> | null = null
   /** Keeps an open Task Center current: often while a task runs, rarely when idle. */
   private pollTimer: ReturnType<typeof setTimeout> | null = null
   private lastRefreshAt = 0
+  private disposed = false
+  listState: TaskCenterModel['listState'] = 'loading'
 
   constructor(provider: TaskCenterRpcProvider = new BuckyOSTaskMgrProvider()) {
     super()
     this.provider = provider
-    void this.refresh()
   }
 
   refresh(): Promise<void> {
+    if (this.pendingRefresh) return this.pendingRefresh
     const pending = this.fetchTasks().finally(() => {
       if (this.pendingRefresh === pending) this.pendingRefresh = null
     })
@@ -938,22 +976,41 @@ export class TaskCenterRpcModel extends SubscribableModel implements TaskCenterM
 
   private async fetchTasks(): Promise<void> {
     this.lastRefreshAt = Date.now()
-    const agents = fetchAgentList().then(({ data }) => data?.agents ?? null)
+    if (this.listState === 'error') {
+      this.listState = this.tasks.length ? 'ready' : 'loading'
+      this.emitChange()
+    }
+    const publish = (snapshots: TaskSnapshot[]) => {
+      if (this.disposed) return
+      this.snapshots = snapshots
+      this.listState = 'ready'
+      this.rebuild()
+    }
+    // Agent labels are enrichment. They must never block the first page.
+    void fetchAgentList().then(({ data }) => {
+      if (data?.agents && !this.disposed) {
+        const ids = new Set(data.agents.map((agent) => agent.agent_id.toLowerCase()))
+        if (ids.size === this.agentAppIds.size && [...ids].every((id) => this.agentAppIds.has(id))) return
+        this.agentAppIds = ids
+        if (this.snapshots.length) this.rebuild()
+      }
+    }).catch(() => {})
     try {
-      this.snapshots = await this.provider.listTasks()
+      publish(await this.provider.listTasks(publish, () => this.disposed))
     } catch (error) {
       console.error('task_mgr.list_tasks failed', error)
-      return
+      if (!this.disposed) {
+        this.listState = 'error'
+        this.emitChange()
+      }
     }
-    const list = await agents
-    // AppId == AgentId for each Agent's constructed App; keep the last known set when the list fails.
-    if (list) this.agentAppIds = new Set(list.map((agent) => agent.agent_id.toLowerCase()))
-    this.rebuild()
   }
 
   /** Polling runs only while someone is subscribed, and a later `subscribe` restarts it. */
   override subscribe(listener: () => void): () => void {
     const unsubscribe = super.subscribe(listener)
+    this.disposed = false
+    if (!this.lastRefreshAt) void this.refresh()
     this.schedulePoll()
     return () => {
       unsubscribe()
@@ -966,10 +1023,8 @@ export class TaskCenterRpcModel extends SubscribableModel implements TaskCenterM
     this.pollTimer = setTimeout(() => {
       this.pollTimer = null
       if (!this.hasListeners()) return
-      const active = flattenTasks(this.tasks).some(
-        (task) =>
-          task.schemaType !== WORKFLOW_SCHEDULE_TASK_SCHEMA_ID &&
-          (task.status === 'running' || task.status === 'pending'),
+      const active = this.snapshots.some(({ summary }) =>
+        summary.schema_id !== WORKFLOW_SCHEDULE_TASK_SCHEMA_ID && summary.phase !== TaskPhase.Terminal,
       )
       const due = active || Date.now() - this.lastRefreshAt >= IDLE_POLL_MS
       if (!due || (typeof document !== 'undefined' && document.hidden)) {
@@ -986,6 +1041,7 @@ export class TaskCenterRpcModel extends SubscribableModel implements TaskCenterM
   }
 
   dispose(): void {
+    this.disposed = true
     this.stopPoll()
   }
 
@@ -997,23 +1053,37 @@ export class TaskCenterRpcModel extends SubscribableModel implements TaskCenterM
 
   async cancelTask(taskId: string): Promise<void> {
     await this.provider.cancelTask(taskId)
+    await this.refreshDetail(taskId)
     await this.refresh()
   }
 
   async loadTaskDetail(taskId: string): Promise<void> {
-    // A deep link (`?taskid=`) can open before the initial list resolves.
-    if (this.pendingRefresh) await this.pendingRefresh
-    const snapshot = this.snapshots.find((item) => item.summary.task_id === taskId)
-    if (!snapshot || snapshot.detail) return
+    await this.refreshDetail(taskId)
+  }
+
+  private async refreshDetail(taskId: string): Promise<void> {
     let detail: TaskMgrTask | null
     try {
       detail = await this.provider.loadDetail(taskId)
     } catch (error) {
-      console.error('task_mgr.get_task failed', taskId, error)
+      console.debug('task_mgr.get_task failed', taskId, error)
       return
     }
-    if (!detail) return
-    snapshot.detail = detail
+    if (this.disposed) return
+    if (!detail || detail.archived_at != null) {
+      this.snapshots = this.snapshots.filter((item) => item.summary.task_id !== taskId)
+      this.rebuild()
+      return
+    }
+    const snapshot = this.snapshots.find((item) => item.summary.task_id === taskId)
+    if (snapshot && snapshot.summary.revision > detail.revision) return
+    const summary = summaryFromTask(detail)
+    if (snapshot) {
+      snapshot.summary = summary
+      snapshot.detail = detail
+    } else {
+      this.snapshots.push({ summary, detail })
+    }
     this.rebuild()
   }
 
@@ -1059,10 +1129,6 @@ export class TaskCenterRpcModel extends SubscribableModel implements TaskCenterM
     return flattenTasks(this.tasks).find((task) => task.taskId === taskId) ?? null
   }
 
-  filterTasks(opts: TaskCenterFilter): Task[] {
-    return this.tasks.filter((task) => matchesTaskFilter(task, opts))
-  }
-
   getPendingNotifications(): SystemNotification[] {
     return this.notifications.filter((notification) => !notification.handled)
   }
@@ -1086,6 +1152,7 @@ export class TaskCenterRpcModel extends SubscribableModel implements TaskCenterM
     if (!task) return
 
     void this.provider.handleNotificationAction(task, action)
+      .then(() => this.refreshDetail(task.taskId))
       .then(() => this.refresh())
       .catch((error) => {
         console.error('task_mgr.commit_result failed', error)
@@ -1115,36 +1182,62 @@ export function createTaskCenterModel(options: { useMock?: boolean } = {}): Task
 const ACTIVE_POLL_MS = 3_000
 const IDLE_POLL_MS = 30_000
 
-/** Pages to walk before giving up; the Task Center is a human-scale list. */
-const LIST_PAGE_LIMIT = 200
-const MAX_LIST_PAGES = 10
 /** Concurrent `get_task` reads while hydrating a refresh. */
 const DETAIL_FETCH_CONCURRENCY = 8
 /** Upper bound on details pulled per refresh, newest first. */
 const REFRESH_HYDRATE_LIMIT = 300
 
+function summaryFromTask(task: TaskMgrTask): TaskSummary {
+  return {
+    task_id: task.task_id, name: task.name, root_id: task.root_id, parent_id: task.parent_id,
+    schema_id: task.schema_id, schema_version: task.schema_version,
+    creator: task.creator, storage_domain: task.storage_domain,
+    executor_kind: task.executor.kind as TaskExecutorKind, phase: task.phase, wait_reason: task.wait_reason,
+    pending_control_action: task.pending_control?.action, outcome: task.outcome, message: task.message,
+    revision: task.revision, created_at: task.created_at, updated_at: task.updated_at,
+    completed_at: task.completed_at, archived_at: task.archived_at,
+  }
+}
+
 class BuckyOSTaskMgrProvider implements TaskCenterRpcProvider {
   private client: TaskManagerClient | null = null
+  private readonly history = new TaskHistory((request) => this.getClient().listTasks(request))
   /**
    * `list_tasks` only returns metadata (doc §14.3), so the payload-bearing
    * views read details separately. Cached by revision: a steady-state refresh
    * only re-reads the tasks that actually changed, and a detail fetched on
    * demand survives later refreshes for free.
    */
+  private pendingDetails = new Map<string, Promise<TaskMgrTask>>()
   private details = new Map<string, { revision: number; task: TaskMgrTask }>()
 
-  async listTasks(): Promise<TaskSnapshot[]> {
-    const summaries = await this.listSummaries()
+  async listTasks(publish: (snapshots: TaskSnapshot[]) => void, stopped: () => boolean): Promise<TaskSnapshot[]> {
+    await this.history.refresh(() => publish(this.snapshots(this.history.summaries)), stopped)
+    if (stopped()) return []
+    const summaries = this.history.summaries
     const live = new Set(summaries.map((summary) => summary.task_id))
-    for (const taskId of [...this.details.keys()]) {
+    for (const taskId of this.details.keys()) {
       if (!live.has(taskId)) this.details.delete(taskId)
     }
-    return this.hydrate(summaries)
+    await this.hydrate(summaries, stopped)
+    return this.snapshots(this.history.summaries)
   }
 
   async loadDetail(taskId: string): Promise<TaskMgrTask | null> {
-    const detail = await this.getTask(taskId)
-    this.details.set(detail.task_id, { revision: detail.revision, task: detail })
+    let detail: TaskMgrTask
+    try {
+      detail = await this.getTask(taskId)
+    } catch (error) {
+      const code = taskMgrErrorCode(error)
+      if (code !== TASK_ERR_NOT_FOUND && code !== TASK_ERR_PERMISSION_DENIED) throw error
+      this.details.delete(taskId)
+      this.history.remove(taskId)
+      return null
+    }
+    if ((this.details.get(taskId)?.revision ?? -1) <= detail.revision) {
+      this.details.set(taskId, { revision: detail.revision, task: detail })
+      this.history.remember(summaryFromTask(detail))
+    }
     return detail
   }
 
@@ -1189,18 +1282,6 @@ class BuckyOSTaskMgrProvider implements TaskCenterRpcProvider {
     })
   }
 
-  private async listSummaries(): Promise<TaskSummary[]> {
-    const summaries: TaskSummary[] = []
-    let cursor: string | undefined
-    for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
-      const result = await this.getClient().listTasks({ limit: LIST_PAGE_LIMIT, cursor })
-      summaries.push(...(result.tasks ?? []))
-      cursor = result.next_cursor
-      if (!cursor) break
-    }
-    return summaries
-  }
-
   /**
    * A refresh only pulls the details the list views actually render: the
    * schedule payloads and the progress of still-active tasks. Finished tasks
@@ -1216,49 +1297,48 @@ class BuckyOSTaskMgrProvider implements TaskCenterRpcProvider {
     )
   }
 
-  private async hydrate(summaries: TaskSummary[]): Promise<TaskSnapshot[]> {
-    const snapshots: TaskSnapshot[] = summaries.map((summary) => {
+  private snapshots(summaries: TaskSummary[]): TaskSnapshot[] {
+    return summaries.map((summary) => {
       const cached = this.details.get(summary.task_id)
       return { summary, detail: cached?.revision === summary.revision ? cached.task : null }
     })
-    const candidates = snapshots
-      .filter(
-        (snapshot) =>
-          snapshot.detail === null && BuckyOSTaskMgrProvider.needsRefreshDetail(snapshot.summary),
-      )
+  }
+
+  private async hydrate(summaries: TaskSummary[], stopped: () => boolean): Promise<void> {
+    const snapshots = this.snapshots(summaries)
+    // Creation-time deltas cannot report revisions to old tasks. Reread open
+    // tasks (including Waiting) on every poll, with bounded concurrency.
+    const active = snapshots.filter(({ summary }) => summary.phase !== TaskPhase.Terminal)
+    const missing = snapshots
+      .filter(({ summary, detail }) => summary.phase === TaskPhase.Terminal && !detail
+        && BuckyOSTaskMgrProvider.needsRefreshDetail(summary))
       .sort((a, b) => b.summary.updated_at - a.summary.updated_at)
-    const stale = candidates.slice(0, REFRESH_HYDRATE_LIMIT)
-    if (candidates.length > stale.length) {
-      console.debug(
-        `task_mgr: hydrated ${stale.length} of ${candidates.length} active tasks; ` +
-          'the rest show metadata until opened',
-      )
-    }
+    const stale = [...active, ...missing.slice(0, REFRESH_HYDRATE_LIMIT)]
 
     let next = 0
     const workers = Array.from(
       { length: Math.min(DETAIL_FETCH_CONCURRENCY, stale.length) },
       async () => {
-        for (let index = next++; index < stale.length; index = next++) {
+        for (let index = next++; index < stale.length && !stopped(); index = next++) {
           const snapshot = stale[index]
           try {
-            const detail = await this.getTask(snapshot.summary.task_id)
-            this.details.set(detail.task_id, { revision: detail.revision, task: detail })
-            snapshot.detail = detail
+            await this.loadDetail(snapshot.summary.task_id)
           } catch (error) {
-            // Metadata-only visibility (doc §8.4 DataScope) and tasks that
-            // vanished mid-refresh both land here: keep the summary row.
+            // A transient detail failure leaves the last known task intact.
             console.debug('task_mgr.get_task failed', snapshot.summary.task_id, error)
           }
         }
       },
     )
     await Promise.all(workers)
-    return snapshots
   }
 
-  private async getTask(taskId: string): Promise<TaskMgrTask> {
-    return this.getClient().getTask(taskId)
+  private getTask(taskId: string): Promise<TaskMgrTask> {
+    const pending = this.pendingDetails.get(taskId)
+    if (pending) return pending
+    const request = this.getClient().getTask(taskId).finally(() => this.pendingDetails.delete(taskId))
+    this.pendingDetails.set(taskId, request)
+    return request
   }
 
   private getClient(): TaskManagerClient {
@@ -1354,25 +1434,19 @@ export function createTaskWatchSource(): TaskWatchSource {
   // One event stream for every watched task: a stream per task would use up
   // the browser's connections to the zone host and starve the reads.
   const listeners = new Map<string, Set<() => void>>()
-  let stream: { close(): Promise<void> } | null = null
-  let generation = 0
+  let closeStream: (() => void) | null = null
   let timer: ReturnType<typeof setTimeout> | null = null
   const reopen = () => {
     timer = null
-    const mine = ++generation
-    const previous = stream
-    stream = null
-    if (previous) void previous.close()
+    closeStream?.()
+    closeStream = null
     const paths = [...listeners.keys()]
     if (paths.length === 0) return
-    void buckyos.subscribeKEvent(paths, event => {
-      if (mine !== generation) return
+    closeStream = subscribeZoneEvents(paths, event => {
       for (const [path, set] of listeners) {
         if (event.eventid === path || event.eventid.startsWith(`${path}/`)) set.forEach(hint => hint())
       }
     })
-      .then(subscription => { if (mine === generation) stream = subscription; else void subscription.close() })
-      .catch(() => { /* polling remains the baseline */ })
   }
   const scheduleStream = () => { timer ??= setTimeout(reopen, 250) }
   return {

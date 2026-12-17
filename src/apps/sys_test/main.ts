@@ -20,6 +20,7 @@
  */
 import { fromFileUrl, join, toFileUrl } from "jsr:@std/path@^1";
 import { runXllmIdentitySelftest } from "./xllm_selftest.ts";
+import { handleResourceShare } from "./resource_share.ts";
 import { handleSupportRoute, type SupportContext } from "./support_group.ts";
 import { serveSystestStatic } from "./static_web.ts";
 
@@ -247,8 +248,9 @@ async function bootstrapSdk(): Promise<BootstrapState> {
 
 function isRetryableBootstrapFailure(state: BootstrapState): boolean {
   return state.kind === "failed" &&
-    (state.reason.includes("RPC call failed: fetch failed") ||
-      /RPC call error: 50[234]/.test(state.reason));
+    (/^RPC call failed: (?:fetch failed|error sending request for url)\b/.test(
+      state.reason,
+    ) || /^RPC call error: 50[234]\b/.test(state.reason));
 }
 
 function delay(durationMs: number): Promise<void> {
@@ -653,12 +655,12 @@ function buildGroupRunners(
           });
         return { definitions: definitions.length };
       }),
-      await runSelftestCase("AiccClient.queryQuota", async () => {
-        const quota = await sdk.buckyos.getAiccClient().queryQuota({});
-        if (typeof quota.user_id !== "string" || !Array.isArray(quota.rules)) {
-          throw new Error("quota.query returned no user or rule list");
+      await runSelftestCase("AiccClient.policyStatus", async () => {
+        const status = await sdk.buckyos.getAiccClient().policyStatus({});
+        if (typeof status.user_id !== "string" || !Array.isArray(status.limits)) {
+          throw new Error("policy.status returned no user or limit list");
         }
-        return { user_id: quota.user_id, rules: quota.rules.length };
+        return { user_id: status.user_id, limits: status.limits.length };
       }),
       await runSelftestCase(
         "MsgCenterClient rejects an ungranted owner inbox read",
@@ -1062,6 +1064,8 @@ Deno.serve({
   };
 
   try {
+    const shared = await handleResourceShare(req,url,supportContext());
+    if (shared) return tap(url.pathname,shared);
     const support = await handleSupportRoute(req, url, sdkRoutePrefix, supportContext());
     if (support) return tap(url.pathname, support);
 

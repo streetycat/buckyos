@@ -5,21 +5,23 @@
  * (标准对象的交互改进 §4.4). */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from 'react'
-import { Lock, LockKeyhole, LockOpen } from 'lucide-react'
+import { Lock, LockKeyhole, LockOpen, Paperclip } from 'lucide-react'
 import { ServiceFailure } from '../../api/client'
 import { describeError, type ReadOk } from '../../api/session'
 import { useAiwsText } from '../../useAiwsText'
-import type { AnnotationContent, AssetContent, EntityEnvelope, Json, RecordContent, RecordPropDef, Reference } from '../../api/types'
+import type { AnnotationContent, AssetContent, EntityEnvelope, RecordContent, Reference } from '../../api/types'
 import type { RichTextCollab } from '../../richtext/collab'
 import { RichTextEditor } from '../../richtext/RichTextEditor'
 import { EDIT_STATE_LABEL } from '../../state/edits'
+import { NoteCard } from '../notes/Card'
+import { markOf } from '../notes/model'
 import { authorLabel } from '../../state/guest'
-import { useDirectReadOnly, useEdit, useLoad, useLocksVersion, useStore, useVersion, useWorkspaceUi, useWriteAccess } from '../../state/hooks'
-import { ConflictBox, TableViewCell } from '../TableViewCell'
-import { ValueEditor } from '../ValueEditor'
-import { UNSET, formatValue, type Input } from '../values'
+import { useEdit, useLoad, useLocksVersion, useStore, useVersion, useWorkspaceUi, useWriteAccess } from '../../state/hooks'
+import { RecordForm, type FormField } from '../table/RecordForm'
+import { UNSET, type Input } from '../values'
 import { consumeIntent, useEditorToolbar, useIntent } from './editorToolbar'
 import { replaceAccept, replaceAsset } from './ops'
+import { useFilePicker } from '../shell/filePicker'
 import { AssetMedia, type AssetMediaProps } from '../media/AssetMedia'
 import { clearDraft, readDraft, recoverDraft, saveDraft, submitDraft } from '../../state/drafts'
 import type { ToolbarItem } from './registry'
@@ -28,7 +30,7 @@ import type { ToolbarItem } from './registry'
 // ---- write locks (design §2.11)
 
 /** Lock bar + focus scope: the lock is released a moment after focus leaves the cell, and on close. */
-export function LockScope({ entity, onAcquired, children }: { entity: EntityEnvelope | undefined; onAcquired?: () => void; children: ReactNode }) {
+export function LockScope({ entity, onAcquired, intentKey, children }: { entity: EntityEnvelope | undefined; intentKey?: string; onAcquired?: () => void; children: ReactNode }) {
   const { t, time } = useAiwsText()
   const store = useStore()
   useLocksVersion()
@@ -60,6 +62,13 @@ export function LockScope({ entity, onAcquired, children }: { entity: EntityEnve
       }
     }
   }
+  const intent = useIntent(intentKey ?? '')
+  const attempted = useRef(0)
+  useEffect(() => {
+    if (!intent || (!intent.table && intent.value !== 'add') || !required || held || !canWrite || attempted.current === intent.seq) return
+    attempted.current = intent.seq
+    void acquire()
+  })
   const release = () => { if (entityId) void store.locks.release(entityId).then(() => store.versions.bump(['outline'])) }
   // on a canvas the lock is one control of the near toolbar: take it, or see who has it and give it back
   const lockItems: ToolbarItem[] | null = !entity || !required ? null : held
@@ -122,23 +131,9 @@ export function LockScope({ entity, onAcquired, children }: { entity: EntityEnve
 
 // ---- table (the editor of a TableSource, with or without a Block)
 
-/** The table editor: through a table-view Cell (saved view configuration) or the source itself (data-source view). */
-export function TableEditor({ cellId, sourceId, source, readOnly, compact }: { cellId?: string; sourceId: string; source: EntityEnvelope | undefined; readOnly: boolean; compact?: boolean }) {
-  const ui = useWorkspaceUi()
-  const access = useWriteAccess(source)
-  const readOnlyNow = useDirectReadOnly()
-  const lockBlocks = (access.required && !access.held) || readOnlyNow
-  return (
-    <LockScope entity={readOnly ? undefined : source}>
-      <TableViewCell cellId={cellId} sourceId={cellId ? undefined : sourceId} readOnly={readOnly || lockBlocks} compact={compact} annotations={ui.annotations}
-        onAnnotate={readOnly ? undefined : ui.annotate ?? undefined} onActivateAnnotation={ui.setActiveAnnotation} />
-    </LockScope>
-  )
-}
-
 // ---- rich text
 
-export function RichTextCell({ entity, entityId, renderEmbed, intentKey }: { entity: EntityEnvelope | undefined; entityId: string; renderEmbed: (reference: Reference) => ReactNode; intentKey?: string }) {
+export function RichTextCell({ entity, entityId, renderEmbed, intentKey, placeholder }: { entity: EntityEnvelope | undefined; entityId: string; renderEmbed: (reference: Reference) => ReactNode; intentKey?: string; placeholder?: string }) {
   const ui = useWorkspaceUi()
   const access = useWriteAccess(entity)
   const collabRef = useRef<RichTextCollab | null>(null)
@@ -158,12 +153,13 @@ export function RichTextCell({ entity, entityId, renderEmbed, intentKey }: { ent
         onAnnotate={ui.annotate ?? undefined}
         onCollab={onCollab}
         intentKey={intentKey}
+        placeholder={placeholder}
       />
     </LockScope>
   )
 }
 
-// ---- record (design §3.2)
+// ---- record (design §3.2): the table's record form (UI 框架 PRD §7.5), each property its own version cell
 
 export function RecordCell({ entityId, entity, readOnly }: { entityId: string; entity: EntityEnvelope | undefined; readOnly: boolean }) {
   const { t } = useAiwsText()
@@ -175,56 +171,18 @@ export function RecordCell({ entityId, entity, readOnly }: { entityId: string; e
   if (record.error && !record.data) return <div className="aiws-error" role="alert">{t('aiworkspace.blocks.record.readFailed', { error: record.error })}</div>
   if (!record.data) return <div className="aiws-muted">{t('aiworkspace.blocks.loading')}</div>
   const content = record.data.content
-  return (
-    <table className="aiws-record" data-testid={`aiws-record-${entityId}`}>
-      <tbody>
-        {content.schema.properties.map((prop) => (
-          <RecordProp key={prop.key} entityId={entityId} prop={prop} value={content.props[prop.key]} rev={content.key_revs[`p:${prop.key}`] ?? 0} editable={!readOnly && access.editable} />
-        ))}
-      </tbody>
-    </table>
-  )
-}
-
-function RecordProp({ entityId, prop, value, rev, editable }: { entityId: string; prop: RecordPropDef; value: Json | undefined; rev: number; editable: boolean }) {
-  const { t } = useAiwsText()
-  const store = useStore()
-  const editId = `key:${entityId}:p:${prop.key}`
-  const entry = useEdit(editId)
-  const [editing, setEditing] = useState<{ baseRev: number; text?: string } | null>(null)
-  const pending = entry && entry.state !== 'committed' && entry.hasMine
-  const write = (input: Input, baseRev: number) => store.submit({
-    editId, label: `${prop.name}`, mine: input === UNSET ? null : input, hasMine: true,
+  const editable = !readOnly && access.editable
+  const fields: FormField[] = content.schema.properties.map((prop) => ({
+    id: prop.key, name: prop.name, def: prop, value: content.props[prop.key], rev: content.key_revs[`p:${prop.key}`] ?? 0,
+    editId: `key:${entityId}:p:${prop.key}`, locked: editable ? null : '', testId: `aiws-prop-${prop.key}`,
+  }))
+  const write = (field: FormField, input: Input, baseRev: number) => store.submit({
+    editId: field.editId, label: field.name, mine: input === UNSET ? null : input, hasMine: true,
     operations: [input === UNSET
-      ? { op: 'entity.unset_keys', entity_id: entityId, keys: [{ key: `p:${prop.key}`, expect: { rev: baseRev } }] }
-      : { op: 'entity.set_keys', entity_id: entityId, keys: [{ key: `p:${prop.key}`, value: input, expect: { rev: baseRev } }] }],
+      ? { op: 'entity.unset_keys', entity_id: entityId, keys: [{ key: `p:${field.id}`, expect: { rev: baseRev } }] }
+      : { op: 'entity.set_keys', entity_id: entityId, keys: [{ key: `p:${field.id}`, value: input, expect: { rev: baseRev } }] }],
   })
-  const shown = pending ? (entry.mine === null ? '' : formatValue(prop, entry.mine)) : formatValue(prop, value)
-  return (
-    <tr data-testid={`aiws-prop-${prop.key}`} data-state={entry?.state ?? 'clean'}>
-      <th scope="row">{prop.name}{prop.required ? ' *' : ''}</th>
-      <td>
-        {editing ? (
-          <ValueEditor def={prop} value={value} initialText={editing.text} ariaLabel={prop.name} onCancel={() => setEditing(null)}
-            onCommit={(input) => { setEditing(null); void write(input, editing.baseRev) }} />
-        ) : (
-          <button type="button" className="aiws-cell-value" disabled={!editable} onClick={() => setEditing({ baseRev: rev })}>{shown || <span className="aiws-muted">{t('aiworkspace.blocks.value.unset')}</span>}</button>
-        )}
-        {entry && !editing && <span className={`aiws-state aiws-state-${entry.state}`} data-testid="aiws-edit-state" title={entry.detail}>{EDIT_STATE_LABEL[entry.state]}</span>}
-        {entry && entry.state === 'needs_attention' && !editing && (
-          <ConflictBox
-            store={store}
-            editId={editId}
-            theirs={entry.hasTheirs ? formatValue(prop, entry.theirs) || t('aiworkspace.blocks.value.unset') : null}
-            mine={entry.hasMine ? (entry.mine === null ? t('aiworkspace.blocks.value.cleared') : formatValue(prop, entry.mine ?? undefined)) : null}
-            detail={entry.detail ?? ''}
-            onKeepMine={entry.hasMine && entry.currentRev !== undefined ? () => { void write(entry.mine === null ? UNSET : (entry.mine as Json), entry.currentRev ?? 0) } : undefined}
-            onEditAgain={entry.hasMine ? () => setEditing({ baseRev: entry.currentRev ?? rev, text: entry.mine === null || typeof entry.mine === 'object' ? '' : String(entry.mine) }) : undefined}
-          />
-        )}
-      </td>
-    </tr>
-  )
+  return <RecordForm fields={fields} write={write} testId={`aiws-record-${entityId}`} />
 }
 
 // ---- asset (design §3.6)
@@ -236,10 +194,11 @@ const AVAILABILITY_TEXT: Record<string, string> = { available: 'aiworkspace.bloc
 export function AssetCell({ entityId, fit, readOnly, bare = false, media }: {
   entityId: string; fit: 'contain' | 'cover'; readOnly: boolean; bare?: boolean
   /** The Block showing the asset and how it was mounted (see `AssetMedia`). */
-  media?: Omit<AssetMediaProps, 'asset' | 'fit'>
+  media?: Omit<AssetMediaProps, 'asset' | 'fit' | 'natural'>
 }) {
   const { t } = useAiwsText()
   const store = useStore()
+  const pickFile = useFilePicker((message) => store.notify('error', message))
   const version = useVersion(`e:${entityId}`)
   const load = useCallback(() => store.session.read<AssetContent>(entityId), [store, entityId])
   const asset = useLoad<ReadOk<AssetContent>>(load, version)
@@ -258,16 +217,15 @@ export function AssetCell({ entityId, fit, readOnly, bare = false, media }: {
     <div className="aiws-asset" data-testid={`aiws-asset-${entityId}`} data-availability={availability}>
       {availability !== 'available' ? (
         <div className="aiws-asset-placeholder">{t('aiworkspace.blocks.asset.unavailable', { reason: availabilityText ?? '' })}</div>
-      ) : <AssetMedia asset={asset.data} fit={fit} cellId={media?.cellId ?? null} activated={media?.activated} onActivate={media?.onActivate} onDone={media?.onDone} />}
+      ) : <AssetMedia asset={asset.data} fit={fit} cellId={media?.cellId ?? null} activated={media?.activated} onActivate={media?.onActivate} onDone={media?.onDone} print={media?.print}
+        stage={media?.stage} natural={!bare && !media?.stage} />}
       {!bare && <div className="aiws-asset-meta">
         <span>{payload.file_name ?? entityId}</span>
         <span>{payload.media_type}</span>
         {typeof payload.size === 'number' && <span>{t('aiworkspace.blocks.asset.bytes', { count: payload.size })}</span>}
         <span className={`aiws-chip ${availability === 'available' ? '' : 'aiws-chip-warn'}`} data-testid="aiws-asset-availability">{availabilityText}</span>
         {canReplace && (
-          <label className="aiws-link">{t('aiworkspace.blocks.asset.replaceEllipsis')}
-            <input type="file" hidden accept={replaceAccept(payload)} onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ''; if (file) void replace(file) }} />
-          </label>
+          <button type="button" className="aiws-link" data-testid="aiws-asset-replace-file" onClick={() => { void pickFile.file(replaceAccept(payload)).then((file) => { if (file) void replace(file) }) }}>{t('aiworkspace.blocks.asset.replaceEllipsis')}</button>
         )}
         {uploading && <span>{uploading}</span>}
       </div>}
@@ -278,19 +236,10 @@ export function AssetCell({ entityId, fit, readOnly, bare = false, media }: {
 
 // ---- note (an annotation's body; free notes have no target)
 
-/** The replies of a note: annotations targeting it (标准对象的交互改进 §7.3). */
-export function NoteReplies({ noteId }: { noteId: string }) {
-  const { t } = useAiwsText()
-  const ui = useWorkspaceUi()
-  const count = ui.annotations.filter((mark) => mark.payload.target?.entity_id === noteId).length
-  if (count === 0) return null
-  return <button type="button" className="aiws-note-replies" data-testid={`aiws-note-replies-${noteId}`} onClick={() => ui.showAnnotations(noteId)}>{t('aiworkspace.blocks.note.replies', { count })}</button>
-}
-
 /** `startEditing`: opened by an explicit activation on the canvas (a new note included), so the text box opens at once.
  * `intentKey`: the canvas Block, whose "type this" arrives as the first characters. On a canvas the note stays the same
  * sheet while editing: no frame, no status row; the save state is a dot in the corner (§4.1, §4.4). */
-export function NoteEditor({ entityId, entity, readOnly, startEditing = false, intentKey }: { entityId: string; entity: EntityEnvelope | undefined; readOnly: boolean; startEditing?: boolean; intentKey?: string }) {
+export function NoteEditor({ entityId, entity, readOnly, startEditing = false, intentKey, free, rotated }: { free?: boolean; rotated?: boolean; entityId: string; entity: EntityEnvelope | undefined; readOnly: boolean; startEditing?: boolean; intentKey?: string }) {
   const { t } = useAiwsText()
   const store = useStore()
   const version = useVersion(`e:${entityId}`)
@@ -309,7 +258,7 @@ export function NoteEditor({ entityId, entity, readOnly, startEditing = false, i
   // characters typed on the canvas while the note was only selected arrive as an intent
   const intent = useIntent(intentKey ?? '')
   const [intentSeen, setIntentSeen] = useState(0)
-  useEffect(() => { if (intent && intentKey && intent.seq === intentSeen) consumeIntent(intentKey, intent) }, [intent, intentKey, intentSeen])
+  useEffect(() => { if (intent && intentKey && intent.seq === intentSeen) consumeIntent(store, intentKey, intent) }, [store, intent, intentKey, intentSeen])
   if (note.error && !note.data) return <div className="aiws-error" role="alert">{t('aiworkspace.blocks.note.readFailed', { error: note.error })}</div>
   if (!note.data) return <div className="aiws-muted">{t('aiworkspace.blocks.loading')}</div>
   const payload = note.data.content.payload
@@ -319,8 +268,8 @@ export function NoteEditor({ entityId, entity, readOnly, startEditing = false, i
   if (intent && intent.seq !== intentSeen) setIntentSeen(intent.seq)
   if (startEditing && editable && !started) {
     setStarted(true)
-    setText(payload.body + typed)
-  } else if (typed && editable) setText((text ?? payload.body) + typed)
+    setText((payload.body ?? '') + typed)
+  } else if (typed && editable) setText((text ?? payload.body ?? '') + typed)
   const save = () => {
     if (text === null || text === payload.body) { setText(null); clearDraft(store, entityId, 'body'); return }
     void submitDraft(store, entityId, 'body', text, {
@@ -330,6 +279,9 @@ export function NoteEditor({ entityId, entity, readOnly, startEditing = false, i
     setText(null)
   }
   const size = typeof payload.style?.size === 'string' ? payload.style.size : 'm'
+  if (intentKey && text === null) return <NoteCard note={markOf(note.data)} free={free} rotated={rotated} onEdit={editable ? () => setText(payload.body ?? '') : undefined}>
+    {entry && entry.state !== 'committed' && <span className="aiws-note-dot" data-testid="aiws-edit-state" data-state={entry.state} title={EDIT_STATE_LABEL[entry.state]} />}
+  </NoteCard>
   const onCanvas = intentKey !== undefined
   return (
     <div className="aiws-note" data-testid={`aiws-note-${entityId}`} data-size={size} style={{ background: typeof payload.style?.color === 'string' ? payload.style.color : undefined }}>
@@ -342,13 +294,12 @@ export function NoteEditor({ entityId, entity, readOnly, startEditing = false, i
       )}
       {onCanvas ? (
         <>
-          <NoteReplies noteId={entityId} />
           {authorLabel(payload) && <span className="aiws-note-author">{authorLabel(payload)}</span>}
           {entry && entry.state !== 'committed' && <span className="aiws-note-dot" data-testid="aiws-edit-state" data-state={entry.state} title={EDIT_STATE_LABEL[entry.state]} />}
         </>
       ) : (
         <div className="aiws-note-meta">
-          {payload.target && <span title={t('aiworkspace.blocks.note.attached')}>📎 {payload.target.entity_id}</span>}
+          {payload.target && <span className="aiws-note-attached" title={t('aiworkspace.blocks.note.attached')}><Paperclip size={12} aria-hidden="true" />{payload.target.entity_id}</span>}
           {authorLabel(payload) && <span>{authorLabel(payload)}</span>}
           {entry && <span className={`aiws-state aiws-state-${entry.state}`} data-testid="aiws-edit-state">{EDIT_STATE_LABEL[entry.state]}</span>}
           {editable && text === null && <button type="button" className="aiws-link" onClick={() => setText(payload.body)}>{t('aiworkspace.common.edit')}</button>}

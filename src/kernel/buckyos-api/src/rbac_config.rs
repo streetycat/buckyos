@@ -25,7 +25,7 @@ m = (g(r.sub, p.sub) || r.sub == p.sub) && ((r.sub == keyGet3(r.obj, p.obj, p.su
 ## user groups:
 ### device group
 - ood(含gateway) 全部权限
-- node 标准的运行服务的节点，只有访问自己设备配置的权限
+- node 标准的运行服务的节点，只有访问自己设备配置的权限；另可读 Repo 上架的包（repo-service 的 packages 桶，节点经 `serve` 取扩展工具包）
 - client 一般权限等于其device owner
 - sensor
 
@@ -89,6 +89,37 @@ pub const DEFAULT_RBAC_POLICY: &str = r#"
 p, agent_read_only, obj://config/users/{user}/settings,all,deny
 p, agent_read_only, obj://config/users/{user}/agents/{agent}/key,all,deny
 p, agent_read_only, obj://config/security/*,all,deny
+# Control Panel checks the caller and the expected revision before writing these facts as the service.
+p, system:control-panel, obj://config/services/control_panel/owner_(?:operations|records|shares)(?:/.*)?,all,allow
+p, system:control-panel, obj://config/users/{user}/(?:resource_bindings|object_aliases)(?:/.*)?,all,allow
+# The reservation proves ownership of an Agent DID. The runtime binding and its enabled flag are checked on each request.
+p, system:aiworkspace, obj://config/services/control_panel/agent_names/{id},^read$,allow
+p, system:aiworkspace, obj://config/users/{user}/agents,^read$,allow
+p, system:aiworkspace, obj://config/users/{user}/agents/{agent}/(?:spec|settings),^read$,allow
+p, app, obj://config/services/control_panel/owner_(?:operations|records|shares)(?:/.*)?,all,deny
+p, app, obj://config/users/{user}/resource_bindings(?:/.*)?,all,deny
+p, app, obj://config/users/{user}/object_aliases(?:/.*)?,^(?:write|update|create|delete)$,deny
+p, agent_read_only, obj://config/services/control_panel/owner_(?:operations|records|shares)(?:/.*)?,all,deny
+p, agent_read_only, obj://config/users/{user}/resource_bindings(?:/.*)?,all,deny
+p, agent_read_only, obj://config/users/{user}/object_aliases(?:/.*)?,^(?:write|update|create|delete)$,deny
+p, agent_read_write, obj://config/services/control_panel/owner_(?:operations|records|shares)(?:/.*)?,all,deny
+p, agent_read_write, obj://config/users/{user}/resource_bindings(?:/.*)?,all,deny
+p, agent_read_write, obj://config/users/{user}/object_aliases(?:/.*)?,^(?:write|update|create|delete)$,deny
+p, frame, obj://config/services/control_panel/owner_(?:operations|records|shares)(?:/.*)?,all,deny
+p, frame, obj://config/users/{user}/resource_bindings(?:/.*)?,all,deny
+p, frame, obj://config/users/{user}/object_aliases(?:/.*)?,^(?:write|update|create|delete)$,deny
+p, system, obj://config/services/control_panel/owner_(?:operations|records|shares)(?:/.*)?,all,deny
+p, system, obj://config/users/{user}/resource_bindings(?:/.*)?,all,deny
+p, system, obj://config/users/{user}/object_aliases(?:/.*)?,^(?:write|update|create|delete)$,deny
+p, kernel, obj://config/services/control_panel/owner_(?:operations|records|shares)(?:/.*)?,all,deny
+p, kernel, obj://config/users/{user}/resource_bindings(?:/.*)?,all,deny
+p, kernel, obj://config/users/{user}/object_aliases(?:/.*)?,^(?:write|update|create|delete)$,deny
+p, users, obj://config/services/control_panel/owner_(?:operations|records|shares)(?:/.*)?,all,deny
+p, users, obj://config/users/{user}/resource_bindings(?:/.*)?,all,deny
+p, users, obj://config/users/{user}/object_aliases(?:/.*)?,^(?:write|update|create|delete)$,deny
+p, admin, obj://config/services/control_panel/owner_(?:operations|records|shares)(?:/.*)?,all,deny
+p, admin, obj://config/users/{user}/resource_bindings(?:/.*)?,all,deny
+p, admin, obj://config/users/{user}/object_aliases(?:/.*)?,^(?:write|update|create|delete)$,deny
 p, agent_read_write, obj://*, all,allow
 p, agent_read_only, obj://*, ^(read|list|query|subscribe)$,allow
 p, system:scheduler, obj://config/system/content_registry,all,allow
@@ -117,8 +148,13 @@ p, frame, obj://config/services/{service}/info,read,allow
 p, frame, obj://config/users*,read,allow
 
 p, app, obj://config/system/content_registry,read,allow
+p, app, obj://config/system/publisher_trust,read,allow
+p, app, obj://config/users/{user}/object_aliases(?:/.*)?,^read$,allow
+p, users, obj://config/users/{users}/object_aliases(?:/.*)?,^read$,allow
+p, admin, obj://config/users/{admin}/object_aliases(?:/.*)?,^read$,allow
 p, app, obj://config/users/{user}/content_defaults,read,allow
 p, users, obj://config/system/content_registry,read,allow
+p, users, obj://config/system/publisher_trust,read,allow
 p, users, obj://config/users/{users}/content_defaults,read|write,allow
 p, admin, obj://config/users/{admin}/content_defaults,read|write,allow
 p, app, obj://config/users/{user}/content_defaults,write,deny
@@ -151,7 +187,12 @@ p, admin,obj://config/users/{admin}/apps/{app}/{key},read|write,allow
 p, admin,obj://config/users/{admin}/agents,list|query,allow
 p, admin,obj://config/users/{admin}/agents/{agent}/{key},read|write,allow
 p, admin,obj://config/services/aicc/settings,read|write,allow
-p, admin,obj://config/services/aicc/driver_metadata_update,read|write,allow
+p, admin,obj://config/system/publisher_trust,read|write,allow
+p, admin,obj://config/system/config_feed/sources,read|write,allow
+# AICC Credit recharge and adjustment. A payment gateway gets its own line in
+# the policy tail (`p, app:<gateway>,obj://aicc/credit/recharge,write,allow`);
+# being an App of an administrator is not enough.
+p, admin,obj://aicc/credit/recharge,write,allow
 p, admin,obj://config/services/msg-center/settings,read|write,allow
 p, admin,obj://config/services/{service}/instances/{node},write,allow
 p, admin,obj://config/services/*,read,allow
@@ -206,6 +247,7 @@ p, frame,obj://msg-center/notify,read|write,allow
 # Resource services ask whether a DID is in an owner's contact group
 # (contact.check_membership, projection included).
 p, system:aiworkspace,obj://msg-center/contact_membership,read,allow
+p, system:aiworkspace,obj://msg-center/owners/{owner}/contacts,^read$,allow
 # Wish runs call AICC on behalf of the workspace owner or the triggering user.
 p, system:aiworkspace,obj://aicc/on_behalf_of,write,allow
 p, system:homestation,obj://msg-center/contact_membership,read,allow
@@ -218,7 +260,7 @@ p, agent,obj://msg-center/objects,read,allow
 p, agent,obj://msg-center/group_inbox/*,read,allow
 p, agent,obj://msg-center/notify,read|write,allow
 
-# Service object roots (doc/key url.md §4.1). Per-object owner, share and public
+# Service object roots (design/key url.md §4.1). Per-object owner, share and public
 # rules stay with each service after this coarse layer.
 p, users, obj://aiworkspace/*, read|list|query|subscribe|write|create, allow
 p, admin, obj://aiworkspace/*, read|list|query|subscribe|write|create, allow
@@ -234,7 +276,7 @@ p, users, obj://opendan, read|list|query, allow
 p, admin, obj://opendan, read|list|query, allow
 p, agent, obj://opendan, read|list|query, allow
 
-# Zone default device (doc/key url.md §3).
+# Zone default device (design/key url.md §3).
 p, users, obj://config/system/default_device, read, allow
 p, app, obj://config/system/default_device, read, allow
 p, agent, obj://config/system/default_device, read, allow
@@ -251,10 +293,16 @@ p, app, obj://bucket/user/{app}/*, list|read|create|write|delete|manage, allow
 p, agent_read_only, obj://bucket/user/{agent_read_only}/*, list|read|create|write, allow
 p, frame, obj://bucket/user/{frame}/*, all, allow
 p, frame, obj://bucket/zone/{frame}/*, all, allow
+# A Zone node fetches what the Repo publishes (extension packages): repo-service's
+# `serve` checks this before granting the node exactly that package's objects.
+p, node, obj://bucket/zone/repo-service/_/packages/*, ^read$, allow
 
 p, frame, obj://ndm/uploads, write, allow
 p, frame, obj://ndm/objects, read, allow
 p, frame, obj://ndm/retain, write, allow
+# A service that authorizes a read by its own context (a message, a post) hands that
+# object to the reader: holdings only, not obj://ndm/manage.
+p, frame, obj://ndm/grant, write, allow
 p, admin, obj://ndm/uploads, write, allow
 p, admin, obj://ndm/objects, read, allow
 p, admin, obj://ndm/retain, write, allow
@@ -262,6 +310,13 @@ p, admin, obj://ndm/manage, write, allow
 p, users, obj://ndm/uploads, write, allow
 p, app, obj://ndm/uploads, write, allow
 p, agent, obj://ndm/objects, read, allow
+# Public /ndn/ entries (bucket design §4.6.5): only a system service may publish,
+# on behalf of someone it names; apps may ask to cache what is already public.
+p, frame, obj://ndm/public, write, allow
+p, frame, obj://ndm/public_cache, write, allow
+p, app, obj://ndm/public_cache, write, allow
+p, users, obj://ndm/public_cache, write, allow
+p, admin, obj://ndm/public_cache, write, allow
 
 g, system:node-daemon, kernel
 g, system:scheduler, kernel
@@ -273,6 +328,7 @@ g, system:buckycli, kernel
 g, system:task-manager, system
 g, system:kmsg, system
 g, system:control-panel, system
+g, system:local-models, system
 
 g, system:repo-service, frame
 g, system:aicc, frame
@@ -439,6 +495,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn owner_resource_control_state_requires_the_control_panel_service() {
+        let _guard = TEST_LOCK.lock().await;
+        let config = build_current_rbac_config(Some(
+            "g, alice, admin\ng, eve, users\ng, ood1, ood\ng, app:writer, agent_read_write\ng, app:reader, agent_read_only\ng, app:reader, app",
+        ));
+        rbac::create_enforcer(&config.model, &config.policy).await.unwrap();
+        for key in ["services/control_panel/owner_operations", "services/control_panel/owner_records/r",
+                    "services/control_panel/owner_shares/s", "users/alice/resource_bindings", "users/alice/resource_bindings/calendar"] {
+            let url = format!("obj://config/{key}");
+            for op in ["read", "list", "create", "write", "update", "delete"] {
+                assert!(rbac::enforce("ood1", "system:control-panel", &url, op, None).await, "{key} {op}");
+                for app in ["app:reader", "app:writer", "system:buckycli", "system:aiworkspace"] {
+                    assert!(!rbac::enforce("alice", app, &url, op, None).await, "{app} {key} {op}");
+                    assert!(!rbac::enforce("ood1", app, &url, op, None).await, "{app} {key} {op}");
+                }
+            }
+        }
+        let alias = "obj://config/users/alice/object_aliases/owner.cal";
+        for app in ["app:reader", "app:writer"] {
+            assert!(rbac::enforce("alice", app, alias, "read", None).await);
+            assert!(!rbac::enforce("eve", app, alias, "read", None).await);
+            for op in ["create", "update", "write", "delete"] {
+                assert!(!rbac::enforce("alice", app, alias, op, None).await);
+                assert!(rbac::enforce("ood1", "system:control-panel", alias, op, None).await);
+            }
+        }
+        for key in ["services/control_panel/agent_names/demo", "users/alice/agents", "users/alice/agents/demo/settings", "users/alice/agents/demo/spec"] {
+            let url = format!("obj://config/{key}");
+            assert!(rbac::enforce("ood1", "system:aiworkspace", &url, "read", None).await, "{key}");
+            assert!(!rbac::enforce("ood1", "system:aiworkspace", &url, "write", None).await, "{key}");
+        }
+    }
+
+    #[tokio::test]
     async fn an_app_may_notify_its_user_but_not_read_the_mailbox() {
         let _guard = TEST_LOCK.lock().await;
         let config =
@@ -451,6 +541,7 @@ mod tests {
         assert!(rbac::enforce("alice", "app:notes", notify, "read", None).await);
         assert!(rbac::enforce("alice", "system:control-panel", notify, "read", None).await);
         assert!(rbac::enforce("ood1", "system:aiworkspace", notify, "write", None).await);
+        assert!(rbac::enforce("alice", "system:control-panel", "obj://msg-center/owners/did:bns:alice", "read", None).await);
         assert!(
             !rbac::enforce(
                 "alice",
@@ -607,6 +698,45 @@ p, app:session-ui,obj://msg-center/inbox/did:bns:alice/session-a,read|write,allo
     }
 
     #[tokio::test]
+    async fn a_node_reads_the_repo_packages_and_nothing_else() {
+        let _guard = TEST_LOCK.lock().await;
+        let config = build_current_rbac_config(Some("g, ood1, ood\ng, node1, node\ng, alice, users\ng, app:notes, app"));
+        rbac::create_enforcer(&config.model, &config.policy).await.unwrap();
+        let package = "obj://bucket/zone/repo-service/_/packages/ext-core.pikg/1.3.3";
+        assert!(rbac::enforce("node1", "system:node-daemon", package, "read", None).await);
+        assert!(rbac::enforce("ood1", "system:node-daemon", package, "read", None).await);
+        for action in ["write", "create", "delete", "list", "manage", "read-write"] {
+            assert!(!rbac::enforce("node1", "system:node-daemon", package, action, None).await, "{action}");
+        }
+        for resource in [
+            "obj://ndm/objects",
+            "obj://bucket/zone/repo-service/_/other/x",
+            "obj://bucket/zone/aicc/_/packages/x",
+            "obj://bucket/user/notes/alice/files/a",
+            "obj://config/users/alice/settings",
+            "obj://msg-center/objects",
+        ] {
+            assert!(!rbac::enforce("node1", "system:node-daemon", resource, "read", None).await, "{resource}");
+        }
+        assert!(!rbac::enforce("alice", "app:notes", package, "read", None).await);
+        assert!(!rbac::enforce("node1", "app:notes", package, "read", None).await);
+    }
+
+    /// Settings > Storage lists the services' zone buckets (msg-center's messages and attachments)
+    /// for an admin from Control Panel; a plain user sees only their own.
+    #[tokio::test]
+    async fn an_admin_lists_the_zone_buckets_from_control_panel() {
+        let _guard = TEST_LOCK.lock().await;
+        let config = build_current_rbac_config(Some("g, root_user, admin\ng, alice, users"));
+        rbac::create_enforcer(&config.model, &config.policy).await.unwrap();
+        for bucket in ["obj://bucket/zone/msg-center/_/messages/", "obj://bucket/zone/msg-center/_/attachments/"] {
+            assert!(rbac::enforce("root_user", "system:control-panel", bucket, "list", None).await, "{bucket}");
+            assert!(!rbac::enforce("root_user", "system:control-panel", bucket, "delete", None).await, "{bucket}");
+            assert!(!rbac::enforce("alice", "system:control-panel", bucket, "list", None).await, "{bucket}");
+        }
+    }
+
+    #[tokio::test]
     async fn homestation_reads_owner_contacts_only() {
         let _guard = TEST_LOCK.lock().await;
         let config = build_current_rbac_config(Some("g, ood1, ood"));
@@ -620,6 +750,17 @@ p, app:session-ui,obj://msg-center/inbox/did:bns:alice/session-a,read|write,allo
         assert!(rbac::enforce("ood1", "system:homestation", &owner, "read", None).await);
         assert!(!rbac::enforce("ood1", "system:homestation", &owner, "write", None).await);
         assert!(!rbac::enforce("ood1", "system:aiworkspace", &owner, "read", None).await);
+        for did in ["did:bns:alice", "did:bns:bob"] {
+            let mailbox = crate::MailboxAddress::new(name_lib::DID::from_str(did).unwrap(), None).unwrap();
+            assert!(rbac::enforce("ood1", "system:aiworkspace", &mailbox.contacts_resource(), "read", None).await);
+            for action in ["write", "list", "query", "delete", "read-write"] {
+                assert!(!rbac::enforce("ood1", "system:aiworkspace", &mailbox.contacts_resource(), action, None).await);
+            }
+            for suffix in ["sessions", "contacts/did:bns:carol", "nested/contacts", "contacts-extra"] {
+                let resource = format!("{}/{suffix}", mailbox.owner_resource());
+                assert!(!rbac::enforce("ood1", "system:aiworkspace", &resource, "read", None).await);
+            }
+        }
         let own_tags = format!("{}homestation", crate::CONTACT_TAGS_RBAC_RESOURCE_PREFIX);
         let other_tags = format!("{}aiworkspace", crate::CONTACT_TAGS_RBAC_RESOURCE_PREFIX);
         assert!(rbac::enforce("ood1", "system:homestation", &own_tags, "write", None).await);
@@ -1000,12 +1141,33 @@ g, did:bns:jarvis, agent
             rbac::enforce(
                 "alice",
                 "system:control-panel",
-                "obj://config/services/aicc/driver_metadata_update",
+                "obj://config/system/publisher_trust",
                 "write",
                 None,
             )
             .await
         );
+        assert!(
+            rbac::enforce(
+                "alice",
+                "system:control-panel",
+                "obj://config/system/config_feed/sources",
+                "write",
+                None,
+            )
+            .await
+        );
+        assert!(
+            !rbac::enforce(
+                "bob",
+                "system:control-panel",
+                "obj://config/system/publisher_trust",
+                "write",
+                None,
+            )
+            .await
+        );
+
         assert!(
             !rbac::enforce(
                 "bob",
@@ -1056,6 +1218,29 @@ g, did:bns:jarvis, agent
             )
             .await
         );
+    }
+
+    #[tokio::test]
+    async fn aicc_credit_recharge_needs_admin_and_an_explicit_gateway_grant() {
+        let _guard = TEST_LOCK.lock().await;
+
+        let policy_tail = r#"
+g, alice, admin
+g, bob, users
+g, app:writer, app
+g, app:paygate, app
+p, app:paygate,obj://aicc/credit/recharge,write,allow
+"#;
+        let config = build_current_rbac_config(Some(policy_tail));
+        rbac::create_enforcer(&config.model, &config.policy)
+            .await
+            .unwrap();
+        let recharge = "obj://aicc/credit/recharge";
+        assert!(rbac::enforce("alice", "system:control-panel", recharge, "write", None).await);
+        assert!(!rbac::enforce("bob", "system:control-panel", recharge, "write", None).await);
+        assert!(!rbac::enforce("alice", "app:writer", recharge, "write", None).await);
+        assert!(rbac::enforce("alice", "app:paygate", recharge, "write", None).await);
+        assert!(!rbac::enforce("bob", "app:paygate", recharge, "write", None).await);
     }
 
     #[tokio::test]
@@ -1560,6 +1745,9 @@ g, app:gallery, app
         let registry = "obj://config/system/content_registry";
         let defaults = "obj://config/users/alice/content_defaults";
         assert!(rbac::enforce("alice", "app:editor", registry, "read", None).await);
+        let trust = "obj://config/system/publisher_trust";
+        assert!(rbac::enforce("alice", "app:editor", trust, "read", None).await);
+        assert!(!rbac::enforce("alice", "app:editor", trust, "write", None).await);
         assert!(rbac::enforce("alice", "system:control-panel", defaults, "write", None).await);
         assert!(!rbac::enforce("alice", "app:editor", defaults, "write", None).await);
         assert!(

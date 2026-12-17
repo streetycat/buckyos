@@ -17,6 +17,70 @@ pnpm run build
 
 真实 Zone 开发代理由 [vite.config.ts](vite.config.ts) 的 `VITE_ZONE_PROXY`、`VITE_ZONE_HOST` 和 `VITE_ZONE_PROXY_IP` 控制，需关闭 Mock runtime。AI Workspace 的独立后台使用自己的 `AIWS_BACKEND` 与显式 dev override，详见 [AI Workspace README](src/app/aiworkspace/README.md)。HomeStation 的独立后台使用 `HS_BACKEND`。
 
+## 手机上的标题行与底部 Tab
+
+手机（壳的 `formFactor === 'mobile'`，即 `max-width: 768px`）上一屏只有一条标题行，由宿主画：浏览器里是 Desktop 的移动壳（`src/desktop/MobileAppHeader.tsx`，窗口用 `MobileWindowSheet`，独立页用 `StandalonePage`），BuckyOS 客户端里是它的移动容器。规格与决定见 [移动版 App Frame TODO](../../../proposals/mobile-app-frame/TODO.md) §2–§4。App 不在自己的内容里画顶部标题条或工具条，而用下面的接口把内容交给宿主；这是进程内 App 接入手机标题行的唯一方式（iframe 与第三方 App 用 `buckyos/app-frame` 的 `setHeader`，见 websdk `SDK.md`“移动端的 Header”）。
+
+| 接口（`src/desktop/windows/MobileNavContext.tsx`） | 作用 |
+| --- | --- |
+| `useMobileHeader(state, onEvent)` | 当前窗口的标题、`subtitle`、`title_menu`（标题下拉）、`list`（列表按钮）、`search`、`second_row`（`tabs` / `path` / `address`）。`state` 是 `HeaderState`，传 `null` 取消；后挂载的登记覆盖它给出的字段；事件 `search`、`item`、`title`、`list`、`address` 交给登记了对应字段的那一次调用 |
+| `useWindowMenu(items, onSelect)` | “更多”菜单里 App 的部分（`HeaderMenuItem`，`icon` 用 `src/desktop/headerIcons.tsx` 里的名字）；宿主的系统项排在后面 |
+| `useMobileBackHandler(handler)` | 有可返回的页面时登记返回；没有时传 `null`。有登记时左上角显示返回，否则主窗口根页显示头像 |
+| `useAppScrollContainer(ref)` | 登记主滚动容器：全面屏的第二行、顶部渐隐与 `FloatingTabBar` 随它显隐；不登记时宿主跟随内容根元素里被滚动的那个纵向容器 |
+| `useFormFactor()`（`src/models/DesktopUIDataModel.ts`） | 手机 / 桌面由壳判定，App 不再用自己的断点决定“手机模式” |
+
+标题行类型由 `WindowManifest.mobileStatusBarMode` 决定：`immersive`（全面屏，缺省）浮在内容上，内容从屏幕顶边开始；`standard` 有整条底色，内容从它下方开始。宿主在内容根元素上写两个 CSS 变量，App 用它们留白：
+
+- `--buckyos-inset-top`：全面屏时标题行（含第二行）盖住的高度，标准类型为 `0`。`contentPadding: 'default'` 的 App 由宿主留好；`'none'` 的 App 自己给首屏顶部加 `padding-top: var(--buckyos-inset-top)`（滚动容器内部的留白，让内容滚到标题行下面）。
+- `--buckyos-inset-bottom`：底部浮层（`FloatingTabBar`）盖住的高度；没有浮层时为 `0`，窗口内容本身已在 safe area 之上。
+
+底部导航只能用 `src/components/FloatingTabBar.tsx`：浮动玻璃胶囊，内容向上滚动时隐藏、向下滚动或到顶/到底时出现，键盘打开时隐藏，并把自己需要的留白写进 `--buckyos-inset-bottom`。
+
+窗口对话框（`useWindowDialog`，`src/desktop/windows/dialogs.tsx`）在手机窗口里（`surface === 'mobile'` 且在窗口作用域内）：
+
+- `presentation: 'page'` 是窗口的二级页：标题行显示对话框标题，返回关闭它，正文在标题行与底部之间滚动；不在窗口里的手机页面是 sheet，电脑上是 modal。`auto` 在手机窗口里 `md` / `lg` 是二级页、`sm` 是卡片。表单、选择列表这类内容多的对话框用 `page`，确认框用卡片。
+- 任何对话框打开期间都接管标题行（`useMobileHeader` 的 `cover`）：二级页只显示它的标题，卡片和 sheet 保留页面的标题；页面的搜索、第二行、列表按钮和“更多”菜单项都不显示，不会从标题行再开出一个对话框。返回关闭对话框；正文用 `useWindowDialogBack` 登记自己的返回（`DialogFocus` 登记它的取消），不可关闭的对话框没有登记时返回什么都不做，不会退回下面的页面。有返回时客户端的底部 Tab 让开。
+- 卡片与 sheet 放在标题行和底部浮层之间（按 `--buckyos-inset-top` / `--buckyos-inset-bottom` 留白），不会被盖住。
+
+## 开源软件清单
+
+设置 → 通用 → 开源软件展示人工维护清单中的依赖版本、许可证标识、项目来源及随包提供的许可原文。清单位于 `public/open-source/`，按需使用 [`src/tools/generate_open_source.py`](../../tools/generate_open_source.py) 辅助生成，再由维护者核对、修订并提交。列表先合并同一仓库的组件及同名软件的多个版本，再按名称前缀、npm 命名空间及明确的软件系列归组，例如 `serde`、`react`、`tokio`、`proc-macro`。跨项目归组显示“系列”标记，每个项目只归入一个系列，避免桥接包把多个系列串成一个大组。点击分组后可搜索组件、逐项查看确切版本、来源及许可原文；主列表搜索组件名也能找到所属分组。名称归组不代表来自同一上游项目或使用同一许可证，不删减清单的原始软件包记录。
+
+`pnpm run build` 和系统构建均不生成或改写清单。Desktop 构建将当前 `public/open-source/` 内容作为静态资源复制到 `dist/`，系统构建再将 Web 产物汇总到 `rootfs/bin/control-panel/web/`。修改清单后需重新构建 Desktop 才会更新构建产物；`--skip-web` 或只选择 Rust 模块会保留已有 Web 产物。开源清单不进入 Desktop service worker 的预缓存。
+
+在本目录手动刷新完整清单：
+
+```bash
+pnpm run licenses:generate
+git diff -- public/open-source/
+```
+
+该命令等价于 `uv run python ../../tools/generate_open_source.py`。只刷新 Desktop 生产依赖（含传递依赖）与内置素材时，运行 `pnpm run licenses:generate --scope desktop --scope assets`，其他模块保留已有快照。脚本会重写所选范围的条目；人工核对依赖版本、许可原文、收录范围和已有修订，确认后再提交 `public/open-source/` 的改动。
+
+完整刷新需要 Rust/Cargo 及已准备的各 Web 模块、SDK 分发目录和扩展工具 payload。可加 `--offline` 使用 Cargo 本地缓存；`--fetch-metadata` 允许从 npm 官方 registry 或 Deno 上游补齐对应确切版本的许可证资料。未准备的模块会标为暂无资料，未声明许可证的条目不会猜测许可证。范围包括 Rust 服务依赖、多套 Web 界面和内置应用、SDK/CLI SBOM、可用扩展工具 payload 与素材，以及同级 `cyfs-gateway` 仓库的锁定依赖快照。网关独立构建，其条目始终标为快照，不代表已安装网关的版本核验；宿主操作系统、容器基础镜像及另行安装或运行时下载的组件未完整纳入。“清单范围”会显示收录状态，生成结果需经人工确认后作为维护版本使用。
+
+## 默认桌面
+
+新账号的 Desktop 文件夹（`/home/<user_id>/Desktop/`）只放一屏：便笺（Getting started）、时钟，以及 My Agent、MessageHub、Files、AI Workspace、Agent 浏览器五个快捷方式；系统安装设置声明的 App 快捷方式（Text Editor）由 Control Panel 写入，排在 Agent 浏览器后面。其它内置应用（AI Center、Settings、HomeStation、Users & Agents 等）在 All apps 里。手机上便笺横跨顶部（4×2），时钟在其下方，旁边是 My Agent 和 MessageHub；电脑上时钟和便笺在左列，快捷方式在右侧两行。种子和排列在 [desktopFolder.ts](src/models/desktopFolder.ts)；只影响新账号和没有保存过位置的设备。
+
+AI Workspace 仍是列表入口。桌面另外从 `ws.list` 和已加入的外区目录异步加载工作区，使用[共享的启动标识](src/shared/workspaceApps.ts)。例如本区 `ws_2612a0b3` 的快捷方式内容为 `{"app":"aiws-2612a0b3"}`，同号外区工作区使用 `{"app":"aiws-2612a0b3.other.example"}`。工作区只进入[运行时应用目录](src/models/workspaceDirectory.ts)，不写入默认桌面、AppService 或 `system-apps.json`。工作区条目沿用 AI Workspace 面板，每个本区工作区独占一个可复用的窗口。
+
+已经摆过的桌面用 **Settings → Appearance → Desktop → Restore default desktop**（中文：恢复默认桌面，确认后执行）回到默认排列：只换这台设备、这种形态（手机/电脑）的位置，补回删掉的默认项，账号自己加的快捷方式、小部件和文件都保留并排在默认项后面，打开的窗口不关。桌面为空时的“恢复默认”按钮做同一件事（`DesktopUIStore.restoreDefaults`）。
+
+便笺点一下就进入编辑，失去焦点（或页面被切到后台）时自动保存，没有保存按钮和字数提示；Control Panel 对单个 `.widget` 文件的 64 KiB 上限仍在，超出时保存失败并提示。
+
+## 桌面系统信息卡片
+
+系统信息卡片不在默认桌面上，从空白处菜单的“添加…”或 **Settings → Appearance → Desktop → Add system info to desktop**（中文：添加系统信息到桌面）添加。拖动标题可调整位置，右键菜单可移除。
+
+电脑端添加时，系统信息接在左侧已有小组件下方（时钟 → Getting started → 系统信息）。若下方空间已被占用或屏幕高度不足，则在后续页面的左侧空位放置；已有卡片继续使用保存的位置。靠左规则只用于首次自动放置：用右键菜单移到上一页 / 下一页时，与其它项目一样使用目标页的任意空位。手机端沿用原有网格分页。
+
+卡片显示系统版本、构建号、当前登录用户 ID、账号类型、Zone 名称和域名；详情包含 Zone DID、发布渠道和平台。身份来自当前 SDK 登录会话，版本来自 `system.buckyos_info.get`，Zone 来自 `zone.presentation.get`，不把 Zone 所有者当作当前用户，也不使用前端编译版本冒充运行系统版本。每分钟、页面重新可见及身份资料变更时刷新，也可手动刷新。读取失败的部分显示暂不可用，复制结果中对应部分为 `null`；复制只包含选定的诊断字段和采集时间，不包含会话令牌。
+
+添加操作通过现有 Desktop 文件接口保存 `{ "widget": "system-info" }` 描述文件到当前用户的 `/home/<user_id>/Desktop/`，位置沿用本设备的桌面布局保存机制。描述文件不保存用户或 Zone 身份。Desktop 文件夹的写入（添加、移除、便笺保存等）按发起顺序逐个执行，所以移除尚在保存时点“添加系统信息到桌面”，会等删除完成后再创建；任一写入失败时，等全部写入结束后再重新读取文件夹。实现入口为 [SystemInfoWidget.tsx](src/desktop/widgets/SystemInfoWidget.tsx)。这是 Desktop 内置小组件，需要更新 Desktop Web 产物，不是独立 App 安装包。
+
+浏览器回归用例位于 [system-info-widget.spec.ts](tests/e2e/pages/system-info-widget.spec.ts)，覆盖添加、重载、移除、移除尚在保存时恢复、跨页移动、同名文件、写入失败、多用户、部分服务失败、复制字段、中英文及窄屏/深色布局。它使用 Mock 数据；真实 Zone 试用时仍需核对管理员和普通用户的读取权限、版本与 Settings → General 一致、刷新后描述文件保留及另一台 Zone 显示自身信息。
+
 ## E2E 入口
 
 `pnpm run test:e2e` 仅使用默认配置、运行 `tests/e2e`。不同后台与环境需要明确选择配置：
@@ -26,7 +90,8 @@ pnpm run build
 | [playwright.config.ts](playwright.config.ts) | 默认 Desktop 页面；部分 spec 有独立夹具或真实环境跳过条件 |
 | [playwright.aicc.config.ts](playwright.aicc.config.ts) | AI Center 模型与路由的 Mock UI |
 | [playwright.aiworkspace.config.ts](playwright.aiworkspace.config.ts) | `tests/aiworkspace`：真实独立后台、静态身份、受控模型、离线生产构建 |
-| [playwright.aiworkspace.zone.config.ts](playwright.aiworkspace.zone.config.ts) | [AI Workspace Zone DV](../../../doc/testing/aiworkspace-zone.md)：真实登录、同 Zone 双用户、权限、持久化、幂等及手机视口 |
+| [playwright.pdf.config.ts](playwright.pdf.config.ts) | [PDF 保真回归](../../../design/testing/pdf-import-fidelity.md)：独立参考图、真实导入/后台、底图/图片/字符检查 |
+| [playwright.aiworkspace.zone.config.ts](playwright.aiworkspace.zone.config.ts) | [AI Workspace Zone DV](../../../design/testing/aiworkspace-zone.md)：真实登录、同 Zone 双用户、权限、持久化、幂等及手机视口 |
 | [playwright.homestation.config.ts](playwright.homestation.config.ts) | HomeStation devnet 与 RSS 夹具 |
 | [playwright.real.config.ts](playwright.real.config.ts) | `tests/e2e/real`：已运行 Zone 或代理服务，需各 spec 的显式开关与数据前置 |
 | [playwright.dv.config.ts](playwright.dv.config.ts) | `tests/dv`：真实 Zone UI |
@@ -37,7 +102,7 @@ pnpm run build
 pnpm exec playwright test --config=playwright.aiworkspace.config.ts --list
 ```
 
-去掉 `--list` 会构建或启动独立后台与 Web 服务，并执行浏览器测试；不是单纯的检查命令。真实模型质量、Zone 登录与 Gateway 权限需要另行验证。套件环境、CI 范围和证据要求见 [BuckyOS E2E 入口](../../../doc/testing/e2e.md)。
+去掉 `--list` 会构建或启动独立后台与 Web 服务，并执行浏览器测试；不是单纯的检查命令。真实模型质量、Zone 登录与 Gateway 权限需要另行验证。套件环境、CI 范围和证据要求见 [BuckyOS E2E 入口](../../../design/testing/e2e.md)。
 
 Files 的对象上传与 NFSP 实体提取可以用独立真实 NFS 服务验证。在 `buckyos/src` 构建包含 NamedStore 的 `cargo build -p nfs_server` 后，从本目录运行：
 
@@ -47,4 +112,4 @@ FB_NFSP_AUTO=1 pnpm exec playwright test tests/e2e/pages/filebrowser.nfsp.spec.t
 
 夹具自动启动端口 `3262` 的 NFS 和端口 `4178` 的 Vite，创建临时 export/NamedStore，退出时清理；构建目录不在默认 `buckyos/src/target` 时设置 `CARGO_TARGET_DIR`。测试通过真实 HTTP 验证单文件、重复内容不再上传数据、嵌套目录、同名叶子、空文件及落盘字节回读，并确保浏览器未调用旧 NFSP 上传接口。该模式仅模拟 Desktop 外壳，不依赖已安装 Zone；SSO、Gateway 和容器授权需另做 Zone DV。
 
-Canvas 探索性原型已删除；保留的 [Canvas E2E](../../../doc/ai-canvas/e2e/README.md) 是历史规范及用户目标材料，当前工作区 app 为 AI Workspace。
+Canvas 探索性原型已删除；保留的 [Canvas E2E](../../../design/ai-canvas/e2e/README.md) 是历史规范及用户目标材料，当前工作区 app 为 AI Workspace。

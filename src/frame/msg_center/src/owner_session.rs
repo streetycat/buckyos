@@ -8,16 +8,18 @@
 //!   of the mailbox index (`UI_DATAMODEL.md` §1.4a activity ordering).
 
 use crate::msg_center::MessageCenter;
-use crate::owner_session_db::{DeleteWatermark, VisibleSessionIndexEntry};
+use crate::notify_apps::InstalledApp;
+use crate::owner_session_db::{DeleteWatermark, VisibleSessionIndexEntry, MEMORY_MODE_KEY};
 use crate::zone_agent::{
-    account_owns_agent, find_zone_agent_spec, load_agent_settings, AgentLocationHints,
+    account_did, find_zone_agent_spec, load_agent_settings, AgentLocationHints, ConfigSource,
 };
 use async_trait::async_trait;
 use buckyos_api::{
-    get_buckyos_api_runtime, token_auth_method, token_session_ceiling,
-    validate_verify_hub_token_claims, AccessDenial, AgentSpec, AuthMethod, DenyReason,
+    get_buckyos_api_runtime, token_auth_method, token_session_ceiling, user_app_spec_key,
+    validate_verify_hub_token_claims, AccessDenial, AgentSpec, AppAvailabilityResolver,
+    AppInstanceId, AuthMethod, DenyReason,
     MailboxAddress, MailboxKind, MailboxRecord, MsgCenterCreateSessionReq, OwnerSessionState,
-    SessionCeiling, SessionLifecycle, SessionListLifecycleFilter, SessionListOrder,
+    SessionCeiling, SessionLifecycle, SessionListLifecycleFilter, SessionListOrder, SessionMemoryMode,
     SessionMessagePage, SessionScope, SessionSummary, SessionSummaryPage, SsoSettings,
     SystemConfigError, TokenPrincipalKind, TokenUse, UiSessionStateEntry, UserGroupDirectory,
     UserSettings, MSG_CENTER_SERVICE_NAME, SSO_SETTINGS_KEY,
@@ -26,7 +28,7 @@ use kRPC::{RPCContext, RPCErrors, RPCSessionToken};
 use log::warn;
 use name_lib::DID;
 use ndn_lib::MsgObjKind;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -109,6 +111,51 @@ pub trait SessionTokenVerifier: Send + Sync {
         Ok(self.zone_agent(did).await?.is_some())
     }
 
+    /// Verify the Agent's current binding and permission with the original caller token.
+    async fn authorize_agent_contact_update(
+        &self,
+        token: &str,
+        agent: &DID,
+        owner: &DID,
+    ) -> std::result::Result<(), RPCErrors> {
+        let runtime = get_buckyos_api_runtime()?;
+        let endpoint = format!(
+            "http://{}:{}/kapi/control-panel",
+            runtime.get_local_gateway_host(),
+            runtime.node_gateway_port
+        );
+        let unavailable = |_| RPCErrors::ReasonError("owner authorization unavailable".into());
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .map_err(unavailable)?;
+        let response = client
+            .post(endpoint)
+            .json(&serde_json::json!({"method":"owner.context","params":{},"sys":[0,token]}))
+            .send()
+            .await
+            .map_err(unavailable)?
+            .error_for_status()
+            .map_err(unavailable)?;
+        let reply: Value = response.json().await.map_err(unavailable)?;
+        let context = &reply["result"];
+        let denied = || permission_denied("agent may not edit this owner's contacts");
+        if !reply["error"].is_null()
+            || context["caller_did"] != agent.to_string()
+            || context["owner_did"] != owner.to_string()
+            || context["read_only"] != false
+        {
+            return Err(denied());
+        }
+        let user = context["owner_user_id"].as_str().ok_or_else(denied)?;
+        self.account_settings(user)
+            .await?
+            .filter(|account| account.is_active() && account.can_edit_contacts())
+            .map(|_| ())
+            .ok_or_else(denied)
+    }
+
     /// Owner of a zone-hosted agent (`AgentDocument.owner`).
     async fn agent_owner(&self, did: &DID) -> std::result::Result<Option<DID>, RPCErrors> {
         Ok(self.zone_agent(did).await?.map(|agent| agent.owner))
@@ -155,6 +202,43 @@ pub trait SessionTokenVerifier: Send + Sync {
             .load_user_groups()
             .await
     }
+
+    /// The installation of an App as it is now; `None` when there is none.
+    async fn installed_app(
+        &self,
+        id: &AppInstanceId,
+    ) -> std::result::Result<Option<InstalledApp>, RPCErrors> {
+        let client = get_buckyos_api_runtime()?
+            .get_system_config_client()
+            .await?;
+        client
+            .invalidate_cache(&user_app_spec_key(id.owner_user_id(), id.app_id()))
+            .await;
+        match AppAvailabilityResolver::new(client)
+            .resolve_installation(id)
+            .await
+        {
+            Ok(installation) => Ok(Some(InstalledApp::from_spec(&installation.spec))),
+            Err(RPCErrors::KeyNotExist(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The installations `user_id` can use.
+    async fn installed_apps(
+        &self,
+        user_id: &str,
+    ) -> std::result::Result<Vec<InstalledApp>, RPCErrors> {
+        let client = get_buckyos_api_runtime()?
+            .get_system_config_client()
+            .await?;
+        Ok(AppAvailabilityResolver::new(client)
+            .list_user_installations(user_id)
+            .await?
+            .iter()
+            .map(|(installation, _)| InstalledApp::from_spec(&installation.spec))
+            .collect())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,8 +253,6 @@ pub struct RuntimeSessionTokenVerifier {
 }
 
 impl RuntimeSessionTokenVerifier {
-    /// The Agent spec of `did` and its owner account. An Agent counts only
-    /// when the spec's owner is the DID of the account it is stored under.
     async fn zone_agent_spec(
         &self,
         did: &DID,
@@ -178,26 +260,54 @@ impl RuntimeSessionTokenVerifier {
         let client = get_buckyos_api_runtime()?
             .get_system_config_client()
             .await?;
-        let Some((owner_user_id, spec)) =
-            find_zone_agent_spec(client.as_ref(), did, Some(&self.agent_locations))
-                .await
-                .map_err(|error| permission_denied(error.to_string()))?
-        else {
-            return Ok(None);
-        };
-        if !account_owns_agent(client.as_ref(), &owner_user_id, &spec.agent_doc.owner)
-            .await
-            .map_err(|error| permission_denied(error.to_string()))?
-        {
-            warn!(
-                "agent {} names an owner other than account {}; ignored",
-                did.to_string(),
-                owner_user_id
-            );
-            return Ok(None);
-        }
-        Ok(Some((owner_user_id, spec)))
+        zone_agent_spec(client.as_ref(), did, Some(&self.agent_locations)).await
     }
+}
+
+/// The Agent spec of `did` and its owner account. An Agent counts only when
+/// the spec's owner is the DID of the account it is stored under.
+///
+/// That DID is read from `users/<owner>/doc` once per request: an earlier
+/// `resolve_user_did` of the same account in this request answers it, and a
+/// DID read here answers a later one. Only a DID read successfully is shared;
+/// a missing or invalid document makes this Agent not count, while
+/// `resolve_user_did` still reports it as an error.
+pub(crate) async fn zone_agent_spec(
+    source: &dyn ConfigSource,
+    did: &DID,
+    hints: Option<&AgentLocationHints>,
+) -> std::result::Result<Option<(String, AgentSpec)>, RPCErrors> {
+    let Some((owner_user_id, spec)) = find_zone_agent_spec(source, did, hints)
+        .await
+        .map_err(|error| permission_denied(error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let account = match recall(|facts| facts.user_dids.get(&owner_user_id).cloned()) {
+        Some(account) => Some(account),
+        None => {
+            let account = account_did(source, &owner_user_id)
+                .await
+                .map_err(|error| permission_denied(error.to_string()))?;
+            if let Some(account) = &account {
+                remember(|facts| {
+                    facts
+                        .user_dids
+                        .insert(owner_user_id.clone(), account.clone());
+                });
+            }
+            account
+        }
+    };
+    if account.as_ref() != Some(&spec.agent_doc.owner) {
+        warn!(
+            "agent {} names an owner other than account {}; ignored",
+            did.to_string(),
+            owner_user_id
+        );
+        return Ok(None);
+    }
+    Ok(Some((owner_user_id, spec)))
 }
 
 #[async_trait]
@@ -331,6 +441,9 @@ const OWN_CONTACT_METHODS: &[&str] = &[
 fn method_scope(method: &str) -> Option<SessionScope> {
     if method.starts_with("group.") || method == "msg.post_send" {
         Some(SessionScope::MsgGroup)
+    } else if method == buckyos_api::METHOD_MSG_ATTACHMENT_TICKET {
+        // Asked from another Zone for a recipient of a message sent from here.
+        Some(SessionScope::MsgInbox)
     } else if OWN_CONTACT_METHODS.contains(&method) {
         Some(SessionScope::AccountSelf)
     } else {
@@ -415,6 +528,12 @@ struct RequestScopedVerifier(Arc<dyn SessionTokenVerifier>);
 
 #[async_trait]
 impl SessionTokenVerifier for RequestScopedVerifier {
+    async fn authorize_agent_contact_update(
+        &self, token: &str, agent: &DID, owner: &DID,
+    ) -> std::result::Result<(), RPCErrors> {
+        self.0.authorize_agent_contact_update(token, agent, owner).await
+    }
+
     async fn authorize_imported_attachment(&self, token: &str, obj_id: &ndn_lib::ObjId) -> std::result::Result<bool, RPCErrors> {
         self.0.authorize_imported_attachment(token, obj_id).await
     }
@@ -539,6 +658,20 @@ impl SessionTokenVerifier for RequestScopedVerifier {
     async fn user_groups(&self) -> std::result::Result<UserGroupDirectory, RPCErrors> {
         self.0.user_groups().await
     }
+
+    async fn installed_app(
+        &self,
+        id: &AppInstanceId,
+    ) -> std::result::Result<Option<InstalledApp>, RPCErrors> {
+        self.0.installed_app(id).await
+    }
+
+    async fn installed_apps(
+        &self,
+        user_id: &str,
+    ) -> std::result::Result<Vec<InstalledApp>, RPCErrors> {
+        self.0.installed_apps(user_id).await
+    }
 }
 
 /// Holder so `MessageCenter` can stay `Clone + Debug` while carrying a
@@ -554,7 +687,7 @@ impl TokenVerifierSlot {
         self.0.read().unwrap().clone()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn set(&self, verifier: Arc<dyn SessionTokenVerifier>) {
         *self.0.write().unwrap() = Arc::new(RequestScopedVerifier(verifier));
     }
@@ -580,12 +713,16 @@ pub struct CallerIdentity {
     pub user_did: Option<DID>,
     /// RBAC app subject of the token (`system:<service>` / `app:<app>`).
     pub authorization_key: String,
+    /// The token's canonical target (`system:<service>` / `app:<app>@<owner>`):
+    /// nfs-server keeps a user's object holdings per this key.
+    pub app_key: String,
     /// A user token for a DID without an account record in this Zone: it
     /// only acts in group sessions.
     pub external: bool,
     /// The session's approved upper bound (restricted: Limited, External).
     pub ceiling: SessionCeiling,
     pub auth_method: Option<AuthMethod>,
+    pub oauth_source_id: Option<String>,
     /// The client the session was issued to (token `appid`).
     pub appid: Option<String>,
 }
@@ -657,7 +794,7 @@ fn normalize_title(raw: Option<String>) -> std::result::Result<Option<String>, R
 }
 
 impl MessageCenter {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn set_token_verifier(&self, verifier: Arc<dyn SessionTokenVerifier>) {
         self.token_verifier.set(verifier);
     }
@@ -703,6 +840,9 @@ impl MessageCenter {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| permission_denied("session token has no subject"))?;
+        if verified.extra.contains_key(buckyos_api::TOKEN_SUPPORT_TICKET) && !buckyos_api::SupportTicket::allows_method(&gate.method) {
+            return Err(gate_denial(DenyReason::ResourceGrantMissing, &user_id));
+        }
         let ceiling = token_session_ceiling(&verified)
             .map_err(|error| permission_denied(format!("invalid session ceiling: {}", error)))?;
         if ceiling.restricted {
@@ -735,11 +875,13 @@ impl MessageCenter {
         Ok(Some(CallerIdentity {
             user_id,
             authorization_key: claims.target.authorization_key(),
+            app_key: claims.target.canonical_key(),
             principal_kind: claims.principal_kind,
             user_did,
             external,
             ceiling,
             auth_method: token_auth_method(&verified),
+            oauth_source_id: buckyos_api::token_oauth_source_id(&verified).map(str::to_owned),
             appid: verified.appid.clone(),
         }))
     }
@@ -944,6 +1086,47 @@ impl MessageCenter {
         .await
     }
 
+    /// A bound Agent may edit its owner's contact card through `update_contact`.
+    /// All other address book changes keep the ordinary contact-store rules.
+    pub(crate) async fn authorize_contact_update(
+        &self,
+        ctx: &RPCContext,
+        owner: Option<&DID>,
+    ) -> std::result::Result<(), RPCErrors> {
+        let caller = self.caller_identity(ctx).await?;
+        let delegate = caller.filter(|c| {
+            !c.restricted()
+                && matches!(
+                    c.principal_kind,
+                    TokenPrincipalKind::Agent | TokenPrincipalKind::App
+                )
+        });
+        let (Some(owner), Some(delegate)) = (owner, delegate) else {
+            return self.authorize_contact_scope(ctx, owner, true).await;
+        };
+        let Some((agent, Some(account), _)) = self.caller_mailbox_identity(&delegate).await? else {
+            return self.authorize_contact_scope(ctx, Some(owner), true).await;
+        };
+        if &account != owner {
+            return self.authorize_contact_scope(ctx, Some(owner), true).await;
+        }
+        if !self.contact_mgr.owner_can_edit(owner) {
+            return Err(permission_denied("contact-edit-not-allowed"));
+        }
+        let resource = MailboxAddress::new(owner.clone(), None)
+            .map_err(RPCErrors::ParseRequestError)?
+            .contacts_resource();
+        self.authorize_resource(ctx, &resource, "write").await?;
+        let token = ctx
+            .token
+            .as_deref()
+            .ok_or_else(|| permission_denied("session token required"))?;
+        self.token_verifier
+            .get()
+            .authorize_agent_contact_update(token, &agent, owner)
+            .await
+    }
+
     /// Contact stores are owner scoped: a zone user reads and changes only the
     /// store named by their own DID (reads also cover observable agents). The
     /// system scope (no owner) is readable, but only services may change it.
@@ -1022,9 +1205,9 @@ impl MessageCenter {
             }
             None => match self.caller_identity(ctx).await? {
                 Some(caller) if caller.external => Err(external_denied()),
-                Some(caller) if write && caller.principal_kind == TokenPrincipalKind::User => {
+                Some(caller) if write && !matches!(caller.principal_kind, TokenPrincipalKind::System | TokenPrincipalKind::Device) => {
                     Err(permission_denied(format!(
-                        "user {} may not change system contacts",
+                        "{} may not change system contacts",
                         caller.user_id
                     )))
                 }
@@ -1149,12 +1332,28 @@ impl MessageCenter {
             delete_watermark_sort_key: None,
             delete_watermark_record_id: None,
             deleted_at_ms: None,
+            memory_mode: SessionMemoryMode::Normal,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         }
     }
 
     pub(crate) async fn create_session_internal(
+        &self,
+        req: MsgCenterCreateSessionReq,
+    ) -> std::result::Result<OwnerSessionState, RPCErrors> {
+        let default_of = req.set_default.then(|| req.peer_did.clone());
+        let state = self.register_session(req).await?;
+        if let Some(peer) = default_of {
+            let to_session = (state.session_id != format!("dm:{}", peer.to_string()))
+                .then(|| state.session_id.clone());
+            self.store_default_session(&state.owner, &peer, &state.owner.to_string(), to_session)
+                .await?;
+        }
+        Ok(state)
+    }
+
+    async fn register_session(
         &self,
         req: MsgCenterCreateSessionReq,
     ) -> std::result::Result<OwnerSessionState, RPCErrors> {
@@ -1189,9 +1388,11 @@ impl MessageCenter {
                 binding: req.binding,
                 title,
                 archived_at_ms: None,
+                memory_mode: req.memory_mode,
                 updated_at_ms: now_ms,
                 ..existing
             };
+            self.store_memory_mode(&state).await?;
             self.msg_box_db.upsert_owner_session(&state).await?;
             return Ok(state);
         }
@@ -1201,8 +1402,29 @@ impl MessageCenter {
         state.peer_did = Some(req.peer_did);
         state.binding = req.binding;
         state.title = title;
+        state.memory_mode = req.memory_mode;
+        self.store_memory_mode(&state).await?;
         self.msg_box_db.upsert_owner_session(&state).await?;
         Ok(state)
+    }
+
+    async fn store_memory_mode(
+        &self,
+        state: &OwnerSessionState,
+    ) -> std::result::Result<(), RPCErrors> {
+        if state.memory_mode.is_normal() {
+            return Ok(());
+        }
+        self.msg_box_db
+            .upsert_owner_ui_session_state(
+                &state.owner,
+                &state.session_id,
+                MEMORY_MODE_KEY,
+                &json!(state.memory_mode),
+                state.updated_at_ms,
+            )
+            .await?;
+        Ok(())
     }
 
     async fn load_or_default_state(
@@ -1256,6 +1478,41 @@ impl MessageCenter {
         Ok(state)
     }
 
+    /// Clear the history for this owner only: the visibility watermark moves
+    /// to the newest record the session holds now (never backwards), while
+    /// registration, lifecycle, title and the owner's UI state stay. Unlike a
+    /// delete the watermark is not raised to the current time, so a message
+    /// that arrives next is visible whatever the sender's clock says. A
+    /// registered session stays listed while empty; one known only from its
+    /// records is listed again with its next message.
+    pub(crate) async fn clear_session_internal(
+        &self,
+        owner: DID,
+        session_id: String,
+    ) -> std::result::Result<OwnerSessionState, RPCErrors> {
+        let session_id = normalize_session_id(&session_id)?;
+        let mut state = self.load_or_default_state(&owner, &session_id).await?;
+        if let Some(newest) = self
+            .msg_box_db
+            .session_max_record_key(&owner, &session_id)
+            .await?
+        {
+            let current = state.delete_watermark_sort_key.map(|sort_key| {
+                (
+                    sort_key,
+                    state.delete_watermark_record_id.clone().unwrap_or_default(),
+                )
+            });
+            if current.as_ref().is_none_or(|current| &newest > current) {
+                state.delete_watermark_sort_key = Some(newest.0);
+                state.delete_watermark_record_id = Some(newest.1);
+            }
+        }
+        state.updated_at_ms = Self::now_ms();
+        self.msg_box_db.upsert_owner_session(&state).await?;
+        Ok(state)
+    }
+
     /// Delete for this owner only: move the visibility watermark past every
     /// record that exists now, drop registration and the owner's UI state.
     /// Per-record `RecipientState`, other owners' references and the shared
@@ -1300,6 +1557,8 @@ impl MessageCenter {
         self.msg_box_db
             .delete_owner_ui_session_states(&owner, &session_id)
             .await?;
+        self.forget_default_session(&owner, &session_id).await?;
+        state.memory_mode = SessionMemoryMode::Normal;
         Ok(state)
     }
 

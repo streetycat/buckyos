@@ -1,7 +1,7 @@
 use crate::{
     agent_settings_key, agent_spec_key, user_app_spec_key, AccessDenial, AgentId,
     AgentPermissionMode, AgentSettings, AgentSpec, AppInstanceId, AppServiceSpec, AppType,
-    DenyReason, PermissionItem, ServiceState, SystemConfigClient, SystemConfigError, UserSettings,
+    DenyReason, PermissionItem, SystemConfigClient, SystemConfigError, UserSettings,
     APP_PERMISSION_USER_HOME,
 };
 use ::kRPC::{RPCErrors, Result};
@@ -71,13 +71,7 @@ fn validate_app_runtime_session(
             "app_runtime_identity_mismatch",
         ));
     }
-    if !spec.enable
-        || spec.expected_instance_count == 0
-        || matches!(
-            spec.state,
-            ServiceState::Stopped | ServiceState::Stopping | ServiceState::Deleted
-        )
-    {
+    if !spec.is_runtime_enabled() {
         return Err(app_runtime_denied(
             DenyReason::EntryUnavailable,
             "app_runtime_unavailable",
@@ -193,9 +187,9 @@ pub async fn check_agent_runtime_session(
         let settings_key = agent_settings_key(owner, &agent_id);
         client.invalidate_cache(&settings_key).await;
         let enabled = match client.get(&settings_key).await {
-            Ok(value) => serde_json::from_str::<AgentSettings>(&value.value)
-                .map(|s| s.enabled)
-                .unwrap_or(false),
+            Ok(value) => AgentSettings::decode(&value.value)
+                .map_err(|error| RPCErrors::ReasonError(format!("{settings_key}: {error}")))?
+                .enabled,
             Err(SystemConfigError::KeyNotFound(_)) => true,
             Err(error) => {
                 return Err(RPCErrors::ReasonError(format!(
@@ -267,6 +261,7 @@ fn merge_permission_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ServiceState;
 
     fn runtime_fixture() -> (UserSettings, AppServiceSpec) {
         let owner = serde_json::from_value(serde_json::json!({
@@ -305,6 +300,7 @@ mod tests {
             expected_instance_count: 1,
             state: ServiceState::Running,
             spec_config: crate::ServiceSpecConfig::default(),
+            model: None,
         };
         (owner, spec)
     }

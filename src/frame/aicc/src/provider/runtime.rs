@@ -16,6 +16,7 @@ pub(super) struct ProviderRuntime {
     commit_gate: RwLock<()>,
     refresh_lock: Mutex<()>,
     inventory: RwLock<Arc<ProviderInventorySnapshot>>,
+    last_discovery: RwLock<Option<ProviderDiscoverySnapshot>>,
     pub(super) health: RwLock<ProviderHealth>,
     stopped: AtomicBool,
     stop_tx: watch::Sender<bool>,
@@ -31,6 +32,26 @@ impl ProviderRuntime {
             .await
     }
 
+    pub(super) async fn credential_rejected(&self) -> bool {
+        self.credential_resolver
+            .invalidate(&self.config.credential)
+            .await
+    }
+
+    pub(super) async fn resolve_client_credential(
+        &self,
+        protocol_adapter_id: &str,
+    ) -> ProviderResult<ResolvedCredential> {
+        let descriptor = self.profile.credential_for_client(
+            protocol_adapter_id,
+            self.config.credential_kind,
+            &self.codecs,
+        )?;
+        self.credential_resolver
+            .resolve(&descriptor, &self.config.credential)
+            .await
+    }
+
     pub(super) async fn quota_observation(&self) -> ProviderQuotaObservation {
         ProviderQuotaObservation {
             state: ProviderQuotaObservationState::Unsupported,
@@ -42,21 +63,36 @@ impl ProviderRuntime {
         }
     }
 
-    async fn build_candidate(&self) -> ProviderResult<ProviderInventoryCandidate> {
+    async fn build_candidate(
+        &self,
+        reuse_discovery: bool,
+    ) -> ProviderResult<ProviderInventoryCandidate> {
         if !self.is_current() {
             return Err(ProviderError::Stopped);
         }
         let candidate_seq = self.current_candidate_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let catalog = self.catalog.read().await.clone();
-        let credential = self.resolve_credential().await?;
-        let snapshot = self
-            .discovery
-            .discover(&DiscoveryContext {
-                profile: &self.profile,
-                instance: &self.config,
-                credential: &credential,
-            })
-            .await?;
+        let reused = if reuse_discovery {
+            self.last_discovery.read().await.clone()
+        } else {
+            None
+        };
+        let snapshot = match reused {
+            Some(snapshot) => snapshot,
+            None => {
+                let credential = self.resolve_credential().await?;
+                let snapshot = self
+                    .discovery
+                    .discover(&DiscoveryContext {
+                        profile: &self.profile,
+                        instance: &self.config,
+                        credential: &credential,
+                    })
+                    .await?;
+                *self.last_discovery.write().await = Some(snapshot.clone());
+                snapshot
+            }
+        };
         let inventory = InventoryBuilder::build_with_matcher(
             &self.profile,
             &self.config,
@@ -82,10 +118,17 @@ impl ProviderRuntime {
     ) -> ProviderResult<Arc<ProviderInventorySnapshot>> {
         let _refresh = self.refresh_lock.lock().await;
         let attempt_at_ms = now_ms()?;
-        let candidate = match self.build_candidate().await {
+        // Metadata reconciliation rebuilds from the Provider's last answer;
+        // discovery itself only runs on the Provider's own timer.
+        let reuse_discovery = matches!(trigger, ProviderRefreshTrigger::Reconciliation)
+            && !self.discovery.discovers_locally()
+            && self.last_discovery.read().await.is_some();
+        let candidate = match self.build_candidate(reuse_discovery).await {
             Ok(built) => built,
             Err(error) => {
-                self.record_failure(attempt_at_ms, &error).await;
+                if !reuse_discovery {
+                    self.record_failure(attempt_at_ms, &error).await;
+                }
                 self.publish_refresh_event(
                     trigger,
                     ProviderRefreshOutcome::Failed {
@@ -119,7 +162,7 @@ impl ProviderRuntime {
             || current.discovered_model_ids != candidate.inventory.discovered_model_ids;
         if changed {
             if let Err(error) = self.commit_candidate(&candidate, publish).await {
-                if !matches!(error, ProviderError::StaleCandidate) {
+                if !reuse_discovery && !matches!(error, ProviderError::StaleCandidate) {
                     self.record_failure(attempt_at_ms, &error).await;
                 }
                 self.publish_refresh_event(
@@ -145,8 +188,10 @@ impl ProviderRuntime {
                 }
             }
         }
-        self.record_success(attempt_at_ms, candidate.inventory.health)
-            .await?;
+        if !reuse_discovery {
+            self.record_success(attempt_at_ms, candidate.inventory.health)
+                .await?;
+        }
         let inventory = if changed {
             candidate.inventory.clone()
         } else {
@@ -161,6 +206,32 @@ impl ProviderRuntime {
             },
         );
         Ok(inventory)
+    }
+
+    /// The new metadata changed nothing an inventory is built from (only
+    /// the logical tree): the current inventory is marked as applied to it.
+    async fn restamp(self: &Arc<Self>) -> ProviderResult<Arc<ProviderInventorySnapshot>> {
+        let _refresh = self.refresh_lock.lock().await;
+        let catalog = self.catalog.read().await.clone();
+        let mut inventory = self.inventory.read().await.as_ref().clone();
+        inventory.metadata_applied_seq = catalog.target_revision_seq();
+        let candidate = ProviderInventoryCandidate {
+            provider_instance_name: self.config.provider_instance_name.clone(),
+            generation: self.generation,
+            candidate_seq: self.current_candidate_seq.fetch_add(1, Ordering::AcqRel) + 1,
+            catalog_revision_seq: catalog.target_revision_seq(),
+            inventory: Arc::new(inventory),
+        };
+        self.commit_candidate(&candidate, true).await?;
+        self.publish_refresh_event(
+            ProviderRefreshTrigger::Reconciliation,
+            ProviderRefreshOutcome::Committed {
+                changed: true,
+                inventory_revision: candidate.inventory.inventory_revision.clone(),
+                metadata_applied_seq: candidate.inventory.metadata_applied_seq,
+            },
+        );
+        Ok(candidate.inventory)
     }
 
     async fn commit_candidate(
@@ -258,7 +329,12 @@ impl ProviderRuntime {
     }
 
     async fn run(self: Arc<Self>, mut stop_rx: watch::Receiver<bool>) {
-        let mut delay = self.profile.refresh.interval;
+        let failures = self.health.read().await.consecutive_failures;
+        let mut delay = if failures == 0 {
+            self.profile.refresh.interval
+        } else {
+            exponential_backoff(&self.profile.refresh, failures)
+        };
         loop {
             tokio::select! {
                 changed = stop_rx.changed() => {
@@ -350,17 +426,6 @@ impl ProviderRuntimeManager {
         self.registry.read().await.clone()
     }
 
-    pub(crate) async fn quota_observation(
-        &self,
-        provider_instance_name: &str,
-    ) -> ProviderResult<ProviderQuotaObservation> {
-        Ok(self
-            .runtime(provider_instance_name)
-            .await?
-            .quota_observation()
-            .await)
-    }
-
     pub(crate) fn subscribe_refresh_events(&self) -> broadcast::Receiver<ProviderRefreshEvent> {
         self.refresh_events.subscribe()
     }
@@ -386,25 +451,6 @@ impl ProviderRuntimeManager {
                     &ProviderError::UnknownProfile(draft.provider_profile_id.clone()),
                 )
             })?;
-        if profile.default_protocol_adapter_id != draft.protocol_adapter_id
-            && !profile.accepts_any_adapter
-        {
-            return Err(ProviderDraftValidationError::from_provider_error(
-                ProviderDraftValidationStage::Protocol,
-                &ProviderError::InvalidConfiguration(format!(
-                    "provider profile `{}` requires adapter `{}`, got `{}`",
-                    profile.provider_profile_id,
-                    profile.default_protocol_adapter_id,
-                    draft.protocol_adapter_id
-                )),
-            ));
-        }
-        if self.codecs.adapter(&draft.protocol_adapter_id).is_none() {
-            return Err(ProviderDraftValidationError::from_provider_error(
-                ProviderDraftValidationStage::Protocol,
-                &ProviderError::UnknownAdapter(draft.protocol_adapter_id.clone()),
-            ));
-        }
         let connection = connection_contract
             .resolve(ProviderConnectionInput {
                 base_url: draft.base_url.as_deref(),
@@ -426,26 +472,19 @@ impl ProviderRuntimeManager {
             )
         })?;
         let profile = Arc::new(
-            if profile.accepts_any_adapter {
-                let adapter = self.codecs.adapter(&draft.protocol_adapter_id).ok_or_else(|| {
-                    ProviderDraftValidationError::from_provider_error(
-                        ProviderDraftValidationStage::Protocol,
-                        &ProviderError::UnknownAdapter(draft.protocol_adapter_id.clone()),
-                    )
-                })?;
-                crate::provider::builtin::custom_profile_for_adapter(
-                    profile.as_ref(),
-                    adapter,
-                    draft.auth.credential_kind(),
-                )
-            } else {
-                profile.with_credential(draft.auth.credential_kind())
-            }
+            instance_profile(
+                &profile,
+                &draft.protocol_clients,
+                draft.auth.credential_kind(),
+                &self.codecs,
+            )
             .map_err(|error| {
-                ProviderDraftValidationError::from_provider_error(
-                    ProviderDraftValidationStage::Authentication,
-                    &error,
-                )
+                let stage = if profile.accepts_any_adapter || !draft.protocol_clients.is_empty() {
+                    ProviderDraftValidationStage::Protocol
+                } else {
+                    ProviderDraftValidationStage::Authentication
+                };
+                ProviderDraftValidationError::from_provider_error(stage, &error)
             })?,
         );
         let (credential_reference, credential) = match &draft.auth {
@@ -456,6 +495,12 @@ impl ProviderRuntimeManager {
                 let reference = CredentialReference {
                     reference: credential_ref.clone(),
                 };
+                require_credential(&profile, &reference).map_err(|error| {
+                    ProviderDraftValidationError::from_provider_error(
+                        ProviderDraftValidationStage::Authentication,
+                        &error,
+                    )
+                })?;
                 let descriptor = profile.credential_for(*credential_kind).map_err(|error| {
                     ProviderDraftValidationError::from_provider_error(
                         ProviderDraftValidationStage::Authentication,
@@ -475,14 +520,7 @@ impl ProviderRuntimeManager {
                 (reference, credential)
             }
             ProviderAuthConfig::DynamicLogin { .. } => {
-                let user_name = draft.dynamic_login_user_name.as_deref().ok_or_else(|| {
-                    ProviderDraftValidationError::from_provider_error(
-                        ProviderDraftValidationStage::Authentication,
-                        &ProviderError::InvalidConfiguration(
-                            "dynamic login requires a user name".into(),
-                        ),
-                    )
-                })?;
+                let user_name = draft.dynamic_login_user_name.as_deref().unwrap_or_default();
                 let context = draft
                     .auth
                     .dynamic_login_context(&draft.provider_instance_name, user_name)
@@ -498,10 +536,14 @@ impl ProviderRuntimeManager {
                     message: "dynamic login credential resolver is unavailable".into(),
                 })?;
                 let credential = resolver.resolve_dynamic(&context).await.map_err(|error| {
-                    ProviderDraftValidationError::from_provider_error(
-                        ProviderDraftValidationStage::Authentication,
-                        &error,
-                    )
+                    let stage = match error {
+                        ProviderError::Discovery(_) => ProviderDraftValidationStage::Discovery,
+                        ProviderError::IncompatibleProtocol(_) => {
+                            ProviderDraftValidationStage::Protocol
+                        }
+                        _ => ProviderDraftValidationStage::Authentication,
+                    };
+                    ProviderDraftValidationError::from_provider_error(stage, &error)
                 })?;
                 (
                     CredentialReference {
@@ -514,7 +556,8 @@ impl ProviderRuntimeManager {
         let instance = ProviderInstanceConfig {
             provider_instance_name: draft.provider_instance_name.clone(),
             provider_profile_id: draft.provider_profile_id.clone(),
-            protocol_adapter_id: draft.protocol_adapter_id.clone(),
+            protocol_adapter_id: profile.default_protocol_adapter_id.clone(),
+            protocol_clients: draft.protocol_clients.clone(),
             base_url: connection.base_url.clone(),
             operation_base_urls: connection.operation_base_urls.clone(),
             credential: credential_reference,
@@ -541,10 +584,10 @@ impl ProviderRuntimeManager {
             })
             .await
             .map_err(|error| {
-                let stage = if matches!(error, ProviderError::Credential(_)) {
-                    ProviderDraftValidationStage::Authentication
-                } else {
-                    ProviderDraftValidationStage::Discovery
+                let stage = match error {
+                    ProviderError::Credential(_) => ProviderDraftValidationStage::Authentication,
+                    ProviderError::IncompatibleProtocol(_) => ProviderDraftValidationStage::Protocol,
+                    _ => ProviderDraftValidationStage::Discovery,
                 };
                 ProviderDraftValidationError::from_provider_error(stage, &error)
             })?;
@@ -569,11 +612,7 @@ impl ProviderRuntimeManager {
             ProviderDraftValidationError::from_provider_error(stage, &error)
         })?;
         Ok(ProviderDraftNegotiation {
-            provider_profile_id: profile.provider_profile_id.clone(),
             protocol_adapter_id: instance.protocol_adapter_id,
-            auth_mode: draft.auth.mode(),
-            connection,
-            catalog_revision_seq: catalog.target_revision_seq(),
             inventory: Arc::new(inventory),
         })
     }
@@ -599,7 +638,7 @@ impl ProviderRuntimeManager {
 
     async fn start_unpublished(
         &self,
-        config: ProviderInstanceConfig,
+        mut config: ProviderInstanceConfig,
         discovery: Arc<dyn ProviderDiscovery>,
     ) -> ProviderResult<Arc<ExecutableProviderInstance>> {
         config.validate()?;
@@ -608,30 +647,14 @@ impl ProviderRuntimeManager {
             .get(&config.provider_profile_id)
             .cloned()
             .ok_or_else(|| ProviderError::UnknownProfile(config.provider_profile_id.clone()))?;
-        let profile = if profile.accepts_any_adapter {
-            let adapter = self
-                .codecs
-                .adapter(&config.protocol_adapter_id)
-                .ok_or_else(|| ProviderError::UnknownAdapter(config.protocol_adapter_id.clone()))?;
-            crate::provider::builtin::custom_profile_for_adapter(
-                profile.as_ref(),
-                adapter,
-                config.credential_kind,
-            )?
-        } else {
-            profile.with_credential(config.credential_kind)?
-        };
-        let profile = Arc::new(profile);
-        if profile.default_protocol_adapter_id != config.protocol_adapter_id
-            && !profile.accepts_any_adapter
-        {
-            return Err(ProviderError::InvalidConfiguration(
-                "dedicated provider must use its profile adapter".into(),
-            ));
-        }
-        if self.codecs.adapter(&config.protocol_adapter_id).is_none() {
-            return Err(ProviderError::UnknownAdapter(config.protocol_adapter_id));
-        }
+        let profile = Arc::new(instance_profile(
+            &profile,
+            &config.protocol_clients,
+            config.credential_kind,
+            &self.codecs,
+        )?);
+        require_credential(&profile, &config.credential)?;
+        config.protocol_adapter_id = profile.default_protocol_adapter_id.clone();
         let config = Arc::new(config);
         let generation_cell = {
             let mut generations = self.generations.lock().await;
@@ -660,6 +683,7 @@ impl ProviderRuntimeManager {
             commit_gate: RwLock::new(()),
             refresh_lock: Mutex::new(()),
             inventory: RwLock::new(Arc::new(placeholder)),
+            last_discovery: RwLock::new(None),
             health: RwLock::new(ProviderHealth::default()),
             stopped: AtomicBool::new(false),
             stop_tx,
@@ -683,6 +707,20 @@ impl ProviderRuntimeManager {
                         &self.codecs,
                         Some(runtime.discovery.as_ref()),
                     )?),
+                    // A Provider that is not answering yet (it may start after
+                    // AICC) is kept with no models and retried by its refresh
+                    // loop, like one that fell back to its last inventory.
+                    None if config.auto_sync_models && retried_on_schedule(&discovery_error) => {
+                        log::warn!(
+                            "provider {} has no inventory yet; retrying discovery: {}",
+                            config.provider_instance_name,
+                            discovery_error
+                        );
+                        let mut placeholder =
+                            empty_inventory(&profile, &config, catalog.target_revision_seq());
+                        placeholder.health = ProviderHealthState::Unavailable;
+                        Arc::new(placeholder)
+                    }
                     None => return Err(discovery_error),
                 },
                 Err(_) => return Err(discovery_error),
@@ -731,15 +769,17 @@ impl ProviderRuntimeManager {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn build_inventory_candidate(
         &self,
         provider_instance_name: &str,
     ) -> ProviderResult<ProviderInventoryCandidate> {
         let runtime = self.runtime(provider_instance_name).await?;
         let _refresh = runtime.refresh_lock.lock().await;
-        runtime.build_candidate().await
+        runtime.build_candidate(false).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn commit_inventory_candidate(
         &self,
         candidate: ProviderInventoryCandidate,
@@ -777,25 +817,42 @@ impl ProviderRuntimeManager {
         }
     }
 
+    /// Rebuilds inventories for `catalog`: every instance, or only `only`.
     pub(crate) async fn reconcile_inventory(
         &self,
         catalog: Arc<CatalogSnapshot>,
+        only: Option<&BTreeSet<String>>,
     ) -> Vec<ProviderRefreshEvent> {
-        *self.catalog.write().await = catalog.clone();
-        let runtimes: Vec<_> = self.runtimes.lock().await.values().cloned().collect();
+        let previous = std::mem::replace(&mut *self.catalog.write().await, catalog.clone());
+        let inventory_inputs_unchanged = previous.inventory_fingerprint().is_some()
+            && previous.inventory_fingerprint() == catalog.inventory_fingerprint();
+        let runtimes: Vec<_> = self
+            .runtimes
+            .lock()
+            .await
+            .iter()
+            .filter(|(name, _)| only.is_none_or(|only| only.contains(*name)))
+            .map(|(_, runtime)| runtime.clone())
+            .collect();
         let mut results = Vec::with_capacity(runtimes.len());
         for runtime in runtimes {
-            let refreshed = match runtime
-                .discovery
-                .refresh_catalog(&catalog, &runtime.profile.provider_profile_id)
-                .await
-            {
-                Ok(()) => {
-                    runtime
-                        .refresh_once(true, ProviderRefreshTrigger::Reconciliation, true)
-                        .await
+            let up_to_date = runtime.inventory.read().await.metadata_applied_seq
+                == previous.target_revision_seq();
+            let refreshed = if inventory_inputs_unchanged && up_to_date {
+                runtime.restamp().await
+            } else {
+                match runtime
+                    .discovery
+                    .refresh_catalog(&catalog, &runtime.profile.provider_profile_id)
+                    .await
+                {
+                    Ok(()) => {
+                        runtime
+                            .refresh_once(true, ProviderRefreshTrigger::Reconciliation, true)
+                            .await
+                    }
+                    Err(error) => Err(error),
                 }
-                Err(error) => Err(error),
             };
             let outcome = match refreshed {
                 Ok(inventory) => ProviderRefreshOutcome::Committed {
@@ -814,35 +871,6 @@ impl ProviderRuntimeManager {
             });
         }
         results
-    }
-
-    pub(crate) async fn replace(
-        &self,
-        config: ProviderInstanceConfig,
-        discovery: Arc<dyn ProviderDiscovery>,
-    ) -> ProviderResult<Arc<ExecutableProviderInstance>> {
-        let _lifecycle = self.lifecycle_lock.lock().await;
-        let name = config.provider_instance_name.clone();
-        self.stop_and_remove_unlocked(&name).await?;
-        self.start_unpublished(config, discovery).await
-    }
-
-    pub(crate) async fn stop_and_remove(&self, name: &str) -> ProviderResult<()> {
-        let _lifecycle = self.lifecycle_lock.lock().await;
-        self.stop_and_remove_unlocked(name).await
-    }
-
-    async fn stop_and_remove_unlocked(&self, name: &str) -> ProviderResult<()> {
-        let runtime = self.runtimes.lock().await.remove(name);
-        let Some(runtime) = runtime else {
-            return Ok(());
-        };
-        runtime.stop().await;
-        let current = self.registry.read().await.clone();
-        let mut next = current.instances.clone();
-        next.remove(name);
-        *self.registry.write().await = Arc::new(ProviderRegistry { instances: next });
-        Ok(())
     }
 
     pub(crate) async fn shutdown(&self) {
@@ -864,6 +892,7 @@ impl ProviderRuntimeManager {
         *self.registry.write().await = Arc::new(ProviderRegistry { instances: next });
     }
 
+    #[cfg(test)]
     pub(super) async fn runtime(&self, name: &str) -> ProviderResult<Arc<ProviderRuntime>> {
         self.runtimes
             .lock()
@@ -916,9 +945,19 @@ async fn load_lkgs(
             let operation = model.operations.get(&name).ok_or_else(|| {
                 ProviderError::Inventory("LKGS model is missing an operation binding".into())
             })?;
+            let binding = crate::protocol::BindingRef::parse(operation, &model.protocol_adapter_id);
+            if !runtime
+                .profile
+                .protocol_clients()
+                .contains(&binding.protocol_adapter_id)
+            {
+                return Err(ProviderError::Inventory(
+                    "LKGS model binds a protocol adapter the instance no longer uses".into(),
+                ));
+            }
             runtime
                 .codecs
-                .operation_descriptor(&inventory.protocol_adapter_id, operation, *api_type)
+                .operation_descriptor(&binding.protocol_adapter_id, &binding.operation_id, *api_type)
                 .map_err(|error| ProviderError::Inventory(error.to_string()))?;
         }
     }
@@ -943,6 +982,15 @@ fn validate_inventory_identity(
     Ok(())
 }
 
+/// Failures of the Provider's answer, which a later attempt may not repeat;
+/// a configuration error fails the same way every time.
+fn retried_on_schedule(error: &ProviderError) -> bool {
+    matches!(
+        ProviderRefreshFailure::from_error(error),
+        ProviderRefreshFailure::Discovery | ProviderRefreshFailure::Credential
+    )
+}
+
 fn empty_inventory(
     profile: &ProviderProfile,
     instance: &ProviderInstanceConfig,
@@ -964,5 +1012,45 @@ fn empty_inventory(
         filtered_capabilities: Vec::new(),
         unmatched_models: Vec::new(),
         unavailable_presets: Vec::new(),
+    }
+}
+
+/// An instance without a credential runs only where its Provider says one is
+/// not required.
+fn require_credential(
+    profile: &ProviderProfile,
+    reference: &CredentialReference,
+) -> ProviderResult<()> {
+    if reference.is_anonymous() && profile.credential_required {
+        return Err(ProviderError::Credential(format!(
+            "provider profile `{}` requires a credential",
+            profile.provider_profile_id
+        )));
+    }
+    Ok(())
+}
+
+/// The profile one instance runs with: a custom instance's own clients, or a
+/// Known Provider's with the credential kind the instance chose.
+fn instance_profile(
+    profile: &ProviderProfile,
+    protocol_clients: &[ProtocolClientProfile],
+    credential_kind: Option<CredentialKind>,
+    codecs: &CodecRegistry,
+) -> ProviderResult<ProviderProfile> {
+    if profile.accepts_any_adapter {
+        crate::provider::builtin::custom_profile_for_clients(
+            profile,
+            protocol_clients,
+            credential_kind,
+            codecs,
+        )
+    } else if !protocol_clients.is_empty() {
+        Err(ProviderError::InvalidConfiguration(format!(
+            "provider profile `{}` takes its protocol clients from its catalog",
+            profile.provider_profile_id
+        )))
+    } else {
+        profile.with_credential(credential_kind)
     }
 }

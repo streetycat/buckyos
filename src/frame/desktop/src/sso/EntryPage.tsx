@@ -47,6 +47,13 @@ function entryKey(): string {
  * sign-in leaves a marker in this tab, so only a return from it enters on its
  * own; a crafted `join=1` link still asks the visitor to continue.
  */
+/** A resource's page with the entry it is entered through (`?entry=`). */
+function withEntry(path: string, entryId: string): string {
+  const url = new URL(path, window.location.href)
+  url.searchParams.set('entry', entryId)
+  return url.toString()
+}
+
 function joinUrl(): string {
   try {
     window.sessionStorage.setItem(PENDING_JOIN_KEY, entryKey())
@@ -119,7 +126,7 @@ function MethodButton({
   )
 }
 
-function RegisterForm({ service, entryId, onCancel }: { service: EntryService; entryId: string; onCancel: () => void }) {
+export function RegisterForm({ service, entryId, redirectUrl, onCancel }: { service: EntryService; entryId: string; redirectUrl?: string; onCancel: () => void }) {
   const { t } = useI18n()
   const [userId, setUserId] = useState('')
   const [showName, setShowName] = useState('')
@@ -157,7 +164,7 @@ function RegisterForm({ service, entryId, onCancel }: { service: EntryService; e
     })
     if (data?.status === 'created') {
       try {
-        window.location.assign(await loginWithPassword(data.user_id, password, joinUrl()))
+        window.location.assign(await loginWithPassword(data.user_id, password, redirectUrl ?? joinUrl()))
       } catch (loginError) {
         setFailure(failureOf(loginError))
         setBusy(false)
@@ -302,7 +309,7 @@ export function EntryPage() {
     reload()
   }
 
-  const methodLabels: Record<EntryMethod, string> = useMemo(() => ({
+  const methodLabels: Record<Exclude<EntryMethod, 'oauth'>, string> = useMemo(() => ({
     guest: t('sso.entry.method.guest', 'Continue as a guest'),
     password: t('sso.entry.method.password', 'Sign in with an account of this Zone'),
     self_register: t('sso.entry.method.selfRegister', 'Create an account here'),
@@ -383,12 +390,13 @@ export function EntryPage() {
     const closed = new Set(descriptor.zone_disabled ?? [])
     const offered = (['guest', 'password', 'self_register', 'did_login'] as const).filter((method) => methods[method] || closed.has(method))
     const open = (method: EntryMethod) => {
-      if (method === 'guest') window.location.assign(resource.path)
+      // a guest joins on the workspace's own page, with that origin's guest token (AI Workspace: `?entry=`)
+      if (method === 'guest') window.location.assign(service === 'aiworkspace' ? withEntry(resource.path, entryId) : resource.path)
       else if (method === 'password') window.location.assign(`/login?redirect_url=${encodeURIComponent(joinUrl())}`)
       else if (method === 'self_register') setPanel('register')
       else setPanel('did')
     }
-    const icons: Record<EntryMethod, ReactNode> = {
+    const icons: Record<Exclude<EntryMethod, 'oauth'>, ReactNode> = {
       guest: <UserRound size={16} />,
       password: <LogIn size={16} />,
       self_register: <UserPlus size={16} />,

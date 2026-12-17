@@ -7,6 +7,11 @@
  * plus the client tables below. The working view is never stored: it is the confirmed layer with
  * the pending submissions replayed by the engine (first-phase document §11-12).
  *
+ * Table queries run as SQL on this database (Table 内核与扩展 TODO P0.5), as they do on the service: the
+ * logical tables, the rules of what a statement may read and the `aiws_*` functions are the service's
+ * own code (WASM). The records the pending submissions wrote are kept in the temporary table
+ * `aiws_overlay`; a logical table reads the confirmed rows under them, so a query reads the working view.
+ *
  * Rules this file enforces:
  *   - a local edit is answered `saved_locally` only after the transaction that inserted its
  *     `pending_submissions` row has committed; if that fails the engine is rolled back too;
@@ -17,15 +22,17 @@
 
 import sqlite3InitModule, { type Database, type SAHPoolUtil, type Sqlite3Static, type SqlValue } from '@sqlite.org/sqlite-wasm'
 import sqliteWasmUrl from '@sqlite.org/sqlite-wasm/sqlite3.wasm?url'
-import initCore, { Replica } from '../wasm/aiworkspace_wasm.js'
+import initCore, { Replica, SqlSession, sql_call, sql_collate_dec, sql_functions, view_sql } from '../wasm/aiworkspace_wasm.js'
 import coreWasmUrl from '../wasm/aiworkspace_wasm_bg.wasm?url'
-import type { AnnotationContent, CommitEvent, CommitRequest, EntityEnvelope, FreshnessInfo, Json, ListAnnotationsParams, QueryPage, QueryParams, RelationsInfo, Selector, WorkspaceInfo } from '../api/types'
+import type { TableQueryDeps } from '../api/tableQuery'
+import type { AnnotationContent, CommitEvent, CommitRequest, EntityEnvelope, FreshnessInfo, Json, ListAnnotationsParams, QueryPage, QueryParams, RelationsInfo, Selector, SqlParams, WorkspaceInfo } from '../api/types'
+import { installLocalSql, localQuery, localSql, type LocalSqlEnv, writeRecords } from './localSql'
 import {
   CLIENT_SCHEMA,
   type AssetRow, type InitResult, type LocalExport, type LocalRefused, type LocalSaved, type PendingMeta, type PendingRow, type PendingState,
   type ReadEntry, type ReplicaApi, type ReplicaMeta, type RichTextDraftRow, type WorkerFailure, type WorkerRequest, type WorkerResponse,
 } from './protocol'
-import { aiwsT, setAiwsLocale } from '../i18n'
+import { aiwsT, loadAiwsLocale, setAiwsLocale } from '../i18n'
 
 const DB_NAME = '/replica.sqlite'
 const CONFIRMED_TABLES = ['entities', 'tree_edges', 'table_fields', 'table_records', 'richtext_states', 'refs', 'assets'] as const
@@ -103,6 +110,14 @@ function fromBase64(text: string): Uint8Array {
 }
 
 type Row = Record<string, SqlValue>
+
+// Keep the reference for replay, but always request postcard bytes through
+// the live, version-scoped stream. Offline blobs would survive revocation.
+const postcardFiles = "SELECT dst_object_id FROM refs WHERE src_selector GLOB 'postcard/*'"
+
+function isPostcard(objectId: string) {
+  return select(postcardFiles + ' AND dst_object_id = ? LIMIT 1', [objectId]).length > 0
+}
 
 /** Worker-only OPFS API (not in the DOM lib this project compiles against). */
 interface SyncAccessHandle {
@@ -183,6 +198,27 @@ function readMeta(): ReplicaMeta | null {
   }
 }
 
+function annotationTimes<T extends EntityEnvelope & { content: unknown }>(row: T): T {
+  if (row.type_id !== 'buckyos.annotation') return row
+  const commit = (seq: number) => {
+    if (seq > core().confirmed_seq) {
+      const item = pendingRows().filter((r) => r.applied)[seq - core().confirmed_seq - 1]
+      return item ? [meta?.principal, item.created_at] as const : null
+    }
+    const value = select('SELECT value FROM workspace_meta WHERE key = ?', [`note_commit:${seq}`])[0]?.value
+    return value ? JSON.parse(String(value)) as [string, string] : null
+  }
+  const created = commit(row.created_seq ?? row.life_rev)
+  if (created) row.created_at = Date.parse(created[1])
+  const content = row.content as AnnotationContent
+  const resolution = content.payload?.resolution && commit(content.key_revs.resolution)
+  if (resolution) {
+    row.resolution_by = resolution[0]
+    row.resolution_at = Date.parse(resolution[1])
+  }
+  return row
+}
+
 function confirmedTables(): Record<string, Row[]> {
   const out: Record<string, Row[]> = {}
   for (const table of CONFIRMED_TABLES) {
@@ -211,6 +247,24 @@ function storedPending(): { idempotency_key: string; request: CommitRequest; sta
   })
 }
 
+// ---- table queries: SQL on this database (`localSql.ts`)
+
+/** The engine's working view moved since `aiws_overlay` was written. */
+let overlayStale = true
+
+function sqlEnv(): LocalSqlEnv {
+  if (!sqlite3) throw new Error('storage is not initialised')
+  if (overlayStale) {
+    writeRecords(database(), 'temp.aiws_overlay', JSON.parse(core().overlay()) as Row[])
+    overlayStale = false
+  }
+  return {
+    sqlite3, db: database(), core: { SqlSession, sql_call, sql_collate_dec, sql_functions, view_sql }, replica: core(),
+    fail: (error) => new EngineError(error),
+    creationUnavailable: () => aiwsT('aiworkspace.core.replica.creationUnavailable'),
+  }
+}
+
 /** Database rows → engine. The only way the engine comes into existence. */
 function loadEngine() {
   const current = readMeta()
@@ -224,6 +278,7 @@ function loadEngine() {
   engine(() => next.restore_pending(JSON.stringify(storedPending())))
   replica = next
   meta = current
+  overlayStale = true
 }
 
 function pendingRows(): PendingRow[] {
@@ -285,6 +340,9 @@ function openDatabase() {
   if (!pool) throw new Error('storage is not initialised')
   db = new pool.OpfsSAHPoolDb(DB_NAME)
   run('PRAGMA foreign_keys = OFF')
+  if (!sqlite3) throw new Error('storage is not initialised')
+  installLocalSql(sqlite3, db, { SqlSession, sql_call, sql_collate_dec, sql_functions, view_sql })
+  overlayStale = true
 }
 
 type Handlers = { [K in keyof ReplicaApi]: (...args: Parameters<ReplicaApi[K]>) => ReturnType<ReplicaApi[K]> | Promise<ReturnType<ReplicaApi[K]>> }
@@ -375,7 +433,7 @@ const handlers: Handlers = {
   read(entityId: string, selector: Selector | null) {
     const result = JSON.parse(engine(() => core().read(entityId, selector ? JSON.stringify(selector) : undefined))) as EntityEnvelope & { content: unknown; head_seq: number }
     result.head_seq = core().confirmed_seq
-    return result
+    return annotationTimes(result)
   },
 
   readMany(targets): ReadEntry[] {
@@ -391,11 +449,16 @@ const handlers: Handlers = {
 
   listAnnotations(params: ListAnnotationsParams) {
     const { annotations } = JSON.parse(engine(() => core().list_annotations(JSON.stringify(params)))) as { annotations: (EntityEnvelope & { content: AnnotationContent })[] }
-    return annotations.map((entry) => ({ ...entry, head_seq: core().confirmed_seq }))
+    return annotations.map((entry) => ({ ...annotationTimes(entry), head_seq: core().confirmed_seq }))
   },
 
-  query(params: QueryParams) {
-    return JSON.parse(engine(() => core().query(JSON.stringify(params)))) as QueryPage
+  query(params: QueryParams): Promise<QueryPage> {
+    const read: TableQueryDeps['read'] = async (ids) => handlers.readMany(ids.map((entity_id) => ({ entity_id }))) as Awaited<ReturnType<TableQueryDeps['read']>>
+    return localQuery(sqlEnv(), read, params)
+  },
+
+  sql(params: SqlParams) {
+    return localSql(sqlEnv(), params)
   },
 
   freshness(entityIds: string[]) {
@@ -415,6 +478,7 @@ const handlers: Handlers = {
 
   submit(request: CommitRequest, pendingMeta: PendingMeta | null): LocalSaved | LocalRefused {
     const result = JSON.parse(engine(() => core().submit_local(JSON.stringify(request)))) as { status: string; provisional_seq?: number }
+    overlayStale = true
     if (result.status !== 'saved_locally') return result as LocalRefused
     const key = request.idempotency_key
     const createdAt = new Date().toISOString()
@@ -440,6 +504,7 @@ const handlers: Handlers = {
 
   mark(key: string, state: PendingState, result: Json | null) {
     engine(() => core().mark(key, state, result === null ? undefined : JSON.stringify(result)))
+    overlayStale = true
     const rows = pendingRows()
     try {
       transaction(() => writePendingStates(rows))
@@ -452,6 +517,7 @@ const handlers: Handlers = {
 
   epochMismatch(detail: string) {
     engine(() => core().epoch_mismatch(detail))
+    overlayStale = true
     const rows = pendingRows()
     try {
       transaction(() => writePendingStates(rows))
@@ -469,6 +535,7 @@ const handlers: Handlers = {
       throw new EngineError({ code: 'IN_FLIGHT', detail: aiwsT('aiworkspace.core.worker.inFlight') })
     }
     core().discard(key)
+    overlayStale = true
     const rows = pendingRows()
     try {
       transaction(() => writePendingStates(rows))
@@ -484,6 +551,7 @@ const handlers: Handlers = {
     let applied: { confirmed_seq: number; settled: string[] }
     try {
       applied = JSON.parse(engine(() => core().apply_remote(JSON.stringify(events)))) as { confirmed_seq: number; settled: string[] }
+      overlayStale = true
     } catch (error) {
       // a batch may have been applied in part: memory must not run ahead of the database
       loadEngine()
@@ -497,6 +565,12 @@ const handlers: Handlers = {
           run(`DELETE FROM refs WHERE ${REF_KEY.map((column) => `${column} = ?`).join(' AND ')}`, REF_KEY.map((column) => String(gone[column] ?? '')))
         }
         for (const table of CONFIRMED_TABLES) for (const row of delta[table] ?? []) upsert(table, row)
+        for (const event of events) {
+          const changed = event.rows?.entities as { type_id: string }[] | undefined
+          if (event.author && event.accepted_at && changed?.some((e) => e.type_id === 'buckyos.annotation')) {
+            run('INSERT OR REPLACE INTO workspace_meta(key,value) VALUES (?,?)', ['note_commit:' + event.seq, JSON.stringify([event.author, event.accepted_at])])
+          }
+        }
         setMetaValue('confirmed_seq', String(applied.confirmed_seq))
         writePendingStates(rows)
       })
@@ -548,10 +622,17 @@ const handlers: Handlers = {
   },
 
   listAssets(): AssetRow[] {
-    return select('SELECT object_id, media_type, size FROM assets').map((row) => ({ object_id: String(row.object_id), media_type: String(row.media_type), size: Number(row.size) }))
+    return select(`SELECT object_id, media_type, size FROM assets WHERE object_id NOT IN (${postcardFiles})`).map((row) => ({ object_id: String(row.object_id), media_type: String(row.media_type), size: Number(row.size) }))
+  },
+
+  noteAsset(asset: AssetRow) {
+    transaction(() => upsert('assets', { object_id: asset.object_id, media_type: asset.media_type, size: asset.size, first_seq: 0 }))
+    engine(() => core().note_asset(asset.object_id, asset.media_type, asset.size))
+    return null
   },
 
   async putAsset(objectId: string, bytes: ArrayBuffer) {
+    if (isPostcard(objectId)) return null
     try {
       const directory = await assetDirectory(true)
       const file = await (directory as FileSystemDirectoryHandle).getFileHandle(assetFileName(objectId), { create: true })
@@ -568,6 +649,7 @@ const handlers: Handlers = {
   },
 
   async getAsset(objectId: string) {
+    if (isPostcard(objectId)) return null
     const directory = await assetDirectory(false)
     if (!directory) return null
     try {
@@ -621,6 +703,7 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
   const { id, op, args, locale } = event.data
   chain = chain.then(async () => {
     setAiwsLocale(locale)
+    await loadAiwsLocale(locale)
     let response: WorkerResponse
     try {
       const handler = handlers[op] as (...values: unknown[]) => unknown

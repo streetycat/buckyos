@@ -31,6 +31,18 @@ fn optional<T: serde::de::DeserializeOwned>(v: &Value, k: &str) -> Result<Option
         .transpose()
         .map_err(|e| invalid(format!("{k}:{e}")))
 }
+/// A request as it may be saved for idempotency: without a join passphrase
+/// (`passphrase` of a join, `join_passphrase.passphrase` of a create).
+fn without_passphrase(p: &Value) -> Value {
+    let mut p = p.clone();
+    if let Some(map) = p.as_object_mut() {
+        map.remove("passphrase");
+        if let Some(created) = map.get_mut("join_passphrase").and_then(Value::as_object_mut) {
+            created.remove("passphrase");
+        }
+    }
+    p
+}
 fn encoded<T: serde::Serialize>(v: T) -> Result<Value> {
     serde_json::to_value(v).map_err(db_error)
 }
@@ -46,6 +58,7 @@ fn within(window: Option<u64>, start: u64, now: u64) -> bool {
     window.is_none_or(|w| w > 0 && now.saturating_sub(start) <= w)
 }
 const AGENT_GROUP_DISABLED: &str = "agent_group_disabled";
+const AGENT_OWNER_NOT_MEMBER: &str = "agent_owner_not_member";
 /// Public (no session): the guest entry of a hosted group (contract §8.4).
 pub(crate) const METHOD_GROUP_DESCRIBE_ENTRY: &str = "group.describe_entry";
 const JOIN_METHODS: &[&str] = &[
@@ -100,6 +113,27 @@ impl MessageCenter {
             client: caller.appid,
             remote: false,
         })
+    }
+
+    /// The actor of a request from outside the group's local kRPC surface. The actor is the
+    /// session's subject: a member of another Zone signs in at this Zone's verify-hub
+    /// (跨Zone登录断言契约 §5); no header names it.
+    pub(crate) async fn federated_group_actor(&self, ctx: &RPCContext) -> Result<GroupActor> {
+        let caller = self
+            .caller_identity(ctx)
+            .await?
+            .ok_or_else(|| denied("unauthenticated"))?;
+        let mut actor = self.group_actor(ctx).await?;
+        if actor.did.method == "msgtunnel" {
+            return Err(denied("shadow-endpoint-local-only"));
+        }
+        // An account of this Zone keeps its real client: a restricted session
+        // must not pass `allowed_clients` as an unverified remote.
+        if !(caller.restricted() && !caller.external) {
+            actor.remote = true;
+            actor.client = None;
+        }
+        Ok(actor)
     }
 
     /// `group.*` kRPC; opened to restricted sessions (Session Only guests),
@@ -161,7 +195,7 @@ impl MessageCenter {
             .await?
             .map(|contact| contact.name)
             .filter(|name| !name.trim().is_empty());
-        encoded(EntryDescription {
+        let mut description = encoded(EntryDescription {
             state: EntryState::Active,
             resource: Some(EntryResource {
                 kind: "message_group".into(),
@@ -171,7 +205,127 @@ impl MessageCenter {
             }),
             methods,
             expires_at: None,
-        })
+        })?;
+        let public_share = g.resource_shares.values().find(|s| {
+            s.url.is_some() && s.request["audience"]["kind"] == "open" && g.capability(&s.creator, "group.invite_member")
+        });
+        if let Some(share) = public_share {
+            description["share_url"] = json!(share.url);
+        }
+        Ok(description)
+    }
+
+    async fn issue_resource_share(
+        &self,
+        group: &DID,
+        actor: &GroupActor,
+        p: &Value,
+    ) -> Result<Value> {
+        let request_id: String = field(p, "request_id")?;
+        if !(1..=96).contains(&request_id.len())
+            || !request_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Err(invalid("invalid-share-request-id"));
+        }
+        let key = buckyos_api::invite_secret_digest(&json!([actor.did, request_id]).to_string());
+        let mut tx = self.groups.begin(group).await?;
+        tx.state.require_cap(actor, "group.invite_member", None)?;
+        if tx.state.lifecycle != "active" || tx.state.config()?.membership.guest_entry.is_none() {
+            return Err(denied("guest-entry-disabled"));
+        }
+        let request = json!({"audience":p["audience"],"recipient_email":p["recipient_email"]});
+        let entry = tx
+            .state
+            .resource_shares
+            .entry(key.clone())
+            .or_insert_with(|| GroupResourceShare {
+                creator: actor.did.clone(),
+                request: request.clone(),
+                secret: format!(
+                    "{}{}",
+                    uuid::Uuid::new_v4().simple(),
+                    uuid::Uuid::new_v4().simple()
+                ),
+                url: None,
+                admitted: BTreeSet::new(),
+            });
+        if entry.request != request || entry.creator != actor.did {
+            return Err(invalid("request-id-already-used"));
+        }
+        if let Some(url) = &entry.url {
+            return Ok(json!({"url":url}));
+        }
+        let secret = entry.secret.clone();
+        tx.commit().await?;
+        let resource = format!("{}~{}", group.to_string(), key);
+        let result=get_buckyos_api_runtime()?.get_zone_service_krpc_client("control-panel").await?.call("resource.share.issue",
+            json!({"request_id":resource,"resource_id":resource,"audience":p["audience"],"recipient_email":p["recipient_email"],"return_path":format!("/messagehub/guest?group={}",group.to_string()),"callback_secret":secret})).await?;
+        let url = field::<String>(&result, "url")?;
+        let mut tx = self.groups.begin(group).await?;
+        tx.state
+            .resource_shares
+            .get_mut(&key)
+            .ok_or_else(missing)?
+            .url = Some(url);
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    pub(crate) async fn resource_share_callback(&self, p: &Value) -> Result<Value> {
+        let resource: String = field(p, "resource_id")?;
+        let (group, key) = resource.rsplit_once('~').ok_or_else(missing)?;
+        let did = DID::from_str(group).map_err(invalid)?;
+        let mut tx = self.groups.begin(&did).await?;
+        let secret = field::<String>(p, "callback_secret")?;
+        let registered = tx
+            .state
+            .resource_shares
+            .get(key)
+            .filter(|entry| entry.secret == secret)
+            .ok_or_else(missing)?;
+        if p["operation"] == "resume" {
+            let did: DID = field(p, "did")?;
+            return Ok(
+                json!({"ok":tx.state.lifecycle=="active" && !tx.state.blocked(&did) && registered.admitted.contains(&did.to_string())}),
+            );
+        }
+        if tx.state.lifecycle != "active"
+            || !tx
+                .state
+                .capability(&registered.creator, "group.invite_member")
+        {
+            return Err(denied("stale-share-authorization"));
+        }
+        let config = tx.state.config()?;
+        let entry = config.membership.guest_entry.ok_or_else(missing)?;
+        let methods = EntryMethods::from(entry.auth_methods);
+        let op: String = field(p, "operation")?;
+        if op == "inspect" {
+            return Ok(
+                json!({"ok":true,"title":config.profile.get("name").and_then(Value::as_str).unwrap_or(group),"sharer":registered.creator,"methods":methods,"operations":["group.submit_guest_request"],"expires_at":null}),
+            );
+        }
+        let subject: DID = field(p, "did")?;
+        let method: buckyos_api::AuthMethod = field(p, "auth_method")?;
+        if !methods.allows_session(Some(method)) || tx.state.blocked(&subject) {
+            return Err(denied("guest-entry-unavailable"));
+        }
+        if op == "prepare" {
+            return Ok(json!({"ok":true}));
+        }
+        if op != "commit" {
+            return Err(invalid("unknown-share-operation"));
+        }
+        tx.state
+            .resource_shares
+            .get_mut(key)
+            .ok_or_else(missing)?
+            .admitted
+            .insert(subject.to_string());
+        tx.commit().await?;
+        Ok(json!({"ok":true}))
     }
 
     /// A visitor opens a Session through the public entry only by a sign-in
@@ -208,7 +362,9 @@ impl MessageCenter {
                 &caller.user_id,
             )
         })?;
-        if !methods.effective(&settings).0.allows_session(caller.auth_method) {
+        if !methods.effective(&settings).0.allows_session(caller.auth_method) ||
+            (caller.auth_method == Some(buckyos_api::AuthMethod::OAuth) &&
+             !settings.oauth_sources.iter().any(|s| s.enabled && Some(&s.id)==caller.oauth_source_id.as_ref())) {
             return Err(crate::owner_session::gate_denial(
                 DenyReason::ZoneMethodDisabled,
                 &caller.user_id,
@@ -290,6 +446,11 @@ impl MessageCenter {
                 .await?;
             return self.create_group(&actor, p).await;
         }
+        if method == "group.check_id" {
+            self.authorize_resource(&ctx, "obj://msg-center/group", "create")
+                .await?;
+            return self.check_group_id(&p).await;
+        }
         if method == "group.list_by_member" {
             let mut groups = vec![];
             let mut invitations = vec![];
@@ -335,23 +496,49 @@ impl MessageCenter {
                 }
             }
             invitations.extend(self.remote_group_invitations(&actor.did).await?);
+            invitations.extend(self.received_group_invitations(&actor.did).await?);
             let joined = self.joined_groups(&actor.did).await?;
             return Ok(
                 json!({"items":groups,"invitations":invitations,"session_invitations":session_invitations,"joined":joined}),
             );
         }
         let group: DID = field(&p, "group_did")?;
-        if !actor.remote && matches!(method, "group.accept_invitation" | "group.get_doc")
+        if method == "group.issue_share" { return self.issue_resource_share(&group,&actor,&p).await; }
+        if !actor.remote
+            && matches!(
+                method,
+                "group.accept_invitation"
+                    | "group.request_join"
+                    | "group.get_doc"
+                    | "group.list_members"
+                    | "group.list_session_members"
+            )
             && self.groups.load(&group).await?.is_none()
         {
-            return if method == "group.accept_invitation" {
-                self.accept_remote_group_invitation(&group, &actor, &p, &ctx).await
-            } else {
-                self.remote_group_doc(&actor.did, &group).await
+            return match method {
+                "group.accept_invitation" => {
+                    self.accept_remote_group_invitation(&group, &actor, &p, &ctx)
+                        .await
+                }
+                "group.request_join" => {
+                    self.request_remote_group_join(&group, &actor, &p, &ctx)
+                        .await
+                }
+                "group.get_doc" => self.remote_group_doc(&actor.did, &group).await,
+                "group.list_members" => self.remote_group_members(&actor.did, &group, None).await,
+                _ => {
+                    let session = optional::<String>(&p, "session_id")?;
+                    self.remote_group_members(&actor.did, &group, Some(session.as_deref()))
+                        .await
+                }
             };
         }
         if method == "group.submit_guest_request" {
             self.require_guest_entry_method(&ctx, &group).await?;
+            let group_state = self.groups.load(&group).await?.ok_or_else(missing)?;
+            if !group_state.resource_shares.values().any(|share| share.admitted.contains(&actor.did.to_string())) {
+                return Err(denied("system-resource-invitation-required"));
+            }
         }
         if method == "group.sync_joined" {
             if let Some(value) = self.sync_remote_group(&actor.did, &group).await? {
@@ -467,23 +654,7 @@ impl MessageCenter {
                     json!({"allowed":result.is_ok(),"reason":result.err().map(|e|e.to_string())}),
                 );
             }
-            "group.list_members" => {
-                self.expire_group_invitations(&group).await?;
-                let g = self.groups.load(&group).await?.ok_or_else(missing)?;
-                if g.role(&actor.did).is_none() || g.blocked(&actor.did) || g.lifecycle == "deleted"
-                {
-                    return Err(missing());
-                }
-                g.check_client(&actor)?;
-                if g.config()?.membership.member_list_visibility == "admins_only"
-                    && !g.capability(&actor.did, "group.approve_member")
-                {
-                    return Err(denied("member-list-hidden"));
-                }
-                return Ok(
-                    json!({"items":g.members.values().collect::<Vec<_>>(),"pending_owner_transfer":g.pending_owner_transfer.as_ref().filter(|t|t.expires_at_ms>Self::now_ms())}),
-                );
-            }
+            "group.list_members" => return self.group_members(&actor, &group).await,
             "group.list_events" => {
                 let g = self.groups.load(&group).await?.ok_or_else(missing)?;
                 g.require_cap(&actor, "group.read_all", None)?;
@@ -505,7 +676,7 @@ impl MessageCenter {
                     .get(&format!("{}|{}|{}", actor.did.to_string(), method, key))
                     .cloned()
             }) {
-                if saved.request != p {
+                if saved.request != without_passphrase(&p) {
                     return Err(invalid("idempotency-key-reused"));
                 }
                 return Ok(saved.result);
@@ -533,12 +704,15 @@ impl MessageCenter {
                 }
             }
         }
-        if JOIN_METHODS.contains(&method) {
-            self.require_group_enabled_agent(&actor.did).await?;
-        }
         let mut tx = self.groups.begin(&group).await?;
         if tx.state.lifecycle == "deleted" {
             return Err(missing());
+        }
+        if matches!(method, "group.accept_invitation" | "group.request_join") {
+            self.require_agent_owner_member(&actor.did, &group, Some(&tx.state))
+                .await?;
+        } else if JOIN_METHODS.contains(&method) {
+            self.require_group_enabled_agent(&actor.did).await?;
         }
         let key = optional::<String>(&p, "idempotency_key")?;
         if matches!(
@@ -552,12 +726,14 @@ impl MessageCenter {
             .as_ref()
             .filter(|_| method != "group.accept_invitation")
             .map(|key| format!("{}|{}|{}", authenticated_did.to_string(), method, key));
+        let stored_request = without_passphrase(&p);
         if let Some(saved) = op_key.as_ref().and_then(|k| tx.state.operations.get(k)) {
-            if saved.request != p {
+            if saved.request != stored_request {
                 return Err(invalid("idempotency-key-reused"));
             }
             return Ok(saved.result.clone());
         }
+        let previous_seq = tx.state.group_seq;
         let shown = crate::buckets::display_files(&tx.state).ok();
         let result = self
             .mutate_group(&mut tx, &actor, method, &p, attestation)
@@ -566,7 +742,7 @@ impl MessageCenter {
             tx.state.operations.insert(
                 k,
                 SavedOperation {
-                    request: p,
+                    request: stored_request,
                     result: result.clone(),
                 },
             );
@@ -576,7 +752,11 @@ impl MessageCenter {
         if display_changed {
             self.bind_display_files(&group, &display).await?;
         }
+        let changed = tx.state.group_seq != previous_seq;
         tx.commit().await?;
+        if changed {
+            self.schedule_group_push(&group, previous_seq);
+        }
         if display_changed {
             self.unbind_display_files(&group, &display).await;
         }
@@ -604,6 +784,7 @@ impl MessageCenter {
             return Ok(());
         }
         let mut tx = self.groups.begin(group).await?;
+        let previous_seq = tx.state.group_seq;
         let members: Vec<_> = tx
             .state
             .members
@@ -628,7 +809,9 @@ impl MessageCenter {
             )
             .await?;
         }
-        tx.commit().await
+        tx.commit().await?;
+        self.schedule_group_push(group, previous_seq);
+        Ok(())
     }
 
     /// External platform users (`did:msgtunnel:*`) cannot act for themselves;
@@ -691,35 +874,64 @@ impl MessageCenter {
     }
 
     /// A zone Agent takes part in groups only while its `allow_group` setting
-    /// is on; other members are not restricted here.
-    pub(crate) async fn require_group_enabled_agent(&self, d: &DID) -> Result<()> {
+    /// is on; other members are not restricted here. Returns a zone Agent's owner.
+    pub(crate) async fn require_group_enabled_agent(&self, d: &DID) -> Result<Option<DID>> {
         if d.method == "msgtunnel" || !self.is_local_recipient(d) {
-            return Ok(());
+            return Ok(None);
         }
         match self.token_verifier.get().zone_agent(d).await? {
             Some(agent) if !agent.allow_group => Err(denied(AGENT_GROUP_DISABLED)),
-            _ => Ok(()),
+            agent => Ok(agent.map(|agent| agent.owner)),
         }
+    }
+
+    /// A zone Agent becomes a member only of a group its owner is an active
+    /// member of: `hosted` is the state of a group hosted here; for a group
+    /// hosted elsewhere the owner's own joined binding of `group` tells.
+    /// Returns a zone Agent's owner.
+    pub(crate) async fn require_agent_owner_member(
+        &self,
+        d: &DID,
+        group: &DID,
+        hosted: Option<&GroupState>,
+    ) -> Result<Option<DID>> {
+        let Some(owner) = self.require_group_enabled_agent(d).await? else {
+            return Ok(None);
+        };
+        let joined = match hosted {
+            Some(g) => g.role(&owner).is_some(),
+            None => matches!(self.joined_group_route(&owner, group).await, Ok(Some(_))),
+        };
+        if !joined {
+            return Err(denied(AGENT_OWNER_NOT_MEMBER));
+        }
+        Ok(Some(owner))
     }
 
     /// The invited member's side of the consent: same-Zone users answer by
     /// their Contact Mgr policy towards the inviter; agents refuse every
-    /// invitation while `allow_group` is off, otherwise accept their owner's
-    /// invitations and send anyone else's to the owner for confirmation;
-    /// remote members still confirm explicitly (cross-Zone auto-accept is a
-    /// TODO). Returns the decision and who receives the invitation notice.
-    async fn member_consent(&self, inviter: &DID, d: &DID) -> Result<(MemberConsent, DID)> {
+    /// invitation while `allow_group` is off or their owner is not in the
+    /// group, otherwise accept their owner's invitations and send anyone
+    /// else's to the owner for confirmation; remote members still confirm
+    /// explicitly (cross-Zone auto-accept is a TODO). Returns the decision and
+    /// who receives the invitation notice.
+    async fn member_consent(
+        &self,
+        g: &GroupState,
+        inviter: &DID,
+        d: &DID,
+    ) -> Result<(MemberConsent, DID)> {
         if d.method == "msgtunnel" || !self.is_local_recipient(d) {
             return Ok((MemberConsent::Ask, d.clone()));
         }
-        if let Some(agent) = self.token_verifier.get().zone_agent(d).await? {
-            if !agent.allow_group {
-                return Err(denied(AGENT_GROUP_DISABLED));
-            }
-            return Ok(if agent.owner == *inviter {
+        if let Some(owner) = self
+            .require_agent_owner_member(d, &g.group_did, Some(g))
+            .await?
+        {
+            return Ok(if owner == *inviter {
                 (MemberConsent::Accept, d.clone())
             } else {
-                (MemberConsent::Ask, agent.owner)
+                (MemberConsent::Ask, owner)
             });
         }
         let access = self
@@ -733,11 +945,41 @@ impl MessageCenter {
         })
     }
 
+    /// The Zone new groups are hosted in; their DIDs are its child names.
+    fn group_host_zone(&self) -> Result<DID> {
+        match get_buckyos_api_runtime() {
+            Ok(r) => Ok(r.zone_id.clone()),
+            Err(_) => self
+                .cyfs_dispatch
+                .read()
+                .unwrap()
+                .target_zone
+                .as_ref()
+                .map(|s| DID::new("web", s))
+                .ok_or_else(|| invalid("host-zone-unavailable")),
+        }
+    }
+
+    /// `group.check_id`: the DID a short id would give a new group here and
+    /// whether it is still free (the create form previews it while typing).
+    async fn check_group_id(&self, p: &Value) -> Result<Value> {
+        let id: String = field(p, "group_id")?;
+        name_lib::validate_zone_child_label(&id).map_err(|_| invalid("invalid-group-id"))?;
+        let did = name_lib::zone_child_did(&self.group_host_zone()?, &id)
+            .map_err(|_| invalid("invalid-group-id"))?;
+        let taken = self.groups.load(&did).await?.is_some();
+        Ok(json!({"group_id":id,"group_did":did,"available":!taken}))
+    }
+
     async fn create_group(&self, a: &GroupActor, p: Value) -> Result<Value> {
         let key: String = field(&p, "idempotency_key")?;
         if key.is_empty() {
             return Err(invalid("idempotency-key-required"));
         }
+        // The passphrase itself is neither stored nor compared: the saved
+        // request keeps only its expiry.
+        let passphrase = optional::<Value>(&p, "join_passphrase")?;
+        let stored_request = without_passphrase(&p);
         let mut tx = self.groups.db.pool().begin().await.map_err(db_error)?;
         sqlx::query("UPDATE group_locks SET schema_version=schema_version WHERE lock_key='create'")
             .execute(&mut *tx)
@@ -753,26 +995,16 @@ impl MessageCenter {
         {
             use sqlx::Row;
             let request: String = r.try_get("request_json").map_err(db_error)?;
-            if serde_json::from_str::<Value>(&request).map_err(db_error)? != p {
+            if serde_json::from_str::<Value>(&request).map_err(db_error)? != stored_request {
                 return Err(invalid("idempotency-key-reused"));
             }
             let result: String = r.try_get("result_json").map_err(db_error)?;
             return serde_json::from_str(&result).map_err(db_error);
         }
-        let host = match get_buckyos_api_runtime() {
-            Ok(r) => r.zone_id.clone(),
-            Err(_) => self
-                .cyfs_dispatch
-                .read()
-                .unwrap()
-                .target_zone
-                .as_ref()
-                .map(|s| DID::new("web", s))
-                .ok_or_else(|| invalid("host-zone-unavailable"))?,
-        };
+        let host = self.group_host_zone()?;
         let chosen = optional::<String>(&p, "group_id")?;
         if let Some(id) = &chosen {
-            name_lib::validate_zone_child_label(id).map_err(invalid)?;
+            name_lib::validate_zone_child_label(id).map_err(|_| invalid("invalid-group-id"))?;
         }
         let did = match optional::<DID>(&p, "group_did")? {
             Some(did) => did,
@@ -821,11 +1053,21 @@ impl MessageCenter {
             serde_json::from_value(config).map_err(|e| invalid(e.to_string()))?;
         c.revision = revision();
         c.validate(&host)?;
+        let join_passphrase = match (c.membership.join_policy == PASSPHRASE_JOIN_POLICY, passphrase) {
+            (true, Some(value)) => Some(JoinPassphrase::new(
+                &field::<String>(&value, "passphrase")?,
+                optional::<u64>(&value, "expires_at_ms")?,
+                Self::now_ms(),
+            )?),
+            (true, None) => return Err(invalid("passphrase-required")),
+            (false, Some(_)) => return Err(invalid("passphrase-requires-passphrase-policy")),
+            (false, None) => None,
+        };
         // Persist the fully populated form: a later partial patch of a map
         // such as `roles` must not wipe the defaults of the other keys.
         let config = encoded(&c)?;
         let mut state = GroupState {
-            schema_version: 1,
+            schema_version: GROUP_RECORD_SCHEMA_VERSION,
             group_did: did.clone(),
             controller,
             owner: a.did.clone(),
@@ -843,6 +1085,7 @@ impl MessageCenter {
             intervals: BTreeMap::new(),
             moderation: BTreeMap::new(),
             pending_owner_transfer: None,
+            resource_shares: BTreeMap::new(),
             invite_links: BTreeMap::new(),
             group_seq: 0,
             session_seqs: BTreeMap::new(),
@@ -856,6 +1099,7 @@ impl MessageCenter {
             rates: BTreeMap::new(),
             audit: vec![],
             tombstone_readers: BTreeSet::new(),
+            join_passphrase,
         };
         state.check_client(a)?;
         state.members.insert(
@@ -898,6 +1142,8 @@ impl MessageCenter {
         for i in optional::<Vec<Value>>(&p, "invitations")?.unwrap_or_default() {
             self.invite_group_member(&mut tx, a, &i).await?;
         }
+        self.require_agent_owner_member(&a.did, &did, Some(&tx.state))
+            .await?;
         tx.state.validate_config_refs(&c)?;
         let mut result = json!({"group_did":did,"revision":c.revision});
         Self::attach_hook_secrets(&mut result, hook_secrets);
@@ -905,7 +1151,7 @@ impl MessageCenter {
         sqlx::query(&sql)
             .bind(a.did.to_string())
             .bind(key)
-            .bind(p.to_string())
+            .bind(stored_request.to_string())
             .bind(result.to_string())
             .execute(&mut *tx.tx)
             .await
@@ -917,6 +1163,7 @@ impl MessageCenter {
             buckyos_api::group_changed_event_id(&did),
             json!({"group_did":did}),
         );
+        self.schedule_group_push(&did, 0);
         self.register_local_recipients([did]);
         Ok(result)
     }
@@ -1086,12 +1333,21 @@ impl MessageCenter {
                 .as_ref()
                 .map(|r| (r.rel.clone(), r.target.clone(), r.key.clone())),
             redacted: false,
+            standard_text: is_standard_text(msg),
         };
         tx.object(msg, jwt).await?;
         tx.state.messages.insert(id.to_string(), meta.clone());
         let mut audience = tx.state.audience(s);
         audience.extend(additional);
-        tx.state.changes.push(Change {group_seq,kind:change_kind.into(),session_id:msg.to_session.clone(),subject,data:json!({"message":{"seq":session_seq,"obj_id":id,"redacted":false,"accepted_at_ms":accepted_at_ms},"change":data,"action":msg.content.content}),audience});
+        let action = (change_kind != "message").then_some(&msg.content.content);
+        tx.state.changes.push(Change {
+            group_seq,
+            kind: change_kind.into(),
+            session_id: msg.to_session.clone(),
+            subject,
+            data: json!({"message":{"seq":session_seq,"obj_id":id,"redacted":false,"accepted_at_ms":accepted_at_ms},"change":data,"action":action}),
+            audience,
+        });
         let group = tx.state.group_did.clone();
         let mut record = Self::build_mailbox_record(
             group.clone(),
@@ -1377,6 +1633,9 @@ impl MessageCenter {
             .insert(d.to_string(), r);
         Ok(())
     }
+    /// The group itself telling someone about their place in it: a join request to approve, a
+    /// rejection, a removal, an offered ownership. It comes from the group, whoever acted, so
+    /// only a block of the group itself stops it; `by` names the one who acted.
     async fn notify_group_member(
         &self,
         tx: &mut GroupTransaction<'_>,
@@ -1385,8 +1644,35 @@ impl MessageCenter {
         action: &str,
         data: Value,
     ) -> Result<()> {
-        let msg = MsgObject {
-            from: a.did.clone(),
+        let group = tx.state.group_did.clone();
+        let mut msg = Self::group_notice(tx, &group, d, action, json!({"by":a.did,"data":data}))?;
+        msg.to_session = Some(session_key(&group, None)?);
+        self.deliver_group_notice(tx, &msg, d).await
+    }
+    /// An invitation: a person asks someone who is not in the group yet, so that someone's
+    /// policy towards the person decides.
+    async fn notify_invitee(
+        &self,
+        tx: &mut GroupTransaction<'_>,
+        a: &GroupActor,
+        d: &DID,
+        action: &str,
+        data: Value,
+    ) -> Result<()> {
+        let msg = Self::group_notice(tx, &a.did, d, action, json!({"data":data}))?;
+        self.deliver_group_notice(tx, &msg, d).await
+    }
+    fn group_notice(
+        tx: &GroupTransaction<'_>,
+        from: &DID,
+        d: &DID,
+        action: &str,
+        mut data: Value,
+    ) -> Result<MsgObject> {
+        data["group_did"] = json!(tx.state.group_did);
+        data["action"] = json!(action);
+        Ok(MsgObject {
+            from: from.clone(),
             to: vec![d.clone()],
             kind: MsgObjKind::Operation,
             created_at_ms: Self::now_ms(),
@@ -1395,45 +1681,55 @@ impl MessageCenter {
                 format: Some(MsgContentFormat::TextPlain),
                 content: action.into(),
                 machine: Some(MachineContent {
-                    intent: Some("buckyos.group_invitation".into()),
-                    data: serde_json::from_value(
-                        json!({"group_did":tx.state.group_did,"action":action,"data":data}),
-                    )
-                    .map_err(db_error)?,
+                    intent: Some(GROUP_NOTICE_INTENT.into()),
+                    data: serde_json::from_value(data).map_err(db_error)?,
                 }),
                 ..Default::default()
             },
             ..Default::default()
-        };
-        tx.object(&msg, None).await?;
+        })
+    }
+    async fn deliver_group_notice(
+        &self,
+        tx: &mut GroupTransaction<'_>,
+        msg: &MsgObject,
+        d: &DID,
+    ) -> Result<()> {
+        tx.object(msg, None).await?;
         if self.lacks_personal_inbox(d).await {
             // No personal inbox (Limited): the invitation waits in the group
             // (`group.list_by_member`), nothing is delivered.
             return Ok(());
         }
         if self.is_local_recipient(d) {
+            let from_group = msg.from == tx.state.group_did;
             let access = self
                 .contact_mgr
-                .peek_access_permission(&a.did, None, Some(d))
+                .peek_access_permission(&msg.from, None, Some(d))
                 .await?;
             if access.target_box == "DROP" {
                 return Ok(());
             }
-            let kind = if access.target_box == "REQUEST_BOX" {
+            let kind = if access.target_box == "REQUEST_BOX" && !from_group {
                 MailboxKind::RequestBox
             } else {
                 MailboxKind::Inbox
             };
+            let tags = if from_group {
+                vec![format!("group:{}", msg.from.to_string())]
+            } else {
+                vec![]
+            };
             let record = Self::build_mailbox_record(
                 d.clone(),
                 kind,
-                &msg,
+                msg,
                 RecipientState::Unread,
                 None,
-                vec![],
+                tags,
                 "group-notification",
             )?;
-            tx.mailbox(&record, &msg).await?;
+            tx.mailbox(&record, msg).await?;
         } else {
             let id = msg.gen_obj_id().0;
             let envelope = self
@@ -1516,7 +1812,7 @@ impl MessageCenter {
             json!([]),
         )
         .await?;
-        let (consent, recipient) = self.member_consent(&a.did, &d).await?;
+        let (consent, recipient) = self.member_consent(&tx.state, &a.did, &d).await?;
         if consent == MemberConsent::Accept {
             let invitee = GroupActor {
                 did: d.clone(),
@@ -1528,12 +1824,14 @@ impl MessageCenter {
         }
         let state = tx.state.members[&d.to_string()].state;
         if consent != MemberConsent::Drop {
-            let mut data =
-                json!({"invite_id":id,"role":role,"expires_at_ms":expires,"state":state});
+            let mut data = json!({
+                "invite_id":id,"role":role,"expires_at_ms":expires,"state":state,
+                "profile":tx.state.config()?.profile,
+            });
             if recipient != d {
                 data["member_did"] = json!(d);
             }
-            self.notify_group_member(tx, a, &recipient, "invite", data)
+            self.notify_invitee(tx, a, &recipient, "invite", data)
                 .await?;
         }
         Ok(json!({"invite_id":id,"member_did":d,"expires_at_ms":expires,"state":state}))
@@ -1593,6 +1891,7 @@ impl MessageCenter {
         tx: &mut GroupTransaction<'_>,
         a: &GroupActor,
         invite: Option<String>,
+        passphrase: Option<String>,
     ) -> Result<Value> {
         if tx.state.blocked(&a.did) {
             return Err(denied("blocked"));
@@ -1626,12 +1925,25 @@ impl MessageCenter {
             link.require_approval
         } else if c.membership.join_policy == "invite_only" {
             return Err(denied("invite-required"));
+        } else if c.membership.join_policy == PASSPHRASE_JOIN_POLICY {
+            // A right passphrase admits at once; there is nobody to approve.
+            tx.state
+                .join_passphrase
+                .as_ref()
+                .ok_or_else(|| denied("invite-required"))?
+                .check(passphrase.as_deref(), Self::now_ms())?;
+            false
         } else {
             c.membership.join_policy != "open"
         };
         Self::rate(&mut tx.state, &a.did, "join", false)?;
         self.join_group(tx, a, GroupRole::Member, approval, None)
-            .await
+            .await?;
+        // The request's own id: a member Zone asks the request's outcome with it, the
+        // same way it follows an accepted invitation (`join {invitation_id}`).
+        let joined = tx.state.members.get_mut(&a.did.to_string()).unwrap();
+        joined.invitation_id = Some(revision());
+        encoded(joined)
     }
     async fn join_group(
         &self,
@@ -1783,6 +2095,48 @@ impl MessageCenter {
         )
         .await
     }
+    /// The zone Agents of a member who left or was removed leave with them
+    /// (`entity.member_left_with_owner`, the owner as actor). An Agent that
+    /// owns the group stays: the owner must transfer first.
+    async fn agents_leave_with_owner(
+        &self,
+        tx: &mut GroupTransaction<'_>,
+        owner: &DID,
+    ) -> Result<()> {
+        let agents: Vec<DID> = tx
+            .state
+            .members
+            .values()
+            .filter(|m| {
+                m.state == MemberStatus::Active
+                    && m.entity_kind == "agent"
+                    && m.member_did != tx.state.owner
+                    && self.is_local_recipient(&m.member_did)
+            })
+            .map(|m| m.member_did.clone())
+            .collect();
+        let by = GroupActor {
+            did: owner.clone(),
+            client: None,
+            remote: false,
+        };
+        for agent in agents {
+            if self.token_verifier.get().agent_owner(&agent).await?.as_ref() != Some(owner) {
+                continue;
+            }
+            tx.state.members.get_mut(&agent.to_string()).unwrap().state = MemberStatus::Left;
+            self.group_event(
+                tx,
+                &by,
+                None,
+                "entity.member_left_with_owner",
+                Some(agent),
+                json!([]),
+            )
+            .await?;
+        }
+        Ok(())
+    }
     /// A configuration edit that changes no rule semantics (hook secret
     /// rotation): new revision, history entry and an empty change event.
     async fn bump_config_revision(
@@ -1831,6 +2185,11 @@ impl MessageCenter {
                 let mut c = tx.state.config()?;
                 c.revision = revision();
                 c.validate(&tx.state.host)?;
+                if c.membership.join_policy == PASSPHRASE_JOIN_POLICY
+                    && tx.state.join_passphrase.is_none()
+                {
+                    return Err(invalid("passphrase-required"));
+                }
                 tx.state.validate_config_refs(&c)?;
                 for r in tx
                     .state
@@ -1970,7 +2329,7 @@ impl MessageCenter {
                     tx.state.tombstone_readers.extend(readers);
                     tx.state
                         .changes
-                        .retain(|c| c.data["action"] == "entity.group_deleted");
+                        .retain(|c| c.action() == Some("entity.group_deleted"));
                     tx.state.members.clear();
                     tx.state.participants.clear();
                     tx.state.pending_owner_transfer = None;
@@ -2002,6 +2361,10 @@ impl MessageCenter {
                 }
                 if tx.state.role(&d).is_none() || tx.state.blocked(&d) {
                     return Err(missing());
+                }
+                // The owner's Zone is the host: another Zone's member as owner would move the group.
+                if !self.is_hosted_identity(&d) {
+                    return Err(denied("owner-must-be-in-the-host-zone"));
                 }
                 let transfer = OwnerTransfer {
                     member_did: d.clone(),
@@ -2048,6 +2411,9 @@ impl MessageCenter {
                     .ok_or_else(|| denied("transfer-mismatch"))?;
                 if tx.state.role(&a.did).is_none() || tx.state.blocked(&a.did) {
                     return Err(missing());
+                }
+                if a.remote || !self.is_hosted_identity(&a.did) {
+                    return Err(denied("owner-must-be-in-the-host-zone"));
                 }
                 tx.state.check_client(a)?;
                 let previous = tx.state.owner.clone();
@@ -2147,7 +2513,10 @@ impl MessageCenter {
                 let id: String = field(p, "invitation_id")?;
                 self.accept_group_invitation(tx, a, &id, false).await
             }
-            "group.request_join" => self.request_group_join(tx, a, optional(p, "invite")?).await,
+            "group.request_join" => {
+                self.request_group_join(tx, a, optional(p, "invite")?, optional(p, "passphrase")?)
+                    .await
+            }
             "group.approve_member" | "group.reject_member" => {
                 tx.state.require_cap(a, "group.approve_member", None)?;
                 let d: DID = field(p, "member_did")?;
@@ -2161,6 +2530,8 @@ impl MessageCenter {
                     return Err(denied("member-not-pending"));
                 }
                 if method == "group.approve_member" {
+                    self.require_agent_owner_member(&d, &tx.state.group_did, Some(&tx.state))
+                        .await?;
                     self.activate_member(tx, a, &d).await?;
                 } else {
                     tx.state.members.get_mut(&d.to_string()).unwrap().state =
@@ -2216,6 +2587,7 @@ impl MessageCenter {
                     self.notify_group_member(tx, a, &d, "removed", json!({}))
                         .await?;
                 }
+                self.agents_leave_with_owner(tx, &d).await?;
                 Ok(json!({"ok":true}))
             }
             "group.update_member_role" => {
@@ -2452,7 +2824,7 @@ impl MessageCenter {
                     .insert(d.to_string(), r.clone());
                 self.group_event(tx, a, Some(sid), "session.guest_invited", None, json!([]))
                     .await?;
-                self.notify_group_member(tx,a,&d,"session_invite",json!({"session_id":sid,"profile":tx.state.config()?.profile,"title":tx.state.sessions[sid].shared_state.get("title")})).await?;
+                self.notify_invitee(tx,a,&d,"session_invite",json!({"session_id":sid,"profile":tx.state.config()?.profile,"title":tx.state.sessions[sid].shared_state.get("title")})).await?;
                 encoded(r)
             }
             "group.accept_session_invitation" => {
@@ -2915,6 +3287,22 @@ impl MessageCenter {
         };
         Ok(json!({"items":items,"group_doc":doc}))
     }
+    pub(crate) async fn group_members(&self, a: &GroupActor, group: &DID) -> Result<Value> {
+        self.expire_group_invitations(group).await?;
+        let g = self.groups.load(group).await?.ok_or_else(missing)?;
+        if g.role(&a.did).is_none() || g.blocked(&a.did) || g.lifecycle == "deleted" {
+            return Err(missing());
+        }
+        g.check_client(a)?;
+        if g.config()?.membership.member_list_visibility == "admins_only"
+            && !g.capability(&a.did, "group.approve_member")
+        {
+            return Err(denied("member-list-hidden"));
+        }
+        Ok(
+            json!({"items":g.members.values().collect::<Vec<_>>(),"pending_owner_transfer":g.pending_owner_transfer.as_ref().filter(|t|t.expires_at_ms>Self::now_ms())}),
+        )
+    }
     /// Participants of one Session as the reader may see them (v2 §3.3): a
     /// reader who may see the group's member list gets every effective
     /// participant (`complete`); a Session Guest, or a member while the list is
@@ -3043,11 +3431,14 @@ impl MessageCenter {
         limit: usize,
     ) -> Result<Value> {
         let g = self.groups.load(group).await?.ok_or_else(missing)?;
-        g.check_client(a)?;
+        // Deleted groups retain only the audience-scoped tombstone.
+        if g.lifecycle != "deleted" {
+            g.check_client(a)?;
+        }
         let known = g.changes.iter().any(|c| {
-            c.data["action"] == "entity.group_deleted" && c.audience.contains(&a.did.to_string())
+            c.action() == Some("entity.group_deleted") && c.audience.contains(&a.did.to_string())
         }) || g.changes.iter().any(|c| {
-            c.data["action"] == "session.deleted" && c.audience.contains(&a.did.to_string())
+            c.action() == Some("session.deleted") && c.audience.contains(&a.did.to_string())
         }) || g.members.contains_key(&a.did.to_string())
             || g.tombstone_readers.contains(&a.did.to_string())
             || g.participants
@@ -3063,6 +3454,31 @@ impl MessageCenter {
         };
         let limited = cursor.is_none();
         let after = cursor.unwrap_or(0);
+        let (items, position) = self.visible_group_changes(&g, a, after, limit, false).await?;
+        let token = self
+            .groups
+            .save_cursor(group, &a.did, position, Self::now_ms())
+            .await?;
+        let member = g.members.get(&a.did.to_string());
+        if a.remote {
+            if let Some(member) = member.filter(|m| m.state == MemberStatus::Active) {
+                self.groups.push.observe_pull(group, &a.did, member.epoch, position, &token);
+            }
+        }
+        let member = member.map(|m| json!({"state":m.state,"epoch":m.epoch}));
+        Ok(json!({"items":items,"next_token":token,"limited":limited,"member":member}))
+    }
+
+    /// Resolve exactly the same reader-visible stream for HTTP pages and inline push.
+    pub(crate) async fn visible_group_changes(
+        &self,
+        g: &GroupState,
+        a: &GroupActor,
+        after: u64,
+        limit: usize,
+        require_hook_decision: bool,
+    ) -> Result<(Vec<Value>, u64)> {
+        let group = &g.group_did;
         let mut hooks = BTreeMap::<String, bool>::new();
         let mut items = vec![];
         let mut position = after;
@@ -3074,12 +3490,9 @@ impl MessageCenter {
             let hook = if readable {
                 let key = session.unwrap_or("").to_owned();
                 if !hooks.contains_key(&key) {
-                    hooks.insert(
-                        key.clone(),
-                        self.run_group_hooks(&g, a, session, "read", true, None)
-                            .await
-                            .unwrap_or(false),
-                    );
+                    let decision = self.run_group_hooks(g, a, session, "read", true, None).await;
+                    let allowed = if require_hook_decision { decision? } else { decision.unwrap_or(false) };
+                    hooks.insert(key.clone(), allowed);
                 }
                 hooks[&key]
             } else {
@@ -3096,28 +3509,24 @@ impl MessageCenter {
                 && (g.capability(&a.did, "group.read_all")
                     || meta.is_some_and(|m| g.visible_at(&a.did, m)));
             if visible {
-                items.push(json!({"kind":c.kind,"session":session_key(group,session)?,"session_id":session,"message":{"seq":c.data["message"]["seq"],"obj_id":c.data["message"]["obj_id"],"redacted":meta.is_some_and(|m|m.redacted),"accepted_at_ms":meta.map(|m|m.accepted_at_ms)},"change":c.data["change"],"action":c.data["action"],"subject_did":c.subject}));
+                items.push(json!({"kind":c.kind,"session":session_key(group,session)?,"session_id":session,"message":{"seq":c.data["message"]["seq"],"obj_id":c.data["message"]["obj_id"],"redacted":meta.is_some_and(|m|m.redacted),"accepted_at_ms":meta.map(|m|m.accepted_at_ms)},"change":c.data["change"],"action":c.action(),"subject_did":c.subject}));
             } else if own
-                || (c.data["action"] == "entity.group_deleted"
+                || (c.action() == Some("entity.group_deleted")
                     && (c.audience.contains(&a.did.to_string())
                         || g.tombstone_readers.contains(&a.did.to_string())))
                 || (c.kind == "session"
                     && c.audience.contains(&a.did.to_string())
-                    && c.data["action"] == "session.deleted")
+                    && c.action() == Some("session.deleted"))
             {
-                items.push(json!({"kind":if session.is_some(){"session"}else{"member"},"session":session_key(group,session)?,"session_id":session,"change":c.data["change"],"action":c.data["action"],"subject_did":c.subject}));
+                items.push(json!({"kind":if session.is_some(){"session"}else{"member"},"session":session_key(group,session)?,"session_id":session,"change":c.data["change"],"action":c.action(),"subject_did":c.subject}));
             }
             if items.len() >= limit.clamp(1, 4096) {
                 break;
             }
         }
-        let token = self
-            .groups
-            .save_cursor(group, &a.did, position, Self::now_ms())
-            .await?;
-        let member = g.members.get(&a.did.to_string()).map(|member| json!({"state":member.state,"epoch":member.epoch}));
-        Ok(json!({"items":items,"next_token":token,"limited":limited,"member":member}))
+        Ok((items, position))
     }
+
     async fn audit_group_read(
         &self,
         g: &GroupState,
@@ -3233,6 +3642,7 @@ impl MessageCenter {
             }
             return Ok(saved);
         }
+        let previous_seq = tx.state.group_seq;
         let result = self
             .accept_group_message_tx(&mut tx, a, &msg, jwt.as_deref())
             .await;
@@ -3268,8 +3678,11 @@ impl MessageCenter {
         tx.commit().await?;
         if !result.ok {
             self.unbind_attachments(&id, &msg).await;
+        } else if a.remote {
+            self.fetch_accepted_attachments(&id, &msg);
         }
         if let Some(group) = &result.delivered_group {
+            self.schedule_group_push(group, previous_seq);
             Self::publish_event(
                 buckyos_api::group_changed_event_id(&group),
                 json!({"group_did":group}),
@@ -3297,7 +3710,7 @@ impl MessageCenter {
             return Err(invalid("message-too-large"));
         }
         if let Some(jwt) = jwt {
-            let signed = crate::cyfs_dispatch::verify_signed_message_with(jwt, Some(self))
+            let signed = crate::cyfs_dispatch::verify_signed_message_with(jwt, self)
                 .await
                 .map_err(|(_, reason)| denied(reason))?;
             if signed.msg != *msg {
@@ -3527,7 +3940,7 @@ impl MessageCenter {
     /// the hosted group Session at `session` and its display shows `id`.
     pub(crate) async fn authorize_display_file(
         &self,
-        ctx: &RPCContext,
+        actor: &GroupActor,
         id: &ObjId,
         session: &str,
     ) -> Result<String> {
@@ -3538,12 +3951,11 @@ impl MessageCenter {
             .await?
             .filter(|g| g.lifecycle != "deleted")
             .ok_or_else(missing)?;
-        let actor = self.group_actor(ctx).await?;
-        g.check_client(&actor)?;
+        g.check_client(actor)?;
         let sid = address.session_id();
-        g.require_session(&actor, sid, true)?;
+        g.require_session(actor, sid, true)?;
         if !self
-            .run_group_hooks(&g, &actor, sid, "read", true, None)
+            .run_group_hooks(&g, actor, sid, "read", true, None)
             .await
             .unwrap_or(false)
         {

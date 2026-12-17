@@ -1,7 +1,7 @@
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { createHash, createPrivateKey, randomBytes, sign as signDetached } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { access, readFile, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { promisify } from 'node:util'
@@ -31,7 +31,7 @@ const VERIFY_HUB_URL =
 const TASK_MANAGER_URL =
   getEnv('BUCKYOS_TASK_MANAGER_URL') ??
   `${NODE_GATEWAY_URL}/kapi/task-manager`
-const TEST_APP_ID = 'control-panel'
+const CONTROL_PANEL_SERVICE_ID = 'control-panel'
 const TEST_USER_ID =
   getEnv('BUCKYOS_TEST_USER_ID') ??
   'devtest'
@@ -179,7 +179,7 @@ function getSdkContext() {
 async function initSdkContext() {
   await probeRpc(SYSTEM_CONFIG_URL, 'sys_config_get', { key: 'boot/config' })
   await probeRpc(CONTROL_PANEL_URL, 'auth.logout', {})
-  const accountInfo = await loginWithAppClient()
+  const accountInfo = await loginWithPassword()
 
   if (!accountInfo?.session_token) {
     throw new Error('login did not return a session_token')
@@ -200,98 +200,51 @@ async function initSdkContext() {
   }
 }
 
-function encodeJwtPart(value) {
-  return Buffer.from(JSON.stringify(value)).toString('base64url')
-}
-
-async function getNodeSigningCredential() {
-  const identity = JSON.parse(
-    await readFile('/opt/buckyos/etc/node_identity.json', 'utf8'),
-  )
-  const deviceHost = String(identity.device_did ?? '').replace(/^did:web:/, '')
-  return {
-    path: path.join(
-      '/opt/buckyos/security',
-      deviceHost,
-      'authentication.private.pem',
-    ),
-    kid: identity.device_name ?? getEnv('BUCKYOS_TEST_NODE_KID') ?? 'ood1',
+// 安装入口只认管理员的 Control Panel 会话（提交还要 sudo）、命令行或管理员的 Agent；
+// 设备密钥换来的是 System 会话，进不了安装入口，所以用管理员密码登录。
+async function loginWithPassword() {
+  if (!SSO_PASSWORD) {
+    throw new Error('BUCKYOS_TEST_ADMIN_PASSWORD is required: installing needs the administrator\'s Control Panel session')
   }
-}
-
-async function createOwnerSignedLoginJwt(userId) {
-  // 本地可用的 zone owner 或当前 device 信任凭证。
-  const candidates = [
-    { path: '/opt/buckyos/etc/.buckycli/user_private_key.pem', kid: 'root' },
-    await getNodeSigningCredential(),
-  ]
-  for (const candidate of candidates) {
-    if (!(await fileExists(candidate.path))) {
-      continue
-    }
-    const keyPem = (await readFile(candidate.path, 'utf8')).trim()
-    if (!keyPem) {
-      continue
-    }
-
-    const now = Math.floor(Date.now() / 1000)
-    const header = {
-      alg: 'EdDSA',
-      kid: candidate.kid,
-    }
-    const payload = {
-      appid: TEST_APP_ID,
-      userid: userId,
-      sub: userId,
-      iss: candidate.kid,
-      jti: String(now),
-      session: now,
-      exp: now + 5 * 60,
-    }
-
-    const signingInput = `${encodeJwtPart(header)}.${encodeJwtPart(payload)}`
-    const signature = signDetached(
-      null,
-      Buffer.from(signingInput),
-      createPrivateKey(keyPem),
-    ).toString('base64url')
-
-    return `${signingInput}.${signature}`
-  }
-  return null
-}
-
-async function loginWithAppClient() {
-  const ownerSignedJwt = await createOwnerSignedLoginJwt(TEST_USER_ID)
-  if (!ownerSignedJwt) {
-    throw new Error('No local owner or device signing credential is available')
-  }
-  const accountInfo = {
-    session_token: ownerSignedJwt,
-    user_id: TEST_USER_ID,
-  }
-
-  if (!accountInfo?.session_token) {
-    throw new Error('AppClient login did not return a session_token')
-  }
-
+  const nonce = Date.now()
   const verifyHubRpc = new buckyos.kRPCClient(VERIFY_HUB_URL)
-  const tokenPair = await verifyHubRpc.call('login_by_jwt', {
-    type: 'jwt',
-    jwt: accountInfo.session_token,
-    target: { kind: 'system', service_id: 'control-panel' },
+  const tokenPair = await verifyHubRpc.call('login_by_password', {
+    type: 'password',
+    username: TEST_USER_ID,
+    password: hashPassword(TEST_USER_ID, SSO_PASSWORD, nonce),
+    target: { kind: 'system', service_id: CONTROL_PANEL_SERVICE_ID },
+    login_nonce: nonce,
   })
-
   if (!tokenPair?.session_token) {
-    throw new Error('verify-hub login_by_jwt did not return a session_token')
+    throw new Error('verify-hub login_by_password did not return a session_token')
   }
-
   return {
-    ...accountInfo,
-    user_id: ownerSignedJwt ? TEST_USER_ID : accountInfo.user_id,
+    user_id: TEST_USER_ID,
     session_token: tokenPair.session_token,
     refresh_token: tokenPair.refresh_token,
   }
+}
+
+// 管理员的 sudo 会话，和 Desktop 的确认框一样按用途（aud）每次单独申请。
+async function sudoByPassword(aud) {
+  const nonce = Date.now()
+  const verifyHubRpc = new buckyos.kRPCClient(VERIFY_HUB_URL)
+  const sudo = await verifyHubRpc.call('sudo_by_password', {
+    username: TEST_USER_ID,
+    password: hashPassword(TEST_USER_ID, SSO_PASSWORD, nonce),
+    target: { kind: 'system', service_id: CONTROL_PANEL_SERVICE_ID },
+    aud,
+    login_nonce: nonce,
+  })
+  if (!sudo?.session_token) {
+    throw new Error('verify-hub sudo_by_password did not return a session token')
+  }
+  return sudo.session_token
+}
+
+async function callControlPanelAsSudo(method, params) {
+  const rpc = new buckyos.kRPCClient(CONTROL_PANEL_URL, await sudoByPassword(method))
+  return rpc.call(method, params)
 }
 
 async function waitForTaskResult(taskId) {
@@ -581,20 +534,7 @@ async function getSeedRpcClient() {
   if (!SSO_PASSWORD) {
     throw new Error('BUCKYOS_TEST_ADMIN_PASSWORD is required for resolver fixture writes')
   }
-  const ctx = await getSdkContext()
-  const nonce = Date.now() + 1
-  const verifyHubRpc = new buckyos.kRPCClient(VERIFY_HUB_URL)
-  const sudo = await verifyHubRpc.call('sudo_by_password', {
-    username: ctx.accountInfo.user_id,
-    password: hashPassword(ctx.accountInfo.user_id, SSO_PASSWORD, nonce),
-    target: { kind: 'system', service_id: 'control-panel' },
-    aud: 'system-config',
-    login_nonce: nonce,
-  })
-  if (!sudo?.session_token) {
-    throw new Error('verify-hub sudo_by_password did not return a session token')
-  }
-  seedRpcClient = new buckyos.kRPCClient(SYSTEM_CONFIG_URL, sudo.session_token)
+  seedRpcClient = new buckyos.kRPCClient(SYSTEM_CONFIG_URL, await sudoByPassword('system-config'))
   return seedRpcClient
 }
 
@@ -726,7 +666,7 @@ async function installPikgToCompletion({
     approved_plan_fingerprint: plan.plan_fingerprint,
     idempotency_key: createRunId('install'),
   }
-  const startResult = await callControlPanel('apps.submit', submitParams)
+  const startResult = await callControlPanelAsSudo('apps.submit', submitParams)
   assert.ok(startResult.task_id, 'apps.submit should return task_id')
   const taskId = startResult.task_id
 
@@ -735,14 +675,14 @@ async function installPikgToCompletion({
     task.data?.result?.completed_at,
     'completed install task must carry a structured result',
   )
-  const replay = await callControlPanel('apps.submit', submitParams)
+  const replay = await callControlPanelAsSudo('apps.submit', submitParams)
   assert.equal(replay.action, 'replay')
   assert.equal(replay.task_id, taskId)
   return { task, plan }
 }
 
 async function uninstallApp({ appInstanceId, userId, removeData = false }) {
-  const result = await callControlPanel('apps.uninstall', {
+  const result = await callControlPanelAsSudo('apps.uninstall', {
     selector: appInstanceId,
     owner_user_id: userId,
     data_disposition: removeData ? 'delete' : 'retain',
@@ -1157,55 +1097,141 @@ test('app_installer local PIKG lifecycle', async (t) => {
         getEnv('BUCKYOS_TEST_SKIP_DOCKER') === '1' || !(await isDockerAvailable()),
     },
     async () => {
-      const fixture = await stageDockerFixture()
+      // Two instances run at once on the same read-write Zone folder, next to
+      // a read-only one; each fixture checks its mounts before serving (#835).
+      const mountParams = {
+        data_mount_points: {
+          '/mnt/shared': {
+            target_path: `cyfs:///home/${userId}/app-installer-shared`,
+            access: 'read_write',
+          },
+        },
+        external_mount_points: {
+          '/mnt/readonly': { target_path: `cyfs:///home/${userId}`, access: 'read_only' },
+        },
+      }
+      const fixtures = [await stageDockerFixture(), await stageDockerFixture()]
+      const installed = []
 
       try {
-        const published = await buildAndStagePikg(fixture.projectDir)
+        for (const fixture of fixtures) {
+          const published = await buildAndStagePikg(fixture.projectDir)
 
-        await seedResolverCache(published.app_did, published.app_doc)
-        const { plan } = await installPikgToCompletion({
-          stagingHandle: published.pikg_handle,
-        })
-        const installedAppInstanceId = plan.app_instance_id
+          await seedResolverCache(published.app_did, published.app_doc)
+          const { plan } = await installPikgToCompletion({
+            stagingHandle: published.pikg_handle,
+            installParams: mountParams,
+          })
+          const spec = await readConfigJson(fixture.specPath(userId))
+          assert.equal(spec.app_instance_id, plan.app_instance_id)
+          assert.equal(spec.app_doc.version, fixture.version)
+          assert.ok(
+            isInstalledSpecState(spec.state),
+            `docker spec should be in an installed state, got ${spec.state}`,
+          )
+          assert.equal(spec.app_doc.app_type, 'dapp')
+          installed.push({ fixture, spec, appInstanceId: plan.app_instance_id })
+        }
 
-        const spec = await readConfigJson(fixture.specPath(userId))
-        assert.equal(spec.app_instance_id, installedAppInstanceId)
-        assert.equal(spec.app_doc.version, fixture.version)
-        assert.ok(
-          isInstalledSpecState(spec.state),
-          `docker spec should be in an installed state, got ${spec.state}`,
-        )
-        assert.equal(spec.app_doc.app_type, 'dapp')
-        assert.equal(
-          await waitForCondition(
-            () => isContainerRunning(fixture.containerName(spec.app_host_name)),
-            { timeoutMs: INSTALL_EVIDENCE_TIMEOUT_MS },
-          ),
-          true,
-        )
-
-        if (UNINSTALL_AFTER_INSTALL) {
-          await uninstallApp({ appInstanceId: installedAppInstanceId, userId, removeData: false })
-
-          const deletedSpec = await readConfigJson(fixture.specPath(userId))
-          assert.equal(deletedSpec.state, 'deleted')
+        for (const { fixture, spec } of installed) {
+          const containerName = fixture.containerName(spec.app_host_name)
           assert.equal(
-            await waitForCondition(
-              () =>
-                isContainerRunning(fixture.containerName(spec.app_host_name)).then(
-                  (running) => !running,
-                ),
-              { timeoutMs: INSTALL_EVIDENCE_TIMEOUT_MS },
-            ),
+            await waitForCondition(() => isContainerRunning(containerName), {
+              timeoutMs: INSTALL_EVIDENCE_TIMEOUT_MS,
+            }),
             true,
           )
+          const { stdout, stderr } = await execQuiet('docker', ['logs', containerName])
+          assert.match(
+            stdout,
+            /^write checks passed: \/tmp and \S+, \/mnt\/shared, read-only \/mnt\/readonly, /m,
+            `${containerName} did not pass its write checks:\n${stdout}${stderr}`,
+          )
+        }
+
+        if (UNINSTALL_AFTER_INSTALL) {
+          for (const { fixture, spec, appInstanceId } of installed) {
+            await uninstallApp({ appInstanceId, userId, removeData: false })
+
+            const deletedSpec = await readConfigJson(fixture.specPath(userId))
+            assert.equal(deletedSpec.state, 'deleted')
+            assert.equal(
+              await waitForCondition(
+                () =>
+                  isContainerRunning(fixture.containerName(spec.app_host_name)).then(
+                    (running) => !running,
+                  ),
+                { timeoutMs: INSTALL_EVIDENCE_TIMEOUT_MS },
+              ),
+              true,
+            )
+          }
         }
       } finally {
-        if (UNINSTALL_AFTER_INSTALL) {
-          await removeDockerImage(fixture.imageName)
+        for (const fixture of fixtures) {
+          if (UNINSTALL_AFTER_INSTALL) {
+            await removeDockerImage(fixture.imageName)
+          }
+          await cleanupTempDir(fixture.tempRoot)
         }
-        await cleanupTempDir(fixture.tempRoot)
       }
     },
   )
+})
+
+// notepads/shelf-publish-app-did-todo.md T10: putting a package on the shelf publishes its App DID
+// when the name belongs to this Zone, and another Zone resolves it through this Zone's public
+// resolver API (`/1.0/identifiers`, what name-client asks as a Normal source). Needs
+// BUCKYOS_TEST_OWNER_DID to be the Zone DID; otherwise the App DID is not this Zone's and the
+// publication is refused with `not_in_zone`, which is checked instead. The App DID stays
+// published after the package is unpublished (Q5): the run leaves a `resolver/cache` entry for its
+// throwaway App name.
+test('shelf publish publishes the App DID and another Zone resolves it', async (t) => {
+  const presentation = await callControlPanel('zone.presentation.get', {})
+  const zoneDid = presentation?.zone_did
+  assert.ok(typeof zoneDid === 'string' && zoneDid.startsWith('did:'), 'zone.presentation.get returns the Zone DID')
+  const fixture = await stageStaticWebFixture()
+  let contentId = null
+  try {
+    const staged = await buildAndStagePikg(fixture.projectDir)
+    const result = await callControlPanelAsSudo('apps.shelf.publish', { staging_handle: staged.pikg_handle })
+    contentId = result.entry?.content_id ?? null
+    assert.equal(result.did?.app_did, staged.app_did)
+    if (OWNER_DID !== zoneDid) {
+      assert.equal(result.did.published, false)
+      assert.equal(result.did.reason, 'not_in_zone')
+      t.skip(`BUCKYOS_TEST_OWNER_DID (${OWNER_DID}) is not the Zone DID (${zoneDid})`)
+      return
+    }
+    const documentVersion = staged.app_doc.exp - 5 * 365 * 24 * 60 * 60
+    assert.equal(result.did.published, true, `App DID not published: ${result.did.reason} ${result.did.detail ?? ''}`)
+    assert.equal(result.did.document_version, documentVersion)
+    assert.equal(result.entry.did_current, true)
+
+    const listed = await callControlPanel('apps.shelf.list', { mine: true })
+    const entry = listed.entries.find((item) => item.content_id === contentId)
+    assert.equal(entry?.did_current, true)
+
+    const resolverBase = SSO_ZONE_BASE_URL ?? NODE_GATEWAY_URL
+    const url = `${resolverBase.replace(/\/+$/, '')}/1.0/identifiers/${staged.app_did}?type=app`
+    const response = await fetch(url)
+    assert.equal(response.status, 200, `${url} answered ${response.status}`)
+    const envelope = await response.json()
+    assert.equal(envelope.didDocumentMetadata?.buckyos?.documentStatus, 'active')
+    assert.equal(envelope.didDocumentMetadata?.versionId, String(documentVersion))
+    const jwt = envelope.didDocument
+    assert.equal(typeof jwt, 'string', 'the AppDoc is served as a JWT')
+    const header = JSON.parse(Buffer.from(jwt.split('.')[0], 'base64url').toString('utf8'))
+    const claims = decodeJwtPayload(jwt)
+    // Zone custody: the OOD's device key signs, the AppDoc names its App by `did` (no `id`).
+    assert.match(header.kid ?? '', new RegExp(`^did:bns:[^:#]+\\.${zoneDid.split(':').pop().replaceAll('.', '\\.')}#`))
+    assert.equal(claims.did, staged.app_did)
+    assert.equal(claims.owner, zoneDid)
+    assert.equal(claims.exp, staged.app_doc.exp)
+  } finally {
+    if (contentId) {
+      await callControlPanelAsSudo('apps.shelf.unpublish', { content_id: contentId }).catch(() => {})
+    }
+    await cleanupTempDir(fixture.tempRoot)
+  }
 })

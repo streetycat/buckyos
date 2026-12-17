@@ -4,8 +4,8 @@ use crate::model::ModelRegistry;
 use async_trait::async_trait;
 use buckyos_api::{
     AiccLogicalNodeOverlay, AiccPolicyConfig, AiccRouteOverlay, AiccSchedulerProfile,
-    AiccSchedulerProfileConfig, AiccSessionLogicalProfile, ApiType, Capability, LockedValue, Money,
-    QuotaState, RoutePolicy, RoutePolicyProfile,
+    AiccSchedulerProfileConfig, ApiType, Capability, LockedValue, Money, QuotaState, RoutePolicy,
+    RoutePolicyProfile,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,10 +15,7 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PolicyScope {
     Directory,
-    System,
-    User,
-    App,
-    Session,
+    Zone,
     Request,
 }
 
@@ -26,10 +23,7 @@ impl fmt::Display for PolicyScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Directory => "directory",
-            Self::System => "system",
-            Self::User => "user",
-            Self::App => "app",
-            Self::Session => "session",
+            Self::Zone => "zone",
             Self::Request => "request",
         })
     }
@@ -39,8 +33,6 @@ impl fmt::Display for PolicyScope {
 pub(crate) enum PrivacyRequirement {
     #[default]
     PublicAllowed,
-    NoLogRequired,
-    PrivateOnly,
     LocalOnly,
 }
 
@@ -58,15 +50,6 @@ pub(crate) struct RoutingPolicyPatch {
     pub max_latency_ms: Option<LockedValue<u64>>,
     pub privacy: Option<LockedValue<PrivacyRequirement>>,
     pub minimum_provider_trust: Option<LockedValue<ProviderTrustLevel>>,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RoutingPolicyLayers<'a> {
-    pub system: Option<&'a RoutingPolicyPatch>,
-    pub user: Option<&'a RoutingPolicyPatch>,
-    pub app: Option<&'a RoutingPolicyPatch>,
-    pub session: Option<&'a RoutingPolicyPatch>,
-    pub request: Option<&'a RoutingPolicyPatch>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -91,12 +74,13 @@ pub(crate) struct EffectiveRoutingPolicy {
     pub profile: EffectiveValue<AiccSchedulerProfile>,
     pub scheduler_profiles: EffectiveValue<Option<AiccSchedulerProfileConfig>>,
     pub local_only: EffectiveValue<bool>,
-    pub allow_fallback: EffectiveValue<bool>,
-    pub allow_exact_model_fallback: EffectiveValue<bool>,
-    pub runtime_failover: EffectiveValue<bool>,
+    /// The request turned the usecase's "when unavailable" policy off.
+    pub no_fallback: bool,
     pub explain: EffectiveValue<bool>,
     pub blocked_provider_instances: EffectiveValue<Vec<String>>,
     pub allowed_provider_instances: EffectiveValue<Vec<String>>,
+    /// The request's own allow list; a candidate must pass both lists.
+    pub request_allowed_provider_instances: Vec<String>,
     pub max_estimated_cost: EffectiveValue<Option<Money>>,
     pub max_latency_ms: EffectiveValue<Option<u64>>,
     pub privacy: EffectiveValue<PrivacyRequirement>,
@@ -106,15 +90,14 @@ pub(crate) struct EffectiveRoutingPolicy {
 impl Default for EffectiveRoutingPolicy {
     fn default() -> Self {
         Self {
-            profile: EffectiveValue::new(AiccSchedulerProfile::CostFirst),
+            profile: EffectiveValue::new(AiccSchedulerProfile::Balanced),
             scheduler_profiles: EffectiveValue::new(None),
             local_only: EffectiveValue::new(false),
-            allow_fallback: EffectiveValue::new(true),
-            allow_exact_model_fallback: EffectiveValue::new(false),
-            runtime_failover: EffectiveValue::new(true),
+            no_fallback: false,
             explain: EffectiveValue::new(false),
             blocked_provider_instances: EffectiveValue::new(Vec::new()),
             allowed_provider_instances: EffectiveValue::new(Vec::new()),
+            request_allowed_provider_instances: Vec::new(),
             max_estimated_cost: EffectiveValue::new(None),
             max_latency_ms: EffectiveValue::new(None),
             privacy: EffectiveValue::new(PrivacyRequirement::PublicAllowed),
@@ -124,28 +107,19 @@ impl Default for EffectiveRoutingPolicy {
 }
 
 impl EffectiveRoutingPolicy {
-    pub(crate) fn merge(layers: RoutingPolicyLayers<'_>) -> Result<Self, PolicyError> {
-        Self::merge_ordered(
-            [
-                (PolicyScope::System, layers.system),
-                (PolicyScope::User, layers.user),
-                (PolicyScope::App, layers.app),
-                (PolicyScope::Session, layers.session),
-                (PolicyScope::Request, layers.request),
-            ]
-            .into_iter()
-            .filter_map(|(scope, patch)| patch.map(|patch| (scope, patch))),
-        )
-    }
-
-    fn merge_ordered<'a>(
+    pub(crate) fn merge_ordered<'a>(
         layers: impl IntoIterator<Item = (PolicyScope, &'a RoutingPolicyPatch)>,
     ) -> Result<Self, PolicyError> {
         let mut result = Self::default();
         for (scope, patch) in layers {
             result.apply(scope, patch)?;
         }
-        if result
+        result.validate()?;
+        Ok(result)
+    }
+
+    fn validate(&self) -> Result<(), PolicyError> {
+        if self
             .max_estimated_cost
             .value
             .as_ref()
@@ -156,7 +130,54 @@ impl EffectiveRoutingPolicy {
                     .into(),
             ));
         }
-        Ok(result)
+        Ok(())
+    }
+
+    /// A request may only narrow what the lower scopes allow: it can turn
+    /// the unavailable policy off, require local Providers, block or
+    /// restrict Providers, lower the cost ceiling and set a latency gate. An
+    /// unlocked scheduler profile is the one preference it may change.
+    fn tighten(&mut self, policy: &RoutePolicy) -> Result<(), PolicyError> {
+        let request = PolicyScope::Request;
+        if policy.profile != RoutePolicyProfile::default() && !self.profile.locked {
+            self.profile.value = scheduler_profile_for_route_profile(&policy.profile);
+            self.profile.source = Some(request);
+        }
+        if policy.local_only && !self.local_only.value {
+            self.local_only.value = true;
+            self.local_only.source = Some(request);
+        }
+        self.no_fallback |= policy.no_fallback;
+        if policy.explain && !self.explain.locked {
+            self.explain.value = true;
+            self.explain.source = Some(request);
+        }
+        for blocked in &policy.blocked_provider_instances {
+            if !self.blocked_provider_instances.value.contains(blocked) {
+                self.blocked_provider_instances.value.push(blocked.clone());
+            }
+        }
+        self.request_allowed_provider_instances = policy.allowed_provider_instances.clone();
+        if let Some(ceiling) = &policy.max_cost {
+            let lower = match &self.max_estimated_cost.value {
+                Some(current) if current.currency == ceiling.currency => {
+                    current.amount > ceiling.amount
+                }
+                Some(_) => false,
+                None => true,
+            };
+            if lower {
+                self.max_estimated_cost.value = Some(ceiling.clone());
+                self.max_estimated_cost.source = Some(request);
+            }
+        }
+        if let Some(latency) = policy.max_latency_ms {
+            if self.max_latency_ms.value.is_none_or(|current| latency < current) {
+                self.max_latency_ms.value = Some(latency);
+                self.max_latency_ms.source = Some(request);
+            }
+        }
+        self.validate()
     }
 
     fn apply(&mut self, scope: PolicyScope, patch: &RoutingPolicyPatch) -> Result<(), PolicyError> {
@@ -176,24 +197,6 @@ impl EffectiveRoutingPolicy {
             "local_only",
             &mut self.local_only,
             patch.route.local_only.as_ref(),
-            scope,
-        )?;
-        apply(
-            "allow_fallback",
-            &mut self.allow_fallback,
-            patch.route.allow_fallback.as_ref(),
-            scope,
-        )?;
-        apply(
-            "allow_exact_model_fallback",
-            &mut self.allow_exact_model_fallback,
-            patch.route.allow_exact_model_fallback.as_ref(),
-            scope,
-        )?;
-        apply(
-            "runtime_failover",
-            &mut self.runtime_failover,
-            patch.route.runtime_failover.as_ref(),
             scope,
         )?;
         apply(
@@ -256,7 +259,6 @@ pub(crate) fn scheduler_profile_for_route_profile(
     profile: &RoutePolicyProfile,
 ) -> AiccSchedulerProfile {
     match profile {
-        RoutePolicyProfile::Cheap => AiccSchedulerProfile::CostFirst,
         RoutePolicyProfile::Fast => AiccSchedulerProfile::LatencyFirst,
         RoutePolicyProfile::Balanced => AiccSchedulerProfile::Balanced,
         RoutePolicyProfile::Quality => AiccSchedulerProfile::QualityFirst,
@@ -266,7 +268,7 @@ pub(crate) fn scheduler_profile_for_route_profile(
 pub(crate) fn resolve_effective_routing_policy(
     registry: &ModelRegistry,
     logical_model: &str,
-    session_overlay: Option<&AiccRouteOverlay>,
+    zone: Option<&AiccRouteOverlay>,
     request_policy: Option<&RoutePolicy>,
 ) -> Result<EffectiveRoutingPolicy, PolicyError> {
     let mut patches = Vec::new();
@@ -279,69 +281,30 @@ pub(crate) fn resolve_effective_routing_policy(
             },
         ));
     }
-    if let Some(overlay) = session_overlay {
-        append_session_policy_patches(&mut patches, overlay, logical_model)?;
+    if let Some(zone) = zone {
+        push_zone_patch(&mut patches, &zone.policy);
+        append_node_policy_patches(&mut patches, &zone.logical_tree, None, logical_model);
     }
-    if let Some(policy) = request_policy {
-        patches.push((PolicyScope::Request, request_policy_patch(policy)));
+    let mut policy = EffectiveRoutingPolicy::merge_ordered(
+        patches.iter().map(|(scope, patch)| (*scope, patch)),
+    )?;
+    if let Some(request) = request_policy {
+        policy.tighten(request)?;
     }
-    EffectiveRoutingPolicy::merge_ordered(patches.iter().map(|(scope, patch)| (*scope, patch)))
+    Ok(policy)
 }
 
 pub(crate) fn policy_engine_for_route<Q: QuotaSource>(
     registry: &ModelRegistry,
     logical_model: &str,
-    session_overlay: Option<&AiccRouteOverlay>,
+    zone: Option<&AiccRouteOverlay>,
     request_policy: Option<&RoutePolicy>,
     quota_source: Q,
 ) -> Result<PolicyEngine<Q>, PolicyError> {
     PolicyEngine::new(
-        resolve_effective_routing_policy(registry, logical_model, session_overlay, request_policy)?,
+        resolve_effective_routing_policy(registry, logical_model, zone, request_policy)?,
         quota_source,
     )
-}
-
-fn request_policy_patch(policy: &RoutePolicy) -> RoutingPolicyPatch {
-    RoutingPolicyPatch {
-        route: AiccPolicyConfig {
-            profile: Some(LockedValue::new(scheduler_profile_for_route_profile(
-                &policy.profile,
-            ))),
-            local_only: Some(LockedValue::new(policy.local_only)),
-            allow_fallback: Some(LockedValue::new(policy.allow_fallback)),
-            runtime_failover: Some(LockedValue::new(policy.runtime_failover)),
-            explain: Some(LockedValue::new(policy.explain)),
-            blocked_provider_instances: Some(LockedValue::new(
-                policy.blocked_provider_instances.clone(),
-            )),
-            allowed_provider_instances: Some(LockedValue::new(
-                policy.allowed_provider_instances.clone(),
-            )),
-            max_estimated_cost: policy.max_cost.clone().map(LockedValue::new),
-            ..AiccPolicyConfig::default()
-        },
-        max_latency_ms: policy.max_latency_ms.map(LockedValue::new),
-        ..RoutingPolicyPatch::default()
-    }
-}
-
-fn append_session_policy_patches(
-    patches: &mut Vec<(PolicyScope, RoutingPolicyPatch)>,
-    overlay: &AiccRouteOverlay,
-    logical_model: &str,
-) -> Result<(), PolicyError> {
-    push_session_patch(patches, &overlay.policy);
-    append_node_policy_patches(patches, &overlay.logical_tree, None, logical_model);
-    if let Some(active) = &overlay.active_logical_profile {
-        let profile = overlay.logical_profiles.get(active).ok_or_else(|| {
-            PolicyError::InvalidPolicy(format!("unknown active logical profile `{active}`"))
-        })?;
-        append_profile_policy_patches(patches, profile, logical_model);
-    }
-    if let Some(profile) = &overlay.logical_profile {
-        append_profile_policy_patches(patches, profile, logical_model);
-    }
-    Ok(())
 }
 
 fn append_node_policy_patches(
@@ -354,40 +317,20 @@ fn append_node_policy_patches(
         let path = parent.map_or_else(|| name.clone(), |parent| format!("{parent}.{name}"));
         if logical_model == path || logical_model.starts_with(&format!("{path}.")) {
             if let Some(policy) = &node.policy {
-                push_session_patch(patches, policy);
+                push_zone_patch(patches, policy);
             }
             if let Some(policy) = &node.route_policy_override {
-                push_session_patch(patches, policy);
+                push_zone_patch(patches, policy);
             }
             append_node_policy_patches(patches, &node.children, Some(&path), logical_model);
         }
     }
 }
 
-fn append_profile_policy_patches(
-    patches: &mut Vec<(PolicyScope, RoutingPolicyPatch)>,
-    profile: &AiccSessionLogicalProfile,
-    logical_model: &str,
-) {
-    if let Some(policy) = &profile.route_policy_override {
-        push_session_patch(patches, policy);
-    }
-    for overlay in &profile.overlays {
-        if overlay.path == logical_model {
-            if let Some(policy) = &overlay.route_policy_override {
-                push_session_patch(patches, policy);
-            }
-        }
-    }
-}
-
-fn push_session_patch(
-    patches: &mut Vec<(PolicyScope, RoutingPolicyPatch)>,
-    policy: &AiccPolicyConfig,
-) {
+fn push_zone_patch(patches: &mut Vec<(PolicyScope, RoutingPolicyPatch)>, policy: &AiccPolicyConfig) {
     if policy != &AiccPolicyConfig::default() {
         patches.push((
-            PolicyScope::Session,
+            PolicyScope::Zone,
             RoutingPolicyPatch {
                 route: policy.clone(),
                 ..RoutingPolicyPatch::default()
@@ -445,30 +388,14 @@ pub(crate) enum ProviderType {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ProviderTypeSource {
-    SystemConfig,
-    AdminOverride,
-    ProviderInventory,
-}
-
-impl ProviderTypeSource {
-    fn trusted(self) -> bool {
-        matches!(self, Self::SystemConfig | Self::AdminOverride)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ProviderPrivacy {
     Local,
-    PrivateCloud,
     PublicCloud,
-    PublicCloudNoLog,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ProviderTrustView {
     pub provider_type: ProviderType,
-    pub provider_type_source: ProviderTypeSource,
     pub provider_type_revision: String,
     pub asserted_at_ms: i64,
     pub trust_level: ProviderTrustLevel,
@@ -477,7 +404,6 @@ pub(crate) struct ProviderTrustView {
 impl ProviderTrustView {
     fn trusted_local(&self) -> bool {
         self.provider_type == ProviderType::LocalInference
-            && self.provider_type_source.trusted()
             && self.trust_level >= ProviderTrustLevel::Verified
             && !self.provider_type_revision.trim().is_empty()
             && self.asserted_at_ms >= 0
@@ -486,43 +412,13 @@ impl ProviderTrustView {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CredentialScope {
-    Tenant {
-        tenant_id: String,
-    },
-    User {
-        tenant_id: String,
-        user_id: String,
-    },
-    App {
-        tenant_id: String,
-        app_id: String,
-    },
-    UserApp {
-        tenant_id: String,
-        user_id: String,
-        app_id: String,
-    },
+    Tenant { tenant_id: String },
 }
 
 impl CredentialScope {
     fn permits(&self, caller: &CallerIdentity) -> bool {
         match self {
             Self::Tenant { tenant_id } => tenant_id == &caller.tenant_id,
-            Self::User { tenant_id, user_id } => {
-                tenant_id == &caller.tenant_id && user_id == &caller.user_id
-            }
-            Self::App { tenant_id, app_id } => {
-                tenant_id == &caller.tenant_id && caller.app_id.as_ref() == Some(app_id)
-            }
-            Self::UserApp {
-                tenant_id,
-                user_id,
-                app_id,
-            } => {
-                tenant_id == &caller.tenant_id
-                    && user_id == &caller.user_id
-                    && caller.app_id.as_ref() == Some(app_id)
-            }
         }
     }
 }
@@ -697,7 +593,6 @@ pub(crate) enum PolicyReasonCode {
     CostEstimateUnavailable,
     CostCurrencyMismatch,
     CostCeilingExceeded,
-    QuotaSourceUnavailable,
     QuotaExhausted,
     RequestQuotaExceeded,
     BudgetExceeded,
@@ -717,7 +612,6 @@ impl PolicyReasonCode {
             Self::CostEstimateUnavailable => "cost_estimate_unavailable",
             Self::CostCurrencyMismatch => "cost_currency_mismatch",
             Self::CostCeilingExceeded => "cost_ceiling_exceeded",
-            Self::QuotaSourceUnavailable => "quota_source_unavailable",
             Self::QuotaExhausted => "quota_exhausted",
             Self::RequestQuotaExceeded => "request_quota_exceeded",
             Self::BudgetExceeded => "budget_exceeded",
@@ -765,6 +659,7 @@ impl std::error::Error for PolicyError {}
 pub(crate) struct PolicyEngine<Q> {
     policy: EffectiveRoutingPolicy,
     allowed_rules: Vec<CompiledMatchRule>,
+    request_allowed_rules: Vec<CompiledMatchRule>,
     blocked_rules: Vec<CompiledMatchRule>,
     quota_source: Q,
 }
@@ -778,6 +673,10 @@ impl<Q: QuotaSource> PolicyEngine<Q> {
             allowed_rules: compile_rules(
                 "allowed_provider_instances",
                 &policy.allowed_provider_instances.value,
+            )?,
+            request_allowed_rules: compile_rules(
+                "allowed_provider_instances",
+                &policy.request_allowed_provider_instances,
             )?,
             blocked_rules: compile_rules(
                 "blocked_provider_instances",
@@ -799,12 +698,10 @@ impl<Q: QuotaSource> PolicyEngine<Q> {
     ) -> PolicyDecision {
         let mut reasons = Vec::new();
         let match_context = provider_context(candidate);
-        if !self.allowed_rules.is_empty()
-            && !self
-                .allowed_rules
-                .iter()
-                .any(|rule| rule.matches(&match_context))
-        {
+        let outside = |rules: &[CompiledMatchRule]| {
+            !rules.is_empty() && !rules.iter().any(|rule| rule.matches(&match_context))
+        };
+        if outside(&self.allowed_rules) || outside(&self.request_allowed_rules) {
             reject(
                 &mut reasons,
                 PolicyReasonCode::ProviderNotAllowed,
@@ -830,9 +727,7 @@ impl<Q: QuotaSource> PolicyEngine<Q> {
                 "provider trust truth is unavailable",
             ),
             Some(trust) => {
-                if !trust.provider_type_source.trusted()
-                    || trust.provider_type_revision.trim().is_empty()
-                    || trust.asserted_at_ms < 0
+                if trust.provider_type_revision.trim().is_empty() || trust.asserted_at_ms < 0
                 {
                     reject(
                         &mut reasons,
@@ -979,16 +874,6 @@ fn provider_context(candidate: &CandidatePolicyInput<'_>) -> MatchContext {
 fn privacy_allows(requirement: PrivacyRequirement, provider: ProviderPrivacy) -> bool {
     match requirement {
         PrivacyRequirement::PublicAllowed => true,
-        PrivacyRequirement::NoLogRequired => matches!(
-            provider,
-            ProviderPrivacy::Local
-                | ProviderPrivacy::PrivateCloud
-                | ProviderPrivacy::PublicCloudNoLog
-        ),
-        PrivacyRequirement::PrivateOnly => matches!(
-            provider,
-            ProviderPrivacy::Local | ProviderPrivacy::PrivateCloud
-        ),
         PrivacyRequirement::LocalOnly => provider == ProviderPrivacy::Local,
     }
 }
@@ -1102,7 +987,6 @@ mod tests {
     fn trust(provider_type: ProviderType) -> ProviderTrustView {
         ProviderTrustView {
             provider_type,
-            provider_type_source: ProviderTypeSource::SystemConfig,
             provider_type_revision: "rev-1".into(),
             asserted_at_ms: 1,
             trust_level: ProviderTrustLevel::Verified,
@@ -1136,19 +1020,12 @@ mod tests {
     }
 
     fn engine(patch: &RoutingPolicyPatch, quota: FakeQuota) -> PolicyEngine<FakeQuota> {
-        let policy = EffectiveRoutingPolicy::merge(RoutingPolicyLayers {
-            system: Some(patch),
-            user: None,
-            app: None,
-            session: None,
-            request: None,
-        })
-        .unwrap();
+        let policy = EffectiveRoutingPolicy::merge_ordered([(PolicyScope::Directory, patch)]).unwrap();
         PolicyEngine::new(policy, quota).unwrap()
     }
 
     #[test]
-    fn merges_system_user_app_session_request_in_order() {
+    fn merges_directory_session_request_in_order() {
         fn profile(value: AiccSchedulerProfile) -> RoutingPolicyPatch {
             RoutingPolicyPatch {
                 route: AiccPolicyConfig {
@@ -1158,18 +1035,14 @@ mod tests {
                 ..Default::default()
             }
         }
-        let system = profile(AiccSchedulerProfile::QualityFirst);
-        let user = profile(AiccSchedulerProfile::CostFirst);
-        let app = profile(AiccSchedulerProfile::Balanced);
+        let directory = profile(AiccSchedulerProfile::QualityFirst);
         let session = profile(AiccSchedulerProfile::LatencyFirst);
         let request = profile(AiccSchedulerProfile::LocalFirst);
-        let effective = EffectiveRoutingPolicy::merge(RoutingPolicyLayers {
-            system: Some(&system),
-            user: Some(&user),
-            app: Some(&app),
-            session: Some(&session),
-            request: Some(&request),
-        })
+        let effective = EffectiveRoutingPolicy::merge_ordered([
+            (PolicyScope::Directory, &directory),
+            (PolicyScope::Zone, &session),
+            (PolicyScope::Request, &request),
+        ])
         .unwrap();
         assert_eq!(effective.profile.value, AiccSchedulerProfile::LocalFirst);
         assert_eq!(effective.profile.source, Some(PolicyScope::Request));
@@ -1181,7 +1054,7 @@ mod tests {
 
     #[test]
     fn locked_policy_cannot_be_relaxed_or_unlocked() {
-        let system = RoutingPolicyPatch {
+        let directory = RoutingPolicyPatch {
             route: AiccPolicyConfig {
                 local_only: Some(LockedValue::locked(true)),
                 ..Default::default()
@@ -1195,19 +1068,16 @@ mod tests {
             },
             ..Default::default()
         };
-        let error = EffectiveRoutingPolicy::merge(RoutingPolicyLayers {
-            system: Some(&system),
-            user: None,
-            app: None,
-            session: None,
-            request: Some(&request),
-        })
+        let error = EffectiveRoutingPolicy::merge_ordered([
+            (PolicyScope::Directory, &directory),
+            (PolicyScope::Request, &request),
+        ])
         .unwrap_err();
         assert_eq!(
             error,
             PolicyError::LockedOverride {
                 field: "local_only",
-                locked_by: PolicyScope::System,
+                locked_by: PolicyScope::Directory,
                 attempted_by: PolicyScope::Request,
             }
         );
@@ -1219,16 +1089,13 @@ mod tests {
             },
             ..Default::default()
         };
-        let effective = EffectiveRoutingPolicy::merge(RoutingPolicyLayers {
-            system: Some(&system),
-            user: None,
-            app: None,
-            session: None,
-            request: Some(&same),
-        })
+        let effective = EffectiveRoutingPolicy::merge_ordered([
+            (PolicyScope::Directory, &directory),
+            (PolicyScope::Request, &same),
+        ])
         .unwrap();
         assert!(effective.local_only.locked);
-        assert_eq!(effective.local_only.source, Some(PolicyScope::System));
+        assert_eq!(effective.local_only.source, Some(PolicyScope::Directory));
     }
 
     #[test]
@@ -1259,7 +1126,7 @@ mod tests {
             .any(|r| r.code == PolicyReasonCode::LocalProviderRequired));
 
         let mut fake_local = trust(ProviderType::LocalInference);
-        fake_local.provider_type_source = ProviderTypeSource::ProviderInventory;
+        fake_local.provider_type_revision = String::new();
         let decision = evaluate(
             &engine,
             &caller,
@@ -1280,7 +1147,7 @@ mod tests {
     #[test]
     fn privacy_and_trust_are_hard_filters() {
         let patch = RoutingPolicyPatch {
-            privacy: Some(LockedValue::locked(PrivacyRequirement::PrivateOnly)),
+            privacy: Some(LockedValue::locked(PrivacyRequirement::LocalOnly)),
             minimum_provider_trust: Some(LockedValue::locked(ProviderTrustLevel::Verified)),
             ..Default::default()
         };
@@ -1290,6 +1157,7 @@ mod tests {
             tenant_id: "tenant-a".into(),
         };
         let cloud = trust(ProviderType::CloudApi);
+        let local = trust(ProviderType::LocalInference);
         assert!(
             !evaluate(
                 &engine,
@@ -1304,9 +1172,9 @@ mod tests {
             evaluate(
                 &engine,
                 &caller,
-                Some(&cloud),
+                Some(&local),
                 &scope,
-                ProviderPrivacy::PrivateCloud
+                ProviderPrivacy::Local
             )
             .allowed
         );
@@ -1396,6 +1264,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cost_ceiling_never_converts_a_provider_currency() {
+        let patch = RoutingPolicyPatch {
+            route: AiccPolicyConfig {
+                max_estimated_cost: Some(LockedValue::new(Money::new(1.0, "USD"))),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let quota = FakeQuota {
+            result: Ok(QuotaSnapshot {
+                state: Some(QuotaState::Normal),
+                remaining_request_units: Some(10),
+                remaining_cost: None,
+                reset_at: None,
+            }),
+            seen: Arc::new(Mutex::new(Vec::new())),
+        };
+        let engine = engine(&patch, quota);
+        let caller = caller();
+        let scope = CredentialScope::Tenant {
+            tenant_id: "tenant-a".into(),
+        };
+        let cloud = trust(ProviderType::CloudApi);
+        let decision = engine.evaluate(
+            &RequestPolicyInput {
+                caller: &caller,
+                method: "chat.completions.create",
+                capability: Capability::Llm,
+                estimated_cost: Some(Money::new(0.01, "CNY")),
+                request_units: 1,
+            },
+            &CandidatePolicyInput {
+                provider_instance_name: "openai_primary",
+                api_type: ApiType::Llm,
+                logical_path: Some("llm.plan"),
+                provider_privacy: ProviderPrivacy::PublicCloud,
+                trust: Some(&cloud),
+                credential_scope: &scope,
+            },
+        );
+        let codes = decision
+            .reasons
+            .iter()
+            .map(|reason| reason.code)
+            .collect::<Vec<_>>();
+        assert!(codes.contains(&PolicyReasonCode::CostCurrencyMismatch));
+        assert!(!codes.contains(&PolicyReasonCode::CostCeilingExceeded));
+    }
+
     #[tokio::test]
     async fn invalid_policy_is_rejected_and_invalid_quota_is_unknown() {
         let invalid_policy = RoutingPolicyPatch {
@@ -1406,13 +1324,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            EffectiveRoutingPolicy::merge(RoutingPolicyLayers {
-                system: Some(&invalid_policy),
-                user: None,
-                app: None,
-                session: None,
-                request: None,
-            }),
+            EffectiveRoutingPolicy::merge_ordered([(PolicyScope::Directory, &invalid_policy)]),
             Err(PolicyError::InvalidPolicy(_))
         ));
 
@@ -1492,10 +1404,7 @@ mod tests {
             .reasons
             .iter()
             .any(|r| r.code == PolicyReasonCode::ProviderTrustUnavailable));
-        assert!(!decision
-            .reasons
-            .iter()
-            .any(|r| r.code == PolicyReasonCode::QuotaSourceUnavailable));
+        assert_eq!(decision.reasons.len(), 1);
     }
 
     #[test]
@@ -1527,16 +1436,14 @@ mod tests {
     }
 
     #[test]
-    fn caller_and_credential_scopes_never_cross_tenant_or_app() {
+    fn caller_and_credential_scopes_never_cross_tenant() {
         let source = FakeQuota::available();
         let seen = source.seen.clone();
         let patch = RoutingPolicyPatch::default();
         let engine = engine(&patch, source);
         let caller = caller();
-        let scope = CredentialScope::UserApp {
+        let scope = CredentialScope::Tenant {
             tenant_id: "tenant-b".into(),
-            user_id: "user-a".into(),
-            app_id: "app-b".into(),
         };
         let cloud = trust(ProviderType::CloudApi);
         let decision = evaluate(

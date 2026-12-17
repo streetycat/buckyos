@@ -131,6 +131,29 @@ fn a_restart_marks_owned_runs_interrupted_before_anyone_asks() {
 }
 
 #[test]
+fn a_restart_writes_nothing_into_a_workspace_of_another_format() {
+    let env = env();
+    let id = project(&env);
+    let dir = {
+        let h = env.svc.workspace(&id).unwrap();
+        let mut ws = h.lock().unwrap();
+        let (run_id, _) = ws.wish_run_create(&alice(), "wish.xllm@1", &json!({ "wish_id": "w", "stage": "analyze" }), "k1", &json!({ "mode": "workspace_owner", "user_id": "alice" })).unwrap();
+        ws.wish_run_set(&run_id, Some("running"), None, None, None, None).unwrap();
+        ws.dir.clone()
+    };
+    env.svc.close(&id);
+    rusqlite::Connection::open(dir.join("doc.sqlite")).unwrap()
+        .execute("UPDATE workspace_meta SET value = '6' WHERE key = 'storage_schema_version'", []).unwrap();
+    let env = env.reopen();
+    let state: String = rusqlite::Connection::open(dir.join("local.sqlite")).unwrap().query_row("SELECT state FROM runs", [], |r| r.get(0)).unwrap();
+    assert_eq!(state, "running");
+    let e = env.svc.workspace(&id).err().unwrap();
+    assert_eq!(e.code.as_str(), "UNSUPPORTED_VERSION");
+    assert!(e.detail.contains(buckyos_api::completed_install::PRE_RELEASE_DATA_HINT), "{e}");
+    assert_eq!(env.svc.list_workspaces(&alice()).unwrap()["workspaces"], json!([]));
+}
+
+#[test]
 fn the_history_floor_refuses_what_lies_below_it() {
     let env = env();
     let id = project(&env);
@@ -188,4 +211,34 @@ fn a_show_clone_follows_the_source_workspaces_current_grants() {
     let h = env.svc.workspace(&id).unwrap();
     let ws = h.lock().unwrap();
     assert_eq!(ws.usage().unwrap()["clones"].as_i64().unwrap_or(0), 0);
+}
+
+#[test]
+fn audio_and_video_have_their_own_limit_and_may_be_chunk_lists() {
+    let env = env();
+    let id = env.svc.create_workspace(&alice(), "媒体", None).unwrap()["workspace_id"].as_str().unwrap().to_string();
+    let h = env.svc.workspace(&id).unwrap();
+    let mut ws = h.lock().unwrap();
+    // above one chunk, as the browser uploads a long video: a FileObject over a chunk list
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, head: &[u8], fill: u8| {
+        let mut bytes = vec![fill; (32 << 20) + 4096];
+        bytes[..head.len()].copy_from_slice(head);
+        let path = dir.path().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        env.objects.store_file(&path, name).unwrap()
+    };
+    let video = file("clip.bin", b"\0\0\0\x18ftypisom\0\0\x02\0isommp41", 0);
+    assert!(ndn_lib::ObjId::new(&env.objects.file_chunk(&video).unwrap()).unwrap().is_chunk_list());
+    let (asset_limit, media_limit) = (32 << 20, 2 << 30);
+    assert_eq!(code(&ws.stage_upload(&alice(), &video, asset_limit, 32 << 20).unwrap_err().to_json()), "LIMIT_EXCEEDED");
+    let staged = ws.stage_upload(&alice(), &video, asset_limit, media_limit).unwrap();
+    assert_eq!((staged["media_type"].as_str(), staged["size"].as_u64()), (Some("video/mp4"), Some((32 << 20) + 4096)));
+    ok(&mut ws, &alice(), asset_ops(&video));
+    let pic = ws.read(&alice(), "pic", None).unwrap();
+    let content = &pic["content"]["payload"];
+    assert_eq!((content["media_type"].as_str(), content["size"].as_u64(), pic["content"]["availability"].as_str()), (Some("video/mp4"), Some((32 << 20) + 4096), Some("available")), "{pic}");
+    // anything else keeps the asset limit
+    let other = file("blob.bin", b"", 0xfe);
+    assert_eq!(code(&ws.stage_upload(&alice(), &other, asset_limit, media_limit).unwrap_err().to_json()), "LIMIT_EXCEEDED");
 }

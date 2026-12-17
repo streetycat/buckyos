@@ -1,26 +1,41 @@
+#[cfg(test)]
+use crate::catalog::{CatalogBuildOptions, CurrentCatalogFile};
 use crate::catalog::{
-    CatalogBuildOptions, CatalogKind, CatalogSnapshot, CurrentCatalogFile, KnownProviderCatalog,
-    ModelDriverCatalog, ProviderRulesCatalog,
+    CatalogKind, CatalogSnapshot, KnownProviderCatalog, LogicalTreeCatalog,
+    ModelDriverCatalog, ProviderPricingCatalog, ProviderRulesCatalog,
 };
 use crate::error::SettingsError;
 use async_trait::async_trait;
 use buckyos_api::{
-    get_buckyos_api_runtime, AiccRouteOverlay, ProviderAuthSettings, ProviderCredential,
+    AiccRouteOverlay, ProviderAuthSettings, ProviderCredential, ProviderCredentialKind,
     ProviderCredentials, ProviderDiscoverySettings, ProviderInstanceRules, ProviderInstanceType,
-    SystemConfigClient, SystemConfigError,
+    ProviderProtocolAdapter,
 };
+
+mod feed_check;
+pub(crate) use feed_check::check_feed_command;
+mod metadata_feed;
+pub(crate) use metadata_feed::{
+    feed_compat_version, preinstalled_items, validate_local_metadata_dir, AiccFeedConsumer,
+    FeedRuntimeInputs,
+    LocalDirectoryLayer, RegistryCheck, SystemConfigFeedSettings, SystemConfigLayer,
+    FEED_NAMESPACE,
+};
+#[cfg(test)]
+pub(crate) use metadata_feed::{local_item, FEED_LAYOUT_JSON, FEED_LOCK_JSON};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 pub(crate) const AICC_SETTINGS_KEY: &str = "services/aicc/settings";
 pub(crate) const SYSTEM_CONFIG_METADATA_KEY: &str = "services/aicc/driver_metadata";
 pub(crate) const LOCAL_METADATA_RELATIVE_DIR: &str = "etc/aicc/driver_metadata/local";
-pub(crate) const BUILTIN_CATALOG_REVISION_SEQ: u64 = 21;
+#[cfg(test)]
+pub(crate) const BUILTIN_CATALOG_REVISION_SEQ: u64 = 27;
 const SYSTEM_CONFIG_METADATA_SCHEMA_VERSION: u32 = 1;
 
 include!(concat!(env!("OUT_DIR"), "/builtin_metadata.rs"));
@@ -30,10 +45,19 @@ include!(concat!(env!("OUT_DIR"), "/builtin_metadata.rs"));
 pub(crate) struct AiccSettings {
     #[serde(default)]
     pub providers: Vec<ProviderSettings>,
+    /// The administrator's routing: the usecase layer, weights and
+    /// commands (design/aicc/aicc_router.md §11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_config: Option<AiccRouteOverlay>,
+    pub routing: Option<AiccRouteOverlay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_named_object_base_url: Option<String>,
+    /// AICC's own guard on the input bytes of one call, which it holds in
+    /// memory to inline them: no single resource and no call's total exceeds
+    /// it, whatever the model takes. Omitted: ten times the largest input
+    /// ceiling (`*.max_input_bytes`) any loaded model states
+    /// ([`crate::catalog::CatalogSnapshot::default_resource_guard_bytes`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_call_resource_bytes: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -42,9 +66,10 @@ pub(crate) struct ProviderSettings {
     pub provider_instance_name: String,
     pub provider_type: ProviderInstanceType,
     pub provider_profile_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub protocol_family_id: Option<String>,
-    pub protocol_adapter_id: String,
+    /// A custom instance's protocol clients, the default one first. A Known
+    /// Provider's clients come from its catalog entry, so it has none here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protocol_adapters: Vec<ProviderProtocolAdapter>,
     pub base_url: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub operation_base_urls: BTreeMap<String, String>,
@@ -71,6 +96,9 @@ pub(crate) struct ProviderSettings {
     pub auto_sync_models: Option<bool>,
     #[serde(default)]
     pub lifecycle: ProviderLifecyclePolicy,
+    /// Marked faulty by an administrator: still routed, never called.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub marked_faulty: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,8 +115,7 @@ impl fmt::Debug for ProviderSettings {
             .field("provider_instance_name", &self.provider_instance_name)
             .field("provider_type", &self.provider_type)
             .field("provider_profile_id", &self.provider_profile_id)
-            .field("protocol_family_id", &self.protocol_family_id)
-            .field("protocol_adapter_id", &self.protocol_adapter_id)
+            .field("protocol_adapters", &self.protocol_adapters)
             .field("base_url", &self.base_url)
             .field("operation_base_urls", &self.operation_base_urls)
             .field("credentials", &"<redacted>")
@@ -109,6 +136,7 @@ impl fmt::Debug for ProviderSettings {
             .field("timeout_ms", &self.timeout_ms)
             .field("auto_sync_models", &self.auto_sync_models)
             .field("lifecycle", &self.lifecycle)
+            .field("marked_faulty", &self.marked_faulty)
             .finish()
     }
 }
@@ -125,7 +153,8 @@ pub(crate) struct SettingsDocument {
 
 impl SettingsDocument {
     pub(crate) fn parse(revision: u64, contents: &str) -> Result<Self, SettingsError> {
-        let settings: AiccSettings = serde_json::from_str(contents)?;
+        let buckyos_api::StoredAiccSettings::V1(settings) =
+            serde_json::from_str::<buckyos_api::StoredAiccSettings<AiccSettings>>(contents)?;
         settings.validate()?;
         Ok(Self {
             revision,
@@ -163,6 +192,12 @@ impl AiccSettings {
                 });
             }
         }
+        if self.max_call_resource_bytes == Some(0) {
+            return Err(SettingsError::InvalidField {
+                field: "max_call_resource_bytes",
+                reason: "must be a positive byte count".to_string(),
+            });
+        }
         let mut names = BTreeSet::new();
         for provider in &self.providers {
             provider.validate()?;
@@ -188,10 +223,7 @@ impl ProviderSettings {
     fn validate(&self) -> Result<(), SettingsError> {
         validate_id("provider_instance_name", &self.provider_instance_name)?;
         validate_id("provider_profile_id", &self.provider_profile_id)?;
-        if let Some(protocol_family_id) = &self.protocol_family_id {
-            validate_id("protocol_family_id", protocol_family_id)?;
-        }
-        validate_id("protocol_adapter_id", &self.protocol_adapter_id)?;
+        validate_protocol_adapters(&self.provider_profile_id, &self.protocol_adapters)?;
         if let Some(provider_rules_id) = &self.provider_rules_id {
             validate_id("provider_rules_id", provider_rules_id)?;
         }
@@ -218,11 +250,27 @@ impl ProviderSettings {
                 reason: "must not contain credentials, query, or fragment".into(),
             });
         }
-        if self.credentials.is_empty() {
+        self.validate_credentials()?;
+        if self.timeout_ms == Some(0) {
             return Err(SettingsError::InvalidField {
-                field: "credentials",
-                reason: "must not be empty".into(),
+                field: "timeout_ms",
+                reason: "must be greater than zero".into(),
             });
+        }
+        Ok(())
+    }
+
+    /// No credential at all (and no `auth`) is an anonymous instance; whether
+    /// its Provider allows that is checked when it starts.
+    fn validate_credentials(&self) -> Result<(), SettingsError> {
+        if self.credentials.is_empty() {
+            if self.auth.is_some() {
+                return Err(SettingsError::InvalidField {
+                    field: "credentials",
+                    reason: "must not be empty when auth is configured".into(),
+                });
+            }
+            return Ok(());
         }
         if self
             .credentials
@@ -262,12 +310,6 @@ impl ProviderSettings {
                 }
             }
         }
-        if self.timeout_ms == Some(0) {
-            return Err(SettingsError::InvalidField {
-                field: "timeout_ms",
-                reason: "must be greater than zero".into(),
-            });
-        }
         Ok(())
     }
 }
@@ -278,6 +320,54 @@ fn validate_nonempty(field: &'static str, value: &str) -> Result<(), SettingsErr
             field,
             reason: "must not be empty".into(),
         });
+    }
+    Ok(())
+}
+
+fn validate_protocol_adapters(
+    provider_profile_id: &str,
+    protocol_adapters: &[ProviderProtocolAdapter],
+) -> Result<(), SettingsError> {
+    let custom = provider_profile_id == crate::provider::CUSTOM_PROVIDER_PROFILE_ID;
+    if custom && protocol_adapters.is_empty() {
+        return Err(SettingsError::InvalidField {
+            field: "protocol_adapters",
+            reason: "custom providers require at least one protocol client".into(),
+        });
+    }
+    if !custom && !protocol_adapters.is_empty() {
+        return Err(SettingsError::InvalidField {
+            field: "protocol_adapters",
+            reason: "only custom providers list their protocol clients".into(),
+        });
+    }
+    let mut ids = BTreeSet::new();
+    for client in protocol_adapters {
+        validate_id("protocol_adapters", &client.id)?;
+        if !ids.insert(client.id.as_str()) {
+            return Err(SettingsError::InvalidField {
+                field: "protocol_adapters",
+                reason: format!("protocol client `{}` is listed twice", client.id),
+            });
+        }
+        if let Some(template) = &client.base_url {
+            crate::protocol::validate_client_base_url_template(template).map_err(|error| {
+                SettingsError::InvalidField {
+                    field: "protocol_adapters",
+                    reason: error.to_string(),
+                }
+            })?;
+        }
+        if let Some(credential) = &client.credential {
+            let named = credential.kind == ProviderCredentialKind::NamedHeader;
+            if named != credential.header_name.as_deref().is_some_and(|name| !name.trim().is_empty()) {
+                return Err(SettingsError::InvalidField {
+                    field: "protocol_adapters",
+                    reason: "a header name is required for, and only valid for, named_header credentials"
+                        .into(),
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -306,7 +396,6 @@ fn validate_id(field: &'static str, value: &str) -> Result<(), SettingsError> {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum MetadataSource {
     Builtin,
-    Cloud,
     Local,
     SystemConfig,
 }
@@ -319,110 +408,21 @@ pub(crate) struct MetadataFile {
     pub contents: Vec<u8>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct MetadataOverrideSnapshot {
-    pub local_revision: String,
-    pub system_config_revision: u64,
-    pub local: Vec<MetadataFile>,
-    pub system_config: Vec<MetadataFile>,
-}
-
-#[async_trait]
-pub(crate) trait MetadataOverrideLoader: Send + Sync {
-    async fn load(&self) -> Result<MetadataOverrideSnapshot, SettingsError>;
-}
-
-pub(crate) struct StaticMetadataOverrideLoader {
-    snapshot: MetadataOverrideSnapshot,
-}
-
-impl StaticMetadataOverrideLoader {
-    pub(crate) fn new(local: Vec<MetadataFile>, system_config: Vec<MetadataFile>) -> Self {
-        Self {
-            snapshot: MetadataOverrideSnapshot {
-                local,
-                system_config,
-                ..Default::default()
-            },
-        }
+fn parse_metadata(contents: &str) -> Result<Vec<MetadataFile>, SettingsError> {
+    let document: SystemConfigMetadataDocument = serde_json::from_str(contents)?;
+    if document.schema_version != SYSTEM_CONFIG_METADATA_SCHEMA_VERSION {
+        return Err(SettingsError::UnsupportedMetadataSchema(
+            document.schema_version,
+        ));
     }
+    document.into_files()
 }
 
-#[async_trait]
-impl MetadataOverrideLoader for StaticMetadataOverrideLoader {
-    async fn load(&self) -> Result<MetadataOverrideSnapshot, SettingsError> {
-        Ok(self.snapshot.clone())
-    }
-}
-
-pub(crate) struct ProductionMetadataOverrideLoader {
-    local_root: PathBuf,
-    system_config_url: String,
-}
-
-impl ProductionMetadataOverrideLoader {
-    pub(crate) fn new(
-        buckyos_root: impl AsRef<Path>,
-        system_config_url: impl Into<String>,
-    ) -> Self {
-        Self {
-            local_root: buckyos_root.as_ref().join(LOCAL_METADATA_RELATIVE_DIR),
-            system_config_url: system_config_url.into(),
-        }
-    }
-
-    pub(crate) fn local_root(&self) -> &Path {
-        &self.local_root
-    }
-
-    async fn load_local(&self) -> Result<(String, Vec<MetadataFile>), SettingsError> {
-        let first = read_metadata_directory(&self.local_root, false).await?;
-        let second = read_metadata_directory(&self.local_root, false).await?;
-        if first != second {
-            return Err(SettingsError::MetadataSourceChanged(MetadataSource::Local));
-        }
-        let revision = metadata_content_revision(&first);
-        let files = parse_disk_metadata(first, MetadataSource::Local)?;
-        Ok((revision, files))
-    }
-
-    async fn load_system_config(&self) -> Result<(u64, Vec<MetadataFile>), SettingsError> {
-        let session_token = get_buckyos_api_runtime()
-            .map_err(|error| SettingsError::SystemConfig(error.to_string()))?
-            .get_session_token()
-            .await;
-        if session_token.is_empty() {
-            return Err(SettingsError::SystemConfig(
-                "AICC service credential is unavailable".to_string(),
-            ));
-        }
-        let client = SystemConfigClient::new(Some(&self.system_config_url), Some(&session_token));
-        let value = match client.get(SYSTEM_CONFIG_METADATA_KEY).await {
-            Ok(value) => value,
-            Err(SystemConfigError::KeyNotFound(_)) => return Ok((0, Vec::new())),
-            Err(error) => return Err(SettingsError::SystemConfig(error.to_string())),
-        };
-        let document: SystemConfigMetadataDocument = serde_json::from_str(&value.value)?;
-        if document.schema_version != SYSTEM_CONFIG_METADATA_SCHEMA_VERSION {
-            return Err(SettingsError::UnsupportedMetadataSchema(
-                document.schema_version,
-            ));
-        }
-        Ok((value.version, document.into_files()?))
-    }
-}
-
-#[async_trait]
-impl MetadataOverrideLoader for ProductionMetadataOverrideLoader {
-    async fn load(&self) -> Result<MetadataOverrideSnapshot, SettingsError> {
-        let (local_revision, local) = self.load_local().await?;
-        let (system_config_revision, system_config) = self.load_system_config().await?;
-        Ok(MetadataOverrideSnapshot {
-            local_revision,
-            system_config_revision,
-            local,
-            system_config,
-        })
+pub(crate) fn validate_persisted(key: &str, contents: &str) -> Result<(), SettingsError> {
+    if key == SYSTEM_CONFIG_METADATA_KEY {
+        parse_metadata(contents).map(drop)
+    } else {
+        SettingsDocument::parse(0, contents).map(drop)
     }
 }
 
@@ -435,18 +435,22 @@ pub(crate) struct SystemConfigMetadataDocument {
     #[serde(default)]
     pub provider_rules: Vec<Value>,
     #[serde(default)]
+    pub provider_pricing: Vec<Value>,
+    #[serde(default)]
     pub known_providers: Vec<Value>,
+    #[serde(default)]
+    pub logical_trees: Vec<Value>,
 }
 
 impl SystemConfigMetadataDocument {
     fn into_files(self) -> Result<Vec<MetadataFile>, SettingsError> {
-        let mut files = Vec::with_capacity(
-            self.model_drivers.len() + self.provider_rules.len() + self.known_providers.len(),
-        );
+        let mut files = Vec::new();
         for (kind, documents) in [
             (CatalogKind::ModelDriver, self.model_drivers),
             (CatalogKind::ProviderRules, self.provider_rules),
+            (CatalogKind::ProviderPricing, self.provider_pricing),
             (CatalogKind::KnownProvider, self.known_providers),
+            (CatalogKind::LogicalTree, self.logical_trees),
         ] {
             for document in documents {
                 files.push(MetadataFile::parse(
@@ -467,10 +471,11 @@ struct DiskMetadataDocument {
     contents: Vec<u8>,
 }
 
+#[cfg(test)]
 pub(crate) fn load_builtin_metadata() -> Result<Vec<MetadataFile>, SettingsError> {
     let mut identities = BTreeSet::new();
     let mut files = Vec::with_capacity(BUILTIN_METADATA_DOCUMENTS.len());
-    for (kind, contents) in BUILTIN_METADATA_DOCUMENTS {
+    for (kind, _, contents) in BUILTIN_METADATA_DOCUMENTS {
         let file = MetadataFile::parse(MetadataSource::Builtin, *kind, contents.to_vec())?;
         let identity = file.identity();
         if !identities.insert(identity.clone()) {
@@ -485,7 +490,7 @@ pub(crate) fn load_builtin_metadata() -> Result<Vec<MetadataFile>, SettingsError
     Ok(files)
 }
 
-async fn read_metadata_directory(
+fn read_metadata_directory(
     root: &Path,
     require_all_directories: bool,
 ) -> Result<Vec<DiskMetadataDocument>, SettingsError> {
@@ -493,10 +498,12 @@ async fn read_metadata_directory(
     for (directory, kind) in [
         ("models", CatalogKind::ModelDriver),
         ("providers", CatalogKind::ProviderRules),
+        ("pricing", CatalogKind::ProviderPricing),
         ("known-providers", CatalogKind::KnownProvider),
+        ("logical-tree", CatalogKind::LogicalTree),
     ] {
         let path = root.join(directory);
-        let mut entries = match tokio::fs::read_dir(&path).await {
+        let entries = match std::fs::read_dir(&path) {
             Ok(entries) => entries,
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound && !require_all_directories =>
@@ -511,12 +518,9 @@ async fn read_metadata_directory(
             }
             Err(error) => return Err(SettingsError::MetadataIo(error)),
         };
-        while let Some(entry) = entries
-            .next_entry()
-            .await
-            .map_err(SettingsError::MetadataIo)?
-        {
-            let file_type = entry.file_type().await.map_err(SettingsError::MetadataIo)?;
+        for entry in entries {
+            let entry = entry.map_err(SettingsError::MetadataIo)?;
+            let file_type = entry.file_type().map_err(SettingsError::MetadataIo)?;
             let file_name = entry.file_name();
             let file_name =
                 file_name
@@ -542,9 +546,7 @@ async fn read_metadata_directory(
             documents.push(DiskMetadataDocument {
                 relative_path: format!("{directory}/{file_name}"),
                 kind,
-                contents: tokio::fs::read(entry.path())
-                    .await
-                    .map_err(SettingsError::MetadataIo)?,
+                contents: std::fs::read(entry.path()).map_err(SettingsError::MetadataIo)?,
             });
         }
     }
@@ -602,8 +604,14 @@ impl MetadataFile {
             CatalogKind::ProviderRules => {
                 serde_json::from_slice::<ProviderRulesCatalog>(&contents)?.provider_profile_id
             }
+            CatalogKind::ProviderPricing => {
+                serde_json::from_slice::<ProviderPricingCatalog>(&contents)?.provider_profile_id
+            }
             CatalogKind::KnownProvider => {
                 serde_json::from_slice::<KnownProviderCatalog>(&contents)?.catalog_id
+            }
+            CatalogKind::LogicalTree => {
+                serde_json::from_slice::<LogicalTreeCatalog>(&contents)?.catalog_id
             }
         };
         validate_id("catalog_id", &catalog_id)?;
@@ -619,6 +627,7 @@ impl MetadataFile {
         (self.kind, self.catalog_id.clone())
     }
 
+    #[cfg(test)]
     fn into_current_file(self) -> CurrentCatalogFile {
         CurrentCatalogFile {
             kind: self.kind,
@@ -627,32 +636,27 @@ impl MetadataFile {
     }
 }
 
+/// Whole-file selection by fixed priority, for tests that assemble a
+/// catalog from preinstalled files and local overrides without a feed.
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MetadataSources {
     pub builtin: Vec<MetadataFile>,
-    pub cloud: Vec<MetadataFile>,
     pub local: Vec<MetadataFile>,
     pub system_config: Vec<MetadataFile>,
 }
 
+#[cfg(test)]
 impl MetadataSources {
     pub(crate) fn resolve(self) -> Result<Vec<CurrentCatalogFile>, SettingsError> {
         let mut selected = BTreeMap::new();
         for (source, files) in [
             (MetadataSource::Builtin, self.builtin),
-            (MetadataSource::Cloud, self.cloud),
             (MetadataSource::Local, self.local),
             (MetadataSource::SystemConfig, self.system_config),
         ] {
             let mut identities = BTreeSet::new();
             for file in files {
-                if file.source != source {
-                    return Err(SettingsError::MetadataSourceMismatch {
-                        expected: source,
-                        actual: file.source,
-                        catalog_id: file.catalog_id,
-                    });
-                }
                 let identity = file.identity();
                 if !identities.insert(identity.clone()) {
                     return Err(SettingsError::DuplicateMetadataFile {
@@ -683,77 +687,14 @@ impl MetadataSources {
     }
 }
 
-#[async_trait]
-pub(crate) trait CloudMetadataSource: Send + Sync {
-    async fn target_seq(&self) -> Result<u64, SettingsError>;
-
-    async fn load_files(&self, target_seq: u64) -> Result<Vec<MetadataFile>, SettingsError>;
-}
-
+/// The metadata the runtime converges to.
 #[async_trait]
 pub(crate) trait RuntimeInputs: Send + Sync {
-    async fn metadata_target_seq(&self) -> Result<u64, SettingsError>;
+    /// The effective catalog; its target revision is the feed `generation`.
+    async fn load_catalog(&self) -> Result<Arc<CatalogSnapshot>, SettingsError>;
 
-    async fn load_catalog(&self, target_seq: u64) -> Result<Arc<CatalogSnapshot>, SettingsError>;
-}
-
-pub(crate) struct MetadataSourceManager {
-    builtin: Vec<MetadataFile>,
-    overrides: Arc<dyn MetadataOverrideLoader>,
-    options: CatalogBuildOptions,
-}
-
-impl MetadataSourceManager {
-    pub(crate) fn new(
-        overrides: Arc<dyn MetadataOverrideLoader>,
-    ) -> Result<Arc<Self>, SettingsError> {
-        Ok(Arc::new(Self {
-            builtin: load_builtin_metadata()?,
-            overrides,
-            options: CatalogBuildOptions::default(),
-        }))
-    }
-
-    pub(crate) async fn build_snapshot(
-        &self,
-        target_seq: u64,
-        cloud: Vec<MetadataFile>,
-    ) -> Result<Arc<CatalogSnapshot>, SettingsError> {
-        let overrides = self.overrides.load().await?;
-        MetadataSources {
-            builtin: self.builtin.clone(),
-            cloud,
-            local: overrides.local,
-            system_config: overrides.system_config,
-        }
-        .build_snapshot(target_seq, &self.options)
-    }
-}
-
-pub(crate) struct ProductionRuntimeInputs {
-    sources: Arc<MetadataSourceManager>,
-    cloud: Arc<dyn CloudMetadataSource>,
-}
-
-impl ProductionRuntimeInputs {
-    pub(crate) fn new(
-        sources: Arc<MetadataSourceManager>,
-        cloud: Arc<dyn CloudMetadataSource>,
-    ) -> Arc<Self> {
-        Arc::new(Self { sources, cloud })
-    }
-}
-
-#[async_trait]
-impl RuntimeInputs for ProductionRuntimeInputs {
-    async fn metadata_target_seq(&self) -> Result<u64, SettingsError> {
-        self.cloud.target_seq().await
-    }
-
-    async fn load_catalog(&self, target_seq: u64) -> Result<Arc<CatalogSnapshot>, SettingsError> {
-        let cloud = self.cloud.load_files(target_seq).await?;
-        self.sources.build_snapshot(target_seq, cloud).await
-    }
+    /// Re-reads the local directory and system-config overrides.
+    async fn reload_local(&self) -> Result<(), SettingsError>;
 }
 
 #[cfg(test)]
@@ -766,7 +707,6 @@ mod tests {
             "provider_instance_name": name,
             "provider_type": "cloud_api",
             "provider_profile_id": "openai",
-            "protocol_adapter_id": "openai-responses",
             "base_url": "https://api.example/v1",
             "credentials": {
                 "api_token": {"inline_secret": "opaque"}
@@ -774,11 +714,26 @@ mod tests {
         })
     }
 
+    fn parse_payload(revision: u64, payload: Value) -> Result<SettingsDocument, SettingsError> {
+        let stored = serde_json::to_string(&buckyos_api::StoredAiccSettings::V1(payload)).unwrap();
+        SettingsDocument::parse(revision, &stored)
+    }
+
+    #[test]
+    fn requires_the_persisted_schema() {
+        for raw in [
+            r#"{"providers":[]}"#,
+            r#"{"schema":"buckyos.aicc.settings.v2","providers":[]}"#,
+        ] {
+            assert!(SettingsDocument::parse(1, raw).is_err());
+        }
+    }
+
     #[test]
     fn parses_only_unified_provider_array() {
-        let document = SettingsDocument::parse(
+        let document = parse_payload(
             12,
-            &json!({"providers": [provider("primary")], "session_config": {}}).to_string(),
+            json!({"providers": [provider("primary")], "routing": {}}),
         )
         .unwrap();
         assert_eq!(document.revision, 12);
@@ -788,44 +743,47 @@ mod tests {
         );
         assert!(document.settings.providers[0].enabled);
 
-        assert!(
-            SettingsDocument::parse(1, &json!({"openai": {"instances": []}}).to_string()).is_err()
-        );
-        for legacy_field in ["provider_driver", "endpoint", "instance_id", "api_key"] {
+        assert!(parse_payload(1, json!({"openai": {"instances": []}})).is_err());
+        for legacy_field in [
+            "provider_driver",
+            "endpoint",
+            "instance_id",
+            "api_key",
+            "protocol_family_id",
+            "protocol_adapter_id",
+        ] {
             let mut legacy_provider = provider("legacy");
             legacy_provider[legacy_field] = json!("old-value");
             let legacy = json!({"providers": [legacy_provider]});
-            assert!(SettingsDocument::parse(1, &legacy.to_string()).is_err());
+            assert!(parse_payload(1, legacy).is_err());
         }
     }
 
     #[test]
-    fn rejects_duplicate_names_invalid_urls_and_empty_credentials() {
+    fn rejects_duplicate_names_invalid_urls_and_bad_credentials() {
         let duplicate = json!({"providers": [provider("same"), provider("same")]});
         assert!(matches!(
-            SettingsDocument::parse(1, &duplicate.to_string()),
+            parse_payload(1, duplicate),
             Err(SettingsError::DuplicateProvider(name)) if name == "same"
         ));
 
         let mut invalid = provider("invalid");
         invalid["base_url"] = json!("file:///tmp/models");
-        assert!(SettingsDocument::parse(1, &json!({"providers": [invalid]}).to_string()).is_err());
+        assert!(parse_payload(1, json!({"providers": [invalid]})).is_err());
 
         let mut empty = provider("empty");
         empty["credentials"] = json!({});
-        assert!(SettingsDocument::parse(1, &json!({"providers": [empty]}).to_string()).is_err());
+        assert!(parse_payload(1, json!({"providers": [empty.clone()]})).is_ok());
+        empty["auth"] = json!({"mode": "api_key", "credential_ref": "secret://x"});
+        assert!(parse_payload(1, json!({"providers": [empty]})).is_err());
 
         let mut plaintext = provider("plaintext");
         plaintext["credentials"] = json!({"api_key": "not-allowed"});
-        assert!(
-            SettingsDocument::parse(1, &json!({"providers": [plaintext]}).to_string()).is_err()
-        );
+        assert!(parse_payload(1, json!({"providers": [plaintext]})).is_err());
 
         let mut legacy_locked = provider("legacy-locked");
         legacy_locked["credentials"] = json!({"api_token": {"locked": "not-allowed"}});
-        assert!(
-            SettingsDocument::parse(1, &json!({"providers": [legacy_locked]}).to_string()).is_err()
-        );
+        assert!(parse_payload(1, json!({"providers": [legacy_locked]})).is_err());
 
         let mut dynamic = provider("dynamic");
         dynamic["credentials"] = json!({"device_token": {"runtime_ref": "runtime://device-jwt"}});
@@ -834,33 +792,58 @@ mod tests {
             "login_profile": "device_jwt",
             "login_endpoint": "https://sn.example/kapi/ai"
         });
-        assert!(
-            SettingsDocument::parse(1, &json!({"providers": [dynamic.clone()]}).to_string())
-                .is_ok()
-        );
+        assert!(parse_payload(1, json!({"providers": [dynamic.clone()]})).is_ok());
 
         dynamic["credentials"] = json!({"api_token": {"inline_secret": "wrong-source"}});
-        assert!(SettingsDocument::parse(1, &json!({"providers": [dynamic]}).to_string()).is_err());
+        assert!(parse_payload(1, json!({"providers": [dynamic]})).is_err());
 
         let mut static_with_runtime_ref = provider("static-runtime");
         static_with_runtime_ref["credentials"] =
             json!({"device_token": {"runtime_ref": "runtime://device-jwt"}});
-        assert!(SettingsDocument::parse(
-            1,
-            &json!({"providers": [static_with_runtime_ref]}).to_string()
+        assert!(parse_payload(1, json!({"providers": [static_with_runtime_ref]})).is_err());
+    }
+
+    #[test]
+    fn only_custom_providers_list_valid_protocol_clients() {
+        let parse = |profile: &str, clients: Value| {
+            let mut value = provider("p");
+            value["provider_profile_id"] = json!(profile);
+            value["protocol_adapters"] = clients;
+            parse_payload(1, json!({"providers": [value]}))
+        };
+        let parsed = parse(
+            "custom",
+            json!([
+                {"id": "openai-responses"},
+                {"id": "claude-messages", "base_url": "{origin}",
+                 "credential": {"kind": "named_header", "header_name": "x-api-key"}}
+            ]),
+        )
+        .unwrap();
+        let clients = &parsed.settings.providers[0].protocol_adapters;
+        assert_eq!(clients[0].id, "openai-responses");
+        assert_eq!(clients[1].base_url.as_deref(), Some("{origin}"));
+        assert!(parse("custom", json!([])).is_err());
+        assert!(parse("openai", json!([{"id": "openai-responses"}])).is_err());
+        assert!(parse("custom", json!([{"id": "a"}, {"id": "a"}])).is_err());
+        assert!(parse("custom", json!([{"id": "a", "base_url": "/v1"}])).is_err());
+        assert!(parse("custom", json!([{"id": "a", "credential": {"kind": "named_header"}}])).is_err());
+        assert!(parse(
+            "custom",
+            json!([{"id": "a", "credential": {"kind": "bearer", "header_name": "x"}}])
         )
         .is_err());
+        assert!(parse("custom", json!([{"id": "a", "family": "openai"}])).is_err());
     }
 
     #[test]
     fn public_named_object_base_url_is_explicit_and_https_only() {
-        let parsed = SettingsDocument::parse(
+        let parsed = parse_payload(
             1,
-            &json!({
+            json!({
                 "providers": [],
                 "public_named_object_base_url": "https://zone.example/ndn"
-            })
-            .to_string(),
+            }),
         )
         .unwrap();
         assert_eq!(
@@ -872,13 +855,12 @@ mod tests {
             "https://user@zone.example/ndn",
             "https://zone.example/ndn?token=secret",
         ] {
-            assert!(SettingsDocument::parse(
+            assert!(parse_payload(
                 1,
-                &json!({
+                json!({
                     "providers": [],
                     "public_named_object_base_url": invalid
-                })
-                .to_string(),
+                }),
             )
             .is_err());
         }
@@ -891,17 +873,14 @@ mod tests {
         value["workspace"] = json!("engineering");
         value["credentials"] = json!({"api_token": {"inline_secret": secret}});
         value["auth"] = json!({"mode": "api_key", "credential_ref": secret});
-        let document =
-            SettingsDocument::parse(1, &json!({"providers": [value]}).to_string()).unwrap();
+        let document = parse_payload(1, json!({"providers": [value]})).unwrap();
         let debug = format!("{document:?}");
         assert!(!debug.contains(secret));
         assert!(debug.contains("engineering"));
 
         let mut unsafe_url = provider("unsafe-url");
         unsafe_url["base_url"] = json!("https://token@example.test/v1?api_key=secret");
-        assert!(
-            SettingsDocument::parse(1, &json!({"providers": [unsafe_url]}).to_string()).is_err()
-        );
+        assert!(parse_payload(1, json!({"providers": [unsafe_url]})).is_err());
     }
 
     #[test]
@@ -910,21 +889,23 @@ mod tests {
         value["region"] = json!("us-west");
         value["workspace"] = json!("engineering");
         value["account"] = json!("production");
-        let document =
-            SettingsDocument::parse(7, &json!({"providers": [value]}).to_string()).unwrap();
+        let document = parse_payload(7, json!({"providers": [value]})).unwrap();
         assert_eq!(
             document.settings.providers[0].workspace.as_deref(),
             Some("engineering")
         );
 
-        let serialized = serde_json::to_string(document.settings.as_ref()).unwrap();
+        let serialized = serde_json::to_string(&buckyos_api::StoredAiccSettings::V1(
+            document.settings.as_ref(),
+        ))
+        .unwrap();
         let round_tripped = SettingsDocument::parse(7, &serialized).unwrap();
         assert_eq!(round_tripped, document);
 
         let mut invalid = provider("invalid");
         invalid["workspace"] = json!("  ");
         assert!(matches!(
-            SettingsDocument::parse(1, &json!({"providers": [invalid]}).to_string()),
+            parse_payload(1, json!({"providers": [invalid]})),
             Err(SettingsError::InvalidField {
                 field: "workspace",
                 ..
@@ -938,11 +919,10 @@ mod tests {
             "schema_version": 2,
             "schema_revision": 0,
             "model_driver_id": id,
-            "revision_seq": revision,
             "required_features": [],
             "models": [],
             "patterns": [],
-            "defaults": {},
+            "defaults": {"parameter_scale": format!("r{revision}")},
             "specs": []
         })
     }
@@ -972,7 +952,6 @@ mod tests {
                 "format": "buckyos.aicc.provider-rules-catalog",
                 "schema_version": 1,
                 "schema_revision": 0,
-                "revision_seq": 1,
                 "provider_profile_id": "vendor",
                 "models": [],
                 "patterns": [],
@@ -988,7 +967,6 @@ mod tests {
                 "format": "buckyos.aicc.known-provider-catalog",
                 "schema_version": 1,
                 "schema_revision": 0,
-                "revision_seq": 1,
                 "catalog_id": "vendor",
                 "providers": []
             }))
@@ -997,28 +975,37 @@ mod tests {
         .await
         .unwrap();
 
-        let loader =
-            ProductionMetadataOverrideLoader::new(temp.path(), "http://system-config.invalid");
-        assert_eq!(loader.local_root(), local_root);
-        let (first_revision, files) = loader.load_local().await.unwrap();
+        use config_feed::LocalLayer;
+        let loader = LocalDirectoryLayer::new(temp.path());
+        let (first_revision, files) = loader.load().await.unwrap();
         assert_eq!(files.len(), 3);
         assert_eq!(
-            files.iter().map(|file| file.kind).collect::<BTreeSet<_>>(),
-            BTreeSet::from([
-                CatalogKind::ModelDriver,
-                CatalogKind::ProviderRules,
-                CatalogKind::KnownProvider,
-            ])
+            files
+                .iter()
+                .map(|file| file.header.kind.as_str())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["model_driver", "provider_rules", "known_provider"])
         );
 
         tokio::fs::write(
-            loader.local_root().join("models/vendor.json"),
+            local_root.join("models/vendor.json"),
             serde_json::to_vec(&model_driver_document("vendor", 2)).unwrap(),
         )
         .await
         .unwrap();
-        let (second_revision, _) = loader.load_local().await.unwrap();
+        let (second_revision, _) = loader.load().await.unwrap();
         assert_ne!(first_revision, second_revision);
+
+        validate_local_metadata_dir(&local_root).unwrap();
+        validate_local_metadata_dir(&temp.path().join("absent")).unwrap();
+        tokio::fs::write(
+            local_root.join("providers/vendor.json"),
+            br#"{"schema_version":1}"#,
+        )
+        .await
+        .unwrap();
+        assert!(loader.load().await.is_err());
+        assert!(validate_local_metadata_dir(&local_root).is_err());
     }
 
     #[test]
@@ -1031,6 +1018,7 @@ mod tests {
             ("models", CatalogKind::ModelDriver),
             ("providers", CatalogKind::ProviderRules),
             ("known-providers", CatalogKind::KnownProvider),
+            ("logical-tree", CatalogKind::LogicalTree),
         ] {
             for entry in std::fs::read_dir(source_root.join(directory)).unwrap() {
                 let path = entry.unwrap().path();
@@ -1058,6 +1046,7 @@ mod tests {
                 CatalogKind::ModelDriver,
                 CatalogKind::ProviderRules,
                 CatalogKind::KnownProvider,
+                CatalogKind::LogicalTree,
             ])
         );
         let catalog = MetadataSources {
@@ -1072,6 +1061,7 @@ mod tests {
         assert!(catalog.model_driver("openai").is_some());
         assert!(catalog.provider_rules("openai").is_some());
         assert!(catalog.known_provider("openai").is_some());
+        assert!(catalog.logical_tasks().is_some_and(|tasks| !tasks.is_empty()));
     }
 
     #[tokio::test]
@@ -1081,12 +1071,11 @@ mod tests {
         tokio::fs::create_dir_all(local_root.join("nested"))
             .await
             .unwrap();
-        let loader =
-            ProductionMetadataOverrideLoader::new(temp.path(), "http://system-config.invalid");
-        assert!(matches!(
-            loader.load_local().await,
-            Err(SettingsError::InvalidMetadataPath { .. })
-        ));
+        use config_feed::LocalLayer;
+        let error = LocalDirectoryLayer::new(temp.path()).load().await.unwrap_err();
+        assert!(error.contains("invalid metadata path"), "{error}");
+        let error = validate_local_metadata_dir(local_root.parent().unwrap()).unwrap_err();
+        assert!(error.contains("invalid metadata path"), "{error}");
     }
 
     #[test]
@@ -1098,7 +1087,6 @@ mod tests {
                 "format": "buckyos.aicc.provider-rules-catalog",
                 "schema_version": 1,
                 "schema_revision": 0,
-                "revision_seq": 1,
                 "provider_profile_id": "vendor",
                 "models": [],
                 "patterns": [],
@@ -1108,7 +1096,6 @@ mod tests {
                 "format": "buckyos.aicc.known-provider-catalog",
                 "schema_version": 1,
                 "schema_revision": 0,
-                "revision_seq": 1,
                 "catalog_id": "vendor",
                 "providers": []
             }]
@@ -1130,7 +1117,6 @@ mod tests {
                 "schema_version": 2,
                 "schema_revision": 0,
                 "model_driver_id": id,
-                "revision_seq": revision,
                 "required_features": [],
                 "models": [],
                 "patterns": [],
@@ -1149,7 +1135,6 @@ mod tests {
                 model_driver(MetadataSource::Builtin, "openai", 1, "builtin"),
                 model_driver(MetadataSource::Builtin, "claude", 1, "builtin"),
             ],
-            cloud: vec![model_driver(MetadataSource::Cloud, "openai", 2, "cloud")],
             local: vec![model_driver(MetadataSource::Local, "openai", 3, "local")],
             system_config: vec![model_driver(
                 MetadataSource::SystemConfig,

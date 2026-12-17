@@ -3,20 +3,13 @@ use super::super::{
     DiscoveryMode, ProviderConnectionContract, ProviderConnectionInput, ProviderProfile,
     ProviderResult,
 };
-use super::anthropic_models::{AnthropicModelsDiscovery, AnthropicModelsSpec};
 #[cfg(test)]
 use crate::catalog::{CurrentCatalogFile, ModelDriverCatalog, ProviderRulesCatalog};
 #[cfg(test)]
 use crate::protocol::CredentialKind;
-use crate::protocol::HttpTransport;
 
+#[cfg(test)]
 pub(crate) const MINIMAX_PROVIDER_PROFILE_ID: &str = "minimax";
-
-pub(super) const MINIMAX_SPEC: AnthropicModelsSpec = AnthropicModelsSpec {
-    provider_profile_id: MINIMAX_PROVIDER_PROFILE_ID,
-    version_header: false,
-    label: "MiniMax",
-};
 
 #[cfg(test)]
 pub(crate) fn minimax_profile() -> ProviderProfile {
@@ -55,19 +48,11 @@ pub(crate) fn minimax_catalog_files() -> Vec<CurrentCatalogFile> {
     super::builtin_catalog_files(&[MINIMAX_PROVIDER_PROFILE_ID])
 }
 
-pub(crate) fn minimax_discovery(transport: HttpTransport) -> AnthropicModelsDiscovery {
-    AnthropicModelsDiscovery::new(MINIMAX_SPEC, transport)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::catalog::CatalogBuildOptions;
-    use crate::protocol::{
-        claude_messages_adapter, minimax_messages_adapter, minimax_messages_dialect_contract,
-        CodecRegistry, CLAUDE_MESSAGES_ADAPTER_ID, CLAUDE_MESSAGES_OPERATION_ID,
-        MINIMAX_MESSAGES_ADAPTER_ID,
-    };
+    use crate::protocol::{CLAUDE_MESSAGES_OPERATION_ID, LEGACY_CLAUDE_MESSAGES_ADAPTER_ID};
     use crate::settings::{MetadataFile, MetadataSource, MetadataSources};
 
     #[test]
@@ -76,13 +61,11 @@ mod tests {
         let known = minimax_known_provider();
         let rules = minimax_provider_rules(9);
         let models = minimax_model_driver();
-        let contract = minimax_messages_dialect_contract();
-        let (adapter, registration) = minimax_messages_adapter();
 
         assert_eq!(profile.provider_profile_id, MINIMAX_PROVIDER_PROFILE_ID);
         assert_eq!(
             profile.default_protocol_adapter_id,
-            MINIMAX_MESSAGES_ADAPTER_ID
+            LEGACY_CLAUDE_MESSAGES_ADAPTER_ID
         );
         assert_eq!(profile.credential.kind, CredentialKind::NamedHeader);
         assert_eq!(
@@ -151,7 +134,10 @@ mod tests {
             ("MiniMax-H3-Max", "video_generation.v2.create"),
         ] {
             let rule = rules.models.iter().find(|rule| rule.id == model).unwrap();
-            assert_eq!(rule.operations["video.generate"], operation);
+            assert_eq!(
+                rule.operations["video.generate"],
+                format!("minimax-media/{operation}")
+            );
             assert!(rule.provider_options.is_empty());
             assert!(rule.request_rules.is_empty());
         }
@@ -213,13 +199,10 @@ mod tests {
                 .len(),
             rules.static_inventory_models.len()
         );
-        assert_eq!(contract.base_adapter_id, CLAUDE_MESSAGES_ADAPTER_ID);
         assert_eq!(
-            adapter.base_adapter_id.as_deref(),
-            Some(CLAUDE_MESSAGES_ADAPTER_ID)
+            known.extra_protocol_adapters[0].id,
+            crate::protocol::MINIMAX_MEDIA_ADAPTER_ID
         );
-        assert_eq!(registration.operation_codecs.len(), 8);
-        assert_eq!(registration.native_task_codecs.len(), 2);
         let builtin = minimax_catalog_files()
             .into_iter()
             .map(|file| MetadataFile::parse(MetadataSource::Builtin, file.kind, file.contents))
@@ -241,32 +224,5 @@ mod tests {
             .provider_rules(MINIMAX_PROVIDER_PROFILE_ID)
             .is_some());
         assert!(catalog.model_driver(MINIMAX_PROVIDER_PROFILE_ID).is_some());
-    }
-
-    #[test]
-    fn derived_registration_depends_one_way_on_the_unchanged_base_adapter() {
-        let (base_descriptor, base_registration) = claude_messages_adapter();
-        let mut registry = CodecRegistry::default();
-        registry
-            .register_codecs(base_descriptor, base_registration)
-            .unwrap();
-        let (media_descriptor, media_registration) = crate::protocol::minimax_media_adapter();
-        registry
-            .register_codecs(media_descriptor, media_registration)
-            .unwrap();
-        let (derived_descriptor, derived_registration) = minimax_messages_adapter();
-        registry
-            .register_codecs(derived_descriptor, derived_registration)
-            .unwrap();
-
-        assert!(registry.adapter(CLAUDE_MESSAGES_ADAPTER_ID).is_some());
-        assert!(registry.adapter(MINIMAX_MESSAGES_ADAPTER_ID).is_some());
-
-        let (base_descriptor, base_registration) = claude_messages_adapter();
-        let mut base_only = CodecRegistry::default();
-        base_only
-            .register_codecs(base_descriptor, base_registration)
-            .unwrap();
-        assert!(base_only.adapter(CLAUDE_MESSAGES_ADAPTER_ID).is_some());
     }
 }

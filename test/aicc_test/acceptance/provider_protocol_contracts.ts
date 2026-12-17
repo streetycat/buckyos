@@ -44,6 +44,8 @@ const OFFICIAL_PROTOCOL_SOURCE_HOSTS: Record<string, Set<string>> = {
     "github.com",
     "openrouter.ai",
     "platform.kimi.com",
+    "platform.moonshot.cn",
+    "docs.x.ai",
     "docs.z.ai",
     "www.alibabacloud.com",
     "help.aliyun.com",
@@ -90,14 +92,17 @@ export type ProviderProtocolContract = {
   body_field_formats?: Record<string, "http_url" | "http_url_or_data_uri">;
   required_body_values?: Record<string, unknown>;
   required_body_values_by_model?: Record<string, Record<string, unknown>>;
+  optional_body_values_by_model?: Record<string, Record<string, unknown>>;
   json_string_body_values?: Record<string, Record<string, unknown>>;
   required_body_paths?: string[];
   forbidden_body_paths?: string[];
   forbidden_body_paths_by_model?: Record<string, string[]>;
   canonical_request_overrides?: Record<string, unknown>;
+  cross_provider_target?: { provider_driver: string; contract_id: string; api_type: string };
   generation_config?: {
     allowed_fields: string[];
     thinking_level_values?: string[];
+    thinking_level_values_by_model?: Record<string, string[]>;
   };
   thinking?: {
     allowed_types: string[];
@@ -178,6 +183,10 @@ export type ProviderProtocolCatalog = {
       variants: Record<string, Record<string, unknown>>;
     }>;
     test_model_ids: Record<string, string>;
+    /** The client a custom instance of this Provider uses when it differs
+     * from the first contract's (Gemini: Interactions is only for the
+     * official Provider, custom instances use generateContent). */
+    custom_protocol_adapter_id?: string;
     contracts: ProviderProtocolContract[];
   }>;
   error_evidence: Record<string, {
@@ -357,6 +366,21 @@ export function validateProviderProtocolCatalog(
             );
           }
         }
+      }
+    }
+    if (provider.custom_protocol_adapter_id !== undefined) {
+      const adapter = nonEmptyString(
+        provider.custom_protocol_adapter_id,
+        `${driver}.custom_protocol_adapter_id`,
+      );
+      if (
+        !(provider.contracts as ProviderProtocolContract[]).some((contract) =>
+          contract.protocol_adapter_id === adapter
+        )
+      ) {
+        throw new Error(
+          `${driver}.custom_protocol_adapter_id has no contract using ${adapter}`,
+        );
       }
     }
     if (provider.official_variant_rules !== undefined) {
@@ -560,6 +584,26 @@ export function validateProviderProtocolCatalog(
           }
         }
       }
+      if (contract.optional_body_values_by_model !== undefined) {
+        const byModel = object(
+          contract.optional_body_values_by_model,
+          `${id}.optional_body_values_by_model`,
+        );
+        for (const [modelId, rawValues] of Object.entries(byModel)) {
+          nonEmptyString(modelId, `${id}.optional_body_values_by_model key`);
+          const values = object(
+            rawValues,
+            `${id}.optional_body_values_by_model.${modelId}`,
+          );
+          for (const pointer of Object.keys(values)) {
+            if (!pointer.startsWith("/")) {
+              throw new Error(
+                `${id}.optional_body_values_by_model.${modelId} keys must be JSON pointers`,
+              );
+            }
+          }
+        }
+      }
       if (contract.json_string_body_values !== undefined) {
         const values = object(
           contract.json_string_body_values,
@@ -748,6 +792,27 @@ export function validateProviderProtocolCatalog(
             `${id}.generation_config.thinking_level_values`,
           );
         }
+        if (generationConfig.thinking_level_values_by_model !== undefined) {
+          const byModel = object(
+            generationConfig.thinking_level_values_by_model,
+            `${id}.generation_config.thinking_level_values_by_model`,
+          );
+          if (Object.keys(byModel).length === 0) {
+            throw new Error(
+              `${id}.generation_config.thinking_level_values_by_model must not be empty`,
+            );
+          }
+          for (const [modelId, levels] of Object.entries(byModel)) {
+            nonEmptyString(
+              modelId,
+              `${id}.generation_config.thinking_level_values_by_model key`,
+            );
+            stringArray(
+              levels,
+              `${id}.generation_config.thinking_level_values_by_model.${modelId}`,
+            );
+          }
+        }
       }
       if (contract.thinking !== undefined) {
         if (!allowed.has("thinking")) {
@@ -826,6 +891,14 @@ export function validateProviderProtocolCatalog(
           throw new Error(
             `${id}.provider_artifact_identity.cross_provider_reuse is invalid`,
           );
+        }
+      }
+      if (contract.cross_provider_target !== undefined) {
+        const target = object(contract.cross_provider_target, `${id}.cross_provider_target`);
+        const targetProvider = (root.providers as ProviderProtocolCatalog["providers"])
+          .find((provider) => provider.provider_driver === target.provider_driver);
+        if (!targetProvider?.contracts.some((candidate) => candidate.id === target.contract_id && candidate.api_types.includes(String(target.api_type)))) {
+          throw new Error(`${id}.cross_provider_target references an unknown Provider contract/API`);
         }
       }
       const sources = stringArray(
@@ -1211,6 +1284,15 @@ export function validateProviderRequest(
     const actual = pointerValue(pointer);
     if (JSON.stringify(actual) !== JSON.stringify(expected)) {
       errors.push(`body ${pointer} must equal ${JSON.stringify(expected)}`);
+    }
+  }
+  const optionalModelValues = typeof body.model === "string"
+    ? contract.optional_body_values_by_model?.[body.model] ?? {}
+    : {};
+  for (const [pointer, expected] of Object.entries(optionalModelValues)) {
+    const actual = pointerValue(pointer);
+    if (actual !== undefined && JSON.stringify(actual) !== JSON.stringify(expected)) {
+      errors.push(`body ${pointer} must equal ${JSON.stringify(expected)} when supplied`);
     }
   }
   for (const [pointer, expected] of Object.entries(contract.json_string_body_values ?? {})) {
@@ -1638,7 +1720,10 @@ function validateNestedProviderBody(
       errors.push(`body field ${field} must be a positive integer`);
     }
   }
-  if (
+  if (contract.operation === "ark.contents.generate" && apiType === "video.edit") {
+    if (body.duration !== -1) errors.push("video edit duration must equal -1");
+    if (body.ratio !== "adaptive") errors.push("video edit ratio must equal adaptive");
+  } else if (
     ["ark.contents.generate", "videos.generate", "video_generation.v2.create"]
       .includes(contract.operation) &&
     body.duration !== undefined &&
@@ -2067,6 +2152,11 @@ function validateGeminiInteractionInput(
         !Array.isArray(step.content) || step.content.length === 0 ||
         step.content.some((part) => !recordValue(part))
       ) errors.push(`${path}.content must be a non-empty content array`);
+      if (Array.isArray(step.content)) {
+        step.content.forEach((part, partIndex) =>
+          validateGeminiContentBlock(part, `${path}.content[${partIndex}]`, errors)
+        );
+      }
       if (
         step.type === "model_output" && Array.isArray(step.content) &&
         step.content.some((part) =>
@@ -2095,6 +2185,11 @@ function validateGeminiInteractionInput(
       ) errors.push(`${path} is an invalid Gemini function_result step`);
       if (step.id !== undefined) {
         errors.push(`${path}.id is invalid; function_result requires call_id`);
+      }
+      if (Array.isArray(step.result)) {
+        step.result.forEach((part, partIndex) =>
+          validateGeminiContentBlock(part, `${path}.result[${partIndex}]`, errors)
+        );
       }
       if (
         typeof step.call_id === "string" && !pendingCalls.has(step.call_id)
@@ -2127,6 +2222,87 @@ function validateGeminiInteractionInput(
   }
 }
 
+/** Media content blocks of the Interactions `Content` union (official
+ * create-interaction reference): the fields each type defines and its MIME
+ * enum. A medium labelled as `document`, or a field the schema does not define
+ * (such as a `display_name` title), is rejected. */
+const GEMINI_MEDIA_CONTENT: Record<string, { fields: Set<string>; mimes: Set<string> }> = {
+  image: {
+    fields: new Set(["type", "data", "uri", "mime_type", "resolution"]),
+    mimes: new Set([
+      "image/png", "image/jpeg", "image/webp", "image/heic", "image/heif",
+      "image/gif", "image/bmp", "image/tiff",
+    ]),
+  },
+  audio: {
+    fields: new Set([
+      "type", "data", "uri", "mime_type", "channels", "sample_rate", "processing",
+    ]),
+    mimes: new Set([
+      "audio/wav", "audio/mp3", "audio/aiff", "audio/aac", "audio/ogg",
+      "audio/flac", "audio/mpeg", "audio/m4a", "audio/l16", "audio/opus",
+      "audio/alaw", "audio/mulaw", "audio/webm",
+    ]),
+  },
+  video: {
+    fields: new Set([
+      "type", "data", "uri", "mime_type", "resolution", "processing", "name",
+    ]),
+    mimes: new Set([
+      "video/mp4", "video/mpeg", "video/mpg", "video/mov", "video/avi",
+      "video/x-flv", "video/webm", "video/wmv", "video/3gpp",
+    ]),
+  },
+  document: {
+    fields: new Set(["type", "data", "uri", "mime_type", "resolution", "processing"]),
+    mimes: new Set([
+      "application/pdf", "text/csv",
+      "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      "application/vnd.ms-powerpoint",
+      "application/vnd.oasis.opendocument.presentation",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "application/msword",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+      "application/vnd.oasis.opendocument.text",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      "application/vnd.ms-excel",
+      "application/vnd.oasis.opendocument.spreadsheet",
+    ]),
+  },
+};
+
+function validateGeminiContentBlock(
+  value: unknown,
+  path: string,
+  errors: string[],
+): void {
+  const block = recordValue(value);
+  const spec = block ? GEMINI_MEDIA_CONTENT[String(block.type)] : undefined;
+  if (!block || !spec) return;
+  for (const key of Object.keys(block)) {
+    if (!spec.fields.has(key)) {
+      errors.push(`${path}.${key} is not defined for Gemini ${block.type} content`);
+    }
+  }
+  if ((typeof block.data === "string") === (typeof block.uri === "string")) {
+    errors.push(`${path} must carry exactly one of data or uri`);
+  }
+  if (
+    block.mime_type !== undefined && block.mime_type !== null &&
+    !spec.mimes.has(String(block.mime_type))
+  ) {
+    errors.push(
+      `${path}.mime_type=${block.mime_type} is not a Gemini ${block.type} MIME type`,
+    );
+  }
+  for (const field of ["sample_rate", "channels"]) {
+    if (
+      block[field] !== undefined &&
+      (!Number.isInteger(block[field]) || Number(block[field]) <= 0)
+    ) errors.push(`${path}.${field} must be a positive integer`);
+  }
+}
+
 function validateGeminiInteractionConfig(
   contract: ProviderProtocolContract,
   body: Record<string, unknown>,
@@ -2145,7 +2321,15 @@ function validateGeminiInteractionConfig(
     }
   }
   if (generation?.thinking_level !== undefined) {
-    const allowed = new Set(contract.generation_config?.thinking_level_values);
+    // Levels are model specific (official thinking table): a listed model
+    // replaces the contract-wide enum, others keep it.
+    const byModel = new Map(Object.entries(
+      contract.generation_config?.thinking_level_values_by_model ?? {},
+    ));
+    const allowed = new Set(
+      byModel.get(String(body.model)) ??
+        contract.generation_config?.thinking_level_values,
+    );
     if (!allowed.has(String(generation.thinking_level))) {
       errors.push(
         `body field generation_config.thinking_level=${generation.thinking_level}; contract ${contract.id} supports ${
@@ -2542,6 +2726,26 @@ export function buildT15Manifest(
           ),
           mock_scenario: "success",
         } as AcceptanceCase);
+        if (apiType === "image.txt2img") {
+          const scopedModels = new Set([
+            ...(provider.official_first_party_model_ids?.[apiType] ?? []),
+            ...(provider.official_aggregated_model_ids?.[apiType] ?? []),
+          ]);
+          for (const [modelId, forbidden] of Object.entries(contract.forbidden_body_paths_by_model ?? {})) {
+            if (!scopedModels.has(modelId) || !forbidden.includes("/sequential_image_generation")) continue;
+            cases.push({
+              ...common,
+              case_id: caseId(`t1.5.${provider.provider_driver}.${contract.id}.${apiType}.model.${modelId}.reject-multiple-images`),
+              tags: [...common.tags!, "canonical_rejection", "image_count_rejected"],
+              model_selector: {kind:"exact",value:modelId},
+              mock_scenario: "success",
+              expected_error_class: "provider_protocol_failed",
+              expected_aicc_error_code: "invalid_request",
+              expected_task_status: "failed",
+              expected_wire_fixture: `${contract.id}.request.local-rejection`,
+            } as AcceptanceCase);
+          }
+        }
         for (
           const modelId of contract.conformance_test_model_ids?.[apiType] ?? []
         ) {
@@ -2555,6 +2759,17 @@ export function buildT15Manifest(
             model_selector: { kind: "exact", value: modelId },
             mock_scenario: "success",
           } as AcceptanceCase);
+          if (TASK_RESULT_ARTIFACT_API_TYPES.has(apiType)) {
+            cases.push({
+              ...common,
+              case_id: caseId(`t1.5.${provider.provider_driver}.${contract.id}.${apiType}.model.${modelId}.task-result-artifact`),
+              tags: [...common.tags!, "model_api_conformance", "task_result_artifact"],
+              model_selector: { kind: "exact", value: modelId },
+              mock_scenario: "success",
+              expected_wire_fixture: `${contract.id}.request.task-result-artifact`,
+              response_fixture: `${contract.id}.success`,
+            } as AcceptanceCase);
+          }
         }
         if (TASK_RESULT_ARTIFACT_API_TYPES.has(apiType)) {
           cases.push({
@@ -2598,6 +2813,32 @@ export function buildT15Manifest(
             expected_wire_fixture:
               `${contract.id}.request.inline-artifact-provider-state`,
             response_fixture: `${contract.id}.inline-artifact-success`,
+          } as AcceptanceCase);
+        }
+        if (contract.cross_provider_target) {
+          const target = contract.cross_provider_target;
+          const targetProvider = catalog.providers.find((provider) => provider.provider_driver === target.provider_driver)!;
+          const targetContract = targetProvider.contracts.find((candidate) => candidate.id === target.contract_id)!;
+          cases.push({
+            ...common,
+            case_id: caseId(`t1.5.resource.${common.provider_driver}.${contract.id}.${apiType}.to.${target.provider_driver}.${target.contract_id}.${target.api_type}.cross-provider`),
+            tags: [...common.tags!, "generated_artifact_id", "cross_provider_artifact_id"],
+            provider_driver: target.provider_driver,
+            provider_instance: `t15-${target.provider_driver}`,
+            expected_provider_instance: `t15-${target.provider_driver}`,
+            api_type: target.api_type,
+            method: methodsForApiType(target.api_type)[0],
+            protocol_contract_id: target.contract_id,
+            protocol_adapter_id: targetContract.protocol_adapter_id,
+            provider_api_version: targetContract.api_version,
+            mock_scenario: "success",
+            expected_wire_fixture: `${target.contract_id}.request.cross-provider-resource`,
+            response_fixture: `${target.contract_id}.success`,
+            artifact_source_provider_driver: common.provider_driver,
+            artifact_source_contract_id: contract.id,
+            artifact_source_api_type: apiType,
+            artifact_source_model_id: contractTestModelId(provider, contract, apiType),
+            artifact_target_expect_provider_id: false,
           } as AcceptanceCase);
         }
         const artifactIdentity = contract.provider_artifact_identity;
@@ -2742,12 +2983,12 @@ export function buildT15Manifest(
               ),
               priority: "P1",
               mock_scenario: scenario,
-              expected_task_status: "failed",
-              expected_error_class: "provider_protocol_failed",
+              expected_task_status: scenario === "async_poll_timeout" ? "running" : "failed",
+              expected_error_class: scenario === "async_poll_timeout" ? null : "provider_protocol_failed",
               expected_wire_fixture: `${contract.id}.request.async`,
               response_fixture: `${contract.id}.${scenario}`,
               timeout_ms: scenario === "async_poll_timeout"
-                ? 5_000
+                ? 15_000
                 : common.timeout_ms,
             } as AcceptanceCase);
           }
@@ -2814,22 +3055,23 @@ export function buildT15Manifest(
       }
     }
   }
-  const cloudUpdateBase = cases.find((testCase) =>
+  const configFeedBase = cases.find((testCase) =>
     testCase.provider_driver === "openai" &&
     testCase.protocol_contract_id === "openai.responses.v1" &&
     testCase.api_type === "llm" &&
     testCase.mock_scenario === "success"
   );
-  if (!cloudUpdateBase) {
+  if (!configFeedBase) {
     throw new Error(
-      "OpenAI Responses LLM contract is required for the cloud update case",
+      "OpenAI Responses LLM contract is required for the config feed case",
     );
   }
+  // Provider Rules arrive through the configuration subscription (config_feed).
   cases.push({
-    ...cloudUpdateBase,
-    case_id: "t1.5.openai.openai.responses.v1.llm.cloud-update",
-    tags: [...cloudUpdateBase.tags, "cloud_update"],
-    cleanup: [...cloudUpdateBase.cleanup, "restore_cloud_provider_rules"],
+    ...configFeedBase,
+    case_id: "t1.5.openai.openai.responses.v1.llm.config-feed",
+    tags: [...configFeedBase.tags, "config_feed"],
+    cleanup: [...configFeedBase.cleanup, "revert_config_feed_provider_rules"],
   });
   const qwenResponsesBase = cases.find((testCase) =>
     testCase.provider_driver === "qwen" &&
@@ -2859,7 +3101,7 @@ export function buildT15Manifest(
     historyProviders.has(testCase.provider_driver ?? "") &&
     testCase.api_type === "llm" &&
     testCase.mock_scenario === "success" &&
-    !testCase.tags.includes("cloud_update") &&
+    !testCase.tags.includes("config_feed") &&
     !testCase.tags.includes("model_api_conformance") &&
     !testCase.tags.includes("history") &&
     !testCase.tags.includes("tool_history")
@@ -2936,11 +3178,21 @@ export function buildT15Manifest(
     }
   }
   const customDrivers = new Set(["openai", "claude", "google-gemini"]);
+  const customAdapter = (testCase: AcceptanceCase) => {
+    const provider = catalog.providers.find((candidate) =>
+      candidate.provider_driver === testCase.provider_driver
+    );
+    return !provider?.custom_protocol_adapter_id ||
+      provider.contracts.find((contract) =>
+          contract.id === testCase.protocol_contract_id
+        )?.protocol_adapter_id === provider.custom_protocol_adapter_id;
+  };
   cases.push(
     ...cases.filter((testCase) =>
       customDrivers.has(testCase.provider_driver ?? "") &&
+      customAdapter(testCase) &&
       testCase.mock_scenario === "success" &&
-      !testCase.tags.includes("cloud_update") &&
+      !testCase.tags.includes("config_feed") &&
       !testCase.tags.includes("history") &&
       !testCase.tags.includes("tool_history") &&
       !testCase.tags.includes("structured_output") &&
@@ -3075,6 +3327,14 @@ export function buildT15Manifest(
       response_fixture: `${contract.id}.success`,
       expected_provider_options: variant.expected_provider_options,
     });
+    if (TASK_RESULT_ARTIFACT_API_TYPES.has(variant.api_type)) {
+      const success = cases.at(-1)!;
+      cases.push({
+        ...success,
+        case_id: `${success.case_id}.task-result-artifact`,
+        tags: [...success.tags, "task_result_artifact"],
+      });
+    }
   }
   return cases;
 }

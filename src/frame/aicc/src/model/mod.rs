@@ -1,19 +1,16 @@
 use crate::canonical::CanonicalFieldMapping;
-use crate::catalog::{CatalogSnapshot, LlmModel, ModelStability};
+use crate::catalog::{CatalogSnapshot, Effort, LlmModel, ModelStability};
 use crate::error::ModelRegistryError;
 use buckyos_api::{
-    AiccFallbackMode, AiccFallbackRule, AiccLogicalDirectoryKind, AiccLogicalNodeOverlay,
-    AiccLogicalTreeOverlay, AiccPolicyConfig, AiccRouteOverlay, AiccRoutingCommand,
-    AiccRoutingCommandStatus, AiccSchedulerProfile, ApiType, LogicalItem, ModelDisable,
-    ModelItemPatch, ModelRequirement, OverlayMergeMode,
+    AiccLogicalDirectoryKind, AiccLogicalNodeOverlay, AiccPolicyConfig, AiccRouteOverlay,
+    AiccRoutingCommand, AiccRoutingCommandStatus, AiccSchedulerProfile, ApiType, LogicalItem,
+    ModelDisable, ModelItemPatch, ModelRequirement,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
-
-pub(crate) const DEFAULT_FALLBACK_DEPTH_LIMIT: usize = 5;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct ExactModelName {
@@ -155,6 +152,7 @@ pub(crate) struct InventoryModelVariant {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InventoryModel {
     pub provider_model_id: String,
+    pub protocol_adapter_id: String,
     pub model_driver_id: String,
     pub origin_model_id: String,
     pub api_types: Vec<ApiType>,
@@ -175,10 +173,10 @@ pub(crate) struct ProviderInventory {
     pub models: Vec<InventoryModel>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum MountMode {
     Manual,
-    Auto,
     #[default]
     Hybrid,
 }
@@ -192,9 +190,15 @@ pub(crate) struct LogicalModelDefinition {
     pub default_options: BTreeMap<String, Value>,
     pub mount_mode: MountMode,
     pub scheduler_profile: AiccSchedulerProfile,
-    pub fallback: Option<AiccFallbackRule>,
     pub route_policy: AiccPolicyConfig,
     pub user_visible_tier: Option<String>,
+    /// A row of the usecase table (design/aicc/aicc_router.md §11).
+    pub usecase: bool,
+    /// With the fallback LLM on, `llm.fallback` serves this usecase while
+    /// it has no model (the usecase table does this, not the registry).
+    pub fallback_llm: bool,
+    /// AI Center warns while this usecase has no model.
+    pub essential: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -204,8 +208,6 @@ pub(crate) enum LogicalItemSource {
     DriverMetadataMount,
     AutoAdmission,
     ManualOverride,
-    UserOverlay,
-    SessionOverlay,
     RoutingCommand,
 }
 
@@ -216,8 +218,6 @@ pub(crate) fn logical_item_source_name(source: LogicalItemSource) -> &'static st
         LogicalItemSource::DriverMetadataMount => "driver_metadata_mount",
         LogicalItemSource::AutoAdmission => "auto_admission",
         LogicalItemSource::ManualOverride => "manual_override",
-        LogicalItemSource::UserOverlay => "user_overlay",
-        LogicalItemSource::SessionOverlay => "session_overlay",
         LogicalItemSource::RoutingCommand => "routing_command",
     }
 }
@@ -258,7 +258,6 @@ struct EffectiveLogicalNode {
     items: Vec<EffectiveItem>,
     exact_model_weights: BTreeMap<String, f64>,
     disable_line: ModelDisable,
-    fallback: Option<AiccFallbackRule>,
     admissions: BTreeMap<String, AdmissionRecord>,
 }
 
@@ -318,7 +317,6 @@ pub(crate) struct LogicalModelView {
     pub disable_line: ModelDisable,
     pub default_options: BTreeMap<String, Value>,
     pub scheduler_profile: Option<AiccSchedulerProfile>,
-    pub fallback: Option<AiccFallbackRule>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -377,12 +375,6 @@ pub(crate) struct AdmissionRecord {
     pub missing_requirements: Vec<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct FallbackStep {
-    pub from: String,
-    pub to: String,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CandidateSet {
     pub requested_logical_path: String,
@@ -390,7 +382,6 @@ pub(crate) struct CandidateSet {
     pub candidates: Vec<RegistryCandidate>,
     pub admissions: Vec<AdmissionRecord>,
     pub expansions: Vec<ExpansionStep>,
-    pub fallback_chain: Vec<FallbackStep>,
     pub disable_line: ModelDisable,
     pub default_options: BTreeMap<String, Value>,
     pub scheduler_profile: AiccSchedulerProfile,
@@ -400,8 +391,6 @@ pub(crate) struct CandidateSet {
 pub(crate) struct RegistryLayers<'a> {
     pub factory: Option<&'a AiccRouteOverlay>,
     pub system: Option<&'a AiccRouteOverlay>,
-    pub user: Option<&'a AiccRouteOverlay>,
-    pub session: Option<&'a AiccRouteOverlay>,
 }
 
 #[derive(Clone, Debug)]
@@ -412,9 +401,12 @@ pub(crate) struct ModelRegistry {
     logical_nodes: BTreeMap<String, EffectiveLogicalNode>,
     global_exact_model_weights: BTreeMap<String, f64>,
     provider_weights: BTreeMap<String, f64>,
-    fallback_depth_limit: usize,
     known_models: BTreeSet<(String, String)>,
     command_status: Vec<AiccRoutingCommandStatus>,
+    /// The usecase rows in definition order.
+    usecases: Vec<String>,
+    fallback_llm_usecases: BTreeSet<String>,
+    essential_usecases: BTreeSet<String>,
 }
 
 impl ModelRegistry {
@@ -434,7 +426,6 @@ impl ModelRegistry {
             logical_nodes: BTreeMap::new(),
             global_exact_model_weights: BTreeMap::new(),
             provider_weights: BTreeMap::new(),
-            fallback_depth_limit: DEFAULT_FALLBACK_DEPTH_LIMIT,
             known_models: catalog
                 .model_drivers()
                 .flat_map(|driver| {
@@ -445,6 +436,9 @@ impl ModelRegistry {
                 })
                 .collect(),
             command_status: Vec::new(),
+            usecases: Vec::new(),
+            fallback_llm_usecases: BTreeSet::new(),
+            essential_usecases: BTreeSet::new(),
         };
         registry.register_definitions(definitions)?;
         registry.register_specs(catalog)?;
@@ -455,14 +449,12 @@ impl ModelRegistry {
         for (layer, source) in [
             (layers.factory, LogicalItemSource::BuiltinDefinition),
             (layers.system, LogicalItemSource::ManualOverride),
-            (layers.user, LogicalItemSource::UserOverlay),
-            (layers.session, LogicalItemSource::SessionOverlay),
         ] {
             if let Some(layer) = layer {
                 registry.apply_route_overlay(layer, source)?;
             }
         }
-        let commands = [layers.factory, layers.system, layers.user, layers.session]
+        let commands = [layers.factory, layers.system]
             .into_iter()
             .flatten()
             .flat_map(|layer| layer.routing_commands.iter().cloned())
@@ -470,17 +462,95 @@ impl ModelRegistry {
         registry.materialize_server_defaults(catalog)?;
         registry.apply_routing_commands(&commands);
         registry.validate_llm_tree()?;
-        registry.validate_fallback_graph()?;
         registry.validate_item_graph()?;
         Ok(registry)
     }
 
-    pub(crate) fn with_session_overlay(
-        &self,
-        overlay: &AiccRouteOverlay,
-    ) -> Result<Self, ModelRegistryError> {
+    /// Everything the logical tree decides, one entry per node plus a few
+    /// registry-wide entries, for golden comparisons. Model capabilities
+    /// and attributes (prices) are left out: they come from inventories.
+    #[cfg(test)]
+    pub(crate) fn tree_snapshot(&self) -> BTreeMap<String, Value> {
+        use serde_json::json;
+        let source = |source: LogicalItemSource| logical_item_source_name(source);
+        let mut entries = BTreeMap::new();
+        for (path, node) in &self.logical_nodes {
+            let definition = node.definition.as_ref().map(|definition| {
+                json!({
+                    "api_type": definition.api_type,
+                    "min_line": definition.min_line,
+                    "disable_line": definition.disable_line,
+                    "default_options": definition.default_options,
+                    "mount_mode": definition.mount_mode,
+                    "scheduler_profile": definition.scheduler_profile,
+                    "route_policy": definition.route_policy,
+                    "tier": definition.user_visible_tier,
+                    "usecase": definition.usecase,
+                    "fallback_llm": definition.fallback_llm,
+                    "essential": definition.essential,
+                })
+            });
+            entries.insert(
+                format!("node:{path}"),
+                json!({
+                    "kind": self.directory_kind(path, node),
+                    "definition": definition,
+                    "family": node.family.as_ref().map(|family| &family.family),
+                    "family_members": node.family_members,
+                    "items": node.items.iter().map(|item| json!([
+                        item.name,
+                        item.target,
+                        item.weight,
+                        item.default_weight,
+                        source(item.source),
+                        source(item.weight_source),
+                    ])).collect::<Vec<_>>(),
+                    "exact_model_weights": node.exact_model_weights,
+                    "disable_line": node.disable_line,
+                    "admissions": node.admissions.values().map(|record| json!([
+                        record.exact_model,
+                        record.admitted,
+                        record.missing_requirements,
+                    ])).collect::<Vec<_>>(),
+                }),
+            );
+        }
+        entries.insert(
+            "registry:models".into(),
+            json!(self
+                .models
+                .iter()
+                .map(|(name, model)| (name.clone(), model.logical_mounts.clone()))
+                .collect::<BTreeMap<_, _>>()),
+        );
+        entries.insert("registry:specs".into(), json!(self.specs));
+        entries.insert("registry:family_names".into(), json!(self.family_names));
+        entries.insert(
+            "registry:global_exact_model_weights".into(),
+            json!(self.global_exact_model_weights),
+        );
+        entries.insert(
+            "registry:provider_weights".into(),
+            json!(self.provider_weights),
+        );
+        entries.insert("registry:usecases".into(), json!(self.usecases));
+        entries.insert(
+            "registry:fallback_llm_usecases".into(),
+            json!(self.fallback_llm_usecases),
+        );
+        entries.insert(
+            "registry:essential_usecases".into(),
+            json!(self.essential_usecases),
+        );
+        entries.insert("registry:command_status".into(), json!(self.command_status));
+        entries
+    }
+
+    /// The registry with one more administrator overlay on top.
+    #[cfg(test)]
+    pub(crate) fn with_overlay(&self, overlay: &AiccRouteOverlay) -> Result<Self, ModelRegistryError> {
         let mut registry = self.clone();
-        registry.apply_route_overlay(overlay, LogicalItemSource::SessionOverlay)?;
+        registry.apply_route_overlay(overlay, LogicalItemSource::ManualOverride)?;
         if !overlay.routing_commands.is_empty() {
             let mut status = registry.command_status.clone();
             registry.apply_routing_commands(&overlay.routing_commands);
@@ -488,13 +558,48 @@ impl ModelRegistry {
             registry.command_status = status;
         }
         registry.validate_llm_tree()?;
-        registry.validate_fallback_graph()?;
         registry.validate_item_graph()?;
         Ok(registry)
     }
 
     pub(crate) fn exact_model(&self, exact_model: &str) -> Option<&RegisteredModel> {
         self.models.get(exact_model)
+    }
+
+    /// The rows of the usecase table, `llm.fallback` among them, in the
+    /// order the logical tree lists them.
+    pub(crate) fn usecases(&self) -> &[String] {
+        &self.usecases
+    }
+
+    pub(crate) fn is_usecase(&self, path: &str) -> bool {
+        self.usecases.iter().any(|usecase| usecase == path)
+    }
+
+    /// With the fallback LLM on, `llm.fallback` serves `usecase` while it
+    /// has no model.
+    pub(crate) fn fallback_llm_serves(&self, usecase: &str) -> bool {
+        self.fallback_llm_usecases.contains(usecase)
+    }
+
+    /// AI Center warns while an essential usecase has no model.
+    pub(crate) fn is_essential(&self, usecase: &str) -> bool {
+        self.essential_usecases.contains(usecase)
+    }
+
+    /// A logical task (not a specification, family or namespace).
+    pub(crate) fn is_task(&self, path: &str) -> bool {
+        self.logical_nodes
+            .get(path)
+            .is_some_and(|node| node.definition.is_some())
+    }
+
+    /// The routing weight of a Provider instance (1 when not configured).
+    pub(crate) fn provider_weight(&self, provider_instance_name: &str) -> f64 {
+        self.provider_weights
+            .get(provider_instance_name)
+            .copied()
+            .unwrap_or(1.0)
     }
 
     pub(crate) fn logical_route_policy(&self, logical_path: &str) -> Option<&AiccPolicyConfig> {
@@ -555,7 +660,6 @@ impl ModelRegistry {
                     .definition
                     .as_ref()
                     .map(|definition| definition.scheduler_profile.clone()),
-                fallback: node.fallback.clone(),
             })
             .collect()
     }
@@ -736,48 +840,28 @@ impl ModelRegistry {
     ) -> Result<Vec<RegisteredModel>, ModelRegistryError> {
         validate_logical_path(logical_path)?;
         ensure_path_api_namespace(logical_path, api_type)?;
+        let mut accept = |_: &str, _: &RegistryCandidate| true;
+        let mut context = ExpandContext {
+            resolved_path: logical_path,
+            accept: &mut accept,
+            explore_all: true,
+            admissions: Vec::new(),
+            expansions: Vec::new(),
+        };
         let mut models = Vec::<RegisteredModel>::new();
-        let mut current = logical_path.to_owned();
-        let mut visited = BTreeSet::new();
-        while visited.insert(current.clone()) && visited.len() <= self.fallback_depth_limit + 1 {
-            let mut accept = |_: &str, _: &RegistryCandidate| true;
-            let mut context = ExpandContext {
-                resolved_path: &current,
-                accept: &mut accept,
-                explore_all: true,
-                admissions: Vec::new(),
-                expansions: Vec::new(),
-            };
-            let reached = self.expand_path(
-                &current,
-                api_type,
-                &mut BTreeSet::new(),
-                &mut Vec::new(),
-                empty_candidate_path(),
-                &mut context,
-            )?;
-            for candidate in reached {
-                if !models
-                    .iter()
-                    .any(|model| model.exact_model == candidate.model.exact_model)
-                {
-                    models.push(candidate.model);
-                }
-            }
-            match self.fallback_target(&current, api_type)? {
-                FallbackTarget::None => break,
-                FallbackTarget::Logical(next) => current = next,
-                FallbackTarget::Exact(exact) => {
-                    for candidate in self.exact_fallback_candidate(&exact, api_type) {
-                        if !models
-                            .iter()
-                            .any(|model| model.exact_model == candidate.model.exact_model)
-                        {
-                            models.push(candidate.model);
-                        }
-                    }
-                    break;
-                }
+        for candidate in self.expand_path(
+            logical_path,
+            api_type,
+            &mut BTreeSet::new(),
+            &mut Vec::new(),
+            empty_candidate_path(),
+            &mut context,
+        )? {
+            if !models
+                .iter()
+                .any(|model| model.exact_model == candidate.model.exact_model)
+            {
+                models.push(candidate.model);
             }
         }
         Ok(models)
@@ -791,129 +875,52 @@ impl ModelRegistry {
     ) -> Result<CandidateSet, ModelRegistryError> {
         validate_logical_path(logical_path)?;
         ensure_path_api_namespace(logical_path, api_type)?;
-        let requested = logical_path.to_owned();
-        let mut current = requested.clone();
-        let mut fallback_chain = Vec::new();
-        let mut all_admissions = Vec::new();
-        let mut all_expansions = Vec::new();
-        let mut visited = BTreeSet::new();
-        let mut requirements = Vec::new();
-        loop {
-            if !visited.insert(current.clone()) {
-                return Err(ModelRegistryError::FallbackLoop(current));
-            }
-            if fallback_chain.len() > self.fallback_depth_limit {
-                return Err(ModelRegistryError::FallbackDepthExceeded(
-                    self.fallback_depth_limit,
-                ));
-            }
-            let mut mode_accept = |path: &str, candidate: &RegistryCandidate| {
-                let explicit_default = api_type == ApiType::Llm
-                    && candidate.model.exact_model.variant().is_some()
-                    && candidate
-                        .model
-                        .attributes
-                        .get("server_default_routes")
-                        .and_then(Value::as_array)
-                        .is_some_and(|routes| {
-                            routes
-                                .iter()
-                                .any(|route| route.as_str() == Some(logical_path))
-                        });
-                !explicit_default && accept(path, candidate)
-            };
-            let mut context = ExpandContext {
-                resolved_path: &current,
-                accept: &mut mode_accept,
-                explore_all: false,
-                admissions: Vec::new(),
-                expansions: Vec::new(),
-            };
-            let candidates = self.expand_path(
-                &current,
-                api_type,
-                &mut BTreeSet::new(),
-                &mut requirements.clone(),
-                empty_candidate_path(),
-                &mut context,
-            )?;
-            let ExpandContext {
-                mut admissions,
-                expansions,
-                ..
-            } = context;
-            normalize_admissions(&mut admissions);
-            all_admissions.extend(admissions);
-            normalize_admissions(&mut all_admissions);
-            all_expansions.extend(expansions);
-            requirements.push(self.logical_requirement(&current));
-            if !candidates.is_empty() {
-                let disable_line = self.disable_line(&requested);
-                let default_options = self.default_options(&requested);
-                let scheduler_profile = self.scheduler_profile(&requested);
-                return Ok(CandidateSet {
-                    requested_logical_path: requested,
-                    resolved_logical_path: current,
-                    candidates,
-                    admissions: all_admissions,
-                    expansions: all_expansions,
-                    fallback_chain,
-                    disable_line,
-                    default_options,
-                    scheduler_profile,
-                });
-            }
-            match self.fallback_target(&current, api_type)? {
-                FallbackTarget::None => {
-                    let disable_line = self.disable_line(&requested);
-                    let default_options = self.default_options(&requested);
-                    let scheduler_profile = self.scheduler_profile(&requested);
-                    return Ok(CandidateSet {
-                        requested_logical_path: requested,
-                        resolved_logical_path: current,
-                        candidates,
-                        admissions: all_admissions,
-                        expansions: all_expansions,
-                        fallback_chain,
-                        disable_line,
-                        default_options,
-                        scheduler_profile,
+        let mut mode_accept = |path: &str, candidate: &RegistryCandidate| {
+            let explicit_default = api_type == ApiType::Llm
+                && candidate.model.exact_model.variant().is_some()
+                && candidate
+                    .model
+                    .attributes
+                    .get("server_default_routes")
+                    .and_then(Value::as_array)
+                    .is_some_and(|routes| {
+                        routes
+                            .iter()
+                            .any(|route| route.as_str() == Some(logical_path))
                     });
-                }
-                FallbackTarget::Logical(next) => {
-                    ensure_path_api_namespace(&next, api_type)?;
-                    fallback_chain.push(FallbackStep {
-                        from: current,
-                        to: next.clone(),
-                    });
-                    current = next;
-                }
-                FallbackTarget::Exact(exact) => {
-                    let mut candidates = self.exact_fallback_candidate(&exact, api_type);
-                    candidates.retain(|candidate| {
-                        requirements.iter().all(|requirement| {
-                            missing_requirements(requirement, &candidate.model).is_empty()
-                        }) && accept(&exact, candidate)
-                    });
-                    let disable_line = self.disable_line(&requested);
-                    fallback_chain.push(FallbackStep {
-                        from: current,
-                        to: exact.clone(),
-                    });
-                    return Ok(CandidateSet {
-                        requested_logical_path: requested,
-                        resolved_logical_path: exact,
-                        candidates,
-                        admissions: all_admissions,
-                        expansions: all_expansions,
-                        fallback_chain,
-                        disable_line,
-                        default_options: BTreeMap::new(),
-                        scheduler_profile: AiccSchedulerProfile::Balanced,
-                    });
-                }
-            }
-        }
+            !explicit_default && accept(path, candidate)
+        };
+        let mut context = ExpandContext {
+            resolved_path: logical_path,
+            accept: &mut mode_accept,
+            explore_all: false,
+            admissions: Vec::new(),
+            expansions: Vec::new(),
+        };
+        let candidates = self.expand_path(
+            logical_path,
+            api_type,
+            &mut BTreeSet::new(),
+            &mut Vec::new(),
+            empty_candidate_path(),
+            &mut context,
+        )?;
+        let ExpandContext {
+            mut admissions,
+            expansions,
+            ..
+        } = context;
+        normalize_admissions(&mut admissions);
+        Ok(CandidateSet {
+            requested_logical_path: logical_path.to_owned(),
+            resolved_logical_path: logical_path.to_owned(),
+            candidates,
+            admissions,
+            expansions,
+            disable_line: self.disable_line(logical_path),
+            default_options: self.default_options(logical_path),
+            scheduler_profile: self.scheduler_profile(logical_path),
+        })
     }
 
     fn register_definitions(
@@ -923,14 +930,21 @@ impl ModelRegistry {
         for definition in definitions {
             validate_logical_path(&definition.path)?;
             ensure_path_api_namespace(&definition.path, definition.api_type)?;
-            validate_fallback_rule(definition.fallback.as_ref())?;
             let path = definition.path.clone();
             let node = self.logical_nodes.entry(path.clone()).or_default();
             if node.definition.is_some() {
                 return Err(ModelRegistryError::DuplicateLogicalDefinition(path));
             }
             node.disable_line = definition.disable_line.clone();
-            node.fallback = definition.fallback.clone();
+            if definition.usecase {
+                self.usecases.push(path.clone());
+            }
+            if definition.fallback_llm {
+                self.fallback_llm_usecases.insert(path.clone());
+            }
+            if definition.essential {
+                self.essential_usecases.insert(path);
+            }
             node.definition = Some(definition);
         }
         Ok(())
@@ -958,7 +972,7 @@ impl ModelRegistry {
                     path.clone(),
                     (driver.model_driver_id.clone(), spec.direct_only),
                 );
-                self.logical_nodes.entry(path).or_default().fallback = disabled_fallback();
+                self.logical_nodes.entry(path).or_default();
             }
         }
         Ok(())
@@ -968,6 +982,61 @@ impl ModelRegistry {
         &mut self,
         catalog: &CatalogSnapshot,
     ) -> Result<(), ModelRegistryError> {
+        let derived = self
+            .models
+            .iter()
+            .filter(|(_, model)| {
+                model.exact_model.variant().is_none()
+                    && model
+                        .attributes
+                        .get("server_default_auto")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+            })
+            .filter_map(|(key, model)| {
+                let family = catalog.llm_model(
+                    &model.identity.model_driver_id,
+                    &model.identity.origin_model_id,
+                )?;
+                let specs = family
+                    .semantics
+                    .spec_bindings()
+                    .map(|(spec, _, _)| format!("llm.{spec}"))
+                    .collect::<BTreeSet<_>>();
+                if specs.iter().any(|spec| {
+                    self.specs
+                        .get(spec)
+                        .is_none_or(|(_, direct_only)| *direct_only)
+                }) {
+                    return None;
+                }
+                let routes = self
+                    .logical_nodes
+                    .iter()
+                    .filter(|(path, node)| {
+                        path_namespace(path) == "llm"
+                            && !self.specs.contains_key(*path)
+                            && node.family.is_none()
+                            && node
+                                .definition
+                                .as_ref()
+                                .is_some_and(|definition| definition.api_type == ApiType::Llm)
+                            && node.items.iter().any(|item| {
+                                specs.contains(item.target.split(':').next().unwrap_or_default())
+                            })
+                    })
+                    .map(|(path, _)| Value::String(path.clone()))
+                    .collect::<Vec<_>>();
+                Some((key.clone(), routes))
+            })
+            .collect::<Vec<_>>();
+        for (key, routes) in derived {
+            if let Some(model) = self.models.get_mut(&key) {
+                model
+                    .attributes
+                    .insert("server_default_routes".into(), Value::Array(routes));
+            }
+        }
         for model in self
             .models
             .values_mut()
@@ -1061,7 +1130,6 @@ impl ModelRegistry {
         }
         for (path, (family, members)) in families {
             let node = self.logical_nodes.entry(path).or_default();
-            node.fallback = disabled_fallback();
             for exact in members {
                 node.family_members.insert(exact.clone());
                 node.items.push(EffectiveItem::new(
@@ -1103,18 +1171,7 @@ impl ModelRegistry {
                     "{path}: LLM directories require manual specification admission"
                 )));
             }
-            if llm
-                && node
-                    .fallback
-                    .as_ref()
-                    .is_some_and(|r| r.mode == AiccFallbackMode::Parent)
-            {
-                return Err(invalid(format!("{path}: LLM parent fallback is forbidden")));
-            }
-            if path == "llm"
-                && (!node.items.is_empty()
-                    || node.fallback.as_ref().is_some_and(|r| r.target.is_some()))
-            {
+            if path == "llm" && !node.items.is_empty() {
                 return Err(invalid("llm is a namespace".into()));
             }
             if self.family_names.contains(path) && node.family.is_none() && !node.items.is_empty() {
@@ -1137,7 +1194,10 @@ impl ModelRegistry {
                                         routes.iter().any(|route| route.as_str() == Some(path))
                                     })
                         });
-                    if !self.specs.contains_key(target) && !server_default {
+                    let preset = target.split_once(':').map(|(_, effort)| effort);
+                    let declared = self.specs.contains_key(target_path)
+                        && preset.is_none_or(|effort| Effort::parse(effort).is_some());
+                    if !declared && !server_default {
                         return Err(invalid(format!(
                             "{path} must reference a declared specification, got {target}"
                         )));
@@ -1178,58 +1238,6 @@ impl ModelRegistry {
                     && !self.logical_nodes.contains_key(target_path)
                 {
                     return Err(invalid(format!("{path}: dangling reference {target}")));
-                }
-            }
-            if let Some(target) = node.fallback.as_ref().and_then(|rule| rule.target.as_ref()) {
-                if let Some((driver, direct)) = self.specs.get(target) {
-                    if *direct {
-                        return Err(invalid(format!(
-                            "{path}: fallback references direct_only {driver} spec {target}"
-                        )));
-                    }
-                    referenced.insert(target.clone());
-                }
-                if let Some(family) = self
-                    .logical_nodes
-                    .get(target.split(':').next().unwrap_or(target))
-                    .and_then(|node| node.family.as_ref())
-                {
-                    if family
-                        .semantics
-                        .spec_bindings()
-                        .any(|(spec, _, _)| self.specs[&format!("llm.{spec}")].1)
-                    {
-                        return Err(invalid(format!(
-                            "{path}: fallback bypasses direct_only via {target}"
-                        )));
-                    }
-                }
-                if let Some(model) = self.models.get(target) {
-                    for family in self
-                        .logical_nodes
-                        .values()
-                        .filter_map(|node| node.family.as_ref())
-                    {
-                        if family
-                            .semantics
-                            .spec_bindings()
-                            .any(|(spec, _, _)| self.specs[&format!("llm.{spec}")].1)
-                            && family.model_driver_id == model.identity.model_driver_id
-                            && family.origin_model_id == model.identity.origin_model_id
-                        {
-                            return Err(invalid(format!(
-                                "{path}: fallback bypasses direct_only via {target}"
-                            )));
-                        }
-                    }
-                }
-                if llm
-                    && !target.contains('@')
-                    && !self
-                        .logical_nodes
-                        .contains_key(target.split(':').next().unwrap_or(target))
-                {
-                    return Err(invalid(format!("{path}: dangling fallback {target}")));
                 }
             }
         }
@@ -1341,7 +1349,7 @@ impl ModelRegistry {
         let model_uid = ModelUid::new(
             &model.model_driver_id,
             &model.origin_model_id,
-            &inventory.protocol_adapter_id,
+            &model.protocol_adapter_id,
             variant_name,
         )?;
         let mut logical_mounts = model.logical_mounts.clone();
@@ -1372,7 +1380,7 @@ impl ModelRegistry {
             identity: ProviderModelIdentity {
                 provider_instance_name: inventory.provider_instance_name.clone(),
                 provider_profile_id: inventory.provider_profile_id.clone(),
-                protocol_adapter_id: inventory.protocol_adapter_id.clone(),
+                protocol_adapter_id: model.protocol_adapter_id.clone(),
                 model_driver_id: model.model_driver_id.clone(),
                 origin_model_id: model.origin_model_id.clone(),
                 provider_model_id: model.provider_model_id.clone(),
@@ -1427,7 +1435,7 @@ impl ModelRegistry {
             .filter_map(|node| node.definition.clone())
             .filter(|definition| {
                 definition.api_type != ApiType::Llm
-                    && matches!(definition.mount_mode, MountMode::Auto | MountMode::Hybrid)
+                    && definition.mount_mode == MountMode::Hybrid
             })
             .collect::<Vec<_>>();
         let models = self.models.values().cloned().collect::<Vec<_>>();
@@ -1499,20 +1507,6 @@ impl ModelRegistry {
         for (path, node) in flatten_logical_tree(&overlay.logical_tree)? {
             self.apply_node_overlay(&path, node, source)?;
         }
-        if let Some(active) = &overlay.active_logical_profile {
-            let profile = overlay
-                .logical_profiles
-                .get(active)
-                .ok_or_else(|| ModelRegistryError::UnknownLogicalProfile(active.clone()))?;
-            for tree_overlay in &profile.overlays {
-                self.apply_tree_overlay(tree_overlay, source)?;
-            }
-        }
-        if let Some(profile) = &overlay.logical_profile {
-            for tree_overlay in &profile.overlays {
-                self.apply_tree_overlay(tree_overlay, source)?;
-            }
-        }
         Ok(())
     }
 
@@ -1546,9 +1540,6 @@ impl ModelRegistry {
                 }
             } else {
                 node.items = effective_items(items, source);
-                if overlay.fallback.is_none() {
-                    node.fallback = disabled_fallback();
-                }
             }
         }
         if let Some(patches) = &overlay.item_overrides {
@@ -1559,51 +1550,7 @@ impl ModelRegistry {
         if let Some(disable) = &overlay.disable_line {
             node.disable_line = disable.clone();
         }
-        if let Some(fallback) = &overlay.fallback {
-            validate_fallback_rule(Some(fallback))?;
-            node.fallback = Some(fallback.clone());
-        }
         Ok(())
-    }
-
-    fn apply_tree_overlay(
-        &mut self,
-        overlay: &AiccLogicalTreeOverlay,
-        source: LogicalItemSource,
-    ) -> Result<(), ModelRegistryError> {
-        validate_logical_path(&overlay.path)?;
-        if !overlay.items.is_empty() && !overlay.item_overrides.is_empty() {
-            return Err(ModelRegistryError::ItemsAndOverridesConflict(
-                overlay.path.clone(),
-            ));
-        }
-        validate_items(&overlay.path, &overlay.items)?;
-        validate_weight_map(&overlay.exact_model_weights, "exact_model_weights")?;
-        let node = self.logical_nodes.entry(overlay.path.clone()).or_default();
-        match overlay.merge_mode {
-            OverlayMergeMode::Replace => {
-                node.items = effective_items(&overlay.items, source);
-                node.fallback = overlay.fallback.clone().or_else(disabled_fallback);
-            }
-            OverlayMergeMode::Inherit => {
-                merge_items(&mut node.items, effective_items(&overlay.items, source));
-                if let Some(fallback) = &overlay.fallback {
-                    node.fallback = Some(fallback.clone());
-                }
-            }
-        }
-        apply_item_patches(
-            &overlay.path,
-            &mut node.items,
-            &overlay.item_overrides,
-            source,
-        )?;
-        node.exact_model_weights
-            .extend(overlay.exact_model_weights.clone());
-        if let Some(disable) = &overlay.disable_line {
-            node.disable_line = disable.clone();
-        }
-        validate_fallback_rule(node.fallback.as_ref())
     }
 
     fn expand_path(
@@ -1625,6 +1572,10 @@ impl ModelRegistry {
             stack.remove(logical_path);
             return Ok(Vec::new());
         };
+        // A selector on a specification (`llm.gpt-mini:high`) picks that
+        // preset of each of its families; a family without it is skipped,
+        // never served at another effort.
+        let mut spec_preset = None;
         let effort = if let Some(family) = &node.family {
             let selected = selector.unwrap_or(family.semantics.default_effort.as_str());
             let Some(effort) = family
@@ -1637,8 +1588,12 @@ impl ModelRegistry {
                 return Ok(Vec::new());
             };
             Some(*effort)
-        } else if selector.is_some() {
-            return Err(ModelRegistryError::InvalidLogicalPath(logical_path.into()));
+        } else if let Some(selector) = selector {
+            if !self.specs.contains_key(base_path) || Effort::parse(selector).is_none() {
+                return Err(ModelRegistryError::InvalidLogicalPath(logical_path.into()));
+            }
+            spec_preset = Some(selector);
+            None
         } else {
             None
         };
@@ -1674,19 +1629,25 @@ impl ModelRegistry {
                 next_path.item_names.push(item.name.clone());
                 next_path.weights.push(item.weight);
                 next_path.sources.push(item.source);
-                let reached = if item.target.contains('@') {
+                let target = match (spec_preset, item.target.split_once(':')) {
+                    (Some(preset), Some((family, _))) if !item.target.contains('@') => {
+                        format!("{family}:{preset}")
+                    }
+                    _ => item.target.clone(),
+                };
+                let reached = if target.contains('@') {
                     self.leaf_candidate(
                         logical_path,
-                        &item.target,
+                        &target,
                         api_type,
                         requirements,
                         next_path,
                         context,
                     )
                 } else {
-                    ensure_same_namespace(logical_path, &item.target)?;
+                    ensure_same_namespace(logical_path, &target)?;
                     self.expand_path(
-                        &item.target,
+                        &target,
                         api_type,
                         stack,
                         requirements,
@@ -1800,73 +1761,6 @@ impl ModelRegistry {
         }
     }
 
-    fn exact_fallback_candidate(&self, exact: &str, api_type: ApiType) -> Vec<RegistryCandidate> {
-        self.models
-            .get(exact)
-            .filter(|model| model.api_types.contains(&api_type))
-            .map(|model| RegistryCandidate {
-                model: model.clone(),
-                paths: Vec::new(),
-                experimental: false,
-                exact_model_weight: self
-                    .global_exact_model_weights
-                    .get(exact)
-                    .copied()
-                    .unwrap_or(1.0),
-                provider_weight: self
-                    .provider_weights
-                    .get(&model.identity.provider_instance_name)
-                    .copied()
-                    .unwrap_or(1.0),
-            })
-            .filter(|candidate| candidate.exact_model_weight > 0.0)
-            .into_iter()
-            .collect()
-    }
-
-    fn fallback_target(
-        &self,
-        path: &str,
-        _api_type: ApiType,
-    ) -> Result<FallbackTarget, ModelRegistryError> {
-        let fallback = self
-            .logical_nodes
-            .get(path.split(':').next().unwrap_or(path))
-            .and_then(|node| node.fallback.as_ref());
-        let mode =
-            fallback
-                .map(|fallback| &fallback.mode)
-                .unwrap_or(if path_namespace(path) == "llm" {
-                    &AiccFallbackMode::Strict
-                } else {
-                    &AiccFallbackMode::Parent
-                });
-        Ok(match mode {
-            AiccFallbackMode::Strict | AiccFallbackMode::Disabled => FallbackTarget::None,
-            AiccFallbackMode::Parent => parent_logical_path(path)
-                .map(FallbackTarget::Logical)
-                .unwrap_or(FallbackTarget::None),
-            AiccFallbackMode::TargetLogical => {
-                FallbackTarget::Logical(fallback.and_then(|rule| rule.target.clone()).ok_or_else(
-                    || {
-                        ModelRegistryError::InvalidFallbackRule(
-                            "target_logical requires target".to_owned(),
-                        )
-                    },
-                )?)
-            }
-            AiccFallbackMode::TargetExact => {
-                FallbackTarget::Exact(fallback.and_then(|rule| rule.target.clone()).ok_or_else(
-                    || {
-                        ModelRegistryError::InvalidFallbackRule(
-                            "target_exact requires target".to_owned(),
-                        )
-                    },
-                )?)
-            }
-        })
-    }
-
     fn validate_item_graph(&self) -> Result<(), ModelRegistryError> {
         let mut complete = BTreeSet::new();
         for path in self.logical_nodes.keys() {
@@ -1890,7 +1784,8 @@ impl ModelRegistry {
             .unwrap_or_default()
     }
 
-    fn scheduler_profile(&self, path: &str) -> AiccSchedulerProfile {
+    /// The scheduler profile the logical tree gives `path`.
+    pub(crate) fn scheduler_profile(&self, path: &str) -> AiccSchedulerProfile {
         self.logical_nodes
             .get(path.split(':').next().unwrap_or(path))
             .and_then(|node| node.definition.as_ref())
@@ -1918,63 +1813,12 @@ impl ModelRegistry {
                     self.visit_item_graph(target, visiting, complete)?;
                 }
             }
-            if let Some(target) = node
-                .fallback
-                .as_ref()
-                .and_then(|rule| rule.target.as_ref())
-                .filter(|target| !target.contains('@'))
-            {
-                let target = target.split(':').next().unwrap_or(target);
-                self.visit_item_graph(target, visiting, complete)?;
-            }
         }
 
         visiting.remove(path);
         complete.insert(path.to_owned());
         Ok(())
     }
-
-    fn validate_fallback_graph(&self) -> Result<(), ModelRegistryError> {
-        for start in self.logical_nodes.keys() {
-            let mut current = start.clone();
-            let mut visited = BTreeSet::new();
-            for depth in 0..=self.fallback_depth_limit {
-                if !visited.insert(current.clone()) {
-                    return Err(ModelRegistryError::FallbackLoop(current));
-                }
-                let Some(rule) = self
-                    .logical_nodes
-                    .get(&current)
-                    .and_then(|node| node.fallback.as_ref())
-                else {
-                    break;
-                };
-                let next = match rule.mode {
-                    AiccFallbackMode::Parent => parent_logical_path(&current),
-                    AiccFallbackMode::TargetLogical => rule.target.clone(),
-                    _ => None,
-                };
-                let Some(next) = next else {
-                    break;
-                };
-                ensure_same_namespace(&current, &next)?;
-                if depth == self.fallback_depth_limit {
-                    return Err(ModelRegistryError::FallbackDepthExceeded(
-                        self.fallback_depth_limit,
-                    ));
-                }
-                current = next;
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum FallbackTarget {
-    None,
-    Logical(String),
-    Exact(String),
 }
 
 impl From<&RegisteredModel> for ModelView {
@@ -2070,6 +1914,7 @@ fn api_type_name(api_type: ApiType) -> &'static str {
         ApiType::VisionSegment => "vision.segment",
         ApiType::AudioTextToSpeech => "audio.tts",
         ApiType::AudioSpeechRecognition => "audio.asr",
+        ApiType::AudioCaption => "audio.caption",
         ApiType::AudioMusic => "audio.music",
         ApiType::AudioEnhance => "audio.enhance",
         ApiType::VideoGenerate => "video.generate",
@@ -2088,7 +1933,7 @@ fn path_matches_api_namespace(path: &str, api_type: ApiType) -> bool {
     path_namespace(path) == api_namespace(api_type)
 }
 
-fn api_namespace(api_type: ApiType) -> &'static str {
+pub(crate) fn api_namespace(api_type: ApiType) -> &'static str {
     match api_type {
         ApiType::AgentComputerUse => "agent_runtime",
         _ => api_type_name(api_type)
@@ -2136,17 +1981,6 @@ fn validate_logical_path(path: &str) -> Result<(), ModelRegistryError> {
     } else {
         Ok(())
     }
-}
-
-fn parent_logical_path(path: &str) -> Option<String> {
-    path.rsplit_once('.').map(|(parent, _)| parent.to_owned())
-}
-
-fn disabled_fallback() -> Option<AiccFallbackRule> {
-    Some(AiccFallbackRule {
-        mode: AiccFallbackMode::Disabled,
-        target: None,
-    })
 }
 
 fn effective_items(items: &[LogicalItem], source: LogicalItemSource) -> Vec<EffectiveItem> {
@@ -2300,32 +2134,10 @@ fn flatten_logical_tree(
     Ok(result)
 }
 
-fn validate_fallback_rule(rule: Option<&AiccFallbackRule>) -> Result<(), ModelRegistryError> {
-    let Some(rule) = rule else {
-        return Ok(());
-    };
-    match rule.mode {
-        AiccFallbackMode::TargetExact => {
-            ExactModelName::parse(rule.target.as_deref().ok_or_else(|| {
-                ModelRegistryError::InvalidFallbackRule("target_exact requires target".to_owned())
-            })?)?;
-        }
-        AiccFallbackMode::TargetLogical => {
-            validate_logical_path(rule.target.as_deref().ok_or_else(|| {
-                ModelRegistryError::InvalidFallbackRule("target_logical requires target".to_owned())
-            })?)?;
-        }
-        _ if rule.target.is_some() => {
-            return Err(ModelRegistryError::InvalidFallbackRule(
-                "only target_exact and target_logical accept target".to_owned(),
-            ));
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn missing_requirements(requirement: &ModelRequirement, model: &RegisteredModel) -> Vec<String> {
+pub(crate) fn missing_requirements(
+    requirement: &ModelRequirement,
+    model: &RegisteredModel,
+) -> Vec<String> {
     let mut missing = Vec::new();
     for (required, name) in [
         (requirement.streaming, "streaming"),
@@ -2455,15 +2267,7 @@ impl fmt::Display for ModelRegistryError {
             Self::DuplicateItemName { path, item } => {
                 write!(formatter, "`{path}` has duplicate item `{item}`")
             }
-            Self::UnknownLogicalProfile(profile) => {
-                write!(formatter, "unknown profile `{profile}`")
-            }
-            Self::InvalidFallbackRule(reason) => write!(formatter, "invalid fallback: {reason}"),
             Self::LogicalTreeLoop(path) => write!(formatter, "logical tree loop at `{path}`"),
-            Self::FallbackLoop(path) => write!(formatter, "fallback loop at `{path}`"),
-            Self::FallbackDepthExceeded(limit) => {
-                write!(formatter, "fallback depth exceeds {limit}")
-            }
         }
     }
 }
@@ -2471,908 +2275,7 @@ impl fmt::Display for ModelRegistryError {
 impl Error for ModelRegistryError {}
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::catalog::{CatalogBuildOptions, CatalogDocuments, ModelDriverCatalog};
-    use buckyos_api::AiccSessionLogicalProfile;
-    use serde_json::json;
-
-    fn catalog() -> CatalogSnapshot {
-        let driver: ModelDriverCatalog = serde_json::from_value(json!({
-            "format": "buckyos.aicc.model-driver-catalog",
-            "schema_version": 2,
-            "schema_revision": 0,
-            "model_driver_id": "openai",
-            "revision_seq": 1,
-            "models": [],
-            "patterns": [{
-                "match": {"origin_model_id": ["gpt-5.2", "a", "b", "capable", "basic", "gpt", "mini", "unrecognizable-model", "computer", "bad"]},
-                "api_types": ["image.txt2img"],
-                "capabilities": {"streaming": true}
-            }],
-            "defaults": {},
-            "specs": []
-        }))
-        .unwrap();
-        CatalogSnapshot::build(
-            1,
-            CatalogDocuments {
-                model_drivers: vec![driver],
-                ..CatalogDocuments::default()
-            },
-            &CatalogBuildOptions::default(),
-        )
-        .unwrap()
-    }
-
-    fn inventory_model(id: &str, tool_call: bool) -> InventoryModel {
-        InventoryModel {
-            provider_model_id: id.to_owned(),
-            model_driver_id: "openai".to_owned(),
-            origin_model_id: id.to_owned(),
-            api_types: vec![ApiType::ImageTextToImage],
-            logical_mounts: vec!["image.gpt".to_owned()],
-            variants: Vec::new(),
-            capabilities: BTreeMap::from([
-                ("streaming".to_owned(), json!(true)),
-                ("tool_call".to_owned(), json!(tool_call)),
-                ("max_context_tokens".to_owned(), json!(128_000)),
-            ]),
-            canonical_fields: BTreeMap::new(),
-            attributes: BTreeMap::new(),
-            operations: BTreeMap::from([(
-                "image.txt2img".to_owned(),
-                "responses.create".to_owned(),
-            )]),
-        }
-    }
-
-    fn inventory(instance: &str, models: Vec<InventoryModel>) -> ProviderInventory {
-        ProviderInventory {
-            provider_instance_name: instance.to_owned(),
-            provider_profile_id: "openai".to_owned(),
-            protocol_adapter_id: "openai-responses".to_owned(),
-            inventory_revision: format!("inv-{instance}"),
-            models,
-        }
-    }
-
-    fn definition(path: &str, tool_call: bool, mode: MountMode) -> LogicalModelDefinition {
-        LogicalModelDefinition {
-            path: path.to_owned(),
-            api_type: ApiType::ImageTextToImage,
-            min_line: ModelRequirement {
-                tool_call,
-                ..ModelRequirement::default()
-            },
-            disable_line: ModelDisable::default(),
-            default_options: BTreeMap::new(),
-            mount_mode: mode,
-            scheduler_profile: AiccSchedulerProfile::Balanced,
-            fallback: Some(AiccFallbackRule {
-                mode: AiccFallbackMode::Strict,
-                target: None,
-            }),
-            route_policy: AiccPolicyConfig::default(),
-            user_visible_tier: None,
-        }
-    }
-
-    fn item_node(entries: &[(&str, &str, f64)]) -> AiccLogicalNodeOverlay {
-        AiccLogicalNodeOverlay {
-            items: Some(
-                entries
-                    .iter()
-                    .map(|(name, target, weight)| LogicalItem::new(*name, *target, *weight))
-                    .collect(),
-            ),
-            ..AiccLogicalNodeOverlay::default()
-        }
-    }
-
-    fn layer(path: &str, entries: &[(&str, &str, f64)]) -> AiccRouteOverlay {
-        AiccRouteOverlay {
-            logical_tree: BTreeMap::from([(path.to_owned(), item_node(entries))]),
-            ..AiccRouteOverlay::default()
-        }
-    }
-
-    #[test]
-    fn exact_model_and_uid_preserve_all_identity_dimensions() {
-        let exact = ExactModelName::new(
-            "gpt-5.2",
-            Some("reasoning-high".to_owned()),
-            "openai_primary",
-        )
-        .unwrap();
-        assert_eq!(exact.as_str(), "gpt-5.2:reasoning-high@openai_primary");
-        assert_eq!(exact.provider_model_id(), "gpt-5.2");
-        assert_eq!(exact.variant(), Some("reasoning-high"));
-        assert_eq!(exact.provider_instance_name(), "openai_primary");
-        assert_eq!(ExactModelName::parse(exact.as_str()).unwrap(), exact);
-        assert!(ExactModelName::parse("gpt@one@two").is_err());
-        assert!(ExactModelName::new("gpt:ambiguous", None, "one").is_err());
-
-        let uid = ModelUid::new(
-            "openai",
-            "gpt:5.2",
-            "openai-responses",
-            Some("reasoning-high".to_owned()),
-        )
-        .unwrap();
-        assert_eq!(
-            uid.to_string(),
-            "openai:gpt%3A5.2:openai-responses:reasoning-high"
-        );
-    }
-
-    #[test]
-    fn fixture_inventory_builds_base_variant_and_read_only_views() {
-        let mut model = inventory_model("gpt-5.2", true);
-        model.variants.push(InventoryModelVariant {
-            name: "reasoning-high".to_owned(),
-            logical_mounts: vec!["image.reason".to_owned()],
-        });
-        let registry = ModelRegistry::build(
-            &catalog(),
-            &[inventory("primary", vec![model])],
-            vec![
-                definition("image.gpt", false, MountMode::Manual),
-                definition("image.reason", true, MountMode::Manual),
-            ],
-            RegistryLayers::default(),
-        )
-        .unwrap();
-
-        assert_eq!(registry.model_views().len(), 2);
-        let variant = registry
-            .exact_model("gpt-5.2:reasoning-high@primary")
-            .unwrap();
-        assert_eq!(variant.identity.provider_profile_id, "openai");
-        assert_eq!(variant.identity.protocol_adapter_id, "openai-responses");
-        assert_eq!(variant.identity.model_driver_id, "openai");
-        assert_eq!(variant.identity.origin_model_id, "gpt-5.2");
-        assert_eq!(variant.identity.provider_model_id, "gpt-5.2");
-        assert_eq!(
-            ModelView::from(variant).provider_model_id,
-            "gpt-5.2:reasoning-high"
-        );
-        assert_eq!(
-            registry
-                .resolve_candidates("image.reason", ApiType::ImageTextToImage)
-                .unwrap()
-                .candidates
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn inventory_conflicts_and_unknown_drivers_are_rejected() {
-        let duplicate_instances = vec![
-            inventory("same", vec![inventory_model("a", true)]),
-            inventory("same", vec![inventory_model("b", true)]),
-        ];
-        assert!(matches!(
-            ModelRegistry::build(
-                &catalog(),
-                &duplicate_instances,
-                Vec::new(),
-                RegistryLayers::default()
-            ),
-            Err(ModelRegistryError::DuplicateProviderInstance(_))
-        ));
-
-        let mut unknown = inventory_model("a", true);
-        unknown.model_driver_id = "missing".to_owned();
-        assert!(matches!(
-            ModelRegistry::build(
-                &catalog(),
-                &[inventory("one", vec![unknown])],
-                Vec::new(),
-                RegistryLayers::default()
-            ),
-            Err(ModelRegistryError::UnknownModelDriver(_))
-        ));
-    }
-
-    #[test]
-    fn auto_mount_enforces_min_line_and_reports_rejections() {
-        let registry = ModelRegistry::build(
-            &catalog(),
-            &[inventory(
-                "primary",
-                vec![
-                    inventory_model("capable", true),
-                    inventory_model("basic", false),
-                ],
-            )],
-            vec![definition("image.plan", true, MountMode::Auto)],
-            RegistryLayers::default(),
-        )
-        .unwrap();
-        let result = registry
-            .resolve_candidates("image.plan", ApiType::ImageTextToImage)
-            .unwrap();
-        assert_eq!(result.candidates.len(), 1);
-        assert_eq!(
-            result.candidates[0].model.identity.provider_model_id,
-            "capable"
-        );
-        assert_eq!(
-            result.candidates[0].paths[0].sources,
-            vec![LogicalItemSource::AutoAdmission]
-        );
-        let rejected = result
-            .admissions
-            .iter()
-            .find(|record| record.exact_model == "basic@primary")
-            .unwrap();
-        assert!(!rejected.admitted);
-        assert_eq!(rejected.missing_requirements, vec!["tool_call"]);
-    }
-
-    #[test]
-    fn links_deduplicate_exact_models_and_preserve_each_source_path() {
-        let overlay = AiccRouteOverlay {
-            logical_tree: BTreeMap::from([
-                (
-                    "image.plan".to_owned(),
-                    item_node(&[("a", "image.family_a", 2.0), ("b", "image.family_b", 2.0)]),
-                ),
-                (
-                    "image.family_a".to_owned(),
-                    item_node(&[("model", "gpt@primary", 1.0)]),
-                ),
-                (
-                    "image.family_b".to_owned(),
-                    item_node(&[("model", "gpt@primary", 1.0), ("mini", "mini@primary", 1.0)]),
-                ),
-            ]),
-            ..AiccRouteOverlay::default()
-        };
-        let registry = ModelRegistry::build(
-            &catalog(),
-            &[inventory(
-                "primary",
-                vec![inventory_model("gpt", true), inventory_model("mini", true)],
-            )],
-            vec![definition("image.plan", false, MountMode::Manual)],
-            RegistryLayers {
-                system: Some(&overlay),
-                ..RegistryLayers::default()
-            },
-        )
-        .unwrap();
-        let result = registry
-            .resolve_candidates("image.plan", ApiType::ImageTextToImage)
-            .unwrap();
-        let order: Vec<_> = result
-            .candidates
-            .iter()
-            .map(|candidate| candidate.model.exact_model.as_str())
-            .collect();
-        assert_eq!(order, ["gpt@primary", "mini@primary"]);
-        assert_eq!(result.candidates[0].paths.len(), 2);
-        assert_eq!(result.candidates[0].paths[0].weights, vec![2.0, 1.0]);
-        assert_eq!(result.candidates[0].paths[1].item_names, vec!["b", "model"]);
-    }
-
-    #[test]
-    fn each_directory_expands_only_its_highest_available_weight_group() {
-        let overlay = AiccRouteOverlay {
-            logical_tree: BTreeMap::from([
-                (
-                    "image.plan".to_owned(),
-                    item_node(&[
-                        ("low", "image.low", 1.8),
-                        ("left", "image.left", 2.0),
-                        ("right", "image.right", 2.0),
-                    ]),
-                ),
-                (
-                    "image.left".to_owned(),
-                    item_node(&[("old", "a@primary", 55.0), ("new", "b@primary", 56.0)]),
-                ),
-                (
-                    "image.right".to_owned(),
-                    item_node(&[
-                        ("old", "capable@primary", 48.0),
-                        ("new", "gpt@primary", 55.0),
-                    ]),
-                ),
-                (
-                    "image.low".to_owned(),
-                    item_node(&[("model", "mini@primary", 1.0)]),
-                ),
-            ]),
-            ..AiccRouteOverlay::default()
-        };
-        let registry = ModelRegistry::build(
-            &catalog(),
-            &[inventory(
-                "primary",
-                ["a", "b", "capable", "gpt", "mini"]
-                    .into_iter()
-                    .map(|id| inventory_model(id, true))
-                    .collect(),
-            )],
-            vec![definition("image.plan", false, MountMode::Manual)],
-            RegistryLayers {
-                system: Some(&overlay),
-                ..RegistryLayers::default()
-            },
-        )
-        .unwrap();
-        let names = |set: &CandidateSet| {
-            set.candidates
-                .iter()
-                .map(|candidate| candidate.model.exact_model.to_string())
-                .collect::<Vec<_>>()
-        };
-        let result = registry
-            .resolve_candidates("image.plan", ApiType::ImageTextToImage)
-            .unwrap();
-        assert_eq!(names(&result), ["b@primary", "gpt@primary"]);
-        let plan = result
-            .expansions
-            .iter()
-            .find(|step| step.logical_path == "image.plan")
-            .unwrap();
-        assert_eq!(plan.max_weight, Some(2.0));
-        assert_eq!(
-            plan.items
-                .iter()
-                .map(|item| (item.name.as_str(), item.state))
-                .collect::<Vec<_>>(),
-            [
-                ("low", ExpansionState::NotExpanded),
-                ("left", ExpansionState::Expanded),
-                ("right", ExpansionState::Expanded),
-            ]
-        );
-        assert!(!result
-            .expansions
-            .iter()
-            .any(|step| step.logical_path == "image.low"));
-
-        let result = registry
-            .resolve_available_candidates(
-                "image.plan",
-                ApiType::ImageTextToImage,
-                &mut |_, candidate| candidate.model.exact_model.as_str() != "b@primary",
-            )
-            .unwrap();
-        assert_eq!(names(&result), ["a@primary", "gpt@primary"]);
-
-        let result = registry
-            .resolve_available_candidates(
-                "image.plan",
-                ApiType::ImageTextToImage,
-                &mut |_, candidate| candidate.model.exact_model.as_str() == "mini@primary",
-            )
-            .unwrap();
-        assert_eq!(names(&result), ["mini@primary"]);
-        let plan = result
-            .expansions
-            .iter()
-            .find(|step| step.logical_path == "image.plan")
-            .unwrap();
-        assert_eq!(plan.max_weight, Some(1.8));
-        assert_eq!(plan.items[1].state, ExpansionState::Unavailable);
-
-        assert!(registry
-            .resolve_available_candidates("image.plan", ApiType::ImageTextToImage, &mut |_, _| {
-                false
-            },)
-            .unwrap()
-            .candidates
-            .is_empty());
-        let reachable = registry
-            .reachable_models("image.plan", ApiType::ImageTextToImage)
-            .unwrap();
-        assert_eq!(reachable.len(), 5);
-    }
-
-    #[test]
-    fn weight_only_overrides_keep_position_and_record_sources() {
-        let factory = layer(
-            "image.chat",
-            &[
-                ("second", "gpt@primary", 1.0),
-                ("first", "mini@primary", 1.0),
-            ],
-        );
-        let user = AiccRouteOverlay {
-            logical_tree: BTreeMap::from([(
-                "image.chat".to_owned(),
-                AiccLogicalNodeOverlay {
-                    item_overrides: Some(BTreeMap::from([
-                        (
-                            "first".to_owned(),
-                            ModelItemPatch {
-                                weight: Some(3.0),
-                                ..ModelItemPatch::default()
-                            },
-                        ),
-                        (
-                            "missing".to_owned(),
-                            ModelItemPatch {
-                                weight: Some(9.0),
-                                ..ModelItemPatch::default()
-                            },
-                        ),
-                    ])),
-                    ..AiccLogicalNodeOverlay::default()
-                },
-            )]),
-            ..AiccRouteOverlay::default()
-        };
-        let registry = ModelRegistry::build(
-            &catalog(),
-            &[inventory(
-                "primary",
-                vec![inventory_model("gpt", true), inventory_model("mini", true)],
-            )],
-            vec![definition("image.chat", false, MountMode::Manual)],
-            RegistryLayers {
-                factory: Some(&factory),
-                user: Some(&user),
-                ..RegistryLayers::default()
-            },
-        )
-        .unwrap();
-        let view = registry
-            .logical_model_views()
-            .into_iter()
-            .find(|view| view.path == "image.chat")
-            .unwrap();
-        assert_eq!(
-            view.items
-                .iter()
-                .map(|item| (
-                    item.name.as_str(),
-                    item.weight,
-                    item.default_weight,
-                    item.source,
-                    item.weight_source
-                ))
-                .collect::<Vec<_>>(),
-            [
-                (
-                    "second",
-                    1.0,
-                    1.0,
-                    LogicalItemSource::BuiltinDefinition,
-                    LogicalItemSource::BuiltinDefinition
-                ),
-                (
-                    "first",
-                    3.0,
-                    1.0,
-                    LogicalItemSource::BuiltinDefinition,
-                    LogicalItemSource::UserOverlay
-                ),
-            ]
-        );
-        let result = registry
-            .resolve_candidates("image.chat", ApiType::ImageTextToImage)
-            .unwrap();
-        assert_eq!(result.candidates.len(), 1);
-        assert_eq!(
-            result.candidates[0].model.exact_model.as_str(),
-            "mini@primary"
-        );
-    }
-
-    #[test]
-    fn duplicate_item_names_are_rejected() {
-        let duplicate = layer(
-            "image.chat",
-            &[("same", "gpt@primary", 1.0), ("same", "mini@primary", 1.0)],
-        );
-        assert!(matches!(
-            ModelRegistry::build(
-                &catalog(),
-                &[],
-                Vec::new(),
-                RegistryLayers {
-                    system: Some(&duplicate),
-                    ..RegistryLayers::default()
-                }
-            ),
-            Err(ModelRegistryError::DuplicateItemName { .. })
-        ));
-    }
-
-    #[test]
-    fn parent_exact_model_weight_filters_candidates_reached_through_links() {
-        let overlay = AiccRouteOverlay {
-            logical_tree: BTreeMap::from([
-                (
-                    "image.plan".to_owned(),
-                    AiccLogicalNodeOverlay {
-                        items: Some(vec![LogicalItem::new("family", "image.family", 1.0)]),
-                        exact_model_weights: BTreeMap::from([("gpt@primary".to_owned(), 0.0)]),
-                        ..AiccLogicalNodeOverlay::default()
-                    },
-                ),
-                (
-                    "image.family".to_owned(),
-                    item_node(&[("model", "gpt@primary", 1.0)]),
-                ),
-            ]),
-            ..AiccRouteOverlay::default()
-        };
-        let registry = ModelRegistry::build(
-            &catalog(),
-            &[inventory("primary", vec![inventory_model("gpt", true)])],
-            vec![definition("image.plan", false, MountMode::Manual)],
-            RegistryLayers {
-                session: Some(&overlay),
-                ..RegistryLayers::default()
-            },
-        )
-        .unwrap();
-
-        assert!(registry
-            .resolve_candidates("image.plan", ApiType::ImageTextToImage)
-            .unwrap()
-            .candidates
-            .is_empty());
-    }
-
-    #[test]
-    fn direct_items_replacement_disables_fallback_by_default() {
-        let factory = layer("image", &[("default", "gpt@primary", 1.0)]);
-        let replacement = AiccRouteOverlay {
-            logical_tree: BTreeMap::from([(
-                "image.manual".to_owned(),
-                AiccLogicalNodeOverlay {
-                    items: Some(Vec::new()),
-                    ..AiccLogicalNodeOverlay::default()
-                },
-            )]),
-            ..AiccRouteOverlay::default()
-        };
-        let registry = ModelRegistry::build(
-            &catalog(),
-            &[inventory("primary", vec![inventory_model("gpt", true)])],
-            Vec::new(),
-            RegistryLayers {
-                factory: Some(&factory),
-                session: Some(&replacement),
-                ..RegistryLayers::default()
-            },
-        )
-        .unwrap();
-
-        let result = registry
-            .resolve_candidates("image.manual", ApiType::ImageTextToImage)
-            .unwrap();
-        assert!(result.candidates.is_empty());
-        assert!(result.fallback_chain.is_empty());
-    }
-
-    #[test]
-    fn factory_user_and_session_overlays_compose_in_order() {
-        let factory = layer("image.chat", &[("primary", "gpt@primary", 1.0)]);
-        let user = AiccRouteOverlay {
-            logical_profile: Some(AiccSessionLogicalProfile {
-                overlays: vec![AiccLogicalTreeOverlay {
-                    path: "image.chat".to_owned(),
-                    item_overrides: BTreeMap::from([(
-                        "primary".to_owned(),
-                        ModelItemPatch {
-                            weight: Some(2.0),
-                            ..ModelItemPatch::default()
-                        },
-                    )]),
-                    ..AiccLogicalTreeOverlay::default()
-                }],
-                ..AiccSessionLogicalProfile::default()
-            }),
-            ..AiccRouteOverlay::default()
-        };
-        let session = AiccRouteOverlay {
-            provider_weights: BTreeMap::from([("backup".to_owned(), 0.25)]),
-            logical_profile: Some(AiccSessionLogicalProfile {
-                overlays: vec![AiccLogicalTreeOverlay {
-                    path: "image.chat".to_owned(),
-                    merge_mode: OverlayMergeMode::Replace,
-                    items: vec![LogicalItem::new("only", "mini@backup", 4.0)],
-                    ..AiccLogicalTreeOverlay::default()
-                }],
-                ..AiccSessionLogicalProfile::default()
-            }),
-            ..AiccRouteOverlay::default()
-        };
-        let registry = ModelRegistry::build(
-            &catalog(),
-            &[
-                inventory("primary", vec![inventory_model("gpt", true)]),
-                inventory("backup", vec![inventory_model("mini", true)]),
-            ],
-            vec![definition("image.chat", false, MountMode::Manual)],
-            RegistryLayers {
-                factory: Some(&factory),
-                user: Some(&user),
-                session: Some(&session),
-                ..RegistryLayers::default()
-            },
-        )
-        .unwrap();
-        let result = registry
-            .resolve_candidates("image.chat", ApiType::ImageTextToImage)
-            .unwrap();
-        assert_eq!(result.candidates.len(), 1);
-        assert_eq!(
-            result.candidates[0].model.exact_model.as_str(),
-            "mini@backup"
-        );
-        assert_eq!(result.candidates[0].provider_weight, 0.25);
-        assert_eq!(
-            result.candidates[0].paths[0].sources,
-            vec![LogicalItemSource::SessionOverlay]
-        );
-        let view = registry
-            .logical_model_views()
-            .into_iter()
-            .find(|view| view.path == "image.chat")
-            .unwrap();
-        assert_eq!(view.fallback.unwrap().mode, AiccFallbackMode::Disabled);
-    }
-
-    #[test]
-    fn invalid_overlay_forms_and_weights_are_rejected() {
-        let conflict = AiccRouteOverlay {
-            logical_tree: BTreeMap::from([(
-                "image.chat".to_owned(),
-                AiccLogicalNodeOverlay {
-                    items: Some(Vec::new()),
-                    item_overrides: Some(BTreeMap::new()),
-                    ..AiccLogicalNodeOverlay::default()
-                },
-            )]),
-            ..AiccRouteOverlay::default()
-        };
-        assert!(matches!(
-            ModelRegistry::build(
-                &catalog(),
-                &[],
-                Vec::new(),
-                RegistryLayers {
-                    session: Some(&conflict),
-                    ..RegistryLayers::default()
-                }
-            ),
-            Err(ModelRegistryError::ItemsAndOverridesConflict(_))
-        ));
-
-        let invalid = layer("image.chat", &[("bad", "gpt@primary", -1.0)]);
-        assert!(matches!(
-            ModelRegistry::build(
-                &catalog(),
-                &[],
-                Vec::new(),
-                RegistryLayers {
-                    system: Some(&invalid),
-                    ..RegistryLayers::default()
-                }
-            ),
-            Err(ModelRegistryError::InvalidWeight { .. })
-        ));
-    }
-
-    #[test]
-    fn logical_cycles_and_cross_namespace_links_are_rejected() {
-        let cycle = AiccRouteOverlay {
-            logical_tree: BTreeMap::from([
-                ("image.a".to_owned(), item_node(&[("b", "image.b", 1.0)])),
-                ("image.b".to_owned(), item_node(&[("a", "image.a", 1.0)])),
-            ]),
-            ..AiccRouteOverlay::default()
-        };
-        assert!(matches!(
-            ModelRegistry::build(
-                &catalog(),
-                &[],
-                Vec::new(),
-                RegistryLayers {
-                    system: Some(&cycle),
-                    ..RegistryLayers::default()
-                }
-            ),
-            Err(ModelRegistryError::LogicalTreeLoop(_))
-        ));
-
-        let cross = layer("image.chat", &[("bad", "audio.tts", 1.0)]);
-        assert!(matches!(
-            ModelRegistry::build(
-                &catalog(),
-                &[],
-                Vec::new(),
-                RegistryLayers {
-                    system: Some(&cross),
-                    ..RegistryLayers::default()
-                }
-            ),
-            Err(ModelRegistryError::CrossNamespaceLink { .. })
-        ));
-    }
-
-    #[test]
-    fn parent_and_exact_fallbacks_resolve_deterministically() {
-        let factory = layer("image", &[("model", "gpt@primary", 1.0)]);
-        let registry = ModelRegistry::build(
-            &catalog(),
-            &[inventory("primary", vec![inventory_model("gpt", false)])],
-            vec![LogicalModelDefinition {
-                fallback: Some(AiccFallbackRule {
-                    mode: AiccFallbackMode::Parent,
-                    target: None,
-                }),
-                ..definition("image.code", true, MountMode::Auto)
-            }],
-            RegistryLayers {
-                factory: Some(&factory),
-                ..RegistryLayers::default()
-            },
-        )
-        .unwrap();
-        let result = registry
-            .resolve_candidates("image.code", ApiType::ImageTextToImage)
-            .unwrap();
-        assert_eq!(result.resolved_logical_path, "image");
-        assert_eq!(result.fallback_chain.len(), 1);
-        assert!(result.candidates.is_empty());
-        assert!(result.admissions.iter().any(|record| {
-            record.logical_path == "image.code"
-                && record.exact_model == "gpt@primary"
-                && !record.admitted
-        }));
-
-        let exact_definition = LogicalModelDefinition {
-            fallback: Some(AiccFallbackRule {
-                mode: AiccFallbackMode::TargetExact,
-                target: Some("gpt@primary".to_owned()),
-            }),
-            ..definition("image.strict", false, MountMode::Manual)
-        };
-        let exact_registry = ModelRegistry::build(
-            &catalog(),
-            &[inventory("primary", vec![inventory_model("gpt", true)])],
-            vec![exact_definition],
-            RegistryLayers::default(),
-        )
-        .unwrap();
-        let exact = exact_registry
-            .resolve_candidates("image.strict", ApiType::ImageTextToImage)
-            .unwrap();
-        assert_eq!(exact.resolved_logical_path, "gpt@primary");
-        assert_eq!(exact.candidates.len(), 1);
-    }
-
-    #[test]
-    fn fallback_loops_and_excess_depth_are_rejected() {
-        let mut loop_overlay = AiccRouteOverlay::default();
-        for (path, target) in [("image.a", "image.b"), ("image.b", "image.a")] {
-            loop_overlay.logical_tree.insert(
-                path.to_owned(),
-                AiccLogicalNodeOverlay {
-                    fallback: Some(AiccFallbackRule {
-                        mode: AiccFallbackMode::TargetLogical,
-                        target: Some(target.to_owned()),
-                    }),
-                    ..AiccLogicalNodeOverlay::default()
-                },
-            );
-        }
-        assert!(matches!(
-            ModelRegistry::build(
-                &catalog(),
-                &[],
-                Vec::new(),
-                RegistryLayers {
-                    system: Some(&loop_overlay),
-                    ..RegistryLayers::default()
-                }
-            ),
-            Err(ModelRegistryError::FallbackLoop(_))
-        ));
-
-        let mut deep = AiccRouteOverlay::default();
-        for index in 0..=DEFAULT_FALLBACK_DEPTH_LIMIT {
-            deep.logical_tree.insert(
-                format!("image.d{index}"),
-                AiccLogicalNodeOverlay {
-                    fallback: Some(AiccFallbackRule {
-                        mode: AiccFallbackMode::TargetLogical,
-                        target: Some(format!("image.d{}", index + 1)),
-                    }),
-                    ..AiccLogicalNodeOverlay::default()
-                },
-            );
-        }
-        assert!(matches!(
-            ModelRegistry::build(
-                &catalog(),
-                &[],
-                Vec::new(),
-                RegistryLayers {
-                    system: Some(&deep),
-                    ..RegistryLayers::default()
-                }
-            ),
-            Err(ModelRegistryError::FallbackDepthExceeded(_))
-        ));
-    }
-
-    #[test]
-    fn exact_model_lookup_never_guesses_provider_or_capability_from_names() {
-        let registry = ModelRegistry::build(
-            &catalog(),
-            &[inventory(
-                "arbitrary_instance",
-                vec![inventory_model("unrecognizable-model", true)],
-            )],
-            vec![definition("image.chat", true, MountMode::Auto)],
-            RegistryLayers::default(),
-        )
-        .unwrap();
-        let model = registry
-            .exact_model("unrecognizable-model@arbitrary_instance")
-            .unwrap();
-        assert_eq!(model.identity.provider_profile_id, "openai");
-        assert_eq!(model.identity.model_driver_id, "openai");
-        assert_eq!(model.api_types, vec![ApiType::ImageTextToImage]);
-    }
-
-    #[test]
-    fn api_namespaces_include_agent_runtime_and_reject_bad_inventory_mounts() {
-        let mut agent = inventory_model("computer", false);
-        agent.api_types = vec![ApiType::AgentComputerUse];
-        agent.logical_mounts = vec!["agent_runtime.computer_use".to_owned()];
-        let registry = ModelRegistry::build(
-            &catalog(),
-            &[inventory("agent", vec![agent])],
-            vec![LogicalModelDefinition {
-                path: "agent_runtime.computer_use".to_owned(),
-                api_type: ApiType::AgentComputerUse,
-                min_line: ModelRequirement::default(),
-                disable_line: ModelDisable::default(),
-                default_options: BTreeMap::new(),
-                mount_mode: MountMode::Manual,
-                scheduler_profile: AiccSchedulerProfile::Balanced,
-                fallback: None,
-                route_policy: AiccPolicyConfig::default(),
-                user_visible_tier: None,
-            }],
-            RegistryLayers::default(),
-        )
-        .unwrap();
-        assert_eq!(
-            registry
-                .resolve_candidates("agent_runtime.computer_use", ApiType::AgentComputerUse)
-                .unwrap()
-                .candidates
-                .len(),
-            1
-        );
-
-        let mut invalid = inventory_model("bad", false);
-        invalid.logical_mounts = vec!["audio.tts".to_owned()];
-        assert!(matches!(
-            ModelRegistry::build(
-                &catalog(),
-                &[inventory("bad", vec![invalid])],
-                Vec::new(),
-                RegistryLayers::default()
-            ),
-            Err(ModelRegistryError::MountApiMismatch { .. })
-        ));
-    }
-}
+mod tests;
 
 #[cfg(test)]
 pub(crate) mod llm_tests;

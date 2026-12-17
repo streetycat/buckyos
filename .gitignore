@@ -12,11 +12,13 @@ __pycache__
 venv/
 **/.venv/
 **/.venv-*/
-doc/local
+design/local
 src/kernel/node_active/dist/
 src/kernel/buckyos_sdk/dist/
 src/kernel/task_manager/tasks.db
 src/rootfs/bin/node-active/
+src/rootfs/bin/ext-tools/*
+!src/rootfs/bin/ext-tools/README.md
 src/rootfs/bin/cyfs-gateway/cyfs_gateway
 src/rootfs/bin/scheduler/scheduler
 src/rootfs/bin/system-config/system_config
@@ -30,6 +32,7 @@ src/rootfs/bin/smb-service/smb_service
 src/rootfs/bin/nfs-server/nfs_server
 src/rootfs/bin/aiworkspace/aiworkspace
 src/rootfs/bin/homestation/homestation
+src/rootfs/bin/local-models/local_models
 /src/rootfs/bin/control-panel/control_panel
 /src/rootfs/bin/control-panel/web/
 /src/rootfs/bin/opendan/web/
@@ -65,6 +68,8 @@ src/rootfs/bin/sys_test/
 publish/*
 !publish/aios/
 !publish/aios/Dockerfile
+!publish/exttool/
+!publish/schemas/
 src/rootfs/bin/buckyos_systest/
 src/rootfs/bin/aicc/aicc
 src/rootfs/bin/kmsg/kmsg
@@ -79,6 +84,7 @@ src/rootfs/bin/opendan/agent_tool
 src/rootfs/bin/opendan/xagent
 /src/rootfs/libexec/buckyos-tool/
 /src/rootfs/libexec/buckyos-agent/
+/src/rootfs/licenses/buckyos/
 
 src/apps/sys_test/dist/
 src/apps/sys_test/dapp_dist/
@@ -95,7 +101,9 @@ test/deno.lock
 uv.lock
 test/aicc_test/deno.lock
 test/aicc_test/reports/*
+test/aicc_test/sn_reports/
 # AICC 验收测试报告不入库（PR review 要求：报告无信息量）
+notepads/evidence/*
 /*_REPORT.md
 test/aicc_test/**/*_REPORT.md
 test/workflow_test/reports/*
@@ -108,9 +116,11 @@ test/**/target/
 src/rootfs/bin/workflow/workflow
 *.codex
 src/deno.lock
-/doc/ai-canvas/e2e/runs/
+src/tools/buckyos-agent/deno.lock
+/test/canvas_e2e/runs/
 src/frame/desktop/test-results/
 src/frame/opendan/web/test-results-zone/
 src/apps/jarvis_runtime/dapp_dist/
 
 /test/aicc_test/*_REVIEW.md
+src/rootfs/bin/node-updater/node_updater

@@ -18,7 +18,7 @@ use libopendan::SessionDir;
 use serde_json::{json, Value};
 
 fn fixtures_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../doc/opendan/protocol/fixtures")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../test/opendan/fixtures")
 }
 
 /// Copy a fixture into a temp dir and substitute `${FIXTURE_ROOT}`.
@@ -149,7 +149,7 @@ fn fixture_paths_fit_windows_checkout() {
                 "{}",
                 path.display()
             );
-            let repository_relative = format!("doc/opendan/protocol/fixtures/{}", relative.display());
+            let repository_relative = format!("test/opendan/fixtures/{}", relative.display());
             assert!(
                 repository_relative.encode_utf16().count() <= 210,
                 "{repository_relative}"
@@ -370,10 +370,10 @@ async fn f09_semi_subscription() {
     let (_t, env, _) = load("09_semi_subscription");
     let b = session(&env, "work-fixture-sub-b");
     let llm = ScriptedLlm::new(|req, _| {
-        // The snapshot message comes first, the controlled input after it.
+        // The semi state is a background line of the controlled input.
         let users = user_texts(req);
-        assert_eq!(users.len(), 2, "{users:?}");
-        assert!(users[0].starts_with("<semi_subscription_snapshot>"), "{users:?}");
+        assert_eq!(users.len(), 1, "{users:?}");
+        assert!(users[0].starts_with("<<background_context>>"), "{users:?}");
         assert!(users[0].contains("work-fixture-sub-a is finished"), "{users:?}");
         text("seen")
     });
@@ -413,10 +413,16 @@ async fn f11_worklog_with_summary() {
         sm.start_offset,
         e["next"]["stop_at_offset"].as_u64().unwrap()
     );
-    let w = libopendan::runner::history::read_window(&s, &sm, 100_000).unwrap();
+    let w = libopendan::runner::history::read_window(
+        &s,
+        &sm,
+        libopendan::runner::history::HistoryShape::Native,
+        Some(100_000),
+    )
+    .unwrap();
     assert!(w.reached_start);
     assert_eq!(
-        w.lines.len() as u64,
+        w.messages.len() as u64,
         e["next"]["raw_entries"].as_u64().unwrap()
     );
 }
@@ -531,7 +537,8 @@ async fn f16_goal_session() {
     let after = sd.state().unwrap();
     assert!(!after.goal.as_ref().unwrap().needs_flush());
     assert_eq!(after.run_state, RunState::Waiting);
-    assert_eq!(after.waiting_for.map(|w| w.kind), Some(WaitingKind::Event));
+    // Waiting for its next run opportunity, not for anyone's input.
+    assert!(!after.follows_work() && !after.needs_input(true));
     // Again: nothing more to write.
     drive(&sd, &deps, StopWhen::Idle).await;
     assert_eq!(agent.goals().activations(&goal_id, &Default::default()).await.unwrap().len(), 1);
@@ -613,11 +620,11 @@ async fn f14_input_bus() {
     assert_eq!(vars, json_of("rendering/vars.json"));
     for t in expected["rendering"]["templates"].as_array().unwrap() {
         let tpl = read(t["template"].as_str().unwrap());
-        let out = render_template(&tpl, vars.clone()).await.unwrap();
+        let out = render_template(t["template"].as_str().unwrap(), &tpl, vars.clone()).await.unwrap();
         assert_eq!(out, read(t["output"].as_str().unwrap()), "{}", t["template"]);
     }
     // `input.xml` is `input.text`; `message.xml` / `event.xml` are its elements.
-    let same = render_template("{{ input | render_format: \"input.xml\" }}", vars.clone())
+    let same = render_template("input.xml", "{{ input | render_format: \"input.xml\" }}", vars.clone())
         .await
         .unwrap();
     assert_eq!(same, view.text);

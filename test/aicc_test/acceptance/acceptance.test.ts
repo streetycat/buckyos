@@ -5,9 +5,11 @@ import {
   openrouterDecisionFixture,
 } from "./decision.ts";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createServer } from "node:http";
+import process from "node:process";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
@@ -74,14 +76,36 @@ import { refreshProviderInventoriesUntilSuccess } from "./inventory_refresh.ts";
 import {
   buildNdnGatewayConfig,
   gatewayRouterArgs,
+  readNdnFixtureObject,
 } from "./ndn_fixture_service.ts";
 import {
-  buildCloudUpdateFiles,
-  CLOUD_TEST_MOUNT_V1,
-  CLOUD_TEST_MOUNT_V2,
-  cloudUpdateTombstones,
-} from "./cloud_update_cases.ts";
-import { backupCloudUpdateConfig } from "./cloud_update_transaction.ts";
+  buildDynamicCatalogItems,
+  buildT15OpenAiRulesItems,
+  FEED_TEST_MOUNT_V1,
+  FEED_TEST_MOUNT_V2,
+} from "./config_feed_cases.ts";
+import {
+  AICC_METADATA_DIR,
+  ConfigFeedCli,
+  createFeedWorkRoot,
+  FeedPublisher,
+  readSnapshotClaims,
+  StaticFeedServer,
+  tamperPublishedItem,
+  testPublisherDid,
+} from "./config_feed_fixture_service.ts";
+import {
+  checkNowUnchanged,
+  ControlPanelFeedSettings,
+  expectOutcome,
+  expectSnapshotTaken,
+  isFromPublisher,
+  isolateMetadataOverrides,
+  LocalTestFileSettings,
+  overrideSystemConfigMetadata,
+  requireItem,
+  waitMetadataConverged,
+} from "./config_feed_transaction.ts";
 import { withMockQuotaTruth } from "./quota_transaction.ts";
 import type { ProviderInventory } from "./types.ts";
 import { buildT1Coverage } from "./coverage.ts";
@@ -118,7 +142,10 @@ import {
   variantWireDiagnostics,
   channelDisablesCase,
   scopeProtocolModels,
+  buildHealthRecoveryCase,
   protocolModelIds,
+  TaskWaitTimeout,
+  terminal as waitT15Task,
 } from "./run_t15_gateway.ts";
 import {
   createT15MockHandler,
@@ -291,6 +318,11 @@ function t15ProviderRequest(
       t15FieldValue(field, contract, model, apiType),
     ]),
   );
+  if (contract.operation === "ark.contents.generate" && apiType === "video.edit") {
+    fields.duration = -1;
+    fields.ratio = "adaptive";
+    fields.omni_reference_task_type = "edit";
+  }
   for (
     const [pointer, value] of Object.entries({
       ...(contract.required_body_values ?? {}),
@@ -390,6 +422,20 @@ function t15ProviderRequest(
   };
 }
 
+test("T2 reads Named Data from the configured native NDN route and preserves HTTP failures", async () => {
+  const reader = await readNdnFixtureObject("http://gateway.test/aicc-test-ndn-run/", {
+    obj_id: "cyfile:4827",
+  }, async (url) => {
+    assert.equal(String(url), "http://gateway.test/aicc-test-ndn-run/cyfile:4827");
+    return new Response(new Uint8Array([1, 2, 3]), { headers: { "content-length": "3" } });
+  });
+  assert.equal(reader.totalSize, 3);
+  assert.deepEqual(new Uint8Array(await new Response(reader.body).arrayBuffer()), new Uint8Array([1, 2, 3]));
+  await assert.rejects(() => readNdnFixtureObject("http://gateway.test/ndn", {
+    obj_id: "cyfile:missing",
+  }, async () => new Response(null, { status: 404 })), /HTTP 404/);
+});
+
 test("T2 fixture NDN service is isolated and routed only for the run lifetime", () => {
   const config = buildNdnGatewayConfig({
     controlPort: 13452,
@@ -427,92 +473,405 @@ test("T2 fixture NDN service is isolated and routed only for the run lifetime", 
     ],
   );
 });
-test("cloud update fixtures replace complete catalog files and tombstone every cloud identity", async () => {
-  const first = await buildCloudUpdateFiles(42, "v1");
-  const second = await buildCloudUpdateFiles(43, "v2");
+test("config feed items modify existing documents and add a feed-only profile without revision_seq", async () => {
+  const first = await buildDynamicCatalogItems("v1");
+  const second = await buildDynamicCatalogItems("v2");
   assert.deepEqual(
-    first.map((file) => `${file.catalog_kind}:${file.catalog_id}`),
+    first.map((file) => `${file.kind}:${file.id}`),
     [
       "model_driver:openai",
-      "provider_rules:aicc-cloud-update-openai",
+      "provider_rules:aicc-config-feed-openai",
       "provider_rules:sn",
-      "known_provider:aicc-cloud-update-openai",
+      "known_provider:aicc-config-feed-openai",
     ],
   );
-  const firstModels = first[0].contents.models as Array<
-    Record<string, unknown>
-  >;
-  const secondModels = second[0].contents.models as Array<
-    Record<string, unknown>
-  >;
-  assert.equal(
-    firstModels.some((model) => model.id === "text-embedding-3-small"),
-    false,
-  );
-  assert.equal(
-    secondModels.some((model) => model.id === "text-embedding-3-small"),
-    true,
-  );
-  assert.ok(
-    (firstModels.find((model) => model.id === "text-embedding-3-large")
-      ?.logical_mounts as string[]).includes(CLOUD_TEST_MOUNT_V1),
-  );
-  assert.ok(
-    !(firstModels.find((model) => model.id === "text-embedding-3-large")
-      ?.logical_mounts as string[]).includes(CLOUD_TEST_MOUNT_V2),
-  );
-  assert.ok(
-    (secondModels.find((model) => model.id === "text-embedding-3-large")
-      ?.logical_mounts as string[]).includes(CLOUD_TEST_MOUNT_V2),
-  );
-  assert.deepEqual(
-    cloudUpdateTombstones(44).map((item) =>
-      `${item.catalog_kind}:${item.catalog_id}`
-    ),
-    [
-      "model_driver:openai",
-      "provider_rules:aicc-cloud-update-openai",
-      "provider_rules:sn",
-      "known_provider:aicc-cloud-update-openai",
-    ],
-  );
+  for (const file of [...first, ...second]) {
+    assert.equal("revision_seq" in file.contents, false, `${file.kind}/${file.id}`);
+  }
+  const models = (files: typeof first) => files[0].contents.models as Array<Record<string, unknown>>;
+  const mounts = (files: typeof first) =>
+    models(files).find((model) => model.id === "text-embedding-3-large")?.logical_mounts as string[];
+  assert.equal(models(first).some((model) => model.id === "text-embedding-3-small"), false);
+  assert.equal(models(second).some((model) => model.id === "text-embedding-3-small"), true);
+  assert.ok(mounts(first).includes(FEED_TEST_MOUNT_V1) && !mounts(first).includes(FEED_TEST_MOUNT_V2));
+  assert.ok(mounts(second).includes(FEED_TEST_MOUNT_V2) && !mounts(second).includes(FEED_TEST_MOUNT_V1));
+  const known = (files: typeof first) =>
+    (files[3].contents.providers as Array<Record<string, unknown>>)[0];
+  assert.equal(known(first).display_name, "AICC Config Feed V1");
+  assert.equal(known(second).provider_rules_id, "aicc-config-feed-openai");
+  const sn = first[2].contents.model_driver_overrides as Record<string, unknown>;
+  assert.equal("text-embedding-3-small" in sn, false);
+  const t15 = await buildT15OpenAiRulesItems();
+  assert.deepEqual(t15.map((file) => `${file.kind}:${file.id}`), ["provider_rules:openai"]);
+  const rule = (t15[0].contents.models as Array<Record<string, unknown>>)[0];
+  assert.equal(rule.id, "gpt-5.6");
+  assert.equal((rule.provider_options as Record<string, unknown>).service_tier, "default");
 });
 
-test("cloud update config cleanup retries with refreshed authentication", async () => {
-  let expiredDeletes = 0;
-  let refreshedDeletes = 0;
-  const expired: RpcClient = {
-    call: async (method) => {
-      if (method === "sys_config_get") return null;
-      expiredDeletes += 1;
-      throw new Error("ExpiredSignature");
-    },
-  };
-  const refreshed: RpcClient = {
-    call: async (method) => {
-      assert.equal(method, "sys_config_delete");
-      refreshedDeletes += 1;
+test("metadata override isolation removes whole documents by identity and restores their bytes and modes", async () => {
+  const root = await mkdtemp(join(tmpdir(), "aicc-feed-isolation-"));
+  const original = JSON.stringify({schema_version: 1, model_drivers: [
+    {model_driver_id: "openai", models: [{id: "target"}, {id: "unrelated-model-in-same-file"}]},
+    {model_driver_id: "kimi", models: [{id: "keep"}]},
+  ], provider_rules: [{provider_profile_id: "openai"}], known_providers: [{catalog_id: "feed-test"}],
+    logical_trees: [{catalog_id: "default"}]}, null, 2) + "\n";
+  let stored = original;
+  const client: RpcClient = {call: async (method, params) => {
+    if (method === "sys_config_get") return {value: stored};
+    assert.equal(method, "sys_config_set");
+    stored = (params as {value: string}).value;
+    return null;
+  }};
+  try {
+    await mkdir(join(root, "models"));
+    await mkdir(join(root, "providers"));
+    await mkdir(join(root, "logical-tree"));
+    const file = join(root, "models", "custom-name.json");
+    const bytes = ' {"model_driver_id":"openai","models":[{"id":"target"},{"id":"another"}]}\n';
+    await writeFile(file, bytes);
+    await chmod(file, 0o640);
+    const before = await stat(file);
+    await writeFile(join(root, "models", "kimi.json"), '{"model_driver_id":"kimi"}');
+    await writeFile(join(root, "providers", "openai.json"), '{"provider_profile_id":"openai"}');
+    await writeFile(join(root, "logical-tree", "tree.json"), '{"catalog_id":"default"}');
+    const restore = await isolateMetadataOverrides({systemConfig: client, localRoot: root, items: [
+      {kind: "model_driver", id: "openai"},
+      {kind: "known_provider", id: "feed-test"},
+      {kind: "logical_tree", id: "default"},
+    ]});
+    await assert.rejects(readFile(file), {code: "ENOENT"});
+    await assert.rejects(readFile(join(root, "logical-tree", "tree.json")), {code: "ENOENT"});
+    assert.deepEqual(JSON.parse(stored).model_drivers, [{model_driver_id: "kimi", models: [{id: "keep"}]}]);
+    assert.deepEqual(JSON.parse(stored).provider_rules, [{provider_profile_id: "openai"}]);
+    assert.deepEqual(JSON.parse(stored).known_providers, []);
+    assert.deepEqual(JSON.parse(stored).logical_trees, []);
+    assert.equal(await readFile(join(root, "providers", "openai.json"), "utf8"), '{"provider_profile_id":"openai"}');
+    assert.equal(await readFile(join(root, "models", "kimi.json"), "utf8"), '{"model_driver_id":"kimi"}');
+    await restore();
+    await restore();
+    assert.equal(stored, original);
+    assert.equal(await readFile(file, "utf8"), bytes);
+    assert.equal((await stat(file)).mode, before.mode);
+    assert.deepEqual((await readdir(join(root, "models"))).sort(), ["custom-name.json", "kimi.json"]);
+    assert.deepEqual(await readdir(join(root, "logical-tree")), ["tree.json"]);
+  } finally {
+    await rm(root, {recursive: true, force: true});
+  }
+});
+
+test("metadata override isolation rolls back moved files when setup fails after a system-config write", async () => {
+  const root = await mkdtemp(join(tmpdir(), "aicc-feed-rollback-"));
+  const original = '{"schema_version":1,"provider_rules":[{"provider_profile_id":"openai"}]}';
+  let stored = original;
+  let writes = 0;
+  const client: RpcClient = {call: async (method, params) => {
+    if (method === "sys_config_get") return {value: stored};
+    stored = (params as {value: string}).value;
+    if (++writes === 1) throw new Error("connection lost after write");
+    return null;
+  }};
+  try {
+    await mkdir(join(root, "providers"));
+    const file = join(root, "providers", "override.json");
+    const bytes = '{"provider_profile_id":"openai","models":[{"id":"whole-file"}]}';
+    await writeFile(file, bytes);
+    await assert.rejects(isolateMetadataOverrides({systemConfig: client, localRoot: root,
+      items: [{kind: "provider_rules", id: "openai"}]}), /connection lost/);
+    assert.equal(stored, original);
+    assert.equal(await readFile(file, "utf8"), bytes);
+    assert.deepEqual(await readdir(join(root, "providers")), ["override.json"]);
+  } finally {
+    await rm(root, {recursive: true, force: true});
+  }
+});
+
+test("metadata override restoration retries with refreshed authentication", async () => {
+  const root = await mkdtemp(join(tmpdir(), "aicc-feed-auth-"));
+  const original = '{"schema_version":1,"model_drivers":[{"model_driver_id":"openai"}]}';
+  let expired = false;
+  const client: RpcClient = {call: async (method) => {
+    if (method === "sys_config_get") return {value: original};
+    if (expired) throw new Error("ExpiredSignature");
+    return null;
+  }};
+  try {
+    const restore = await isolateMetadataOverrides({systemConfig: client, localRoot: root,
+      items: [{kind: "model_driver", id: "openai"}]});
+    expired = true;
+    await assert.rejects(restore(), AggregateError);
+    let restored = 0;
+    await restore({call: async (method, params) => {
+      assert.equal(method, "sys_config_set");
+      assert.equal((params as {value: string}).value, original);
+      restored += 1;
       return null;
-    },
-  };
-  const restore = await backupCloudUpdateConfig(expired);
-  await assert.rejects(restore(), /ExpiredSignature/);
-  await restore(refreshed);
-  await restore(refreshed);
-  assert.equal(expiredDeletes, 1);
-  assert.equal(refreshedDeletes, 1);
+    }});
+    await restore();
+    assert.equal(restored, 1);
+  } finally {
+    await rm(root, {recursive: true, force: true});
+  }
 });
 
-test("cloud update config cleanup accepts an already absent key", async () => {
-  const systemConfig: RpcClient = {
-    call: async (method) => {
-      if (method === "sys_config_get") return null;
-      throw new Error("key not found : services/aicc/driver_metadata_update");
-    },
+test("system-config metadata override adds whole documents and restores or deletes the key", async () => {
+  const calls: Array<[string, Record<string, unknown>]> = [];
+  let stored: string | null = '{"schema_version":1,"model_drivers":[{"model_driver_id":"openai","models":[]},{"model_driver_id":"kimi"}]}';
+  const client: RpcClient = {call: async (method, params) => {
+    calls.push([method, params]);
+    if (method === "sys_config_get") {
+      if (stored === null) throw new Error("key not found");
+      return {value: stored};
+    }
+    if (method === "sys_config_delete") {
+      stored = null;
+      return null;
+    }
+    stored = (params as {value: string}).value;
+    return null;
+  }};
+  const original = stored;
+  const restore = await overrideSystemConfigMetadata({systemConfig: client, items: [
+    {kind: "model_driver", contents: {model_driver_id: "openai", models: [{id: "local"}]}},
+  ]});
+  assert.deepEqual(JSON.parse(stored!).model_drivers, [
+    {model_driver_id: "kimi"},
+    {model_driver_id: "openai", models: [{id: "local"}]},
+  ]);
+  await restore();
+  await restore();
+  assert.equal(stored, original);
+
+  stored = null;
+  const restoreAbsent = await overrideSystemConfigMetadata({systemConfig: client, items: [
+    {kind: "provider_rules", contents: {provider_profile_id: "openai"}},
+  ]});
+  assert.deepEqual(JSON.parse(stored!), {schema_version: 1, provider_rules: [{provider_profile_id: "openai"}]});
+  await restoreAbsent();
+  assert.equal(stored, null);
+  assert.equal(calls.filter(([method]) => method === "sys_config_delete").length, 1);
+});
+
+const publisherEntry = (did: string, trust = 50) => ({
+  did,
+  keys: [{kid: `${did}#feed-1`, jwk: {kty: "OKP", crv: "Ed25519", x: "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}}],
+  trust: {"*": trust},
+});
+
+test("the local test file keeps foreign entries, replaces the test's own and restores the original bytes", async () => {
+  const root = await mkdtemp(join(tmpdir(), "aicc-feed-local-"));
+  try {
+    const path = join(root, "etc/config_feed/local.json");
+    await mkdir(dirname(path), {recursive: true});
+    const original = JSON.stringify({
+      publishers: [publisherEntry("did:web:keep.example"), publisherEntry("did:web:test.example", 1)],
+      sources: [{url: "http://127.0.0.1:1/keep"}, {url: "http://127.0.0.1:2/feed/", enabled: false}],
+    }, null, 1);
+    await writeFile(path, original);
+    const settings = await LocalTestFileSettings.open(root);
+    assert.equal(settings.origin, "local_test");
+    await settings.apply({publishers: [publisherEntry("did:web:test.example")], sources: [{url: "http://127.0.0.1:2/feed", interval_secs: 3600}]});
+    await settings.apply({publishers: [publisherEntry("did:web:test.example", -1)], sources: [{url: "http://127.0.0.1:3/other"}]});
+    const written = JSON.parse(await readFile(path, "utf8"));
+    assert.deepEqual(written.publishers.map((entry: {did: string; trust: Record<string, number>}) => [entry.did, entry.trust["*"]]),
+      [["did:web:keep.example", 50], ["did:web:test.example", -1]]);
+    assert.deepEqual(written.sources.map((source: {url: string}) => source.url),
+      ["http://127.0.0.1:1/keep", "http://127.0.0.1:2/feed/", "http://127.0.0.1:3/other"]);
+    await settings.restore();
+    assert.equal(await readFile(path, "utf8"), original);
+
+    const fresh = await mkdtemp(join(tmpdir(), "aicc-feed-local-fresh-"));
+    const created = await LocalTestFileSettings.open(fresh);
+    await created.apply({publishers: [publisherEntry("did:web:test.example")], sources: [{url: "http://127.0.0.1:2/feed"}]});
+    assert.equal(JSON.parse(await readFile(join(fresh, "etc/config_feed/local.json"), "utf8")).publishers.length, 1);
+    await created.restore();
+    await assert.rejects(stat(join(fresh, "etc/config_feed")), {code: "ENOENT"});
+    await rm(fresh, {recursive: true, force: true});
+  } finally {
+    await rm(root, {recursive: true, force: true});
+  }
+});
+
+test("Control Panel feed settings write with the version they read and restore the stored documents", async () => {
+  const calls: Array<[string, Record<string, unknown>]> = [];
+  let publishersVersion: number | null = 7;
+  let sourcesVersion: number | null = null;
+  const stored = {publishers: [publisherEntry("did:web:keep.example")]};
+  const client: RpcClient = {call: async (method, params) => {
+    calls.push([method, params]);
+    if (method === "config_feed.publishers.get") {
+      return {publishers: [], stored, version: publishersVersion};
+    }
+    if (method === "config_feed.sources.get") return {sources: [], stored: null, version: sourcesVersion};
+    if (method === "config_feed.publishers.set") {
+      assert.equal(params.version, publishersVersion);
+      publishersVersion = (publishersVersion ?? 0) + 1;
+      return {publishers: params.publishers, stored: {publishers: params.publishers}, version: publishersVersion};
+    }
+    assert.equal(method, "config_feed.sources.set");
+    assert.equal(params.version, sourcesVersion);
+    sourcesVersion = (sourcesVersion ?? 0) + 1;
+    return {sources: params.sources, stored: {sources: params.sources}, version: sourcesVersion};
+  }};
+  const settings = await ControlPanelFeedSettings.open(client);
+  assert.equal(settings.origin, "system");
+  await settings.apply({publishers: [publisherEntry("did:web:test.example")], sources: [{url: "http://127.0.0.1:9/feed"}]});
+  await settings.restore();
+  const sets = calls.filter(([method]) => method.endsWith(".set"));
+  assert.deepEqual(sets.map(([method, params]) => [method, params.version]), [
+    ["config_feed.publishers.set", 7],
+    ["config_feed.sources.set", null],
+    ["config_feed.publishers.set", 8],
+    ["config_feed.sources.set", 1],
+  ]);
+  assert.deepEqual((sets[0][1].publishers as Array<{did: string}>).map((entry) => entry.did),
+    ["did:web:keep.example", "did:web:test.example"]);
+  assert.deepEqual(sets[2][1].publishers, stored.publishers);
+  assert.deepEqual(sets[3][1].sources, []);
+});
+
+function fakeSnapshotJwt(claims: Record<string, unknown>): string {
+  const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  return `${part({alg: "EdDSA", kid: "k"})}.${part(claims)}.sig`;
+}
+
+test("the static feed server serves mounted folders only and records credential headers", async () => {
+  const root = await mkdtemp(join(tmpdir(), "aicc-feed-server-"));
+  const server = await StaticFeedServer.start();
+  try {
+    const itemPath = "items/abc.json";
+    await mkdir(join(root, "aicc/stable"), {recursive: true});
+    await mkdir(join(root, "aicc/items"), {recursive: true});
+    await writeFile(join(root, "aicc/stable/snapshot.jwt"), fakeSnapshotJwt({
+      publisher: "did:web:test.example", namespace: "aicc", channel: "stable", iat: 10, exp: 20,
+      items: [{kind: "known_provider", id: "x", obj_id: "cfgitem:abc", path: itemPath, iat: 9, schema_version: 1}],
+    }));
+    await writeFile(join(root, "aicc", itemPath), JSON.stringify({namespace: "aicc", kind: "known_provider", id: "x",
+      iat: 9, schema_version: 1, content: {catalog_id: "x"}}));
+    const url = server.mount("primary", root);
+    assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/primary$/);
+    const snapshot = await fetch(`${url}/aicc/stable/snapshot.jwt`);
+    assert.equal(snapshot.status, 200);
+    assert.equal((await readSnapshotClaims(root)).iat, 10);
+    assert.equal((await fetch(`${url}/aicc/../../etc/passwd`)).status, 404);
+    assert.equal((await fetch(`${url.replace("/primary", "/other")}/aicc/stable/snapshot.jwt`)).status, 404);
+    assert.deepEqual(server.credentialedRequests(), []);
+    await fetch(`${url}/aicc/${itemPath}`, {headers: {authorization: "Bearer leaked"}});
+    assert.deepEqual(server.credentialedRequests().map((request) => request.path), [`/primary/aicc/${itemPath}`]);
+    server.unmount("primary");
+    assert.equal((await fetch(`${url}/aicc/stable/snapshot.jwt`)).status, 404);
+
+    const objId = await tamperPublishedItem(root, "known_provider", "x");
+    assert.equal(objId, "cfgitem:abc");
+    const tampered = JSON.parse(await readFile(join(root, "aicc", itemPath), "utf8"));
+    assert.equal(tampered.content.aicc_acceptance_tampered, true);
+    assert.equal(tampered.content.catalog_id, "x");
+    await assert.rejects(tamperPublishedItem(root, "known_provider", "missing"), /no known_provider\/missing/);
+    assert.equal(testPublisherDid("aicc-t1-2026-11-29T01-02-03-000Z-AbCd", "primary"),
+      "did:web:primary-aicc-t1-2026-11-29t01-02-03-000z-abcd.aicc-acceptance.test");
+  } finally {
+    await server.stop();
+    await rm(root, {recursive: true, force: true});
+  }
+});
+
+test("check_now helpers accept a snapshot pulled by AICC's own scheduler and refuse a changed set", async () => {
+  const status = (generation: number, digest: string, iat: number | null) => ({
+    generation,
+    feed: {digest, publishers: [{did: "did:web:p.example", snapshot: iat === null ? null : {iat}}]},
+    providers: [{provider_instance_name: "a", metadata_applied_seq: generation, routable: true}],
+  });
+  const report = (outcome: Record<string, unknown>, generation: number, changed = false) => ({
+    started_at: 1, sources: [{url: "http://h/feed", channel: "stable", outcome}],
+    generation_before: generation, generation, digest_changed: changed, compose_error: null,
+  });
+  const unchanged = {result: "unchanged", publisher: "did:web:p.example", snapshot_iat: 5, repaired_items: 0};
+  expectSnapshotTaken({report: report(unchanged, 3), status: status(3, "d", 5)} as never, "http://h/feed/", "did:web:p.example", 5);
+  assert.throws(() => expectSnapshotTaken({report: report(unchanged, 3), status: status(3, "d", 4)} as never,
+    "http://h/feed", "did:web:p.example", 5), /reports snapshot/);
+  assert.throws(() => expectSnapshotTaken({report: report({result: "rejected", publisher: null, snapshot_iat: null, reason: "x"}, 3),
+    status: status(3, "d", 5)} as never, "http://h/feed", "did:web:p.example", 5), /expected the snapshot/);
+  assert.equal(expectOutcome(report({result: "rejected", publisher: null, snapshot_iat: null, reason: "kid"}, 3) as never,
+    "http://h/feed", "rejected").reason, "kid");
+  assert.throws(() => expectOutcome(report(unchanged, 3) as never, "http://h/other", "unchanged"), /did not check/);
+
+  let generation = 3;
+  let digest = "d";
+  const aicc: RpcClient = {call: async (method) => {
+    if (method === "metadata_feed.status") return status(generation, digest, 5);
+    assert.equal(method, "metadata_feed.check_now");
+    return {report: report(unchanged, generation, digest !== "d"), status: status(generation, digest, 5)};
+  }};
+  await checkNowUnchanged(aicc);
+  assert.equal((await waitMetadataConverged(aicc, 3, 1_000)).generation, 3);
+  await assert.rejects(waitMetadataConverged(aicc, 4, 300), /did not converge/);
+  const items = {generation: 3, items: [{kind: "model_driver", id: "openai", obj_id: "cfgitem:1", iat: 1, schema_version: 1,
+    origin: {type: "publisher", did: "did:web:p.example", snapshot_iat: 5}, trust: 50, shadowed: []}]};
+  assert.ok(isFromPublisher(requireItem(items as never, "model_driver", "openai"), "did:web:p.example"));
+  assert.throws(() => requireItem(items as never, "model_driver", "kimi"), /has no model_driver\/kimi/);
+  const realCheckNow = aicc.call;
+  aicc.call = async (method, params) => {
+    if (method === "metadata_feed.check_now") {
+      generation = 4;
+      digest = "e";
+      return {report: {...report(unchanged, 4, true), generation_before: 3}, status: status(4, "e", 5)};
+    }
+    return realCheckNow(method, params);
   };
-  const restore = await backupCloudUpdateConfig(systemConfig);
-  await restore();
-  await restore();
+  await assert.rejects(checkNowUnchanged(aicc), /effective metadata changed/);
+});
+
+test("the config-feed CLI builds, signs and verifies a publish folder the static server can serve", {
+  skip: process.env.AICC_ACCEPTANCE_CONFIG_FEED_CLI === "1"
+    ? false
+    : "set AICC_ACCEPTANCE_CONFIG_FEED_CLI=1 to build and run config-feed (cargo)",
+  timeout: 900_000,
+}, async () => {
+  const work = await createFeedWorkRoot("selftest");
+  const server = await StaticFeedServer.start();
+  try {
+    const cli = new ConfigFeedCli({binary: process.env.AICC_CONFIG_FEED_BIN || undefined});
+    const publisher = await FeedPublisher.create({cli, workRoot: work, name: "primary",
+      did: testPublisherDid("selftest", "primary")});
+    assert.equal(publisher.entry.trust["*"], 50);
+    assert.equal(publisher.entry.keys[0].kid, `${publisher.did}#feed-1`);
+    const v1 = await publisher.publish(await buildDynamicCatalogItems("v1"));
+    assert.deepEqual(v1.items.map((item) => `${item.kind}:${item.id}`).sort(), [
+      "known_provider:aicc-config-feed-openai",
+      "model_driver:openai",
+      "provider_rules:aicc-config-feed-openai",
+      "provider_rules:sn",
+    ]);
+    const lock = JSON.parse(await readFile(join(AICC_METADATA_DIR, "feed.lock.json"), "utf8")) as {
+      items: Array<{kind: string; id: string; iat: number}>;
+    };
+    const preinstalled = lock.items.find((item) => item.kind === "model_driver" && item.id === "openai")!;
+    const openAi = v1.items.find((item) => item.kind === "model_driver" && item.id === "openai")!;
+    assert.ok(openAi.iat > preinstalled.iat, "a changed item gets a newer iat than the preinstalled one");
+    const v2 = await publisher.publish(await buildDynamicCatalogItems("v2"));
+    assert.ok(v2.iat > v1.iat);
+    const rules = (snapshot: typeof v1) =>
+      snapshot.items.find((item) => item.kind === "provider_rules" && item.id === "aicc-config-feed-openai")!;
+    assert.equal(rules(v2).obj_id, rules(v1).obj_id, "unchanged content keeps its iat and ObjId");
+    const replay = await publisher.copyFolder("replay");
+    assert.equal((await readSnapshotClaims(replay)).iat, v2.iat);
+    const back = await publisher.publish(await buildDynamicCatalogItems("v1"));
+    const openAiBack = back.items.find((item) => item.kind === "model_driver" && item.id === "openai")!;
+    assert.ok(openAiBack.iat > openAi.iat && openAiBack.obj_id !== openAi.obj_id, "republished content gets a new iat");
+    const url = server.mount("primary", publisher.feedRoot);
+    const response = await fetch(`${url}/aicc/stable/snapshot.jwt`);
+    assert.equal(response.status, 200);
+    const item = await fetch(`${url}/aicc/${openAiBack.path}`);
+    assert.equal(item.status, 200);
+    assert.equal((await item.json() as {kind: string}).kind, "model_driver");
+    await tamperPublishedItem(replay, "known_provider", "aicc-config-feed-openai");
+    const trust = join(work, "trust.json");
+    await writeFile(trust, JSON.stringify({publishers: [publisher.entry]}));
+    await assert.rejects(cli.verify(replay, trust),
+      /known_provider\/aicc-config-feed-openai .*ObjId is \S+, the snapshot says/);
+  } finally {
+    await server.stop();
+    await rm(work, {recursive: true, force: true});
+  }
 });
 
 test("judge model selection prefers current exact Gemini and honors overrides", () => {
@@ -764,7 +1123,7 @@ test("LLM acceptance exposes only the breaking-change chat method", async () => 
 
 test("canonical requirements preserve separate api_type and method value sets", async () => {
   const source = await readFile(
-    join(here, "../../../doc/aicc/aicc_e2e_test_requirements.md"),
+    join(here, "aicc_e2e_test_requirements.md"),
     "utf8",
   );
   const associations = parseCanonicalAssociationsFromRequirements(source);
@@ -971,19 +1330,19 @@ test("Doubao official catalog preserves lifecycle and task evidence without cros
             {
               id: "doubao-seed-current",
               object: "model",
-              task_type: ["TextGeneration"],
+              task_type: ["text_generation"],
             },
             {
               id: "doubao-seed-retiring",
               object: "model",
               status: "Retiring",
-              task_type: ["TextGeneration"],
+              task_type: ["text_generation"],
             },
             {
               id: "doubao-seed-shutdown",
               object: "model",
               status: "Shutdown",
-              task_type: ["TextGeneration"],
+              task_type: ["text_generation"],
             },
           ],
         }),
@@ -994,7 +1353,7 @@ test("Doubao official catalog preserves lifecycle and task evidence without cros
     inventory.models.map((model) => model.provider_model_id),
     ["doubao-seed-current", "doubao-seed-retiring", "doubao-seed-shutdown"],
   );
-  assert.deepEqual(inventory.models[0].official_task_types, ["TextGeneration"]);
+  assert.deepEqual(inventory.models[0].official_task_types, ["text_generation"]);
   assert.equal(inventory.models[1].official_lifecycle_status, "Retiring");
   assert.equal(inventory.models[2].official_lifecycle_status, "Shutdown");
 
@@ -1024,9 +1383,9 @@ test("Doubao T2 derives canonical cells from configured official task types", as
       api_types: ["llm", "vision.ocr", "vision.caption"],
       logical_mounts: [],
       official_task_types: [
-        "TextGeneration",
-        "VisualQuestionAnswering",
-        "SpeechToText",
+        "text_generation",
+        "visual_question_answering",
+        "speech_to_text",
       ],
     }],
   };
@@ -1059,12 +1418,11 @@ test("frozen official inventory is explicit and does not make a network request"
     "deepseek-v4-flash",
     "deepseek-v4-pro",
     "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-economy",
     "doubao-embedding-vision",
-    "doubao-seed-2.0-lite",
     "doubao-seed-2.0-mini",
     "doubao-seed-2.1-lite",
     "doubao-seed-2.1-pro",
-    "doubao-seed-2.1-turbo",
     "doubao-seed-evolving",
     "doubao-seed-tts-2.0",
     "doubao-seedance-2.0",
@@ -1072,16 +1430,15 @@ test("frozen official inventory is explicit and does not make a network request"
     "doubao-seedance-2.0-mini",
     "doubao-seedance-2.5",
     "doubao-seedream-5-0-pro",
-    "doubao-seedream-5.0-lite",
+    "doubao-seedream-5.0-flash",
     "glm-5.3",
     "glm-5.3-flash",
-    "kimi-k2.7-code",
     "kimi-k2.8-preview",
     "kimi-k3",
-    "minimax-m3",
+    "kimi-k3.1-pro",
   ]);
   assert.equal(requests, 0);
-  assert.equal(profile.official_catalog.checked_at, "2026-09-24");
+  assert.equal(profile.official_catalog.checked_at, "2026-11-16");
   assert.match(
     profile.official_catalog.risk ?? "",
     /not revalidated at run time/,
@@ -1150,8 +1507,8 @@ test("Doubao Agent Plan capability rules distinguish text-only and vision models
       logical_mounts: [],
     },
     {
-      exact_model: `kimi-k2.7-code@${instance}`,
-      provider_model_id: "kimi-k2.7-code",
+      exact_model: `kimi-k3.1-pro@${instance}`,
+      provider_model_id: "kimi-k3.1-pro",
       api_types: ["llm", "vision.ocr", "vision.caption"],
       logical_mounts: [],
     },
@@ -1168,8 +1525,8 @@ test("Doubao Agent Plan capability rules distinguish text-only and vision models
       logical_mounts: [],
     },
     {
-      exact_model: `minimax-m3@${instance}`,
-      provider_model_id: "minimax-m3",
+      exact_model: `deepseek-v4.1-flash-economy@${instance}`,
+      provider_model_id: "deepseek-v4.1-flash-economy",
       api_types: ["llm", "vision.ocr", "vision.caption"],
       logical_mounts: [],
     },
@@ -1207,10 +1564,10 @@ test("Doubao Agent Plan capability rules distinguish text-only and vision models
   for (
     const model of [
       "glm-5.3-flash",
-      "kimi-k2.7-code",
+      "kimi-k3.1-pro",
       "kimi-k2.8-preview",
       "kimi-k3",
-      "minimax-m3",
+      "deepseek-v4.1-flash-economy",
     ]
   ) {
     assert.deepEqual(
@@ -2057,7 +2414,7 @@ test("T1 mock settings append run-scoped instances without mutating backup", () 
       provider_instance_name: "production",
       provider_profile_id: "openai",
     }],
-    session_config: { revision: "production" },
+    routing: { provider_weights: { production: 1 } },
   };
   const serialized = JSON.stringify(original);
   const decoded = configValue({ value: serialized });
@@ -2096,12 +2453,17 @@ test("T1 mock settings append run-scoped instances without mutating backup", () 
     [
       ["custom", "openai-responses"],
       ["custom", "claude-messages"],
-      ["custom", "gemini-interactions"],
+      ["custom", "gemini-generate-content"],
     ],
   );
-  assert.equal(
-    (patched.session_config as { revision: string }).revision,
-    "dv-routing-run-one",
+  const routing = patched.routing as {
+    provider_weights: Record<string, number>;
+    logical_tree: { llm: { children: { dv_acceptance: { children: Record<string, { policy?: { allowed_provider_instances?: { value: string[] } } }> } } } };
+  };
+  assert.deepEqual(routing.provider_weights, { production: 1 });
+  assert.deepEqual(
+    routing.logical_tree.llm.children.dv_acceptance.children.locked.policy?.allowed_provider_instances?.value,
+    ["dv-openai-a-run-one"],
   );
   assert.equal(decoded.serialized, serialized);
 });
@@ -3483,6 +3845,15 @@ test("T2 generated media requests use minimum-cost output settings", async () =>
     size: "1024x1024",
     quality: "low",
   });
+  const snVideoDefaults = defaults("sn-ai-provider", "wan-3.0", "video.generate");
+  assert.deepEqual(snVideoDefaults, {
+    output: { duration_seconds: 2, size: { width: 854, height: 480 } },
+  });
+  const snVideoInput = request("video.generate", snVideoDefaults).input_json;
+  assert.deepEqual(snVideoInput.output, snVideoDefaults?.output);
+  for (const field of ["duration_seconds", "resolution", "aspect_ratio"]) {
+    assert.equal(field in snVideoInput, false);
+  }
   assert.deepEqual(defaults("google-gemini", "gemini-omni-*", "video.generate"), {
     output: { duration_seconds: 4, size: { short_edge: 720 } },
   });
@@ -3835,15 +4206,18 @@ test("SN matrix uses its inventory and original-vendor capability evidence", asy
         api_types: ["embedding.text"],
         logical_mounts: [],
       }, {
-        exact_model: "qwen-image-3-pro@sn-default",
-        provider_model_id: "qwen-image-3-pro",
-        api_types: [],
+        exact_model: "gpt-image-2@sn-default",
+        provider_model_id: "gpt-image-2",
+        api_types: ["image.txt2img", "image.img2img", "image.inpaint"],
         logical_mounts: [],
       }],
     }]),
   });
   assert.deepEqual([...new Set(cells.map((cell) => cell.api_type))].sort(), [
     "embedding.text",
+    "image.img2img",
+    "image.inpaint",
+    "image.txt2img",
     "llm",
     "vision.caption",
   ]);
@@ -5023,9 +5397,21 @@ test("T1.5 Provider mock implements each machine discovery contract and rejects 
       assert.ok(Array.isArray(fixture.items));
     } else {
       assert.ok(Array.isArray(fixture.data));
+      if (provider.provider_driver === "openrouter") {
+        const models = fixture.data as Array<{id: string; architecture: {input_modalities: string[]; output_modalities: string[]}}>;
+        for (const id of ["z-ai/glm-5.3-flashx", "moonshotai/kimi-k3.1-pro", "x-ai/grok-4.7"]) {
+          const model = models.find((model) => model.id === id)!;
+          assert.ok(model.architecture.input_modalities.includes("image"), id);
+          assert.deepEqual(model.architecture.output_modalities, ["text"], id);
+        }
+      }
       if (provider.provider_driver === "doubao") {
         const models = fixture.data as Array<Record<string, unknown>>;
         assert.ok(models.every((model) => Array.isArray(model.task_type)));
+        const official = JSON.parse(await readFile(new URL("./fixtures/doubao-models.json", import.meta.url), "utf8"));
+        for (const officialModel of official.data) {
+          assert.deepEqual(models.find(model => model.id === officialModel.id)?.task_type, officialModel.task_type, officialModel.id);
+        }
         assert.ok(models.every((model) => model.id !== "doubao-seed-tts-2.0"));
       }
       if (provider.provider_driver === "qwen") {
@@ -5911,14 +6297,29 @@ test("T2 excludes independently callable metadata variants", async () => {
   assert.ok(cells.every((cell) => !cell.provider_model_id.includes(":")));
 });
 
+test("report secret checks catch escaped and embedded keys while preserving case IDs", () => {
+  for (const prefix of ["", "\n", "\t", "\\n", "\\t", "error_", "error-"]) {
+    const report = { error: `${prefix}sk-proj-example123456789` };
+    assert.throws(() => assertNoSecrets(report), /sensitive data/);
+    assert.doesNotThrow(() => assertNoSecrets(redact(report)));
+    assert.ok(!JSON.stringify(redact(report)).includes("sk-proj-"));
+  }
+  const report = { case_id: "t1.5.sn.image.inpaint.task-result-artifact" };
+  assert.deepEqual(redact(report), report);
+  assert.doesNotThrow(() => assertNoSecrets(report));
+  assert.throws(() => assertNoSecrets({error: "sk-task-result-artifact"}), /sensitive data/);
+});
+
 test("report redaction removes secrets and totals statuses", () => {
   const safe = redact({
     api_key: "sk-secret-value-1234567890",
     nested: { authorization: "Bearer abc.def.ghi" },
+    case_id: "t1.5.sn.image.inpaint.task-result-artifact",
   });
   assert.deepEqual(safe, {
     api_key: "[REDACTED]",
     nested: { authorization: "[REDACTED]" },
+    case_id: "t1.5.sn.image.inpaint.task-result-artifact",
   });
   assert.doesNotThrow(() => assertNoSecrets(safe));
   const base = {
@@ -6554,6 +6955,48 @@ test("SN credentials create an isolated API-key instance and preserve activation
   assert.equal(original.providers.length, 1);
 });
 
+test("T1.5 derives TaskMgr artifact regressions for every image conformance model", async () => {
+  const catalog = await loadProviderProtocolCatalog();
+  const cases = buildT15Manifest(catalog);
+  for (const provider of ["sn-ai-provider", "openai"]) {
+    for (const model of ["gpt-image-2.5-flare", "gpt-image-2.5-sunburst"]) {
+      for (const api of ["image.txt2img", "image.img2img", "image.inpaint"]) {
+        const selected = cases.filter((item) => item.provider_driver === provider && item.api_type === api && item.model_selector?.value === model);
+        assert.ok(selected.some((item) => item.tags.includes("model_api_conformance") && item.case_id.endsWith(".success")));
+        assert.ok(selected.some((item) => item.tags.includes("task_result_artifact")));
+      }
+    }
+  }
+});
+
+test("T1.5 image variants retain wire expectations in derived TaskMgr regressions", async () => {
+  const catalog = await loadProviderProtocolCatalog();
+  const cases = buildT15Manifest(catalog, [{
+    provider_driver: "sn-ai-provider", contract_id: "sn.openai-responses.background.v1", api_type: "image.txt2img",
+    model: { exact_model: "gpt-6-sol:reasoning-low@mock", provider_model_id: "gpt-6-sol:reasoning-low", api_types: ["image.txt2img"], logical_mounts: [] },
+    expected_provider_options: { reasoning: { effort: "low" } },
+  }]);
+  const source = cases.find((item) => item.tags.includes("variant") && !item.tags.includes("task_result_artifact"))!;
+  const derived = cases.find((item) => item.case_id === `${source.case_id}.task-result-artifact`)!;
+  assert.ok(derived.tags.includes("task_result_artifact"));
+  assert.deepEqual(derived.expected_provider_options, source.expected_provider_options);
+  assert.deepEqual(derived.model_selector, source.model_selector);
+});
+
+test("SN uploaded video edits require the model used by gateway admission", async () => {
+  const catalog = await loadProviderProtocolCatalog();
+  const contract = protocolContract(catalog, "sn-ai-provider", "sn.openai-video-edits.v1");
+  const body: Record<string, unknown> = {
+    model: "wan-3.0", prompt: "edit motion",
+    video: { filename: "source.mp4", content_type: "video/mp4", bytes: 5 },
+  };
+  const captured = { method: "POST", pathname: contract.path, query: new URLSearchParams(),
+    headers: new Headers({ authorization: "Bearer mock-token", "content-type": "multipart/form-data; boundary=fixture" }), body };
+  assert.deepEqual(validateProviderRequest(contract, captured, "video.edit"), []);
+  delete body.model;
+  assert.ok(validateProviderRequest(contract, captured, "video.edit").includes("missing body field model"));
+});
+
 test("SN audio chat wire rejects URL audio and uncorrelated content shapes", async () => {
   const catalog = await loadProviderProtocolCatalog();
   const contract = protocolContract(catalog, "sn-ai-provider", "sn.audio-chat.v1");
@@ -6561,6 +7004,12 @@ test("SN audio chat wire rejects URL audio and uncorrelated content shapes", asy
   const body = JSON.parse(request.init.body as string);
   const captured = {method: "POST", pathname: contract.path, query: new URLSearchParams(), headers: new Headers(request.init.headers), body};
   assert.deepEqual(validateProviderRequest(contract, captured, "audio.asr"), []);
+  body.model = "gemini-4-argon";
+  body.reasoning = { effort: "high" };
+  assert.deepEqual(validateProviderRequest(contract, captured, "audio.asr"), []);
+  body.reasoning = "high";
+  assert.ok(validateProviderRequest(contract, captured, "audio.asr").some((error) => error.includes("reasoning")));
+  delete body.reasoning;
   body.messages[0].content[0].input_audio.url = "https://example.invalid/audio.wav";
   assert.ok(validateProviderRequest(contract, captured, "audio.asr").some((error) => error.includes("inline input_audio")));
   delete body.messages[0].content[0].input_audio.url;
@@ -6584,7 +7033,8 @@ test("channel-disabled APIs retain vendor facts and reject leaked runtime capabi
   const source = await baseline();
   const rule = source.providers.find((provider) => provider.provider_driver === "sn-ai-provider")!.rules.find((rule) => rule.model_pattern === "qwen3.7-plus")!;
   assert.ok(rule.api_types.includes("vision.ocr"));
-  assert.ok(rule.disabled_api_types?.includes("vision.ocr"));
+  assert.equal(rule.disabled_api_types, undefined);
+  rule.disabled_api_types = ["vision.ocr"];
   const inventories = [{ provider_instance_name: "sn-disabled", provider_driver: "sn-ai-provider", models: [{ exact_model: "qwen3.7-plus@sn-disabled", provider_model_id: "qwen3.7-plus", api_types: ["llm", "vision.caption"], logical_mounts: [] }] }];
   const cells = buildProviderMatrix({ baseline: source, ...matrixInputs(inventories) });
   assert.equal(cells.length, 2);
@@ -6595,19 +7045,33 @@ test("channel-disabled APIs retain vendor facts and reject leaked runtime capabi
 });
 
 
-test("T1.5 skips only explicitly disabled channel cells and preserves working SN protocol coverage", async () => {
+test("SN channel exclusions preserve vendor fixtures and keep proven APIs enabled", async () => {
   const catalog = await loadProviderProtocolCatalog();
   const source = await baseline();
   const cases = buildT15Manifest(catalog).filter((item) => item.provider_driver === "sn-ai-provider");
-  const disabled = cases.filter((item) => channelDisablesCase(catalog, source, item));
-  assert.ok(disabled.length > 0);
-  assert.ok(disabled.some((item) => item.api_type === "video.generate"));
-  assert.ok(disabled.some((item) => item.api_type === "image.inpaint"));
-  assert.ok(disabled.some((item) => item.protocol_contract_id === "sn.qwen-images-generations.v1"));
-  assert.ok(!disabled.some((item) => item.api_type === "llm" || item.api_type === "audio.asr"));
-  assert.ok(cases.some((item) => item.api_type === "vision.ocr" && !channelDisablesCase(catalog, source, item)));
+  const profile = source.providers.find((item) => item.provider_driver === "sn-ai-provider")!;
+  for (const model of ["qwen-image-3-pro", "wan-3.0"]) {
+    const rule = profile.rules.find((item) => item.model_pattern === model)!;
+    assert.deepEqual(rule.disabled_api_types, rule.api_types);
+    assert.equal(profile.coverage_rules!.find((item) => item.model_pattern === model)!.action, "exclude");
+    for (const api of rule.api_types) {
+      const fixture = cases.find((item) => item.model_selector?.kind === "exact" && item.model_selector.value === model && item.api_type === api);
+      assert.ok(fixture, `${model}/${api} retains its protocol fixture`);
+      assert.equal(channelDisablesCase(catalog, source, fixture), true);
+    }
+  }
+  for (const model of ["grok-4.7", "gpt-6.1-terra", "qwen3.7-plus"]) {
+    for (const fixture of cases.filter((item) => item.model_selector?.kind === "exact" && item.model_selector.value === model)) {
+      assert.equal(channelDisablesCase(catalog, source, fixture), false, fixture.case_id);
+    }
+  }
+  const inventories: ProviderInventory[] = [{provider_instance_name:"sn-disabled",provider_driver:"sn-ai-provider",models:[
+    {exact_model:"qwen3.7-plus@sn-disabled",provider_model_id:"qwen3.7-plus",api_types:["llm","vision.ocr","vision.caption"],logical_mounts:[]},
+  ]}];
+  const official = structuredClone(inventories);
+  official[0].models.push({exact_model:"qwen-image-3-pro@sn-disabled",provider_model_id:"qwen-image-3-pro",api_types:["image.txt2img","image.img2img"],logical_mounts:[]});
+  assert.equal(buildProviderMatrix({baseline:source,officialInventories:official,aiccInventories:inventories}).length, 3);
 });
-
 
 test("unified video results validate typed videos and nested document resources", () => {
   const cell = { api_type: "video.edit", output_kinds: ["video"] } as Parameters<typeof assertResponseShape>[0];
@@ -6655,6 +7119,13 @@ test("SN background error expectations retain the detailed canonical task code",
     assert.equal(item.expected_aicc_error_code, code);
     assert.equal(item.expected_provider_error_code, scenario);
   }
+  for (const contract of ["sn.openai-videos.v1", "sn.openai-video-edits.v1", "sn.openai-video-extensions.v1"]) {
+    const api = contract.includes("edits") ? "video.edit" : contract.includes("extensions") ? "video.extend" : "video.generate";
+    for (const [scenario, code] of [["invalid_argument", "invalid_request"], ["timeout", "timeout"], ["upstream_json_required", "invalid_request"]]) {
+      const item = cases.find((item) => item.case_id === `t1.5.sn-ai-provider.${contract}.${api}.error.${scenario}`)!;
+      assert.equal(item.expected_aicc_error_code, code);
+    }
+  }
   const defaults = cases.find((item) => item.tags.includes("server_default_mode"))!;
   assert.equal(defaults.model_selector?.value, "qwen3.7-plus");
   assert.equal(defaults.method, "chat.completions.create");
@@ -6670,6 +7141,16 @@ test("targeted T1.5 model inventory keeps only the selected official preset cont
   assert.deepEqual(provider.official_variant_rules!.flatMap((rule) => rule.model_ids), [id]);
   assert.ok(Object.values(provider.official_first_party_model_ids!).flat().every((model) => model === id));
   assert.ok(source.providers.find((provider) => provider.provider_driver === "openrouter")!.official_variant_rules!.length > 1);
+  const imageId = "doubao-seedream-5-5-261028";
+  const imageScope = scopeProtocolModels(source, ["doubao"], [imageId]);
+  const imageCases = buildT15Manifest(imageScope).filter((testCase) =>
+    testCase.provider_driver === "doubao" && testCase.tags.includes("model_api_conformance")
+  );
+  assert.equal(imageCases.length, 4);
+  assert.ok(imageCases.every((testCase) => testCase.model_selector?.value === imageId));
+  assert.ok(source.providers.find((provider) => provider.provider_driver === "doubao")!.contracts.some((contract) =>
+    Object.values(contract.conformance_test_model_ids ?? {}).flat().includes("doubao-seedream-5-0-flash-260915")
+  ));
   assert.throws(() => scopeProtocolModels(source, ["openrouter"], ["unknown-model"]), /unknown model/);
 });
 
@@ -6678,4 +7159,358 @@ test("T3 provider attribution uses public provider profiles without inferring fr
   assert.equal(instanceDriver({ provider_profile_id: "sn", provider_instance_name: "temporary" }), "sn-ai-provider");
   assert.equal(instanceDriver({ provider_profile_id: "gemini" }), "google-gemini");
   assert.equal(instanceDriver({ provider_instance_name: "sn-ai-provider-main" }), "");
+});
+
+test("Kimi K3.1 Pro wire accepts fixed sampling values and rejects incompatible parameters", async () => {
+  const catalog = await loadProviderProtocolCatalog();
+  for (const [driver, contractId, model] of [
+    ["kimi", "kimi.chat-completions.v1", "kimi-k3.1-pro"],
+    ["openrouter", "openrouter.responses.v1", "moonshotai/kimi-k3.1-pro"],
+    ["sn-ai-provider", "sn.openai-responses.v1", "kimi-k3.1-pro"],
+  ]) {
+    const contract = protocolContract(catalog, driver, contractId);
+    const request = t15ProviderRequest("https://mock.invalid", contract, model, {}, "llm");
+    const body = JSON.parse(request.init.body as string);
+    const captured = { method: "POST", pathname: contract.path, query: new URLSearchParams(), headers: new Headers(request.init.headers), body };
+    for (const field of ["temperature", "top_p", "n", "presence_penalty", "frequency_penalty", "thinking"]) delete body[field];
+    assert.deepEqual(validateProviderRequest(contract, captured, "llm"), []);
+    for (const [field, value] of Object.entries({ temperature: 1, top_p: 0.95, n: 1, presence_penalty: 0, frequency_penalty: 0 })) {
+      if (!contract.allowed_body_fields.includes(field)) continue;
+      body[field] = value;
+      assert.deepEqual(validateProviderRequest(contract, captured, "llm"), [], `${driver} accepts fixed ${field}`);
+      delete body[field];
+    }
+    for (const [field, value] of Object.entries({ temperature: 0.2, top_p: 0.5, n: 2, presence_penalty: 1, frequency_penalty: 1, thinking: { type: "disabled" } })) {
+      body[field] = value;
+      assert.ok(validateProviderRequest(contract, captured, "llm").some((error) => error.includes(field)), `${driver} must reject ${field}`);
+      delete body[field];
+    }
+  }
+});
+
+test("Seedream single-image models reject sequential generation even when explicitly disabled", async () => {
+  const catalog = await loadProviderProtocolCatalog();
+  for (const [driver, contractId, model] of [
+    ["doubao-agent-plan", "doubao-agent-plan.images.plan-v3", "doubao-seedream-5.0-flash"],
+    ["doubao", "doubao.images.v3", "doubao-seedream-5-0-flash-260915"],
+    ["doubao", "doubao.images.v3", "doubao-seedream-5-5-261028"],
+    ["doubao", "doubao.images.v3", "doubao-seedream-5-0-pro-260628"],
+    ["doubao-agent-plan", "doubao-agent-plan.images.plan-v3", "doubao-seedream-5-0-pro"],
+  ]) {
+    const contract = protocolContract(catalog, driver, contractId);
+    const request = t15ProviderRequest("https://mock.invalid", contract, model, {}, "image.txt2img");
+    const body = JSON.parse(request.init.body as string);
+    const captured = { method: "POST", pathname: contract.path, query: new URLSearchParams(), headers: new Headers(request.init.headers), body };
+    assert.deepEqual(validateProviderRequest(contract, captured, "image.txt2img"), []);
+    body.sequential_image_generation = "disabled";
+    assert.ok(validateProviderRequest(contract, captured, "image.txt2img").some(error => error.includes("sequential_image_generation")));
+    delete body.sequential_image_generation;
+    body.sequential_image_generation_options = { max_images: 1 };
+    assert.ok(validateProviderRequest(contract, captured, "image.txt2img").some(error => error.includes("sequential_image_generation_options")));
+  }
+});
+
+test("SN FlashX retains independent T2 cells and never deduplicates to Flash", async () => {
+  const source = await baseline();
+  const inventories: ProviderInventory[] = [{
+    provider_instance_name: "sn-flashx-identity",
+    provider_driver: "sn-ai-provider",
+    models: ["glm-5.3-flash", "glm-5.3-flashx"].map((model) => ({
+      exact_model: `${model}@sn-flashx-identity`, provider_model_id: model,
+      api_types: ["llm", "vision.ocr", "vision.caption"], logical_mounts: [],
+    })),
+  }];
+  const cells = buildProviderMatrix({ baseline: source, ...matrixInputs(inventories) });
+  assert.equal(cells.filter((cell) => cell.baseline_status === "active").length, 6);
+  for (const model of ["glm-5.3-flash", "glm-5.3-flashx"]) {
+    assert.equal(cells.filter((cell) => cell.provider_model_id === model && cell.baseline_status === "active").length, 3);
+  }
+});
+
+test("native client errors retain explicit canonical classifications without changing synchronous errors", async () => {
+  const cases = buildT15Manifest(await loadProviderProtocolCatalog());
+  for (const caseId of [
+    "t1.5.openai.openai.videos.v1.video.generate.error.invalid_request",
+    "t1.5.openai.openai.videos.v1.video.generate.error.not_found",
+    "t1.5.openrouter.openrouter.videos.v1.video.generate.error.invalid_request",
+    "t1.5.glm.glm.videos.generations.v4.video.generate.error.invalid_parameters",
+    "t1.5.fal.fal.esrgan.queue-v1.image.upscale.error.validation",
+    "t1.5.doubao.doubao.video-tasks.v3.video.generate.error.invalid_request",
+    "t1.5.qwen.qwen.dashscope.image_synthesis.v1.image.txt2img.error.not_found",
+  ]) assert.equal(cases.find((item) => item.case_id === caseId)?.expected_aicc_error_code, "invalid_request", caseId);
+  for (const caseId of [
+    "t1.5.openai.openai.responses.v1.llm.error.not_found",
+    "t1.5.google-gemini.gemini.interactions.v1beta.llm.error.invalid_argument",
+    "t1.5.openrouter.openrouter.responses.v1.llm.error.invalid_request",
+    "t1.5.sn-ai-provider.sn.openai-responses.v1.llm.error.invalid_argument",
+  ]) assert.equal(cases.find((item) => item.case_id === caseId)?.expected_aicc_error_code, "provider_error", caseId);
+});
+
+test("Seedance edit preserves duration while generation rejects invalid duration", async () => {
+  const catalog = await loadProviderProtocolCatalog();
+  for (const [driver, id] of [["doubao", "doubao.video-tasks.v3"], ["doubao-agent-plan", "doubao-agent-plan.video-tasks.plan-v3"]]) {
+    const contract = protocolContract(catalog, driver, id);
+    const model = catalog.providers.find((provider) => provider.provider_driver === driver)!.test_model_ids["video.edit"];
+    const wire = t15ProviderRequest("http://localhost", contract, model, {}, "video.edit");
+    const captured = { method: "POST", pathname: contract.path, query: new URLSearchParams(), headers: new Headers(wire.init.headers), body: JSON.parse(String(wire.init.body)) };
+    assert.deepEqual(validateProviderRequest(contract, captured, "video.edit"), []);
+    for (const duration of [5, 0, -2, -1.5]) {
+      captured.body.duration = duration;
+      assert.ok(validateProviderRequest(contract, captured, "video.edit").includes("video edit duration must equal -1"));
+    }
+    captured.body.duration = -1;
+    assert.ok(validateProviderRequest(contract, captured, "video.generate").includes("duration must be a positive integer"));
+  }
+});
+
+test("native polling wait timeouts are distinct from failed TaskMgr outcomes", async () => {
+  const value = { status: "running", task_id: "polling-task" };
+  await assert.rejects(() => waitT15Task({} as GatewaySession, value, 0), (error) => error instanceof TaskWaitTimeout && error.taskId === "polling-task");
+  const session = { taskManager: { call: async () => ({ phase: "Terminal", outcome: "Failed", error: {code: "provider_error"} }) } } as unknown as GatewaySession;
+  await assert.rejects(() => waitT15Task(session, value, 1000), (error) => error instanceof Error && !(error instanceof TaskWaitTimeout));
+  const timeout = buildT15Manifest(await loadProviderProtocolCatalog()).find((item) => item.case_id === "t1.5.qwen.qwen.dashscope.image_synthesis.v1.image.txt2img.async_poll_timeout")!;
+  assert.equal(timeout.expected_task_status, "running");
+  assert.equal(timeout.expected_error_class, null);
+  assert.ok(timeout.timeout_ms > 10_000);
+});
+
+test("reviewed official variants include Flash-Lite default-off and current GLM efforts", async () => {
+  const catalog = await loadProviderProtocolCatalog();
+  const gemini = catalog.providers.find((provider) => provider.provider_driver === "google-gemini")!;
+  assert.ok(gemini.official_variant_rules!.some((rule) => rule.model_ids.includes("gemini-2.5-flash-lite") && "reasoning-none" in rule.variants));
+  const glm = catalog.providers.find((provider) => provider.provider_driver === "glm")!;
+  const efforts = glm.official_variant_rules!.filter((rule) => rule.model_ids.includes("glm-5.3")).flatMap((rule) => Object.keys(rule.variants));
+  assert.deepEqual(efforts.sort(), ["reasoning-high", "reasoning-low", "reasoning-max"]);
+  const openrouter = catalog.providers.find((provider) => provider.provider_driver === "openrouter")!;
+  assert.equal(openrouter.test_model_ids.llm, "openai/gpt-5.6-luna");
+  assert.ok(!JSON.stringify(openrouter).includes('"openai/gpt-5.6"'));
+});
+
+test("SN cross-provider resources use an enabled image source and keep Wan disabled", async () => {
+  const catalog = await loadProviderProtocolCatalog();
+  const cases = buildT15Manifest(catalog);
+  const cross = cases.find((item) => item.case_id.startsWith("t1.5.resource.sn-ai-provider."))!;
+  assert.equal(cross.artifact_source_model_id, "gpt-image-2");
+  assert.equal(cross.artifact_source_api_type, "image.txt2img");
+  assert.equal(cross.provider_driver, "openai");
+  assert.equal(cross.api_type, "image.img2img");
+  assert.equal(channelDisablesCase(catalog, await baseline(), { ...cross, provider_driver: "sn-ai-provider", protocol_contract_id: cross.artifact_source_contract_id, api_type: "image.txt2img" }), false);
+  assert.equal(channelDisablesCase(catalog, await baseline(), { ...cross, provider_driver: "sn-ai-provider", protocol_contract_id: "sn.openai-video-edits.v1", api_type: "video.edit", model_selector: {kind: "exact", value: "wan-3.0"} }), true);
+});
+
+test("added OpenRouter presets are supported by the frozen official reasoning metadata", async () => {
+  const evidence = JSON.parse(await readFile(join(here, "../fixtures/openrouter-reasoning-20261112.json"), "utf8"));
+  const facts = new Map<string, {supported_efforts:string[];mandatory?:boolean}>(evidence.models.map((model: {id:string;reasoning:{supported_efforts:string[]}}) => [model.id,model.reasoning]));
+  const catalog = await loadProviderProtocolCatalog();
+  const provider = catalog.providers.find((provider) => provider.provider_driver === "openrouter")!;
+  for (const rule of provider.official_variant_rules!) {
+    for (const model of rule.model_ids) {
+      const metadata = facts.get(model);
+      if (!metadata) continue;
+      for (const [variant, options] of Object.entries(rule.variants)) {
+        const effort = variant.replace(/^reasoning-/, "");
+        assert.ok(metadata.supported_efforts.includes(effort), `${model}/${effort}`);
+        assert.deepEqual(options, {reasoning:{effort}});
+      }
+    }
+  }
+});
+
+
+test("single-image contracts reject multi-image requests before Provider dispatch", async () => {
+  const catalog = await loadProviderProtocolCatalog();
+  const cases = buildT15Manifest(catalog).filter(c => c.tags.includes("image_count_rejected"));
+  for (const [driver, models] of [
+    ["doubao", ["doubao-seedream-5-0-flash-260915", "doubao-seedream-5-5-261028", "doubao-seedream-5-0-pro-260628"]],
+    ["doubao-agent-plan", ["doubao-seedream-5.0-flash", "doubao-seedream-5-0-pro"]],
+  ] as const) {
+    assert.deepEqual(cases.filter(c => c.provider_driver === driver).map(c => c.model_selector?.value).sort(), [...models].sort());
+  }
+  assert.ok(cases.every(c => c.tags.includes("canonical_rejection") && c.expected_aicc_error_code === "invalid_request"));
+  const scope = scopeProtocolModels(catalog,["doubao"],["doubao-seedream-5-5-261028"]);
+  assert.equal(buildT15Manifest(scope).filter(c => c.provider_driver === "doubao" && c.tags.includes("image_count_rejected")).length, 1);
+});
+
+
+test("health recovery after canonical image rejection uses a valid success request", async () => {
+  const catalog = await loadProviderProtocolCatalog();
+  const rejected = buildT15Manifest(catalog).find(c => c.tags.includes("image_count_rejected"))!;
+  const recovery = buildHealthRecoveryCase(rejected);
+  assert.equal(recovery.expected_task_status, "succeeded");
+  assert.equal(recovery.expected_error_class, null);
+  assert.equal(recovery.expected_aicc_error_code, undefined);
+  assert.equal(recovery.model_selector?.value, rejected.model_selector?.value);
+  assert.ok(!recovery.tags.includes("canonical_rejection"));
+  assert.ok(!recovery.tags.includes("image_count_rejected"));
+  const params = buildT15TypedParams(recovery.api_type!, "image@temporary", "recovery", recovery.execution_mode, recovery.case_id);
+  assert.equal(params.n, 1);
+});
+
+
+test("Doubao vision Mock accepts official reasoning levels and rejects unknown values", async (context) => {
+  const catalog = await loadProviderProtocolCatalog();
+  const handler = createT15MockHandler(catalog);
+  const server = createServer((request, response) => void handler(request, response));
+  await new Promise<void>((resolvePromise) => server.listen(0, "127.0.0.1", resolvePromise));
+  context.after(() => new Promise<void>((resolvePromise, reject) =>
+    server.close((error) => error ? reject(error) : resolvePromise())));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  for (const [provider, id, model] of [
+    ["doubao", "doubao.responses.v3", "doubao-seed-2-1-pro-260915"],
+    ["doubao-agent-plan", "doubao-agent-plan.responses.plan-v3", "doubao-seed-2.1-pro"],
+  ]) {
+    const contract = protocolContract(catalog, provider, id);
+    for (const apiType of ["vision.ocr", "vision.caption"]) {
+      await fetch(`${baseUrl}/__mock/select`, {method: "POST", headers: {"content-type": "application/json"},
+        body: JSON.stringify({provider_driver: provider, contract_id: id, api_type: apiType, scenario: "success"})});
+      for (const effort of ["none", "minimal", "low", "medium", "high", "xhigh", "max", "invalid"]) {
+        const request = t15ProviderRequest(baseUrl, contract, model,
+          {max_output_tokens: 2048, reasoning: {effort}}, apiType);
+        const response = await fetch(request.url, request.init);
+        assert.equal(response.status, effort === "invalid" ? 400 : 200,
+          `${provider}/${apiType}/${effort}: ${await response.text()}`);
+      }
+    }
+  }
+});
+
+test("Gemini thinking levels follow the official per-model table in the protocol Mock", async (context) => {
+  const catalog = await loadProviderProtocolCatalog();
+  const contract = protocolContract(catalog, "google-gemini", "gemini.interactions.v1beta");
+  const handler = createT15MockHandler(catalog);
+  const server = createServer((request, response) => void handler(request, response));
+  await new Promise<void>((resolvePromise) => server.listen(0, "127.0.0.1", resolvePromise));
+  context.after(() => new Promise<void>((resolvePromise, reject) =>
+    server.close((error) => error ? reject(error) : resolvePromise())));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  for (const apiType of contract.api_types) {
+    await fetch(`${baseUrl}/__mock/select`, {method: "POST", headers: {"content-type": "application/json"},
+      body: JSON.stringify({provider_driver: "google-gemini", contract_id: contract.id, api_type: apiType, scenario: "success"})});
+    for (const [model, level, status] of [
+      ["gemini-4-hydrogen", "low", 200],
+      ["gemini-4-hydrogen", "xhigh", 200],
+      ["gemini-4-hydrogen", "minimal", 400],
+      ["gemini-4-neon", "medium", 200],
+      ["gemini-4-neon", "xhigh", 200],
+      ["gemini-4-neon", "minimal", 400],
+      ["gemini-4-carbon", "high", 200],
+      ["gemini-4-carbon", "xhigh", 400],
+      ["gemini-4-argon", "minimal", 400],
+      ["gemini-3.8-flash", "minimal", 400],
+      ["gemini-3.1-pro-preview", "xhigh", 400],
+      ["gemini-3.6-flash", "minimal", 200],
+      ["gemini-3.6-flash", "xhigh", 400],
+      ["unknown-model", "xhigh", 400],
+      ["constructor", "xhigh", 400],
+    ] as const) {
+      const extra: Record<string, unknown> = {generation_config: {thinking_level: level}};
+      if (["vision.detect", "vision.segment"].includes(apiType)) {
+        const fields = apiType === "vision.segment" ? ["box_2d", "mask", "label"] : ["box_2d", "label"];
+        extra.response_format = {type: "text", mime_type: "application/json", schema: {
+          type: "object", properties: {boxes: {type: "array", items: {type: "object",
+            properties: Object.fromEntries(fields.map((field) => [field,
+              field === "label" ? {type: "string"} : {type: "array", items:
+                field === "mask" ? {type: "array", items: {type: "integer"}} : {type: "integer"}}])),
+            required: fields}}}, required: ["boxes"],
+        }};
+      }
+      const request = t15ProviderRequest(baseUrl, contract, model, extra, apiType);
+      const response = await fetch(request.url, request.init);
+      assert.equal(response.status, status, `${apiType}/${model}/${level}: ${await response.text()}`);
+    }
+  }
+});
+
+test("Gemini per-model thinking levels must be non-empty arrays of strings", async () => {
+  for (const invalid of [[], {}, {"gemini-4-hydrogen": "xhigh"}, {"gemini-4-hydrogen": [1]}, {"": ["xhigh"]}]) {
+    const catalog = await loadProviderProtocolCatalog();
+    const contract = protocolContract(catalog, "google-gemini", "gemini.interactions.v1beta");
+    (contract.generation_config as unknown as Record<string, unknown>).thinking_level_values_by_model = invalid;
+    assert.throws(() => validateProviderProtocolCatalog(catalog), /thinking_level_values_by_model/);
+  }
+});
+
+test("Gemini Mock checks media content blocks against their MIME and the Content union", async () => {
+  const catalog = await loadProviderProtocolCatalog();
+  const contract = protocolContract(catalog, "google-gemini", "gemini.interactions.v1beta");
+  const errors = (input: unknown[]) => validateProviderRequest(contract, {
+    method: "POST", pathname: "/v1beta/interactions", query: new URLSearchParams(),
+    headers: new Headers({"x-goog-api-key": "mock", "content-type": "application/json"}),
+    body: {model: "gemini-3.5-flash", input},
+  }).filter((error) => error.includes("content") || error.includes("result"));
+  const user = (block: Record<string, unknown>) => [{type: "user_input", content: [{type: "text", text: "look"}, block]}];
+  const tool = (block: Record<string, unknown>) => [
+    {type: "function_call", id: "call-1", name: "inspect", arguments: {}},
+    {type: "function_result", call_id: "call-1", name: "inspect", result: [block]},
+  ];
+  for (const wrap of [user, tool]) {
+    for (const block of [
+      {type: "audio", data: "AAAA", mime_type: "audio/wav"},
+      {type: "audio", data: "AAAA", mime_type: "audio/l16", sample_rate: 24000, channels: 1},
+      {type: "video", uri: "https://media.example/a.mp4", mime_type: "video/mp4"},
+      {type: "image", data: "AAAA", mime_type: "image/png"},
+      {type: "document", data: "AAAA", mime_type: "application/pdf"},
+      {type: "document", uri: "https://media.example/a.pdf", mime_type: null},
+    ]) {
+      assert.deepEqual(errors(wrap(block)), [], JSON.stringify(block));
+    }
+    for (const [block, message] of [
+      [{type: "document", data: "AAAA", mime_type: "audio/wav"}, /not a Gemini document MIME/],
+      [{type: "document", data: "AAAA", mime_type: "video/mp4"}, /not a Gemini document MIME/],
+      [{type: "document", data: "AAAA", mime_type: "image/png"}, /not a Gemini document MIME/],
+      [{type: "image", data: "AAAA", mime_type: "application/pdf"}, /not a Gemini image MIME/],
+      [{type: "document", data: "AAAA", mime_type: "application/pdf", display_name: "a.pdf"}, /display_name is not defined/],
+      [{type: "audio", data: "AAAA", mime_type: "audio/l16", sample_rate: 0}, /sample_rate must be a positive integer/],
+      [{type: "audio", mime_type: "audio/wav"}, /exactly one of data or uri/],
+    ] as const) {
+      assert.match(errors(wrap(block as Record<string, unknown>)).join("\n"), message, JSON.stringify(block));
+    }
+  }
+});
+
+test("Gemini contracts follow the current clients and error envelopes", async () => {
+  const catalog = await loadProviderProtocolCatalog();
+  const gemini = catalog.providers.find((provider) => provider.provider_driver === "google-gemini")!;
+  for (const contract of gemini.contracts) {
+    if (contract.operation === "interactions.create") {
+      assert.equal(contract.protocol_adapter_id, "gemini-interactions", contract.id);
+      assert.equal(contract.error_fixture_key, "google-gemini-interactions", contract.id);
+    } else {
+      assert.equal(contract.protocol_adapter_id, "gemini-generate-content", contract.id);
+      assert.equal(contract.error_fixture_key, undefined, contract.id);
+    }
+  }
+  for (const fixture of catalog.error_fixtures["google-gemini-interactions"]) {
+    const error = fixture.body.error as Record<string, unknown>;
+    assert.match(String(error.code), /^[a-z_]+$/);
+    assert.equal(error.status, undefined);
+  }
+  for (const fixture of catalog.error_fixtures["google-gemini"]) {
+    const error = fixture.body.error as Record<string, unknown>;
+    assert.equal(error.code, fixture.status);
+    assert.match(String(error.status), /^[A-Z_]+$/);
+  }
+  assert.ok(gemini.official_first_party_model_ids!.llm.includes("gemini-4-neon"));
+  assert.ok(gemini.official_first_party_model_ids!["video.generate"].includes("gemini-omni-1.2-flash"));
+  const xhigh = gemini.official_variant_rules!.find((rule) => "reasoning-xhigh" in rule.variants)!;
+  assert.deepEqual([...xhigh.model_ids].sort(), ["gemini-4-hydrogen", "gemini-4-neon"]);
+  const custom = buildT15Manifest(catalog).filter((testCase) =>
+    testCase.tags.includes("custom_provider") && testCase.provider_driver === "google-gemini"
+  );
+  assert.ok(custom.length > 0);
+  for (const testCase of custom) {
+    assert.equal(
+      protocolContract(catalog, "google-gemini", testCase.protocol_contract_id!).protocol_adapter_id,
+      gemini.custom_protocol_adapter_id,
+      testCase.case_id,
+    );
+  }
+  const broken = await loadProviderProtocolCatalog();
+  broken.providers.find((provider) => provider.provider_driver === "google-gemini")!
+    .custom_protocol_adapter_id = "gemini-unknown";
+  assert.throws(() => validateProviderProtocolCatalog(broken), /custom_protocol_adapter_id/);
 });

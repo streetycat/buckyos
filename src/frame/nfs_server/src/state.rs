@@ -15,6 +15,7 @@ pub struct AppState {
     pub config: ServerConfig,
     pub db: FileDb,
     pub acls: AclTable,
+    pub mounts: crate::mount::MountMgr,
     /// Cached `system/zone_owner_user_id` (buckyos mode).
     pub zone_owner: std::sync::RwLock<Option<String>>,
     pub handles: HandleCodec,
@@ -32,6 +33,9 @@ pub struct AppState {
     pub ndm: crate::ndm::NdmMgr,
     pub buckets: crate::bucket::BucketHost,
     pub preview: crate::preview::PreviewMgr,
+    pub archive: crate::archive::cache::ArchiveMgr,
+    pub ndn_egress: Arc<crate::ndn::EgressLimit>,
+    pub ambient: crate::ndn::ambient::AmbientFetches,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -51,16 +55,24 @@ impl AppState {
                 )));
             }
         }
+        if let Some(host) = &config.host {
+            if !host.export.path.as_os_str().is_empty() && !host.export.path.is_dir() {
+                return Err(crate::error::invalid(format!("host root {} is not a directory", host.export.path.display())));
+            }
+        }
         let db = FileDb::open(&config.db_path())?;
         let handle_key = db.handle_key()?;
         let uploads = UploadMgr::new(config.staging_dir())?;
         let copies = crate::copy::CopyJournal::open(&config.data_dir)?;
         let acls = AclTable::load(&db)?;
+        let mounts = crate::mount::MountMgr::load(&db, config.mount_dir.clone())?;
+        crate::recent::ensure_builtin_views(&db)?;
         let share = crate::share::ShareMgr::new(&db)?;
         let ndm = crate::ndm::NdmMgr::new(config.ndm_staging_dir())?;
         if matches!(config.auth, crate::config::AuthMode::Runtime) {
             seed_default_acls(&config, &db, &acls)?;
         }
+        let archive = crate::archive::cache::ArchiveMgr::new(&config.data_dir, config.archive.clone())?;
         let preview = config.preview_tool_dirs.clone().map(crate::preview::PreviewMgr::with_dirs).unwrap_or_default();
         if crate::share::ShareMgr::store_configured(&config) {
             preview.refresh();
@@ -76,24 +88,29 @@ impl AppState {
             copies,
             scan_state: std::sync::Mutex::new(Default::default()),
             acls,
+            mounts,
             zone_owner: std::sync::RwLock::new(None),
             share,
             ndm,
             buckets: Default::default(),
             preview,
+            archive,
+            ndn_egress: crate::ndn::EgressLimit::new(config.ndn_anonymous_bytes_per_sec),
+            ambient: Default::default(),
             db,
             config,
         }))
     }
 }
 
-/// Once per filedb, the zone-shared areas of doc/path_usage.md: the library is
+/// Once per filedb, the zone-shared areas of design/path_usage.md: the library is
 /// shared by all zone users, publish is what `public.<zone>` already serves.
 /// They are ordinary records afterwards, so the owner may change them.
 fn seed_default_acls(config: &ServerConfig, db: &FileDb, acls: &AclTable) -> NfsResult<()> {
     use crate::acl::{AclEntry, AclRecord, Level, PUBLIC, ZONE_USERS};
-    if db.kv_get("acl_defaults_seeded")?.is_some() {
-        return Ok(());
+    use buckyos_api::nfs_filedb::NFS_KV_ACL_DEFAULTS_SEEDED;
+    if let Some(seeded) = db.kv_get(NFS_KV_ACL_DEFAULTS_SEEDED)? {
+        return buckyos_api::nfs_filedb::check_nfs_kv_acl_defaults_seeded(&seeded).map_err(crate::error::internal);
     }
     for (path, principal, level) in [("library", ZONE_USERS, Level::Write), ("publish", PUBLIC, Level::Read)] {
         if config.root("srv").is_some_and(|r| r.path.join(path).is_dir()) && acls.get("srv", path).is_none() {
@@ -110,5 +127,5 @@ fn seed_default_acls(config: &ServerConfig, db: &FileDb, acls: &AclTable) -> Nfs
             )?;
         }
     }
-    db.kv_set("acl_defaults_seeded", "1")
+    db.kv_set(NFS_KV_ACL_DEFAULTS_SEEDED, "1")
 }

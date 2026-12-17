@@ -10,13 +10,12 @@
  * (a partial object is merged over the seed), so e2e tests can seed or
  * change it; messages live in memory for the page.
  */
-import { RPCError, type CurrentIdentity } from 'buckyos'
+import { RPCError, type CurrentIdentity, type ndn } from 'buckyos'
 import { loadCurrentIdentity } from '../../../sso/identity'
 import { endSessionInPlace } from '../../../auth/signOut'
 import { waitForMockLatency } from '../../../runtime'
-import type { ObjectAccess } from '../conversation/history/objectAccess'
+import type { ObjectAccess } from '../../../components/conversation/history/objectAccess'
 import { groupSessionKey } from '../groupModel'
-import type { MsgObject } from '../protocol/msgobj'
 import { ObjectRouteError } from '../api/objects'
 import type { GroupSessionMemberRecord } from '../datamodel/sessionApi'
 import type { GuestApi } from '../guest/api'
@@ -42,9 +41,10 @@ interface MockGuestHost {
   lifecycle: Record<string, 'active' | 'archived'>
   /** The group's public entry takes guest requests. */
   entry: boolean
+  shareUrl?: string
 }
 
-interface StoredMessage { seq: number; objId: string; msg: MsgObject }
+interface StoredMessage { seq: number; objId: string; msg: ndn.MsgObject }
 
 function seedHost(): MockGuestHost {
   return {
@@ -71,7 +71,7 @@ function saveHost(host: MockGuestHost) {
 }
 
 const now = Date.now()
-const groupMessage = (sessionId: string, from: string, at: number, content: MsgObject['content']): MsgObject => ({ from, to: [MOCK_SUPPORT_GROUP], kind: 'group_msg', to_session: sessionId, created_at_ms: at, content })
+const groupMessage = (sessionId: string, from: string, at: number, content: ndn.MsgObject['content']): ndn.MsgObject => ({ from, to: [MOCK_SUPPORT_GROUP], kind: 'group_msg', to_session: sessionId, created_at_ms: at, content })
 
 const messages: Record<string, StoredMessage[]> = {
   't-123': [
@@ -129,13 +129,13 @@ async function authorizeObject(objId: string, context: string | undefined) {
 }
 
 const guestObjects: ObjectAccess = {
-  async describe(objId, context) {
+  async describe(objId, context, innerPath) {
     await authorizeObject(objId, context)
-    return mockObjectAccess.describe(objId)
+    return mockObjectAccess.describe(objId, context, innerPath)
   },
-  async contentUrl(objId, context) {
+  async contentUrl(objId, context, innerPath) {
     await authorizeObject(objId, context)
-    return mockObjectAccess.contentUrl(objId)
+    return mockObjectAccess.contentUrl(objId, context, innerPath)
   },
 }
 
@@ -157,6 +157,10 @@ const api: GuestApi = {
   async groupHost(groupDid) {
     requireGroup(groupDid)
     return MOCK_SUPPORT_HOST
+  },
+  async invitationUrl(groupDid) {
+    requireGroup(groupDid)
+    return loadHost().shareUrl || null
   },
   async entry(groupDid) {
     requireGroup(groupDid)

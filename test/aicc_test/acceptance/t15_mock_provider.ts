@@ -249,11 +249,11 @@ function discoveryFixture(
   shape: NonNullable<DiscoveryContract["response_shape"]>,
   selectionSeed?: string,
 ): unknown {
-  const officialModels = Object.values(
-    provider.official_first_party_model_ids ?? {},
-  ).flat().concat(
-    Object.values(provider.official_aggregated_model_ids ?? {}).flat(),
+  const documentedModels = Object.fromEntries(
+    [...new Set([...Object.keys(provider.official_first_party_model_ids ?? {}), ...Object.keys(provider.official_aggregated_model_ids ?? {})])]
+      .map((api) => [api, [...new Set([...(provider.official_first_party_model_ids?.[api] ?? []), ...(provider.official_aggregated_model_ids?.[api] ?? [])])]]),
   );
+  const officialModels = Object.values(documentedModels).flat();
   const documentedSupplements = new Set(
     T15_PROVIDER_DISCOVERY_CONTRACTS[provider.provider_driver]
       .documented_supplemental_model_ids ?? [],
@@ -308,7 +308,7 @@ function discoveryFixture(
           .openai_model_capabilities
         ? {
           supports_image_in: Object.entries(
-            provider.official_first_party_model_ids ?? {},
+            documentedModels,
           ).some(([apiType, ids]) =>
             apiType.startsWith("vision.") && ids.includes(id)
           ),
@@ -322,29 +322,29 @@ function discoveryFixture(
           .volcengine_ark_capabilities
         ? {
           task_type: [
-            ...(provider.official_first_party_model_ids?.llm?.includes(id)
-              ? ["TextGeneration"]
+            ...(documentedModels?.llm?.includes(id)
+              ? ["text_generation"]
               : []),
-            ...(provider.official_first_party_model_ids?.["vision.ocr"]?.includes(id)
-              ? ["VisualQuestionAnswering"]
+            ...(documentedModels?.["vision.ocr"]?.includes(id)
+              ? ["visual_question_answering"]
               : []),
-            ...(provider.official_first_party_model_ids?.["embedding.multimodal"]?.includes(id)
-              ? ["ImageEmbedding"]
+            ...(documentedModels?.["embedding.multimodal"]?.includes(id)
+              ? ["image_embedding"]
               : []),
-            ...(provider.official_first_party_model_ids?.["image.txt2img"]?.includes(id)
-              ? ["TextToImage"]
+            ...(documentedModels?.["image.txt2img"]?.includes(id)
+              ? ["text_to_image"]
               : []),
-            ...(provider.official_first_party_model_ids?.["image.img2img"]?.includes(id)
-              ? ["ImageToImage"]
+            ...(documentedModels?.["image.img2img"]?.includes(id)
+              ? ["image_to_image"]
               : []),
-            ...(provider.official_first_party_model_ids?.["video.generate"]?.includes(id)
-              ? ["MultimodalToVideo"]
+            ...(documentedModels?.["video.generate"]?.includes(id)
+              ? ["multimodal_to_video"]
               : []),
-            ...(provider.official_first_party_model_ids?.["video.edit"]?.includes(id)
-              ? ["VideoEditing"]
+            ...(documentedModels?.["video.edit"]?.includes(id)
+              ? ["video_editing"]
               : []),
-            ...(provider.official_first_party_model_ids?.["video.extend"]?.includes(id)
-              ? ["VideoExtension"]
+            ...(documentedModels?.["video.extend"]?.includes(id)
+              ? ["video_extension"]
               : []),
           ],
           domain: id.includes("seedream")
@@ -367,30 +367,30 @@ function discoveryFixture(
           architecture: {
             input_modalities: openrouterVideoCatalog.data.some((model) => model.id === id)
               ? ["text", "image"]
-              : provider.official_first_party_model_ids?.["audio.asr"]?.includes(id)
+              : documentedModels?.["audio.asr"]?.includes(id)
               ? ["audio"]
-              : provider.official_first_party_model_ids?.["audio.music"]?.includes(id) ||
-                  provider.official_first_party_model_ids?.["image.img2img"]?.includes(id) ||
-                  provider.official_first_party_model_ids?.["vision.ocr"]?.includes(id) ||
-                  provider.official_first_party_model_ids?.["vision.caption"]?.includes(id)
+              : documentedModels?.["audio.music"]?.includes(id) ||
+                  documentedModels?.["image.img2img"]?.includes(id) ||
+                  documentedModels?.["vision.ocr"]?.includes(id) ||
+                  documentedModels?.["vision.caption"]?.includes(id)
               ? ["text", "image"]
               : ["text"],
             output_modalities: id === "typesafe/jev-1.13" ? ["decisions"] : openrouterVideoCatalog.data.some((model) => model.id === id)
               ? ["video"]
               : id.startsWith("cohere/rerank-")
               ? ["rerank"]
-              : provider.official_first_party_model_ids?.["embedding.text"]?.includes(id)
+              : documentedModels?.["embedding.text"]?.includes(id)
               ? ["embeddings"]
-              : provider.official_first_party_model_ids?.["audio.tts"]?.includes(id)
+              : documentedModels?.["audio.tts"]?.includes(id)
               ? ["speech"]
-              : provider.official_first_party_model_ids?.["audio.asr"]?.includes(id)
+              : documentedModels?.["audio.asr"]?.includes(id)
               ? ["transcription"]
-              : provider.official_first_party_model_ids?.["audio.music"]?.includes(id)
+              : documentedModels?.["audio.music"]?.includes(id)
               ? ["text", "audio"]
-              : provider.official_first_party_model_ids?.["video.generate"]?.includes(id)
+              : documentedModels?.["video.generate"]?.includes(id)
               ? ["video"]
-              : provider.official_first_party_model_ids?.["image.txt2img"]?.includes(id) ||
-                  provider.official_first_party_model_ids?.["image.img2img"]?.includes(id)
+              : documentedModels?.["image.txt2img"]?.includes(id) ||
+                  documentedModels?.["image.img2img"]?.includes(id)
               ? ["image"]
               : ["text"],
           },
@@ -1572,8 +1572,8 @@ export function createT15MockHandler(
         if (body.max_output_tokens !== 2048) {
           validationErrors.push("Doubao Seed derived vision requests require max_output_tokens=2048");
         }
-        if (reasoning?.effort !== "minimal") {
-          validationErrors.push("Doubao Seed derived vision requests require reasoning.effort=minimal");
+        if (!["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(String(reasoning?.effort))) {
+          validationErrors.push("Doubao Seed reasoning.effort must use an official reasoning level");
         }
       }
       requests.push({

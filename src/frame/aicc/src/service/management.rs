@@ -48,12 +48,44 @@ impl AiccHandler for AiccService {
         })
     }
 
+    async fn handle_audio_voice_create(
+        &self,
+        request: buckyos_api::AudioVoiceCreateRequest,
+        ctx: RPCContext,
+    ) -> Result<buckyos_api::AudioVoiceCreateResponse, RPCErrors> {
+        let caller = self.authorize_opened(&ctx, "read", RESOURCE_INFO).await?;
+        self.voice_port()?.voice_create(&caller, request).await
+    }
+
+    async fn handle_audio_voice_list(
+        &self,
+        _request: buckyos_api::AudioVoiceListRequest,
+        ctx: RPCContext,
+    ) -> Result<buckyos_api::AudioVoiceListResponse, RPCErrors> {
+        let caller = self.authorize_opened(&ctx, "read", RESOURCE_INFO).await?;
+        self.voice_port()?.voice_list(&caller).await
+    }
+
+    async fn handle_audio_voice_delete(
+        &self,
+        request: buckyos_api::AudioVoiceDeleteRequest,
+        ctx: RPCContext,
+    ) -> Result<buckyos_api::AudioVoiceDeleteResponse, RPCErrors> {
+        let caller = self.authorize_opened(&ctx, "read", RESOURCE_INFO).await?;
+        self.voice_port()?
+            .voice_delete(&caller, &request.voice_ref)
+            .await
+    }
+
     async fn handle_route_resolve(
         &self,
         request: RouteResolveRequest,
         ctx: RPCContext,
     ) -> Result<RouteResolveResponse, RPCErrors> {
         let caller = self.authorize_opened(&ctx, "read", RESOURCE_INFO).await?;
+        if caller.is_external() {
+            return Err(external_refused("route.resolve"));
+        }
         let inference = self.inference.as_ref().ok_or_else(|| {
             inference_error(
                 AiccErrorCode::InternalError,
@@ -171,6 +203,12 @@ impl AiccHandler for AiccService {
         AudioSpeechRecognitionRequest,
         AudioSpeechRecognitionResponse,
         AudioSpeechRecognition
+    );
+    typed_inference_handler!(
+        handle_audio_caption,
+        AudioCaptionRequest,
+        AudioCaptionResponse,
+        AudioCaption
     );
     typed_inference_handler!(
         handle_audio_music,
@@ -302,7 +340,7 @@ impl AiccHandler for AiccService {
                         }
                     }
                 }
-                let routing = settings.session_config.get_or_insert_with(Default::default);
+                let routing = settings.routing.get_or_insert_with(Default::default);
                 if let Some(provider_weights) = provider_weights {
                     routing.provider_weights = provider_weights;
                 }
@@ -355,28 +393,133 @@ impl AiccHandler for AiccService {
         })
     }
 
-    async fn handle_quota_rpc(
+    async fn handle_usecase_rpc(
         &self,
         method: &str,
         params: Value,
         ctx: RPCContext,
     ) -> Result<Value, RPCErrors> {
+        let caller = self.authorize_opened(&ctx, "read", RESOURCE_INFO).await?;
+        if caller.is_external() {
+            return Err(external_refused("the usecase table"));
+        }
+        let inference = self.inference.as_ref().ok_or_else(|| {
+            inference_error(
+                AiccErrorCode::InternalError,
+                "inference runtime is unavailable",
+            )
+        })?;
+        if method == buckyos_api::routing_methods::ROUTING_USECASE_SET {
+            let request: buckyos_api::RoutingUsecaseSetRequest =
+                serde_json::from_value(params.clone()).map_err(|error| {
+                    RPCErrors::ParseRequestError(format!("{method}: {error}"))
+                })?;
+            let target = super::inference::UsecaseTarget::parse(&request.target)?;
+            let zone = matches!(target, super::inference::UsecaseTarget::Zone);
+            let profile = request.profile.is_some()
+                || request.clear.contains(&buckyos_api::UsecaseField::Profile);
+            if profile && !zone {
+                return Err(invalid_request(
+                    "only the zone target sets a usecase's scheduler profile",
+                ));
+            }
+            let route = buckyos_api::AiccUsecaseRoute {
+                model: request.model.clone(),
+                on_unavailable: request.on_unavailable.clone(),
+                enabled: request.enabled,
+            };
+            inference
+                .validate_usecase_route(&caller, zone, &request.usecase, &route)
+                .await?;
+            if zone {
+                let caller = self.authorize(&ctx, "write", RESOURCE_SETTINGS).await?;
+                if profile {
+                    inference.validate_usecase_profile(&request).await?;
+                }
+                let usecase = request.usecase.clone();
+                let snapshot = self
+                    .mutate_settings(&caller, Some(request.revision), move |settings| {
+                        super::inference::apply_zone_usecase_set(
+                            settings.routing.get_or_insert_with(Default::default),
+                            &request,
+                        );
+                        Ok(())
+                    })
+                    .await?;
+                self.events.record(
+                    AiccEventLevel::Info,
+                    events::EVENT_USECASE_UPDATED,
+                    format!("usecase {usecase} changed in the Zone default"),
+                    json!({ "usecase": usecase, "settings_revision": snapshot.settings_revision }),
+                );
+                return serde_json::to_value(buckyos_api::RoutingUsecaseSetResponse {
+                    ok: true,
+                    revision: snapshot.settings_revision,
+                })
+                .map_err(to_rpc_error);
+            }
+        }
+        inference.usecase_rpc(&caller, method, params).await
+    }
+
+    async fn handle_policy_rpc(
+        &self,
+        method: &str,
+        params: Value,
+        ctx: RPCContext,
+    ) -> Result<Value, RPCErrors> {
+        use buckyos_api::policy_methods as methods;
         let caller = match method {
-            buckyos_api::quota_methods::QUERY => {
+            methods::POLICY_STATUS
+            | methods::POLICY_CATALOG_LIST
+            | methods::POLICY_EFFECTIVE
+            | methods::PRICE_GET
+            | methods::CREDIT_ACCOUNT_GET
+            | methods::CREDIT_LEDGER_LIST => {
                 self.authorize_opened(&ctx, "read", RESOURCE_INFO).await?
             }
-            buckyos_api::quota_methods::ACCOUNT_RECHARGE
-            | buckyos_api::quota_methods::RECHARGE_GET
-            | buckyos_api::quota_methods::VISIBILITY_GET
-            | buckyos_api::quota_methods::VISIBILITY_UPDATE
-            | buckyos_api::quota_methods::VISIBILITY_PREVIEW => {
-                self.authorize(&ctx, "write", RESOURCE_SETTINGS).await?
+            methods::CREDIT_RECHARGE
+            | methods::CREDIT_RECHARGE_GET
+            | methods::CREDIT_ADJUST
+            | methods::CREDIT_EXPORT
+            | methods::CREDIT_IMPORT => {
+                self.authorize(&ctx, "write", buckyos_api::AICC_CREDIT_RECHARGE_RESOURCE)
+                    .await?
             }
+            methods::PRICE_UPDATE => self.authorize(&ctx, "write", RESOURCE_SETTINGS).await?,
             _ => self.authorize(&ctx, "read", RESOURCE_INFO).await?,
         };
+        if caller.is_external()
+            && !matches!(method, methods::POLICY_STATUS | methods::CREDIT_ACCOUNT_GET)
+        {
+            return Err(external_refused(method));
+        }
         let snapshot = self.runtime.capture().await?;
-        self.quota
+        self.policy
             .handle(&caller, method, params, &admin_inventory(&snapshot))
+            .await
+    }
+
+    async fn handle_api_token_rpc(
+        &self,
+        method: &str,
+        params: Value,
+        ctx: RPCContext,
+    ) -> Result<Value, RPCErrors> {
+        let caller = self.authorize_opened(&ctx, "read", RESOURCE_INFO).await?;
+        if caller.is_external() {
+            return Err(external_refused("API key management"));
+        }
+        // Only assigning a policy during issuance needs to check visible model names.
+        let inventory = if method == buckyos_api::api_token_methods::API_TOKEN_CREATE
+            && params.get("policy_id").is_some_and(|id| !id.is_null())
+        {
+            admin_inventory(&self.runtime.capture().await?)
+        } else {
+            crate::policy::Inventory::default()
+        };
+        self.policy
+            .handle_api_token(&caller, method, params, &inventory)
             .await
     }
 
@@ -387,6 +530,14 @@ impl AiccHandler for AiccService {
     ) -> Result<QueryUsageResponse, RPCErrors> {
         let caller = self.authorize(&ctx, "read", RESOURCE_INFO).await?;
         let manages = caller.is_admin();
+        if !manages
+            && (request.group_by.contains(&buckyos_api::UsageQueryGroup::UserGroup)
+                || !request.filters.user_groups.is_empty())
+        {
+            return Err(RPCErrors::NoPermission(
+                "only an administrator may query usage by user group".to_string(),
+            ));
+        }
         if request.zone_wide {
             if !manages {
                 return Err(RPCErrors::NoPermission(
@@ -458,13 +609,31 @@ impl AiccHandler for AiccService {
         Ok(self.runtime.capture().await?.protocol_adapters)
     }
 
+    async fn handle_probe_provider(
+        &self,
+        request: ProviderProbeRequest,
+        ctx: RPCContext,
+    ) -> Result<ProviderProbeResponse, RPCErrors> {
+        self.authorize(&ctx, "write", RESOURCE_SETTINGS).await?;
+        self.validator.probe(request).await
+    }
+
     async fn handle_validate_provider(
         &self,
         request: ProviderValidateRequest,
         ctx: RPCContext,
     ) -> Result<ProviderValidateResponse, RPCErrors> {
-        self.authorize(&ctx, "write", RESOURCE_SETTINGS).await?;
-        self.validator.validate(request).await
+        let caller = self.authorize(&ctx, "write", RESOURCE_SETTINGS).await?;
+        let (mut response, inventory) = self.validator.validate_with_inventory(request).await?;
+        if let (Some(inventory), Some(inference)) = (inventory, self.inference.as_ref()) {
+            match inference.coverage_preview(&caller, &inventory).await {
+                Ok(coverage) => response.usecase_coverage = coverage,
+                Err(error) => response
+                    .warnings
+                    .push(format!("usecase coverage could not be computed: {error}")),
+            }
+        }
+        Ok(response)
     }
 
     async fn handle_add_provider(
@@ -481,7 +650,7 @@ impl AiccHandler for AiccService {
         }
         let name = request.provider_instance_name.clone();
         let mutation_name = name.clone();
-        let provider = provider_from_add(request, validation.resolved_protocol_adapter_id)?;
+        let provider = provider_from_add(request)?;
         let snapshot = self
             .mutate_settings(&caller, None, move |settings| {
                 if settings
@@ -511,6 +680,9 @@ impl AiccHandler for AiccService {
         ctx: RPCContext,
     ) -> Result<ProviderListResponse, RPCErrors> {
         let caller = self.authorize_opened(&ctx, "read", RESOURCE_INFO).await?;
+        if caller.is_external() {
+            return Err(external_refused("provider.list"));
+        }
         let snapshot = self.runtime.capture().await?;
         let manages = caller.is_admin() || matches!(caller.principal, CallerPrincipal::System { .. });
         if request.view == Some(buckyos_api::AiccListView::Manage) {
@@ -538,7 +710,7 @@ impl AiccHandler for AiccService {
                         .get(&provider.provider_instance_name)
                         .map(|models| {
                             models
-                                .iter()
+                                .keys()
                                 .filter(|model| access.allows_model(model))
                                 .count() as u64
                         })
@@ -606,21 +778,33 @@ impl AiccHandler for AiccService {
             .find(|provider| provider.provider_instance_name == request.provider_instance_name)
             .cloned()
             .ok_or_else(|| RPCErrors::ReasonError("provider instance was not found".into()))?;
+        let previous_faulty = candidate.marked_faulty;
+        let only_fault_mark = request.marked_faulty.is_some()
+            && ProviderUpdateRequest {
+                marked_faulty: None,
+                ..request.clone()
+            } == ProviderUpdateRequest::new(
+                request.provider_instance_name.clone(),
+                request.settings_revision,
+            );
         apply_provider_update(&mut candidate, request.clone());
         SettingsDocument::new(
             current.document.revision.saturating_add(1),
             AiccSettings {
                 providers: vec![candidate.clone()],
-                session_config: None,
+                routing: None,
                 public_named_object_base_url: current
                     .document
                     .settings
                     .public_named_object_base_url
                     .clone(),
+                max_call_resource_bytes: current.document.settings.max_call_resource_bytes,
             },
         )
         .map_err(to_rpc_error)?;
-        if candidate.enabled {
+        // Marking a Provider faulty changes no connection setting, so it is
+        // not validated again (a faulty Provider would fail validation).
+        if candidate.enabled && !only_fault_mark {
             let validation = self
                 .validator
                 .validate(validate_settings_provider(&candidate))
@@ -634,6 +818,7 @@ impl AiccHandler for AiccService {
         let name = request.provider_instance_name.clone();
         let mutation_name = name.clone();
         let expected = request.settings_revision;
+        let marked_faulty = candidate.marked_faulty;
         let snapshot = self
             .mutate_settings(&caller, Some(expected), move |settings| {
                 let provider = settings
@@ -647,6 +832,34 @@ impl AiccHandler for AiccService {
                 Ok(())
             })
             .await?;
+        if !only_fault_mark {
+            if let Some(inference) = &self.inference {
+                inference.provider_changed(&name);
+            }
+        }
+        if marked_faulty != previous_faulty {
+            let (kind, message) = if marked_faulty {
+                (
+                    events::EVENT_PROVIDER_MARKED_FAULTY,
+                    format!("{name} was marked faulty: its usecases use their unavailable policy"),
+                )
+            } else {
+                (
+                    events::EVENT_PROVIDER_FAULT_CLEARED,
+                    format!("{name} is no longer marked faulty"),
+                )
+            };
+            self.events.record(
+                if marked_faulty {
+                    AiccEventLevel::Warning
+                } else {
+                    AiccEventLevel::Info
+                },
+                kind,
+                message,
+                json!({ "provider_instance_name": name, "settings_revision": snapshot.settings_revision }),
+            );
+        }
         let provider = snapshot
             .providers
             .iter()
@@ -686,7 +899,7 @@ impl AiccHandler for AiccService {
                 settings
                     .providers
                     .retain(|provider| provider.provider_instance_name != name);
-                if let Some(routing) = settings.session_config.as_mut() {
+                if let Some(routing) = settings.routing.as_mut() {
                     routing.provider_weights.remove(&name);
                 }
                 Ok(())
@@ -732,7 +945,18 @@ impl AiccHandler for AiccService {
     ) -> Result<Value, RPCErrors> {
         let caller = self.authorize_opened(&ctx, "read", RESOURCE_INFO).await?;
         let snapshot = self.runtime.capture().await?;
-        let access = self.access(&caller, &snapshot).await?;
+        let mut access = self.access(&caller, &snapshot).await?;
+        if caller.is_external() {
+            access = without_chained_models(access, &snapshot);
+        }
+        let prices = self
+            .policy
+            .model_prices(&caller, &admin_inventory(&snapshot))
+            .await?;
+        if request.view == Some(buckyos_api::AiccListView::Provider) {
+            return serde_json::to_value(provider_view(&snapshot, &access, &prices))
+                .map_err(to_rpc_error);
+        }
         let mut models = snapshot.models;
         if request.view == Some(buckyos_api::AiccListView::Manage) {
             if !(caller.is_admin() || matches!(caller.principal, CallerPrincipal::System { .. })) {
@@ -744,80 +968,147 @@ impl AiccHandler for AiccService {
         } else if access.is_restricted() {
             filter_models_value(&mut models, &access);
         }
+        attach_credit_prices(&mut models, &prices);
         Ok(models)
     }
 
-    async fn handle_driver_metadata_update_get(
+    async fn handle_metadata_feed_status(
         &self,
         ctx: RPCContext,
-    ) -> Result<DriverMetadataUpdateView, RPCErrors> {
+    ) -> Result<MetadataFeedStatus, RPCErrors> {
         self.authorize(&ctx, "read", RESOURCE_INFO).await?;
-        self.metadata.get().await
+        self.metadata.status().await
     }
 
-    async fn handle_driver_metadata_update_set(
+    async fn handle_metadata_feed_check_now(
         &self,
-        request: DriverMetadataUpdateSetReq,
         ctx: RPCContext,
-    ) -> Result<DriverMetadataUpdateSetResponse, RPCErrors> {
-        let caller = self.authorize(&ctx, "write", RESOURCE_SETTINGS).await?;
-        let _guard = self.settings_mutation.lock().await;
-        let current = self.settings.load(&caller.token).await?;
-        let next_revision = current.document.revision.saturating_add(1);
-        let candidate =
-            SettingsDocument::new(next_revision, current.document.settings.as_ref().clone())
-                .map_err(to_rpc_error)?;
-        let prepared = self.runtime.prepare_settings(candidate).await?;
-        if prepared.expected_revision() != current.document.revision
-            || prepared.settings_revision() != next_revision
-        {
-            prepared.discard().await;
-            return Err(RPCErrors::ReasonError(
-                "runtime settings revision changed while preparing metadata update".to_string(),
-            ));
-        }
-        let response = match self
-            .metadata
-            .set(&caller.token, current.document.revision, request)
-            .await
-        {
-            Ok(response) => response,
-            Err(error) => {
-                prepared.discard().await;
-                return Err(error);
-            }
-        };
-        let snapshot = prepared.publish().await?;
-        if snapshot.settings_revision != response.settings_revision {
-            return Err(RPCErrors::ReasonError(
-                "metadata update runtime revision does not match persistence".to_string(),
-            ));
-        }
-        Ok(response)
+    ) -> Result<MetadataFeedCheckNowResponse, RPCErrors> {
+        self.authorize(&ctx, "write", RESOURCE_SETTINGS).await?;
+        self.metadata.check_now().await
+    }
+
+    async fn handle_metadata_items_list(
+        &self,
+        ctx: RPCContext,
+    ) -> Result<MetadataItemsListResponse, RPCErrors> {
+        self.authorize(&ctx, "read", RESOURCE_INFO).await?;
+        self.metadata.items().await
     }
 }
 
-/// Each model of a management `models.list` says whether the caller may use it.
-fn mark_model_access(models: &mut Value, access: &crate::visibility::Access) {
+/// An external caller never sees a model this AICC gets from another AICC.
+fn without_chained_models(
+    access: crate::policy::Access,
+    snapshot: &RuntimeAdminSnapshot,
+) -> crate::policy::Access {
+    let chained = snapshot
+        .providers
+        .iter()
+        .filter(|provider| provider.provider_profile_id == ZONE_AICC_PROVIDER_PROFILE_ID)
+        .map(|provider| provider.provider_instance_name.clone())
+        .collect::<BTreeSet<_>>();
+    access.without_providers(&chained, &admin_inventory(snapshot))
+}
+
+/// What another AICC lists as this one's models: the exact models the
+/// caller may use (visible and priced or free), with its Credit price.
+fn provider_view(
+    snapshot: &RuntimeAdminSnapshot,
+    access: &crate::policy::Access,
+    prices: &BTreeMap<String, buckyos_api::ModelCreditPrice>,
+) -> buckyos_api::AiccProviderView {
+    let models = snapshot
+        .provider_view
+        .iter()
+        .filter(|model| model.provider_profile_id != ZONE_AICC_PROVIDER_PROFILE_ID)
+        .filter(|model| access.usable_model(&model.exact_model))
+        .filter_map(|model| {
+            Some(buckyos_api::AiccProviderViewModel {
+                exact_model: model.exact_model.clone(),
+                provider_instance_name: model.provider_instance_name.clone(),
+                provider_model_id: model.provider_model_id.clone(),
+                variant: model.variant.clone(),
+                model_driver_id: model.model_driver_id.clone(),
+                origin_model_id: model.origin_model_id.clone(),
+                api_types: model.api_types.clone(),
+                operations: model.operations.clone(),
+                capabilities: model.capabilities.clone(),
+                canonical_fields: model.canonical_fields.clone(),
+                video: model
+                    .capabilities
+                    .get(crate::video::VIDEO_CONTRACT_CAPABILITY)
+                    .cloned(),
+                credit_price: prices.get(&model.exact_model)?.clone(),
+                availability: if model.available {
+                    buckyos_api::AiccProviderViewAvailability::Available
+                } else {
+                    buckyos_api::AiccProviderViewAvailability::Unavailable
+                },
+            })
+        })
+        .collect::<Vec<_>>();
+    let digest = Sha256::digest(serde_json::to_vec(&models).unwrap_or_default());
+    buckyos_api::AiccProviderView {
+        contract_version: buckyos_api::AICC_CONTRACT_VERSION,
+        revision: digest[..16].iter().map(|byte| format!("{byte:02x}")).collect(),
+        models,
+    }
+}
+
+/// Each model carries the caller's Credit price ("free", priced, or
+/// "unpriced": not usable for a caller who pays).
+fn attach_credit_prices(
+    models: &mut Value,
+    prices: &BTreeMap<String, buckyos_api::ModelCreditPrice>,
+) {
     for model in models
         .get_mut("models")
         .and_then(Value::as_array_mut)
         .into_iter()
         .flatten()
     {
-        let accessible = model
+        let price = model
             .get("exact_model")
             .and_then(Value::as_str)
-            .is_some_and(|exact_model| access.allows_model(exact_model));
+            .and_then(|exact_model| prices.get(exact_model))
+            .and_then(|price| serde_json::to_value(price).ok());
+        if let (Some(model), Some(price)) = (model.as_object_mut(), price) {
+            model.insert("credit_price".to_string(), price);
+        }
+    }
+}
+
+/// Each model of a management `models.list` says whether the caller may see
+/// (`accessible`) and call (`usable`) it.
+fn mark_model_access(models: &mut Value, access: &crate::policy::Access) {
+    for model in models
+        .get_mut("models")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        let exact_model = model
+            .get("exact_model")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         if let Some(model) = model.as_object_mut() {
-            model.insert("accessible".to_string(), Value::Bool(accessible));
+            model.insert(
+                "accessible".to_string(),
+                Value::Bool(access.allows_model(&exact_model)),
+            );
+            model.insert(
+                "usable".to_string(),
+                Value::Bool(access.usable_model(&exact_model)),
+            );
         }
     }
 }
 
 /// Keep only what the caller may use: exact models, their catalog Provider
 /// entries and logical items pointing at them (§3.4, filtered server-side).
-fn filter_models_value(models: &mut Value, access: &crate::visibility::Access) {
+fn filter_models_value(models: &mut Value, access: &crate::policy::Access) {
     let allowed = |value: &Value| {
         value
             .as_str()
@@ -863,5 +1154,16 @@ fn filter_models_value(models: &mut Value, access: &crate::visibility::Access) {
                 });
             }
         }
+    }
+}
+
+impl AiccService {
+    fn voice_port(&self) -> Result<&Arc<dyn InferencePort>, RPCErrors> {
+        self.inference.as_ref().ok_or_else(|| {
+            inference_error(
+                AiccErrorCode::InternalError,
+                "inference runtime is unavailable",
+            )
+        })
     }
 }

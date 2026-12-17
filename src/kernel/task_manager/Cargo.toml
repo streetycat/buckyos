@@ -1,10 +1,13 @@
 [package]
+license-file.workspace = true
+license.workspace = true
 name = "task_manager"
 version.workspace = true
 edition = "2021"
 authors = ["BuckyOS DAO","@alexsunxl","@waterflier"]
 
 [dependencies]
+buckyos-sqlite-schema = { workspace = true, features = ["sqlx"] }
 async-trait = { workspace = true }
 tokio = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }

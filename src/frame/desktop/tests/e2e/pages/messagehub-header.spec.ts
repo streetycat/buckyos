@@ -1,12 +1,16 @@
 import { expect, test, type Page } from '@playwright/test'
 
 /**
- * The entity list's title bar: edit on the left, the signed-in user with the
- * unread total (or the sync status) in the middle, + and ⋮ menus on the right.
+ * The entity list's title bar on the desktop layout: edit on the left, the signed-in user with the
+ * unread total (or the sync status) in the middle, + and ⋮ menus on the right. On a phone the host's
+ * one title row takes its place (proposals/mobile-app-frame/TODO.md T4.2).
  */
 
 declare global {
-  interface Window { __messageHubMock: import('../../../src/app/messagehub/mock/store').MessageHubMockStore }
+  interface Window {
+    __messageHubMock: import('../../../src/app/messagehub/mock/store').MessageHubMockStore
+    __mockZoneLink: { setDown(down: boolean): void }
+  }
 }
 
 const SELF = 'did:buckyos:user:self'
@@ -17,9 +21,21 @@ const ALICE = 'did:buckyos:person:alice'
 async function openHub(page: Page, phone = false) {
   await page.route('https://upload.wikimedia.org/**', route => route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600"/>' }))
   await page.goto('/messagehub')
-  // On a phone the most recent conversation opens first.
-  if (phone) await page.getByRole('button', { name: 'Back to conversation list', exact: true }).click()
-  await expect(page.getByTestId('hub-create-menu')).toBeVisible()
+  if (!phone) {
+    await expect(page.getByTestId('hub-create-menu')).toBeVisible()
+    return
+  }
+  // On a phone the most recent conversation opens first; the title row's Back leads to the list.
+  await page.getByTestId('mobile-header-back').click()
+  await expect(page.getByTestId('mobile-header-title')).toHaveText('Messages')
+}
+
+const header = (page: Page) => page.getByTestId('mobile-app-header')
+const appMenu = (page: Page) => page.getByRole('menu', { name: 'App menu' })
+async function openAppMenu(page: Page) {
+  await page.getByTestId('mobile-header-more').click()
+  await expect(appMenu(page)).toBeVisible()
+  return appMenu(page)
 }
 
 const unreadTotal = (page: Page) => page.evaluate(context => window.__messageHubMock.entities(context).reduce((total, entity) => total + (entity.isMuted ? 0 : entity.unreadCount), 0), OWN)
@@ -29,30 +45,156 @@ test('the title shows the signed-in user and the unread total; a long name is cu
   await page.addInitScript(name => {
     window.localStorage.setItem('buckyos.mock.control-panel.v1', JSON.stringify({ account: { user_id: 'alice', user_name: name, user_type: 'admin', did: 'did:bns:alice' } }))
   }, longName)
-  await page.setViewportSize({ width: 375, height: 760 })
-  await openHub(page, true)
+  await page.setViewportSize({ width: 1280, height: 760 })
+  await openHub(page)
   const name = page.getByTestId('hub-identity-name')
   await expect(name).toHaveText(longName)
   await expect(name).toHaveAttribute('title', longName)
   expect(await name.evaluate(element => getComputedStyle(element).textOverflow)).toBe('ellipsis')
   expect(await name.evaluate(element => element.scrollWidth > element.clientWidth)).toBe(true)
   await expect(page.getByTestId('hub-unread-total')).toHaveText(String(await unreadTotal(page)))
+  const pane = (await page.getByTestId('entity-list-header').boundingBox())!
   for (const id of ['entity-list-edit', 'hub-identity', 'hub-create-menu', 'hub-more-menu']) {
     const box = await page.getByTestId(id).boundingBox()
-    expect(box && box.x >= 0 && box.x + box.width <= 375).toBe(true)
+    expect(box && box.x >= pane.x - 8 && box.x + box.width <= pane.x + pane.width + 8).toBe(true)
   }
-  await page.screenshot({ path: 'test-results/messagehub-header-375.png' })
+  await expect(header(page)).toHaveCount(0)
 })
 
-test('the sync status takes the identity\'s place while offline or reconnecting', async ({ page, context }) => {
+test.describe('on a phone', () => {
+  test.use({ viewport: { width: 375, height: 812 }, hasTouch: true })
+
+  test('the list page has one title row: Messages, the unread count, search, the filters in the title\'s menu and the menu', async ({ page }) => {
+    await openHub(page, true)
+    await expect(header(page)).toHaveCount(1)
+    await expect(header(page)).toHaveAttribute('data-kind', 'immersive')
+    // No title bar of the list's own inside the page.
+    for (const id of ['entity-list-header', 'entity-filters', 'hub-create-menu', 'hub-more-menu', 'entity-list-edit', 'hub-identity']) await expect(page.getByTestId(id)).toHaveCount(0)
+    await expect(page.getByTestId('standalone-messagehub').getByRole('banner')).toHaveCount(1)
+    await expect(page.getByTestId('mobile-header-avatar')).toBeVisible()
+    await expect(page.getByTestId('mobile-header-back')).toHaveCount(0)
+    await expect(page.getByTestId('mobile-header-subtitle')).toHaveText(`${await unreadTotal(page)} unread`)
+    // No row of tabs: the categories are picked from the title's menu.
+    await expect(page.getByTestId('mobile-header-tabs')).toHaveCount(0)
+    const title = page.getByTestId('mobile-header-title-button')
+    // The list runs under the floating row: its scroller starts at the top of the screen and keeps its first row clear of the row.
+    const scroller = page.getByTestId('entity-list-scroller')
+    expect(Math.round((await scroller.boundingBox())!.y)).toBe(0)
+    const rowBottom = (await header(page).boundingBox())!
+    const first = (await scroller.getByRole('button').first().boundingBox())!
+    expect(first.y).toBeGreaterThanOrEqual(rowBottom.y + rowBottom.height)
+    await page.screenshot({ path: 'test-results/messagehub-header-phone-list.png' })
+
+    await title.click()
+    const categories = page.getByRole('menu')
+    await expect(categories.getByRole('menuitem')).toHaveText(['All', 'Unread', 'People', 'Agents', 'Groups', 'Requests'])
+    await expect(categories.getByRole('menuitem', { name: 'All' })).toHaveClass(/Mui-selected/)
+    await categories.getByRole('menuitem', { name: 'Agents' }).click()
+    await expect(page.getByTestId('mobile-header-title')).toHaveText('Agents')
+    await expect(page.getByRole('button', { name: /^CodeAssistant/ })).toBeVisible()
+    await expect(page.getByRole('button', { name: /^Alice Chen/ })).toHaveCount(0)
+    await title.click()
+    await expect(page.getByRole('menu').getByRole('menuitem', { name: 'Agents' })).toHaveClass(/Mui-selected/)
+    await page.getByRole('menu').getByRole('menuitem', { name: 'All' }).click()
+    await expect(page.getByTestId('mobile-header-title')).toHaveText('Messages')
+
+    await page.getByTestId('mobile-header-search-button').click()
+    await page.getByTestId('mobile-header-search').getByRole('searchbox').fill('alice')
+    await expect(page.getByRole('button', { name: /^Alice Chen/ })).toBeVisible()
+    await expect(page.getByRole('button', { name: /^CodeAssistant/ })).toHaveCount(0)
+    await page.getByTestId('mobile-header-search').getByRole('button', { name: 'Cancel' }).click()
+    await expect(page.getByRole('button', { name: /^CodeAssistant/ })).toBeVisible()
+
+    const menu = await openAppMenu(page)
+    await expect(menu.getByRole('menuitem')).toHaveText(['Edit chats', 'New chat', 'New group', 'Join group', 'Mark all as read', 'Media settings'])
+    await menu.getByRole('menuitem', { name: 'Mark all as read' }).click()
+    await expect(page.getByTestId('mobile-header-subtitle')).toHaveCount(0)
+    expect(await unreadTotal(page)).toBe(0)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+  })
+
+  test('edit mode is in the menu; its title counts the picks and Back leaves it', async ({ page }) => {
+    await openHub(page, true)
+    await (await openAppMenu(page)).getByRole('menuitem', { name: 'Edit chats' }).click()
+    await expect(page.getByTestId('mobile-header-title')).toHaveText('Select chats')
+    await expect(page.getByTestId('mobile-header-back')).toBeVisible()
+    await page.getByTestId('entity-select-row').filter({ hasNot: page.locator(':disabled') }).first().click()
+    await expect(page.getByTestId('mobile-header-title')).toHaveText('1 selected')
+    await expect(page.getByTestId('entity-edit-actions')).toBeVisible()
+    await page.getByTestId('mobile-header-back').click()
+    await expect(page.getByTestId('entity-select-row')).toHaveCount(0)
+    await expect(page.getByTestId('mobile-header-title')).toHaveText('Messages')
+    await expect(page.getByTestId('mobile-header-avatar')).toBeVisible()
+  })
+
+  test('the sync status takes the unread count\'s place in the subtitle', async ({ page }) => {
+    await openHub(page, true)
+    await page.evaluate(() => window.__messageHubMock.configure({ sync: 'connecting' }))
+    await expect(page.getByTestId('mobile-header-subtitle')).toHaveText('Connecting…')
+    await page.evaluate(() => window.__messageHubMock.configure({ sync: 'online' }))
+    await expect(page.getByTestId('mobile-header-subtitle')).toHaveText(/\d+ unread/)
+  })
+
+  test('a conversation has Back, the session list button, the peer\'s name and its menu in the one title row', async ({ page }) => {
+    await page.goto(`/messagehub?entityId=${encodeURIComponent(CODER)}`)
+    await expect(page.getByTestId('conversation-history')).toBeVisible()
+    await expect(header(page)).toHaveCount(1)
+    await expect(page.getByTestId('mobile-header-back')).toBeVisible()
+    await expect(page.getByTestId('mobile-header-avatar')).toHaveCount(0)
+    await expect(page.getByTestId('mobile-header-title')).toHaveText('CodeAssistant')
+    await expect(page.getByTestId('mobile-header-subtitle')).toHaveText('Auth Module Refactor')
+    // The conversation's own header is gone.
+    for (const name of ['Sessions', 'Back to conversation list', 'Session menu', 'Entity details: CodeAssistant']) await expect(page.getByRole('button', { name, exact: true })).toHaveCount(0)
+    await expect(page.getByTestId('session-menu')).toHaveCount(0)
+    // The history runs under the row (its glass shows it through); its first row starts below it.
+    const row = (await header(page).boundingBox())!
+    expect((await page.getByTestId('conversation-history').boundingBox())!.y).toBeLessThan(row.y + 1)
+    expect((await page.getByTestId('floating-top').boundingBox())!.height).toBeGreaterThanOrEqual(row.y + row.height - 1)
+    // One capsule on each side (Back and the list share one), the title between them.
+    await expect(page.getByTestId('mobile-header-lead').getByRole('button')).toHaveCount(2)
+    await expect(page.getByTestId('mobile-header-capsule').getByTestId('mobile-header-search-button')).toBeVisible()
+    const [lead, title, capsule] = await Promise.all(['mobile-header-lead', 'mobile-header-title-block', 'mobile-header-capsule'].map(async id => (await page.getByTestId(id).boundingBox())!))
+    expect(title.x).toBeGreaterThanOrEqual(lead.x + lead.width + 7)
+    expect(title.x + title.width).toBeLessThanOrEqual(capsule.x - 7)
+    await page.screenshot({ path: 'test-results/messagehub-header-phone-conversation.png' })
+
+    const list = page.getByTestId('mobile-header-list')
+    await expect(list).toHaveAttribute('aria-pressed', 'false')
+    await list.click()
+    await expect(page.getByTestId('session-sidebar')).toBeVisible()
+    await expect(list).toHaveAttribute('aria-pressed', 'true')
+    await list.click()
+    await expect(page.getByTestId('session-sidebar')).toHaveCount(0)
+
+    const menu = await openAppMenu(page)
+    await expect(menu.getByRole('menuitem')).toHaveText(['Agent panel', 'Edit info', 'Mute', 'Clear history'])
+    await menu.getByRole('menuitem', { name: 'Agent panel' }).click()
+    await expect(page.getByTestId('agent-panel')).toBeVisible()
+    await expect(page.getByTestId('mobile-header-list')).toHaveCount(0)
+    await page.getByTestId('mobile-header-back').click()
+    await expect(page.getByTestId('agent-panel')).toHaveCount(0)
+    await expect(page.getByTestId('mobile-header-list')).toBeVisible()
+
+    // Back leaves the session list first, then the conversation.
+    await list.click()
+    await page.getByTestId('mobile-header-back').click()
+    await expect(page.getByTestId('session-sidebar')).toHaveCount(0)
+    await expect(page.getByTestId('conversation-history')).toBeVisible()
+    await page.getByTestId('mobile-header-back').click()
+    await expect(page.getByTestId('mobile-header-title')).toHaveText('Messages')
+    await expect(page.getByTestId('conversation-history')).toHaveCount(0)
+  })
+})
+
+test('the sync status takes the identity\'s place while the Zone is out of reach or reconnecting', async ({ page }) => {
   await openHub(page)
   const status = page.getByTestId('hub-sync-status')
   await expect(status).toHaveCount(0)
-  await context.setOffline(true)
-  await expect(status).toHaveText('Waiting for network…')
+  await page.evaluate(() => window.__mockZoneLink.setDown(true))
+  await expect(status).toHaveText('Zone unreachable', { timeout: 10_000 })
   await expect(page.getByTestId('hub-identity-name')).toHaveCount(0)
-  await expect(page.getByRole('status').filter({ hasText: 'Waiting for network…' })).toHaveCount(1)
-  await context.setOffline(false)
+  await expect(page.getByRole('status').filter({ hasText: 'Zone unreachable' })).toHaveCount(1)
+  await page.evaluate(() => window.__mockZoneLink.setDown(false))
   await expect(status).toHaveCount(0)
   await page.evaluate(() => window.__messageHubMock.configure({ sync: 'connecting' }))
   await expect(status).toHaveText('Connecting…')
@@ -60,12 +202,24 @@ test('the sync status takes the identity\'s place while offline or reconnecting'
   await expect(page.getByTestId('hub-identity-name')).toBeVisible()
 })
 
+test('without any network the Zone still answers: nothing says offline and everything can be marked read', async ({ page, context }) => {
+  await openHub(page)
+  await context.setOffline(true)
+  expect(await page.evaluate(() => navigator.onLine)).toBe(false)
+  await page.waitForTimeout(6_500)
+  await expect(page.getByTestId('hub-sync-status')).toHaveCount(0)
+  await expect(page.getByTestId('hub-unread-total')).toBeVisible()
+  await page.getByTestId('hub-more-menu').click()
+  await page.getByTestId('mark-all-read').click()
+  await expect(page.getByTestId('hub-unread-total')).toHaveCount(0)
+})
+
 test('+ holds the new entries and ⋮ the rest; Escape closes a menu back to its button', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   await openHub(page)
   await page.getByTestId('hub-create-menu').click()
   const create = page.getByRole('menu', { name: 'New' })
-  await expect(create.getByRole('menuitem')).toHaveText(['New Session', 'New group', 'Join group'])
+  await expect(create.getByRole('menuitem')).toHaveText(['New chat', 'New group', 'Join group'])
   await page.keyboard.press('Escape')
   await expect(create).toHaveCount(0)
   await expect(page.getByTestId('hub-create-menu')).toBeFocused()
@@ -78,8 +232,8 @@ test('+ holds the new entries and ⋮ the rest; Escape closes a menu back to its
   await page.getByRole('button', { name: 'Expand list' }).click()
   await expect(page.getByTestId('entity-list-header')).toBeVisible()
   await page.getByTestId('hub-create-menu').click()
-  await page.getByRole('menuitem', { name: 'New Session', exact: true }).click()
-  await expect(page.getByRole('dialog')).toBeVisible()
+  await page.getByRole('menuitem', { name: 'New chat', exact: true }).click()
+  await expect(page.getByRole('dialog', { name: 'New chat' })).toBeVisible()
 })
 
 test('mark all as read clears every badge and persists, including muted and archived chats; new messages become unread', async ({ page }) => {

@@ -5,19 +5,24 @@
 pub mod api;
 pub mod audience;
 pub mod auth;
+pub mod backup_checklist;
 pub mod comments;
 pub mod contacts;
 pub mod db;
 pub mod delivery;
 pub mod directory;
+pub mod drafts;
 pub mod error;
 pub mod evaluation;
 pub mod feedback;
+pub mod garden;
 pub mod host;
 pub mod http;
 pub mod ingress;
 pub mod interact;
 pub mod media_ref;
+pub mod mentions;
+pub mod notify;
 pub mod obj_provider;
 pub mod objects;
 pub mod projection;
@@ -25,11 +30,14 @@ pub mod protocol;
 pub mod publish;
 pub mod pull;
 pub mod resources;
+pub mod rules;
+pub mod scan;
 pub mod selection;
 pub mod settings;
 pub mod sign;
 pub mod sources;
 pub mod standalone;
+pub mod standalone_hub;
 pub mod spider;
 pub mod stream;
 pub mod users;
@@ -135,6 +143,8 @@ pub struct Station {
     pub db: Db,
     pub signer: Signer,
     pub directory: Arc<dyn Directory>,
+    /// Reads from and deliveries to other zones, as this station's owner (跨Zone登录断言契约).
+    pub cross_zone: Arc<buckyos_api::CrossZoneClient>,
     pub contacts: CachedContacts,
     pub store: Arc<Storage>,
     pub http: reqwest::Client,
@@ -143,9 +153,13 @@ pub struct Station {
     versions: Mutex<BTreeMap<&'static str, u64>>,
     /// The zone-level service holding this station (zone feed, the other users).
     host: OnceLock<Weak<crate::host::Host>>,
+    /// System Notify of the zone; none standalone (notifications are then dropped).
+    notifier: OnceLock<Arc<dyn crate::notify::Notifier>>,
+    /// The model the AI Thread wizard drafts with; falls back to `model`.
+    wizard_model: OnceLock<Arc<dyn ModelClient>>,
 }
 
-pub const DOMAINS: &[&str] = &["reading", "candidates", "published", "comments", "saved", "sources", "prefs", "profile", "evaluation"];
+pub const DOMAINS: &[&str] = &["reading", "candidates", "published", "comments", "saved", "sources", "prefs", "profile", "evaluation", "drafts", "mentions"];
 
 impl Station {
     pub fn new(
@@ -153,6 +167,7 @@ impl Station {
         db: Db,
         signer: Signer,
         directory: Arc<dyn Directory>,
+        cross_zone: Arc<buckyos_api::CrossZoneClient>,
         contacts: CachedContacts,
         store: Arc<Storage>,
         model: Option<Arc<dyn ModelClient>>,
@@ -168,6 +183,7 @@ impl Station {
             db,
             signer,
             directory,
+            cross_zone,
             contacts,
             store,
             http,
@@ -175,6 +191,8 @@ impl Station {
             wake: Wakers::default(),
             versions: Mutex::new(DOMAINS.iter().map(|d| (*d, 0)).collect()),
             host: OnceLock::new(),
+            notifier: OnceLock::new(),
+            wizard_model: OnceLock::new(),
         })
     }
 
@@ -193,6 +211,46 @@ impl Station {
 
     pub fn host(&self) -> Option<Arc<crate::host::Host>> {
         self.host.get().and_then(Weak::upgrade)
+    }
+
+    pub fn set_notifier(&self, notifier: Arc<dyn crate::notify::Notifier>) {
+        let _ = self.notifier.set(notifier);
+    }
+
+    pub fn set_wizard_model(&self, model: Arc<dyn ModelClient>) {
+        let _ = self.wizard_model.set(model);
+    }
+
+    pub fn wizard_model(&self) -> Option<Arc<dyn ModelClient>> {
+        self.wizard_model.get().cloned().or_else(|| self.model.clone())
+    }
+
+    /// Tells the user something through System Notify; without one (standalone) or for an
+    /// Agent's home (not a zone user) nothing happens.
+    pub async fn notify(&self, title: &str, message: &str, key: &str) {
+        self.notify_event(title, message, key, None, "/homestation".into()).await;
+    }
+
+    async fn notify_event(&self, title: &str, message: &str, key: &str, event: Option<&str>, link: String) {
+        let Some(notifier) = self.notifier.get().filter(|_| self.cfg.agent.is_none()) else { return };
+        let mut req = buckyos_api::NotifySendReq::notice(&self.cfg.user, title, message, format!("{key}:{}", self.cfg.user));
+        req.level = match event {
+            Some("home.follow" | "home.unfollow") => Some(buckyos_api::NotifyLevel::Quiet),
+            Some(_) => Some(buckyos_api::NotifyLevel::Timely),
+            None => None,
+        };
+        req.source = Some(buckyos_api::NotifySource {
+            event_type: event.map(str::to_string), link: Some(link), ..Default::default()
+        });
+        for attempt in 0..3 {
+            match notifier.notify(req.clone()).await {
+                Ok(()) => return,
+                Err(error) => log::warn!("notification {key} for {} not sent: {error}", self.cfg.user),
+            }
+            if attempt < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(200 << attempt)).await;
+            }
+        }
     }
 
     /// Change counters the UI polls to revalidate its lists.
@@ -232,6 +290,9 @@ impl Station {
         }
         if let Err(e) = self.reconcile_following().await {
             log::warn!("following tag reconciliation failed: {e}");
+        }
+        if let Err(e) = self.reconcile_public_provision().await {
+            log::warn!("public provision reconciliation failed: {e}");
         }
         loop {
             if let Err(e) = self.purge_behavior().await {

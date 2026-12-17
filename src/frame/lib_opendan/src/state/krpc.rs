@@ -8,7 +8,7 @@
 //! side; nothing is stored here.
 //!
 //! Only non-driver operations travel: reads and signed writes (`register`,
-//! `post_input`, `notebook_append`, `decide`). What a driver writes under
+//! `post_input`, `decide`). What a driver writes under
 //! its lease (`report_state`, `perception.append`, cursors, artifact
 //! versions) and the Agent-level locks depend on flock and stay with the
 //! processes that see the AgentRoot.
@@ -22,6 +22,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::error::{OpenDanError, Result};
+use crate::goal_jobs::{GoalJob, JobPut, JobRequest, JobRun, JobView};
 use crate::lock::{Acquire, Lease};
 use crate::protocol::*;
 
@@ -87,6 +88,9 @@ pub fn error_from_wire(text: &str) -> OpenDanError {
         "session_id_conflict" => OpenDanError::SessionIdConflict(detail("session id conflict: ")),
         "artifact" => OpenDanError::Artifact(detail("artifact error: ")),
         "goal_conflict" => OpenDanError::GoalConflict(detail("goal conflict: ")),
+        "workspace_unavailable" => OpenDanError::WorkspaceUnavailable(
+            detail("workspace unavailable: ").trim_end_matches("; retry later").to_string(),
+        ),
         "goal_budget_exhausted" => {
             OpenDanError::GoalBudgetExhausted(detail("goal budget exhausted: "))
         }
@@ -114,7 +118,7 @@ pub fn is_write(method: &str) -> bool {
             | "sessions.register"
             | "sessions.post_input"
             | "sessions.verify"
-            | "cognition.notebook_append"
+            | "sessions.delete"
             | "artifacts.decide"
             | "workspaces.create"
             | "workspaces.import"
@@ -127,17 +131,26 @@ pub fn is_write(method: &str) -> bool {
             | "runtimes.register"
             | "runtimes.update"
             | "runtimes.check"
+            | "runtimes.check_commands"
             | "runtimes.unregister"
+            | "runtimes.note_usage"
             | "goals.create"
             | "goals.revise"
             | "goals.set_status"
             | "goals.reopen"
             | "goals.restart"
+            | "goals.delete"
+            | "goals.set_check"
+            | "goals.job_put"
+            | "goals.job_run"
+            | "goals.job_set_enabled"
+            | "goals.job_rollback"
+            | "goals.job_delete"
             | "notify.send"
             | "notify.cancel"
             | "notify.answer"
-            | "skills.install"
-            | "skills.remove"
+            | "skills.note_frozen"
+            | "skills.revise"
     )
 }
 
@@ -203,6 +216,10 @@ pub async fn serve_call(
             Err(e) => Err(e),
         },
         "sessions.verify" => agent.sessions().verify().await.and_then(out),
+        "sessions.delete" => match arg::<String>(params, "sid") {
+            Ok(sid) => agent.sessions().delete(&sid).await.map(|deleted| serde_json::json!({ "deleted": deleted })),
+            Err(e) => Err(e),
+        },
         "sessions.post_input" => {
             match (arg::<String>(params, "sid"), arg::<PostedInput>(params, "input")) {
                 (Ok(sid), Ok(mut input)) => {
@@ -236,13 +253,17 @@ pub async fn serve_call(
             Ok(sid) => agent.perception().last_seq(&sid).await.and_then(out),
             Err(e) => Err(e),
         },
-        "cognition.recall_hints" => match arg::<RecallQuery>(params, "query") {
-            Ok(q) => agent.cognition().recall_hints(&q).await.and_then(out),
-            Err(e) => Err(e),
+        // As the session's own identity (its configuration binds it).
+        "cognition.query" => match (
+            arg::<String>(params, "session"),
+            arg::<crate::memory::MemoryQuery>(params, "query"),
+        ) {
+            (Ok(sid), Ok(q)) => agent.cognition().query(&sid, &q).await.and_then(out),
+            (Err(e), _) | (_, Err(e)) => Err(e),
         },
-        "cognition.notebook_append" => match arg::<NotebookNote>(params, "note") {
-            Ok(n) => agent.cognition().notebook_append(&n, who).await.and_then(out),
-            Err(e) => Err(e),
+        "cognition.read" => match (arg::<String>(params, "session"), arg::<String>(params, "reference")) {
+            (Ok(sid), Ok(r)) => agent.cognition().read(&sid, &r).await.and_then(out),
+            (Err(e), _) | (_, Err(e)) => Err(e),
         },
         "artifacts.head" => match arg::<String>(params, "aid") {
             Ok(aid) => agent.artifacts().head(&aid).await.and_then(out),
@@ -326,8 +347,23 @@ pub async fn serve_call(
             Ok(id) => agent.runtimes().check(&id).await.and_then(out),
             Err(e) => Err(e),
         },
+        "runtimes.check_commands" => match (arg::<String>(params, "runtime_id"), arg::<Vec<String>>(params, "commands")) {
+            (Ok(id), Ok(commands)) => {
+                let full = params.get("full").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                agent.runtimes().check_commands(&id, &commands, full).await.and_then(out)
+            }
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        },
+        "runtimes.ext_tools" => match arg::<String>(params, "runtime_id") {
+            Ok(id) => agent.runtimes().ext_tools(&id).await.and_then(out),
+            Err(e) => Err(e),
+        },
         "runtimes.unregister" => match (arg::<String>(params, "runtime_id"), arg::<u64>(params, "expected_revision")) {
             (Ok(id), Ok(revision)) => agent.runtimes().unregister(&id, revision, who).await.and_then(out),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        },
+        "runtimes.note_usage" => match (arg::<String>(params, "runtime_id"), arg::<RuntimeUsageEvent>(params, "event")) {
+            (Ok(id), Ok(event)) => agent.runtimes().note_usage(&id, &event).await.and_then(out),
             (Err(e), _) | (_, Err(e)) => Err(e),
         },
         "workspaces.set_runtime_available" => match (arg::<String>(params, "runtime_id"), arg::<bool>(params, "available")) {
@@ -349,20 +385,18 @@ pub async fn serve_call(
             Ok(kind) => agent.behaviors().skills(kind).await.and_then(out),
             Err(e) => Err(e),
         },
-        "skills.install" => match (
-            arg::<crate::skills::SkillPackage>(params, "package"),
-            arg::<Option<bool>>(params, "replace"),
-        ) {
-            (Ok(pkg), Ok(replace)) => agent
-                .behaviors()
-                .install_skills(&pkg, replace.unwrap_or(false), who)
-                .await
-                .and_then(out),
+        "skills.note_frozen" => match (arg::<Vec<String>>(params, "names"), arg::<String>(params, "session_id")) {
+            (Ok(names), Ok(sid)) => agent.behaviors().note_skills_frozen(&names, &sid).await.and_then(out),
             (Err(e), _) | (_, Err(e)) => Err(e),
         },
-        "skills.remove" => match (arg::<SkillKind>(params, "kind"), arg::<String>(params, "name")) {
-            (Ok(kind), Ok(name)) => agent.behaviors().remove_skill(kind, &name, who).await.and_then(out),
-            (Err(e), _) | (_, Err(e)) => Err(e),
+        "skills.revise" => match (
+            arg::<SkillKind>(params, "kind"),
+            arg::<String>(params, "name"),
+            arg::<String>(params, "text"),
+            arg::<String>(params, "reason"),
+        ) {
+            (Ok(kind), Ok(name), Ok(text), Ok(reason)) => agent.behaviors().revise_skill(kind, &name, &text, &reason, who).await.and_then(out),
+            (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => Err(e),
         },
         "goals.list" => agent.goals().list().await.and_then(out),
         "goals.get" => match arg::<String>(params, "goal_id") {
@@ -421,6 +455,32 @@ pub async fn serve_call(
             (Ok(id), Ok(req), Ok(c)) => agent.goals().restart(&id, &req, &c).await.and_then(out),
             (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
         },
+        "goals.delete" => match (arg::<String>(params, "goal_id"), goal_caller(who, params)) {
+            (Ok(id), Ok(c)) => agent.goals().delete(&id, &c).await.and_then(out),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        },
+        "goals.set_check" => match (
+            arg::<String>(params, "goal_id"),
+            arg::<GoalCheckChange>(params, "request"),
+            goal_caller(who, params),
+        ) {
+            (Ok(id), Ok(req), Ok(c)) => agent.goals().set_check(&id, &req, &c).await.and_then(out),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+        },
+        "goals.check_script" => match (arg::<String>(params, "goal_id"), arg::<Option<u64>>(params, "version")) {
+            (Ok(id), Ok(v)) => agent.goals().check_script(&id, v).await.and_then(out),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        },
+        "memory.status" => match agent.agent_root() {
+            Some(root) => {
+                let full = arg::<Option<bool>>(params, "full").ok().flatten().unwrap_or(false);
+                crate::host::maintenance::memory_status(root, full)
+                    .await
+                    .map_err(|e| OpenDanError::Other(format!("memory status: {e}")))
+                    .and_then(out)
+            }
+            None => Err(OpenDanError::InvalidArgument("memory.status needs the AgentRoot".into())),
+        },
         "goals.state" => match arg::<String>(params, "goal_id") {
             Ok(id) => agent.goals().state(&id).await.and_then(out),
             Err(e) => Err(e),
@@ -440,6 +500,47 @@ pub async fn serve_call(
             Ok(id) => agent.goals().schedule(&id).await.and_then(out),
             Err(e) => Err(e),
         },
+        "goals.stats" => match (arg::<String>(params, "goal_id"), arg::<Option<usize>>(params, "periods")) {
+            (Ok(id), Ok(n)) => agent
+                .goals()
+                .stats(&id, n.unwrap_or(crate::goal_stats::STATS_PERIODS))
+                .await
+                .and_then(out),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        },
+        "goals.jobs" => match arg::<String>(params, "goal_id") {
+            Ok(id) => agent.goals().jobs(&id).await.and_then(out),
+            Err(e) => Err(e),
+        },
+        "goals.job_runs" => match (arg::<String>(params, "goal_id"), arg::<String>(params, "job_id"), arg::<Option<usize>>(params, "limit")) {
+            (Ok(id), Ok(job), Ok(limit)) => agent.goals().job_runs(&id, &job, limit.unwrap_or(20)).await.and_then(out),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+        },
+        "goals.job_log" => match (arg::<String>(params, "goal_id"), arg::<String>(params, "job_id"), arg::<Option<String>>(params, "run_id")) {
+            (Ok(id), Ok(job), Ok(run)) => agent.goals().job_log(&id, &job, run.as_deref()).await.and_then(out),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+        },
+        "goals.job_put" => match (arg::<String>(params, "goal_id"), arg::<JobPut>(params, "request"), goal_caller(who, params)) {
+            (Ok(id), Ok(req), Ok(c)) => agent.goals().job_put(&id, &req, &c).await.and_then(out),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+        },
+        m @ ("goals.job_run" | "goals.job_set_enabled" | "goals.job_rollback" | "goals.job_delete") => {
+            match (arg::<String>(params, "goal_id"), arg::<String>(params, "job_id"), goal_caller(who, params)) {
+                (Ok(id), Ok(job), Ok(c)) => match m {
+                    "goals.job_run" => agent.goals().job_run(&id, &job, &c).await.and_then(out),
+                    "goals.job_set_enabled" => match arg::<bool>(params, "enabled") {
+                        Ok(on) => agent.goals().job_set_enabled(&id, &job, on, &c).await.and_then(out),
+                        Err(e) => Err(e),
+                    },
+                    "goals.job_rollback" => match arg::<Option<u64>>(params, "to") {
+                        Ok(to) => agent.goals().job_rollback(&id, &job, to, &c).await.and_then(out),
+                        Err(e) => Err(e),
+                    },
+                    _ => agent.goals().job_delete(&id, &job, &c).await.and_then(out),
+                },
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+            }
+        }
         m if GOAL_DRIVER_ONLY.contains(&m) => Err(driver_only(m)),
         m if m.starts_with("notify.") => serve_notify(agent, m, params).await,
         _ => return None,
@@ -638,6 +739,10 @@ impl SessionRegistry for KrpcAgentStateClient {
     async fn post_input(&self, sid: &str, input: &PostedInput) -> Result<u64> {
         self.call("sessions.post_input", json!({ "sid": sid, "input": input })).await
     }
+    async fn delete(&self, sid: &str) -> Result<Vec<String>> {
+        let out: Value = self.call("sessions.delete", json!({ "sid": sid })).await?;
+        serde_json::from_value(out["deleted"].clone()).map_err(|e| OpenDanError::Other(format!("sessions.delete: {e}")))
+    }
 }
 
 #[async_trait]
@@ -663,11 +768,11 @@ impl Perception for KrpcAgentStateClient {
 
 #[async_trait]
 impl Cognition for KrpcAgentStateClient {
-    async fn recall_hints(&self, q: &RecallQuery) -> Result<Vec<Hint>> {
-        self.call("cognition.recall_hints", json!({ "query": q })).await
+    async fn query(&self, sid: &str, q: &crate::memory::MemoryQuery) -> Result<crate::memory::QueryResult> {
+        self.call("cognition.query", json!({ "session": sid, "query": q })).await
     }
-    async fn notebook_append(&self, note: &NotebookNote, _who: &str) -> Result<()> {
-        self.call("cognition.notebook_append", json!({ "note": note })).await
+    async fn read(&self, sid: &str, reference: &str) -> Result<crate::memory::MemoryRead> {
+        self.call("cognition.read", json!({ "session": sid, "reference": reference })).await
     }
 }
 
@@ -734,16 +839,14 @@ impl BehaviorCatalog for KrpcAgentStateClient {
     async fn skills(&self, kind: Option<SkillKind>) -> Result<Vec<SkillMeta>> {
         self.call("skills.list", json!({ "kind": kind })).await
     }
-    async fn install_skills(
-        &self,
-        pkg: &crate::skills::SkillPackage,
-        replace: bool,
-        _who: &str,
-    ) -> Result<crate::skills::InstallReport> {
-        self.call("skills.install", json!({ "package": pkg, "replace": replace })).await
+    async fn skills_status(&self) -> Result<serde_json::Value> {
+        self.call("skills.status", json!({})).await
     }
-    async fn remove_skill(&self, kind: SkillKind, name: &str, _who: &str) -> Result<SkillMeta> {
-        self.call("skills.remove", json!({ "kind": kind, "name": name })).await
+    async fn note_skills_frozen(&self, names: &[String], session_id: &str) -> Result<()> {
+        self.call("skills.note_frozen", json!({ "names": names, "session_id": session_id })).await
+    }
+    async fn revise_skill(&self, kind: SkillKind, name: &str, text: &str, reason: &str, _who: &str) -> Result<SkillMeta> {
+        self.call("skills.revise", json!({ "kind": kind, "name": name, "text": text, "reason": reason })).await
     }
 }
 
@@ -871,6 +974,19 @@ impl GoalStore for KrpcAgentStateClient {
         )
         .await
     }
+    async fn delete(&self, goal_id: &str, caller: &GoalCaller) -> Result<GoalDeleted> {
+        self.call("goals.delete", json!({ "goal_id": goal_id, "session": caller.session })).await
+    }
+    async fn set_check(&self, goal_id: &str, req: &GoalCheckChange, caller: &GoalCaller) -> Result<GoalDefinition> {
+        self.call(
+            "goals.set_check",
+            json!({ "goal_id": goal_id, "request": req, "session": caller.session }),
+        )
+        .await
+    }
+    async fn check_script(&self, goal_id: &str, version: Option<u64>) -> Result<Option<String>> {
+        self.call("goals.check_script", json!({ "goal_id": goal_id, "version": version })).await
+    }
     async fn state(&self, goal_id: &str) -> Result<Option<GoalState>> {
         self.call("goals.state", json!({ "goal_id": goal_id })).await
     }
@@ -882,6 +998,41 @@ impl GoalStore for KrpcAgentStateClient {
     }
     async fn schedule(&self, goal_id: &str) -> Result<Option<GoalSchedule>> {
         self.call("goals.schedule", json!({ "goal_id": goal_id })).await
+    }
+    async fn stats(&self, goal_id: &str, periods: usize) -> Result<crate::goal_stats::GoalStats> {
+        self.call("goals.stats", json!({ "goal_id": goal_id, "periods": periods })).await
+    }
+    async fn jobs(&self, goal_id: &str) -> Result<Vec<JobView>> {
+        self.call("goals.jobs", json!({ "goal_id": goal_id })).await
+    }
+    async fn job_runs(&self, goal_id: &str, job_id: &str, limit: usize) -> Result<Vec<JobRun>> {
+        self.call("goals.job_runs", json!({ "goal_id": goal_id, "job_id": job_id, "limit": limit })).await
+    }
+    async fn job_log(&self, goal_id: &str, job_id: &str, run_id: Option<&str>) -> Result<Option<String>> {
+        self.call("goals.job_log", json!({ "goal_id": goal_id, "job_id": job_id, "run_id": run_id })).await
+    }
+    async fn job_usage(&self, _goal_id: &str, _since_ms: u64) -> Result<Vec<UsageRecord>> {
+        // Like the sessions' usage: read where the AgentRoot is.
+        Ok(Vec::new())
+    }
+    async fn job_put(&self, goal_id: &str, req: &JobPut, caller: &GoalCaller) -> Result<GoalJob> {
+        self.call("goals.job_put", json!({ "goal_id": goal_id, "request": req, "session": caller.session })).await
+    }
+    async fn job_run(&self, goal_id: &str, job_id: &str, caller: &GoalCaller) -> Result<JobRequest> {
+        self.call("goals.job_run", json!({ "goal_id": goal_id, "job_id": job_id, "session": caller.session })).await
+    }
+    async fn job_set_enabled(&self, goal_id: &str, job_id: &str, enabled: bool, caller: &GoalCaller) -> Result<GoalJob> {
+        self.call(
+            "goals.job_set_enabled",
+            json!({ "goal_id": goal_id, "job_id": job_id, "enabled": enabled, "session": caller.session }),
+        )
+        .await
+    }
+    async fn job_rollback(&self, goal_id: &str, job_id: &str, to: Option<u64>, caller: &GoalCaller) -> Result<GoalJob> {
+        self.call("goals.job_rollback", json!({ "goal_id": goal_id, "job_id": job_id, "to": to, "session": caller.session })).await
+    }
+    async fn job_delete(&self, goal_id: &str, job_id: &str, caller: &GoalCaller) -> Result<()> {
+        self.call("goals.job_delete", json!({ "goal_id": goal_id, "job_id": job_id, "session": caller.session })).await
     }
     async fn write_state(&self, _lease: &Lease, _state: &GoalState) -> Result<()> {
         Err(driver_only("goals.write_state"))
@@ -923,12 +1074,21 @@ impl RuntimeRegistry for KrpcAgentStateClient {
     async fn check(&self, runtime_id: &str) -> Result<RuntimeRecord> {
         self.call("runtimes.check", json!({ "runtime_id": runtime_id })).await
     }
-    async fn unregister(&self, runtime_id: &str, expected_revision: u64, _who: &str) -> Result<()> {
+    async fn check_commands(&self, runtime_id: &str, commands: &[String], full: bool) -> Result<ToolsCheck> {
+        self.call("runtimes.check_commands", json!({ "runtime_id": runtime_id, "commands": commands, "full": full })).await
+    }
+    async fn ext_tools(&self, runtime_id: &str) -> Result<serde_json::Value> {
+        self.call("runtimes.ext_tools", json!({ "runtime_id": runtime_id })).await
+    }
+    async fn unregister(&self, runtime_id: &str, expected_revision: u64, _who: &str) -> Result<RuntimeRecord> {
         self.call(
             "runtimes.unregister",
             json!({ "runtime_id": runtime_id, "expected_revision": expected_revision }),
         )
         .await
+    }
+    async fn note_usage(&self, runtime_id: &str, event: &RuntimeUsageEvent) -> Result<()> {
+        self.call("runtimes.note_usage", json!({ "runtime_id": runtime_id, "event": event })).await
     }
     async fn ensure_builtin(&self, _builtin: &[RuntimeRegister], _who: &str) -> Result<Vec<RuntimeRecord>> {
         Err(OpenDanError::Forbidden(

@@ -1,4 +1,4 @@
-//! ShareContentMgr inside nfs-server (notepads/share-content-mgr-tech-design-todo.md):
+//! ShareContentMgr inside nfs-server (notepads/done/share-content-mgr-tech-design-todo.md):
 //! snapshot shares of files/folders, `share.<zone>/s/{token}` links, app
 //! handoffs (MessageHub, HomeStation), audit, access statistics and the Public
 //! (`srv/publish`) projection.
@@ -55,14 +55,12 @@ pub struct ShareMgr {
 
 impl ShareMgr {
     pub fn new(db: &FileDb) -> NfsResult<ShareMgr> {
-        let secret = match db.kv_get("share_token_secret")? {
-            Some(hexed) => {
-                let raw = hex::decode(hexed).map_err(|_| internal("bad share_token_secret"))?;
-                raw.try_into().map_err(|_| internal("bad share_token_secret length"))?
-            }
+        use buckyos_api::nfs_filedb::{parse_nfs_kv_key, NFS_KV_SHARE_TOKEN_SECRET};
+        let secret = match db.kv_get(NFS_KV_SHARE_TOKEN_SECRET)? {
+            Some(hexed) => parse_nfs_kv_key(NFS_KV_SHARE_TOKEN_SECRET, &hexed).map_err(internal)?,
             None => {
                 let fresh: [u8; 32] = rand::random();
-                db.kv_set("share_token_secret", &hex::encode(fresh))?;
+                db.kv_set(NFS_KV_SHARE_TOKEN_SECRET, &hex::encode(fresh))?;
                 fresh
             }
         };
@@ -113,6 +111,11 @@ impl ShareMgr {
 
     pub fn token_for(&self, cap_id: &str) -> String {
         B64.encode(self.mac(&self.secret, &[b"share-token", cap_id.as_bytes()]))
+    }
+
+    /// `<base>/s/<token>`: a link share's address, as its owner is shown it.
+    pub fn link(&self, base: &str, cap_id: &str) -> String {
+        format!("{}/s/{}", base.trim_end_matches('/'), self.token_for(cap_id))
     }
 
     pub fn token_hash(token: &str) -> String {

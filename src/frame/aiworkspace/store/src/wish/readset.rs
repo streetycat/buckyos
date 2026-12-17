@@ -74,7 +74,7 @@ impl ReadSet {
 
     /// The configuration of a saved table view that decides which rows and columns it shows.
     pub fn view(&mut self, ctx: &dyn ReadCtx, cell_id: &str) -> WsResult<()> {
-        for key in ["filter", "sorts", "group", "fields", "manual_order", "source_ref"] {
+        for key in ["filter", "sorts", "group", "fields", "row_order", "source_ref"] {
             self.add(ctx, cell_id, Some(json!({ "kind": "doc_key", "key": key })))?;
         }
         Ok(())
@@ -137,6 +137,16 @@ impl ReadSet {
         }
         r
     }
+}
+
+/// The recorded inputs a wish's write is guarded by: all but the data sources (B7-2). A source refreshed while the run ran
+/// does not stop the write; the results record the version they read and read stale at once. Inputs people edit guard it.
+pub fn guarded(ctx: &dyn ReadCtx, inputs: &[Value]) -> Vec<Value> {
+    inputs
+        .iter()
+        .filter(|i| !ctx.entity(i["entity_id"].as_str().unwrap_or("")).ok().flatten().is_some_and(|e| aiworkspace_core::types::has_source(&e) && aiworkspace_core::types::session_feed(&e).is_none()))
+        .cloned()
+        .collect()
 }
 
 /// Commit preconditions guarding exactly the recorded cells (follow inputs only).

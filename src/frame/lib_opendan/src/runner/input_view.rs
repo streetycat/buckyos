@@ -13,7 +13,8 @@
 //! message text.
 
 use buckyos_api::{AiContent, ResourceRef};
-use llm_context::{escape_xml_attr, escape_xml_text, RenderExtensions};
+use agent_tool::prompt_engine::RenderExtensions;
+use agent_tool::{escape_xml_attr, escape_xml_text};
 use ndn_lib::{MsgObjKind, MsgRelType, ObjId, RefRole, RefTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -56,6 +57,18 @@ pub struct AttachmentView {
     #[serde(default)]
     pub path: Option<String>,
     pub role: String,
+    /// Length (`m:ss`) of a voice note: the speaker recorded the message
+    /// instead of typing it (`MsgObject.voice`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    /// The message's text is what speech recognition heard in this voice
+    /// note (`delivery.transcript`), not something the speaker typed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transcribed: bool,
+    /// Why this voice note has no transcript the session could get
+    /// (`delivery.untranscribed`, e.g. `no_speech_model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untranscribed: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -102,6 +115,9 @@ pub struct MessageView {
     /// Material for the request that follows it (`delivery.context`).
     #[serde(default)]
     pub context: bool,
+    /// A request of another member than the owner (`delivery.trigger`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_member: bool,
     #[serde(default)]
     pub machine: Option<Value>,
     #[serde(default)]
@@ -132,6 +148,9 @@ pub struct EventView {
     pub data_ref: Option<String>,
     #[serde(default)]
     pub terminal: bool,
+    /// A task's end: the call whose result handed the work over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
 }
 
 /// One selected input, in consumption order.
@@ -176,6 +195,42 @@ impl InputView {
             };
             v["is_msg"] = Value::Bool(is_msg);
             v["is_event"] = Value::Bool(!is_msg);
+            // What kind of event, for templates (they cannot compare):
+            // a task's end, a timer tick, the runner's correction, a sub
+            // session that ended or asks something, an update of the Todo
+            // this session executes, other.
+            let (task, tick, nudge, child_end, child_asks, todo_update) = match item {
+                InputItem::Event(e) => {
+                    let child = e.source.kind == "session";
+                    (
+                        e.source.kind == "task" && e.subscription_id.is_none(),
+                        e.source.kind == "timer",
+                        e.source.kind == "system" && e.source.id == "runner",
+                        child && e.event == "finished",
+                        child && matches!(e.event.as_str(), "needs_input" | "needs_decision"),
+                        e.source.kind == "todo" && e.event == "updated",
+                    )
+                }
+                InputItem::Msg(_) => (false, false, false, false, false, false),
+            };
+            v["is_task_result"] = Value::Bool(task);
+            v["is_tick"] = Value::Bool(tick);
+            v["is_nudge"] = Value::Bool(nudge);
+            v["is_child_end"] = Value::Bool(child_end);
+            v["is_child_needs_input"] = Value::Bool(child_asks);
+            v["is_todo_update"] = Value::Bool(todo_update);
+            v["is_user_msg"] = Value::Bool(is_msg);
+            if let InputItem::Event(e) = item {
+                if child_end || child_asks {
+                    v["child_sid"] = Value::String(e.source.id.clone());
+                }
+                if todo_update {
+                    v["todo_id"] = Value::String(e.source.id.clone());
+                }
+            }
+            v["is_other_event"] = Value::Bool(
+                !is_msg && !(task || tick || nudge || child_end || child_asks || todo_update),
+            );
             mixed.push(v);
         }
         Self {
@@ -215,6 +270,12 @@ fn is_placeholder_text(text: &str) -> bool {
     )
 }
 
+/// Length of a recording as `m:ss`.
+fn voice_length(ms: u64) -> String {
+    let total = ((ms as f64) / 1000.0).round().max(1.0) as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
 /// `MsgObject` (+ delivery) → the view a template sees. Pure: no download,
 /// no lookup; `attachments[].path` is filled by the host afterwards.
 pub fn message_view(key: &str, at_ms: u64, m: &SessionMsg, agent_did: &str) -> MessageView {
@@ -248,17 +309,37 @@ pub fn message_view(key: &str, at_ms: u64, m: &SessionMsg, agent_did: &str) -> M
         let label = item.label.as_deref().map(str::trim).filter(|s| !s.is_empty());
         attachments.push(AttachmentView {
             index: attachments.len(),
-            media: llm_context::attachment_kind(format, label, uri_hint.as_deref()).to_string(),
+            media: crate::msg_parser::attachment_kind(format, label, uri_hint.as_deref()).to_string(),
             name: label.map(str::to_string),
-            mime: llm_context::attachment_mime(format, label, uri_hint.as_deref()),
+            mime: crate::msg_parser::attachment_mime(format, label, uri_hint.as_deref()),
             obj_id: obj_id.to_string(),
             path: None,
             role: ref_role_name(item.role),
+            voice: None,
+            transcribed: false,
+            untranscribed: None,
         });
     }
     let mut text = msg.content.content.trim().to_string();
     if !attachments.is_empty() && is_placeholder_text(&text) {
         text.clear();
+    }
+    // A voice note is the audio of the message's only attachment, whatever
+    // its container is called (a `.webm` recording has no picture). What the
+    // host heard in it stands where the speaker would have typed.
+    if let ([a], Some((_, ms))) = (attachments.as_mut_slice(), voice_note(msg)) {
+        a.media = "audio".to_string();
+        if let Some(mime) = a.mime.as_mut().filter(|m| m.starts_with("video/")) {
+            *mime = mime.replacen("video/", "audio/", 1);
+        }
+        a.voice = Some(voice_length(ms));
+        let heard = m.delivery.transcript.as_deref().map(str::trim).unwrap_or_default();
+        if text.is_empty() && !heard.is_empty() {
+            text = heard.to_string();
+            a.transcribed = true;
+        } else if text.is_empty() {
+            a.untranscribed = m.delivery.untranscribed.map(|u| u.as_str().to_string());
+        }
     }
     let format = format
         .and_then(|f| serde_json::to_value(f).ok())
@@ -309,6 +390,7 @@ pub fn message_view(key: &str, at_ms: u64, m: &SessionMsg, agent_did: &str) -> M
         relations,
         mentions,
         context: m.delivery.context,
+        by_member: m.delivery.trigger.as_ref().is_some_and(|t| t.member),
         machine: msg
             .content
             .machine
@@ -334,6 +416,7 @@ pub fn event_view(key: &str, ev: &AgentEvent) -> EventView {
         summary: ev.summary.clone(),
         data_ref: ev.data_ref.clone(),
         terminal: ev.terminal,
+        call_id: ev.call_id.clone(),
     }
 }
 
@@ -351,6 +434,7 @@ pub fn pending_event_view(p: &PendingEvent, v: &PendingEventVersion, terminal: b
         summary: v.summary.clone(),
         data_ref: v.data_ref.clone(),
         terminal,
+        call_id: None,
     }
 }
 
@@ -373,6 +457,15 @@ pub fn render_attachment_xml(a: &AttachmentView) -> String {
     if let Some(m) = &a.mime {
         attr(&mut s, "mime", m);
     }
+    if let Some(v) = &a.voice {
+        attr(&mut s, "voice", v);
+    }
+    if a.transcribed {
+        attr(&mut s, "transcribed", "true");
+    }
+    if let Some(why) = &a.untranscribed {
+        attr(&mut s, "untranscribed", why);
+    }
     attr(&mut s, "obj_id", &a.obj_id);
     if let Some(p) = &a.path {
         attr(&mut s, "path", p);
@@ -392,6 +485,24 @@ pub fn render_attachments_xml(list: &[AttachmentView]) -> String {
         .join("\n")
 }
 
+/// `audio`, or `voice message 0:04` for a voice note (`…, transcribed`
+/// when the message's text is what was heard in it, `…, not transcribed:
+/// <why>` when the session cannot get its words either).
+pub(crate) fn media_label(a: &AttachmentView) -> String {
+    match (&a.voice, a.transcribed, a.untranscribed.as_deref()) {
+        (Some(length), true, _) => format!("voice message {length}, transcribed"),
+        (Some(length), false, Some(why)) => {
+            let why = match why {
+                "no_speech_model" => "the Zone has no speech recognition model",
+                other => other,
+            };
+            format!("voice message {length}, not transcribed: {why}")
+        }
+        (Some(length), false, None) => format!("voice message {length}"),
+        (None, ..) => a.media.clone(),
+    }
+}
+
 /// `attachments.list`: one line of plain text, each item with a readable
 /// source (the path when the host resolved one, else the ObjId).
 pub fn render_attachments_list(list: &[AttachmentView]) -> String {
@@ -402,7 +513,7 @@ pub fn render_attachments_list(list: &[AttachmentView]) -> String {
                 Some(p) => format!("path={p}"),
                 None => format!("obj_id={}", a.obj_id),
             };
-            format!("[{}] {} ({}, {})", a.index, name, a.media, source)
+            format!("[{}] {} ({}, {})", a.index, name, media_label(a), source)
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -437,6 +548,9 @@ pub fn render_msg_xml(m: &MessageView) -> String {
     if m.context {
         attr(&mut s, "context", "true");
     }
+    if m.by_member {
+        attr(&mut s, "triggered_by", "member");
+    }
     for r in &m.relations {
         let name = match r.rel.as_str() {
             "reply_to" => "reply_to",
@@ -469,8 +583,24 @@ pub fn render_msg_xml(m: &MessageView) -> String {
     s
 }
 
-/// `event.xml`: the built-in `<event ...>summary</event>` element.
+/// `event.xml`: the built-in `<event ...>summary</event>` element. The end of
+/// a task the session followed is its own block — the task's result as the
+/// model would have got it from the call, never disguised as a tool result
+/// (freeze TODO §3.2.1):
+/// `<<task_result task="…" call_id="…" status="…">>…<</task_result>>`.
 pub fn render_event_xml(e: &EventView) -> String {
+    if e.source.kind == "task" && e.subscription_id.is_none() {
+        let mut s = String::from("<<task_result");
+        attr(&mut s, "task", &e.source.id);
+        if let Some(call) = e.call_id.as_deref().filter(|c| !c.is_empty()) {
+            attr(&mut s, "call_id", call);
+        }
+        attr(&mut s, "status", &e.event);
+        s.push_str(">>\n");
+        s.push_str(e.summary.trim_end());
+        s.push_str("\n<</task_result>>");
+        return s;
+    }
     let mut s = String::from("<event");
     attr(&mut s, "key", &e.key);
     if let Some(sub) = &e.subscription_id {
@@ -542,7 +672,7 @@ pub fn render_msg_markdown(m: &MessageView) -> String {
                 Some(p) => format!("path={p}"),
                 None => format!("obj_id={}", a.obj_id),
             };
-            s.push_str(&format!("- [{}] {} ({}, {})\n", a.index, name, a.media, source));
+            s.push_str(&format!("- [{}] {} ({}, {})\n", a.index, name, media_label(a), source));
         }
     }
     s.trim_end().to_string()
@@ -621,7 +751,9 @@ fn items_of(v: &Value) -> Result<Vec<InputItem>, String> {
 }
 
 /// The named formats libopendan registers for `render_format`. `input.text`
-/// is rendered by the same functions, so both always agree.
+/// is rendered by the same functions, so both always agree. The input view,
+/// a message, an event and an attachment list placed without a format are
+/// shown in their XML / list format.
 pub fn input_formats() -> RenderExtensions {
     RenderExtensions::new()
         .with_format("input.xml", |v| Ok(render_inputs_xml(&items_of(v)?)))
@@ -650,6 +782,12 @@ pub fn input_formats() -> RenderExtensions {
             )?))
         })
         .with_format("todo.summary_xml", render_todo_summary_xml)
+        .with_default_format("input.xml", |v| v.get("hook").is_some() && items_of(v).is_ok())
+        .with_default_format("message.xml", |v| typed::<MessageView>(v, "").is_ok())
+        .with_default_format("event.xml", |v| typed::<EventView>(v, "").is_ok())
+        .with_default_format("attachments.list", |v| {
+            v.as_array().is_some_and(|a| !a.is_empty()) && typed::<Vec<AttachmentView>>(v, "").is_ok()
+        })
 }
 
 /// Image / document blocks injected next to the text (`input.media =
@@ -708,7 +846,92 @@ mod tests {
             obj_id: format!("cyfile:{}", "b2".repeat(32)),
             path: path.map(str::to_string),
             role: "input".into(),
+            voice: None,
+            transcribed: false,
+            untranscribed: None,
         }
+    }
+
+    #[test]
+    fn a_voice_note_is_audio_with_its_length_whatever_its_file_is_called() {
+        let from = parse_did("did:bns:bob").unwrap();
+        let to = parse_did("did:bns:jarvis").unwrap();
+        let mut msg = text_msg(&from, &to, "");
+        let obj_id = ObjId::new(&format!("cyfile:{}", "c3".repeat(32))).unwrap();
+        msg.content.refs.push(ndn_lib::RefItem {
+            role: RefRole::Input,
+            target: RefTarget::DataObj { obj_id: obj_id.clone(), uri_hint: None },
+            label: Some("voice-20261204-101500.webm".into()),
+        });
+        let plain = SessionMsg { msg: msg.clone(), delivery: MsgDelivery::default() };
+        let file = &message_view("k", 1, &plain, "did:bns:jarvis").attachments[0];
+        assert_eq!((file.media.as_str(), file.voice.as_deref()), ("video", None));
+
+        msg.meta.insert("voice".into(), serde_json::json!({"duration_ms": 3600, "waveform": [1, 2]}));
+        let voice = SessionMsg { msg, delivery: MsgDelivery::default() };
+        let view = message_view("k", 1, &voice, "did:bns:jarvis");
+        let a = &view.attachments[0];
+        let obj_id = obj_id.to_string();
+        assert_eq!(a.media, "audio");
+        assert_eq!(a.mime.as_deref(), Some("audio/webm"));
+        assert_eq!(a.voice.as_deref(), Some("0:04"));
+        assert_eq!(
+            render_attachment_xml(a),
+            format!(r#"<attachment index="0" media="audio" name="voice-20261204-101500.webm" mime="audio/webm" voice="0:04" obj_id="{obj_id}"/>"#)
+        );
+        assert_eq!(
+            render_attachments_list(&view.attachments),
+            format!("[0] voice-20261204-101500.webm (voice message 0:04, obj_id={obj_id})")
+        );
+        assert_eq!((view.text.as_str(), a.transcribed), ("", false));
+
+        // What the host heard stands where the speaker would have typed; the
+        // recording stays attached.
+        let mut heard = voice.clone();
+        heard.delivery.transcript = Some(" what is on today \n".into());
+        let view = message_view("k", 1, &heard, "did:bns:jarvis");
+        assert_eq!(view.text, "what is on today");
+        assert!(view.attachments[0].transcribed);
+        assert_eq!(
+            render_msg_xml(&view).lines().skip(1).collect::<Vec<_>>(),
+            vec![
+                "what is on today".to_string(),
+                format!(r#"<attachment index="0" media="audio" name="voice-20261204-101500.webm" mime="audio/webm" voice="0:04" transcribed="true" obj_id="{obj_id}"/>"#),
+                "</msg>".to_string(),
+            ]
+        );
+        assert_eq!(heard.said(), "what is on today");
+
+        // The Zone has no speech recognition model: the session is told so,
+        // and a transcript, when there is one, wins.
+        let mut deaf = voice.clone();
+        deaf.delivery.untranscribed = Some(Untranscribed::NoSpeechModel);
+        let view = message_view("k", 1, &deaf, "did:bns:jarvis");
+        let a = &view.attachments[0];
+        assert_eq!((view.text.as_str(), a.untranscribed.as_deref()), ("", Some("no_speech_model")));
+        assert_eq!(
+            render_attachment_xml(a),
+            format!(r#"<attachment index="0" media="audio" name="voice-20261204-101500.webm" mime="audio/webm" voice="0:04" untranscribed="no_speech_model" obj_id="{obj_id}"/>"#)
+        );
+        assert_eq!(
+            render_attachments_list(&view.attachments),
+            format!("[0] voice-20261204-101500.webm (voice message 0:04, not transcribed: the Zone has no speech recognition model, obj_id={obj_id})")
+        );
+        deaf.delivery.transcript = Some("what is on today".into());
+        let view = message_view("k", 1, &deaf, "did:bns:jarvis");
+        assert_eq!((view.attachments[0].transcribed, view.attachments[0].untranscribed.as_deref()), (true, None));
+
+        // Typed words are the message; a transcript never replaces them, and
+        // it means nothing on a message that is no voice note.
+        let mut typed = heard.clone();
+        typed.msg.content.content = "see the recording".into();
+        let view = message_view("k", 1, &typed, "did:bns:jarvis");
+        assert_eq!((view.text.as_str(), view.attachments[0].transcribed), ("see the recording", false));
+        assert_eq!(typed.said(), "see the recording");
+        let mut file = heard.clone();
+        file.msg.meta.remove("voice");
+        let view = message_view("k", 1, &file, "did:bns:jarvis");
+        assert_eq!((view.text.as_str(), view.attachments[0].transcribed), ("", false));
     }
 
     #[test]

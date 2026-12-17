@@ -27,19 +27,14 @@ export function commandState(command: string, ctx: FileMenuContext): CommandStat
     return available
   }
   if (['copy', 'copy-to', 'copy-other'].includes(command)) {
-    if (!folderOps().supportsCopy) return unsupported(folderOps().copyUnavailableReason ?? 'File content copying is not supported')
+    // Copy only puts the selection on the clipboard (other Apps read it); copying content is the paste's business.
+    if (command !== 'copy' && !folderOps().supportsCopy) return unsupported(folderOps().copyUnavailableReason ?? 'File content copying is not supported')
     if (!ctx.entries.length) return unsupported('Select a file first')
-    if (ctx.entries.some((entry) => !entry.path.startsWith('/'))) return unsupported('This item does not resolve to a local filesystem entity')
+    if (ctx.entries.some((entry) => !entry.path.startsWith('/') && !entry.path.startsWith('device://'))) return unsupported('This item does not resolve to a local filesystem entity')
     if (command === 'copy-other' && !ctx.otherPath) return unsupported('Open a destination in the other pane')
   }
-  if (command === 'paste') {
-    if (!ctx.clipboard) return unsupported('The clipboard is empty')
-    if (ctx.clipboard.mode === 'text') return unsupported('The clipboard contains text. Paste it into a text field.')
-    if (ctx.capabilities.acceptsReferences && ctx.clipboard.mode !== 'references') return unsupported('Use Copy references or Add existing files to add references.')
-    if (!ctx.capabilities.acceptsReferences && ctx.clipboard.mode === 'references') return unsupported('Choose a collection to paste references')
-    if (!ctx.capabilities.acceptsReferences && (!ctx.capabilities.acceptsContent || ctx.searching)) return unsupported('Choose a writable destination folder')
-    if (!ctx.capabilities.acceptsReferences && ctx.clipboard.mode === 'copy' && !folderOps().supportsCopy) return unsupported('File content copying is not supported')
-  }
+  // What the clipboard holds is read on paste (it may come from another App); here only the destination counts.
+  if (command === 'paste' && (ctx.searching || (!ctx.capabilities.acceptsReferences && !ctx.capabilities.acceptsContent))) return unsupported('Choose a writable destination folder')
   if (ctx.busy && ['copy-to', 'copy-other', 'cut', 'paste', 'rename', 'move-to', 'move-other', 'delete', 'remove-from-collection', 'download'].includes(command)) return { state: 'loading', reason: 'Wait for the current operation to finish' }
   if (['rename', 'cut', 'move-to', 'move-other', 'delete'].includes(command)) {
     if (ctx.searching) return unsupported('Open the original location to change this file')
@@ -47,16 +42,25 @@ export function commandState(command: string, ctx: FileMenuContext): CommandStat
     if (ctx.entries.length === 0) return unsupported('Select a file first')
     if (command === 'rename' && ctx.entries.length !== 1) return unsupported('Select one file to rename')
   }
-  if (['upload', 'new-folder'].includes(command) && (!ctx.capabilities.acceptsContent || ctx.searching)) return unsupported('Choose a writable folder')
+  if (['upload', 'new-folder', 'add-mount'].includes(command) && (!ctx.capabilities.acceptsContent || ctx.searching)) return unsupported('Choose a writable folder')
+  if (['unmount', 'reconnect'].includes(command)) {
+    if (ctx.entries.length !== 1 || !ctx.entries[0].mount) return unsupported('Select one mounted folder')
+    if (!ctx.capabilities.acceptsContent) return { state: 'denied', reason: 'This location is read-only' }
+    return available
+  }
   if (command === 'add-existing' && !ctx.capabilities.acceptsReferences) return unsupported('This location does not accept references')
   if (['remove-from-collection', 'remove-broken'].includes(command) && (ctx.capabilities.removal !== 'remove-ref' || ctx.searching)) return unsupported('Select references in a writable collection')
-  const op = command === 'copy-to' || command === 'copy-other' ? 'copy' : command === 'cut' || command === 'move-to' || command === 'move-other' ? 'move' : command
+  if (command === 'copy-image' || command === 'send-copy') {
+    if (ctx.entries.length !== 1 || ctx.entries[0].kind === 'folder') return unsupported('Select one file')
+    if (command === 'send-copy' && ctx.delivery?.sendCopy !== 'ready') return { state: 'loading', reason: 'Preparing a copy' }
+  }
+  const op = command === 'copy-image' || command === 'send-copy' || command === 'import-aiws' ? 'download' : command === 'copy-to' || command === 'copy-other' ? 'copy' : command === 'cut' || command === 'move-to' || command === 'move-other' ? 'move' : command
   if (['rename', 'move', 'delete', 'download', 'share', 'copy'].includes(op)) {
     for (const entry of ctx.entries) {
       const value = entry.operations?.[op as keyof NonNullable<typeof entry.operations>]
       if (value && value !== 'available') return { state: value, reason: value === 'loading' ? 'Permissions are loading' : value === 'denied' ? 'You do not have permission for this action' : 'This item does not support this action' }
     }
   }
-  if (ctx.items.some((item) => item.ref?.broken || item.entry.link?.broken) && ['copy', 'copy-to', 'copy-other', 'open', 'preview-new-window', 'download', 'cut', 'rename', 'move-to'].includes(command)) return unsupported('The original file is unavailable')
+  if (ctx.items.some((item) => item.ref?.broken || item.entry.link?.broken) && ['copy', 'copy-to', 'copy-other', 'open', 'preview-new-window', 'download', 'copy-image', 'send-copy', 'import-aiws', 'cut', 'rename', 'move-to'].includes(command)) return unsupported('The original file is unavailable')
   return available
 }

@@ -4,7 +4,7 @@
 // buckets (`--bucket-specs`, the same as `buckyos_api::aiworkspace_bucket_decls`): the Desktop
 // uploads into it through NDM and reads downloads from its `/bucket/v1` data plane.
 import { execFileSync, spawn } from 'node:child_process'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -25,6 +25,17 @@ if (!binary) {
 if (!existsSync(binary)) throw new Error(`aiworkspace binary not found: ${binary}`)
 
 const root = mkdtempSync(join(tmpdir(), 'aiws-e2e-'))
+const preinstalled = join(root, 'preinstalled')
+mkdirSync(preinstalled)
+const packagePath = process.env.AIWS_E2E_PIKG
+const expectedVersion = process.env.AIWS_E2E_PACKAGE_VERSION
+if (packagePath || expectedVersion) {
+  if (!packagePath || !expectedVersion) throw new Error('Set both AIWS_E2E_PIKG and AIWS_E2E_PACKAGE_VERSION')
+  const packageCopy = join(preinstalled, 'fixture.pikg')
+  copyFileSync(packagePath, packageCopy)
+  const app = JSON.parse(execFileSync('python3', ['-c', 'import sys,zipfile; print(zipfile.ZipFile(sys.argv[1]).read("APPDOC.json").decode())', packageCopy], { encoding: 'utf8' }))
+  if (app.app_type !== 'aiws' || app.version !== expectedVersion) throw new Error(`Expected AIWS package ${expectedVersion}, got ${app.name} ${app.version}`)
+}
 let nfsBinary = process.env.NFS_BIN
 if (!nfsBinary) {
   execFileSync('cargo', ['build', '-p', 'nfs_server'], { cwd: workspace, stdio: 'inherit' })
@@ -33,7 +44,10 @@ if (!nfsBinary) {
 }
 const ndmBase = `http://127.0.0.1:${process.env.AIWS_E2E_NDM_PORT}`
 const store = join(root, 'named-store')
-const exported = join(root, 'files')
+// the Zone's files: `/home/<user>/…` of NFSP is `<zone>/home/<user>/…`, which aiworkspace reads as its `--zone-root` (a
+// mounted directory, a Zone Source)
+const zone = process.env.AIWS_E2E_ZONE ?? join(root, 'zone')
+const exported = join(zone, 'home')
 mkdirSync(exported, { recursive: true })
 const storeConfig = join(root, 'named-store.json')
 writeFileSync(storeConfig, JSON.stringify({ stores: [{ path: store }] }))
@@ -45,15 +59,22 @@ writeFileSync(bucketSpecs, JSON.stringify({
       assets: { kind: 'data', data_policy: 'app_data', scope: 'user' },
       objects: { kind: 'data', data_policy: 'app_data', scope: 'user' },
       exports: { kind: 'data', data_policy: 'temp', scope: 'user', default_ttl_days: 7 },
+      library: { kind: 'data', data_policy: 'app_data', scope: 'user' },
     },
   },
 }))
 const nfs = spawn(nfsBinary, ['--data-dir', join(root, 'nfs'), '--export', `home=${exported}`, '--named-store', store, '--bucket-specs', bucketSpecs, '--listen', `127.0.0.1:${process.env.AIWS_E2E_NDM_PORT}`, '--log-level', 'warn'], { stdio: 'inherit' })
 const auth = join(root, 'tokens.json')
-// a Limited account (restricted session) and an External DID stand for the hybrid SSO visitors (entries.spec.ts)
+// a Limited account (restricted session) and an External DID stand for the hybrid SSO visitors (entries.spec.ts); alice's
+// Agent is the MessageHub mock's own one, which "使用我的 Agent" hands a run to (wish.spec.ts)
 writeFileSync(auth, JSON.stringify({
   tokens: {
     'tok-alice': { principal: 'alice', auth_method: 'password' },
+    'tok-hiker': { principal: 'hiker', did: 'did:bns:hiker', auth_method: 'password' },
+    'tok-foot': { principal: 'foot', did: 'did:bns:foot', auth_method: 'password' },
+    // alice's command line (`buckyos` CLI, app `buckycli`), a Zone administrator: the only caller that installs a .pikg directly (XW6)
+    'tok-alice-cli': { principal: 'alice', app_id: 'app:buckycli@alice', admin: true, auth_method: 'password' },
+    'tok-coder': { principal: 'did:buckyos:agent:codeassistant', class: 'agent', owner: 'alice', app_id: 'codeassistant.test.buckyos.io' },
     'tok-bob': { principal: 'bob', auth_method: 'password' },
     'tok-lim': { principal: 'acme-c1', restricted: true, auth_method: 'password' },
     'tok-ext': { principal: 'did:bns:carol', class: 'external', auth_method: 'did_federation' },
@@ -69,11 +90,19 @@ writeFileSync(wishConfig, JSON.stringify({ provider: { type: 'openai', base_url:
 const env = { ...process.env, AIWS_E2E_LLM_KEY: 'e2e' }
 // a local run whose browser went away is interrupted within seconds (the browser heartbeats at a third of the lease)
 env.AIWS_RUN_LEASE_MS ??= '6000'
+// a session's voice (第四期规划 §7.3.1): any free UDP port on loopback, short segments for the replay specs
+env.AIWS_MEDIA_PORT ??= '0'
+env.AIWS_MEDIA_HOSTS ??= '127.0.0.1'
+env.AIWS_VOICE_SEGMENT_MS ??= '1000'
 delete env.AIWS_FAILPOINT
 // workspace pages live on `aiws-<label>.localhost:<dev server port>` (T4-8): the dev server serves aiws.html there
 const publicBase = process.env.AIWS_E2E_PUBLIC_BASE ? ['--public-base', process.env.AIWS_E2E_PUBLIC_BASE] : []
-const child = spawn(binary, ['--data-dir', join(root, 'data'), '--listen', `127.0.0.1:${port}`, '--auth-file', auth, '--fixture-sources', '--wish-config', wishConfig, '--nfs-server', ndmBase, '--named-store-config', storeConfig, ...publicBase, '--log-level', 'warn'], { stdio: 'inherit', env })
+// The suite builds its production print renderer while this service starts. It is read when a print package is requested.
+const webDir = process.env.AIWS_E2E_WEB ?? resolve(here, '../../dist')
+const web = ['--web', webDir]
+const startService = () => spawn(binary, ['--data-dir', join(root, 'data'), '--listen', `127.0.0.1:${port}`, '--auth-file', auth, '--preinstalled', preinstalled, '--fixture-sources', '--wish-config', wishConfig, '--nfs-server', ndmBase, '--named-store-config', storeConfig, '--zone-root', zone, ...publicBase, ...web, '--log-level', 'warn'], { stdio: 'inherit', env })
 
+let child = startService()
 let stopping = false
 const stop = () => {
   if (stopping) return
@@ -81,8 +110,25 @@ const stop = () => {
   child.kill('SIGKILL')
   nfs.kill('SIGKILL')
   llm.close()
-  try { rmSync(root, { recursive: true, force: true }) } catch { /* best effort */ }
+  try { rmSync(root, { recursive: true, force: true }); rmSync(zone, { recursive: true, force: true }) } catch { /* best effort */ }
 }
-child.on('exit', (code) => { stop(); process.exit(stopping ? 0 : code ?? 1) })
+const exited = code => {
+  if (!stopping) { stop(); process.exit(code || 1) }
+}
+child.on('exit', exited)
+if (process.send) {
+  process.on('disconnect', stop)
+  process.on('message', message => {
+    if (message !== 'restart' || stopping) return
+    child.off('exit', exited)
+    child.once('exit', () => {
+      if (stopping) return
+      child = startService()
+      child.on('exit', exited)
+      process.send('restarted')
+    })
+    child.kill('SIGTERM')
+  })
+}
 for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => { stop(); process.exit(0) })
 process.on('exit', stop)

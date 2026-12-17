@@ -7,7 +7,7 @@ import { useAiwsText } from '../useAiwsText'
 import type { EditEntry } from './edits'
 import type { WorkspaceStore } from './store'
 
-export interface AnnotationMark { entityId: string; payload: AnnotationPayload; anchor: AnchorInfo; envelope: AnnotationRead }
+export interface AnnotationMark { entityId: string; payload: AnnotationPayload; anchor?: AnchorInfo; envelope: AnnotationRead }
 
 export const StoreContext = createContext<WorkspaceStore | null>(null)
 
@@ -148,9 +148,9 @@ export interface WorkspaceUi {
   setActiveAnnotation: (entityId: string | null) => void
   /** Render an embedded Cell (rich text `object_embed`) read-only at `depth`. */
   renderCell: (cellId: string, depth: number) => ReactNode
-  /** The annotations panel shows only those targeting this entity (a note's replies), or all of them. */
   annotationFilter: string | null
-  showAnnotations: (targetId: string | null) => void
+  discussion?: { record?: string; tool?: string; noteIds?: string[] }
+  showAnnotations: (target: string | string[] | null, record?: string, tool?: string) => void
 }
 
 export const WorkspaceUiContext = createContext<WorkspaceUi | null>(null)

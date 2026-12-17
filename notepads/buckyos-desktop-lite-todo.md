@@ -2,19 +2,21 @@
 
 日期：2026-10-25。
 
-状态：**2026-10-26 已实施（未提交）：T0–T4 完成，Linux / Windows 10 / macOS 26 开发安装 DV 通过；T5 中 CI 产物、真实安装包安装、BuckyOSApp 联调、干净机器工具基线未完成，见 §6.4。** 原始清单与验收口径保留在 §1–§5，实施记录见 §6。
+当前验收状态（2026-11-11）：**T5 仍未完成。已用 CI `20261111-040013` 的真实 Windows/macOS amd64 签名包在干净 VM 安装 Lite；两端 CLI 首次激活遇到占位文件冲突，macOS 签名 Deno 执行 JS 崩溃。Windows 绕过占位后 Desktop/SSO、原生 systest、单 Agent 和标准工具基线通过本轮测试。** 新发现与剩余项见 §7，完整记录见 [正式 CI 包验收报告](evidence/desktop-lite-ci/2026-11-11/README.md)。§6 的“未安装真实包/未测干净环境”等是历史记录，不再代表全部现状。
+
+历史状态：**2026-10-26 已实施（未提交）：T0–T4 完成，Linux / Windows 10 / macOS 26 开发安装 DV 通过；T5 中 CI 产物、真实安装包安装、BuckyOSApp 联调、干净机器工具基线未完成，见 §6.4。** 原始清单与验收口径保留在 §1–§5，实施记录见 §6。**2026-10-30：调度器里的产品逻辑已按 [调度器解耦 TODO](done/buckyos-desktop-lite-scheduler-decoupling-todo.md) 撤销**（产品同步、准入、槽位、副本上限、按产品强制 native、`schedule_status`、单 spec 失败隔离）；调度器只保留脚本应用 `need_container` auto（有容器用容器，否则 native）。下文 §3 T1/T3/T4 与 §6.1 表中写到 scheduler 的条目以该文为准。
 
 源码核对基线：`e3aebad51` 加当前工作树改动。当前已有未提交的原生 Agent Service 等实现；接手时先检查 `git status` 和相关源码，保留在途工作，按缺口补齐，不从旧研究报告重新实现一套。
 
 ## 1. 产品范围与约束
 
-本任务恢复 **BuckyOS Desktop Lite**：在没有容器运行环境的电脑上，保留 Desktop、基础系统服务、产品预置的 script host app 和一个原生 Agent，并允许增加 static web app。
+本任务恢复 **BuckyOS Desktop Lite**：在没有容器运行环境的电脑上，保留 Desktop、基础系统服务、产品预置的 script host app 和一个原生 Agent，并允许增加 static web app 和用户自己开发的 Deno script host app。
 
 | 对象 | Lite 的确定行为 |
 | --- | --- |
 | 容器环境 | 安装、激活、运行、停止均不要求 Docker、OrbStack、WSL 或 wslc；也不自动安装、启动或回退到这些环境。电脑即使已安装容器工具，Lite 的能力范围也不改变。 |
 | apploader / script host app | 原生加载产品预置的 script host app。App 自己读取运行配置并处理本地监听地址与端口；不依赖容器端口映射。 |
-| 应用扩展 | 不允许新增 script host app 或 docker app；允许安装、更新、卸载 static web app。预置脚本应用的更新只能沿受控的产品清单进行，不开放任意宿主应用安装。 |
+| 应用扩展 | 拒绝 docker app 和第三方（AppDoc owner 不是安装者本人）的 script host app；允许安装、更新、卸载 static web app（可以声明自己的 `www` 入口，只用 web 路由，以决定 scope 和 `allow_guest`）和用户自己开发的 Deno script host app（靠 Deno 权限隔离，Python 入口拒绝）。预置脚本应用的更新只能沿受控的产品清单进行。 |
 | agentloader / OpenDAN | 在宿主机原生加载 AgentRootFS，运行正式 Agent Service，接入现有身份、消息、状态和工具链。 |
 | Agent 数量 | **整个 Lite 系统最多同时运行一个 Agent，且该 Agent 只有一个服务实例。** 不是每用户一个、每节点一个；同一 Agent 的多个 UI / Work / Goal Session 不计为多个 Agent。 |
 | 完整版 | 通过明确的产品模式区分。完整版原有容器应用和多 Agent 能力继续按其配置运行。 |
@@ -25,8 +27,8 @@
 
 ## 2. 与已有工作的关系
 
-- [无 Docker 可行性研究](buckyos-desktop-without-docker-research.md)、[原研究 TODO](buckyos-desktop-without-docker-todo.md) 用作背景。本文确定的“预置脚本 + 可扩展静态网页 + 单 Agent”取代旧档位中的候选范围，不再把 D2 / 无应用作为最终交付目标。
-- [原生 Agent Service TODO](opendan-native-agent-service-todo.md) 已记录在途实现：复用 `AppRunMode::Native`、`native_agent_node`、`RuntimeType::NativeAgent` 和 `OPENDAN_SERVICE_MODE=native`。这些机制不是 Lite 专属，也不等于 Lite 已实现。
+- [无 Docker 可行性研究](done/buckyos-desktop-without-docker-research.md)、[原研究 TODO](done/buckyos-desktop-without-docker-todo.md) 用作背景。本文确定的“预置脚本 + 可扩展静态网页 + 单 Agent”取代旧档位中的候选范围，不再把 D2 / 无应用作为最终交付目标。
+- [原生 Agent Service TODO](done/opendan-native-agent-service-todo.md) 已记录在途实现：复用 `AppRunMode::Native`、`native_agent_node`、`RuntimeType::NativeAgent` 和 `OPENDAN_SERVICE_MODE=native`。这些机制不是 Lite 专属，也不等于 Lite 已实现。
 - [标准工具与 Session Runtime TODO](opendan-primary-runtime-tools-todo.md) 已有标准工具清单、`opendan install-agent-tools`、宿主工具目录和 Session 上下文。以当前源码清单为准，不照搬旧研究中“所有镜像工具都要带”的建议。
 - macOS 的运行身份和安装启动链依赖 [macOS Desktop 安装与运行 TODO](macos-desktop-install-runtime-todo.md)。Lite 需要该用户会话方案落地，不另设计一套 root 常驻启动链。
 
@@ -62,13 +64,13 @@
 主要入口：[app_installer.rs](../src/frame/control_panel/src/app_installer.rs)、[app_install_planner.rs](../src/frame/control_panel/src/app_install_planner.rs)、[app_install_engine.rs](../src/frame/control_panel/src/app_install_engine.rs)、scheduler 与 AppLoader。
 
 - [x] `apps.inspect` 给出不支持的原因；提交、执行、重试、批量更新和预装再次校验。覆盖 RPC/CLI、本地包和在线包来源，不能只隐藏 UI 按钮。
-- [x] 拒绝不在产品清单内的新 script host app、所有 docker app 及其它未开放的服务执行形态。包同时提供 script/docker/native 变体时，不能通过 runtime fallback 获得宿主执行权限。
+- [x] 拒绝第三方的 script host app（不在产品清单内、AppDoc owner 也不是安装者本人）、所有 docker app 及其它未开放的服务执行形态；用户自己开发的 Deno script host app 放行。包同时提供 script/docker/native 变体时，不能通过 runtime fallback 获得宿主执行权限。
 - [x] 保留真正 static web 的安装、升级、卸载和 Desktop 入口。按解析后的 AppDoc / execution plan 检查，而不是看到一个 `web` 子包就放行；含服务的混合包、静态包升级为脚本/容器服务都必须被拦截。
 - [x] 区分用户应用提交、产品预装与系统构造 Agent App 的内部流程，复用现有 `AppSubmitOrigin` 等来源模型。唯一 Agent 的内部部署有明确许可，不能因为“禁装 App”被一并禁止；内部来源不能被普通 RPC 参数伪造。
 - [x] scheduler 与 node-daemon 复核同一策略；直接写入不支持的 spec、启动本地 `applist.json` 或恢复旧任务时，也不运行额外脚本/容器服务。
 - [x] 保留 `build_static_web_app_host_entry`、`ensure_web_apps_installed` 和部署证据反馈：安装任务完成、网关目录路由、访问、升级内容刷新及卸载清理全部闭环。
 
-完成条件：新增 static web 可用；任何入口的新 script/docker 都在启动前被明确拒绝，既有系统服务和唯一 Agent 不受误伤。
+完成条件：新增 static web 和用户自己的 Deno script app 可用；任何入口的 docker 和第三方 script 都在启动前被明确拒绝，既有系统服务和唯一 Agent 不受误伤。
 
 ### T2 / P0：apploader 原生加载预置 script host app
 
@@ -132,7 +134,7 @@
 | 容器工具已存在 | 相同 Lite 安装在已有容器工具的环境，仍不启用容器或增加产品能力；受控测试记录确认无容器命令被调用。 |
 | 预置脚本 | 一个真实预置 App 读取配置监听实际端口，经网关访问；重启、升级、停止、崩溃恢复与日志可验证。 |
 | 端口错误 | 预先占用配置端口；App 明确失败、状态可诊断，其它服务继续工作；释放端口后按既定重试流程恢复。 |
-| 拒绝扩展 | UI/RPC/CLI、本地/在线包、重试/更新均拒绝新 script/docker 和混合包绕过；无残留运行进程或假成功任务。 |
+| 拒绝扩展 | UI/RPC/CLI、本地/在线包、重试/更新均拒绝 docker、第三方 script 和混合包绕过；无残留运行进程或假成功任务。 |
 | static web | 新增 → 安装完成 → Desktop/网关访问 → 更新看到新内容 → 卸载路由/内容回收；未启动 App 服务进程。 |
 | 原生 Agent | 正式身份登录、RootFS 持久化、MessageHub 对话、host 工具调用及至少一次可验证的产物交付；无 Agent 容器。 |
 | 单 Agent | 两个不同创建/启用请求并发时只允许一个获得运行资格；幂等重试不重复占槽；禁用/删除后正确释放；重启/恢复不出现第二实例。 |
@@ -163,16 +165,16 @@
 
 | 任务 | 落点 | 说明 |
 | --- | --- | --- |
-| T0 产品档位 | `src/product/{full,lite}.json`（受版本管理的产品清单）、`buckyos-api/src/product.rs`（`ProductProfile` / `ProductCapabilities` / `PreinstalledScriptApp` / `admit_app` / `AgentSlot`） | 安装后为 `$BUCKYOS_ROOT/etc/product.json`，由 `make_config.ts --edition full\|lite` 从清单写入；无此文件 = 完整版，文件存在但不合法 = 报错（node_daemon 启动即退出，不默认成完整版）。scheduler boot 写入、每次启动同步到 `system/product`；control-panel / Desktop 读 `system/product`（`system.product.get`），node_daemon 读本机文件 |
+| T0 产品档位 | `src/product/{full,lite}.json`（受版本管理的产品清单）、`buckyos-api/src/product.rs`（`ProductProfile` / `ProductCapabilities` / `PreinstalledScriptApp` / `admit_app` / `AgentSlot`） | 安装后为 `$BUCKYOS_ROOT/etc/product.json`，由 `make_config.ts --edition full\|lite` 从清单写入；无此文件 = 完整版，文件存在但不合法 = 报错（node_daemon 启动即退出，不默认成完整版）。control-panel 每次启动（服务 RPC 之前）同步到 `system/product`（2026-10-30 起；原为 scheduler boot 写入并每次启动同步）；control-panel / Desktop 读 `system/product`（`system.product.get`），node_daemon 读本机文件 |
 | T0 能力 | `ProductCapabilities {container, user_service_apps, static_web_apps, max_running_agents}` | 与设备的 `support_container` 分开。Lite 校验：container=false、user_service_apps=false、max_running_agents=1（只实现了一个槽位） |
 | T0 预置清单 | `src/product/lite.json` `preinstalled_script_apps` | systest：AppDID `did:bns:buckyos-systest.buckyos`、owner `did:bns:buckyos`、version 0.5.1、script 包 `all.script.buckyos-systest.buckyos.bns.did`、Deno、入口 `main.ts`、权限 `--allow-net/read/write/env/run`、服务 `www`、更新来源 `product_release`。许可看 AppDID + owner + 版本 + 包名，且只有产品预装来源（或已部署复核）可装，不看 author 前缀或调用者参数 |
 | T0 激活 | `node_daemon/src/active_server.rs`（`get_product_profile` RPC、`validate_topology_for_product` 在 prepare 与 commit 都校验）、`node_active/active_lib.ts`（向导初始化时取产品档位写 `support_container`）、`make_config.ts`（dev 组重签设备文档）、websdk `provision_activate.ts`（`buckyos provision` 离线激活读 `etc/product.json`） | Lite 激活只能产出 `support_container=false`；客户端传 true 被拒 |
-| T1 准入 | control-panel `product.rs`、`app_install_driver.rs`（inspect / acquire 重建计划按“已部署”语义判定）、`app_installer.rs`（submit 按真实 `AppSubmitOrigin` 判定；`apps.inspect` 按用户来源标注）、`app_install_engine.rs`（UnsupportedTarget 带原因）、scheduler `install_plan_executor.rs`（执行计划前再判） | 分类看整份 AppDoc 的包（`app_execution_forms`），web 子包、目标过滤、runtime fallback 都绕不过；拒绝原因带稳定码 `product_container_app / product_service_app / product_mixed_packages / product_agent_origin / product_preinstalled_version` |
-| T4 调度 | scheduler `system_config_agent.rs`（`app_spec_admission`、Lite 下 `need_container=false`、Agent 副本上限 1、`schedule_status_actions`）、`scheduler.rs`（单 spec 放置失败不再让整轮失败，`New` spec 每轮重试；无候选节点的原因细化）、`app.rs`（预置脚本 / Lite Agent 的 `run_mode = native`） | 不被产品运行的 spec 记为 `Disable`（不新建实例，已有实例停掉），原因写 `services/<spec_id>/schedule_status`（`SpecScheduleStatus`），放置后或 spec 消失后删除 |
+| T1 准入 | control-panel `product.rs`、`app_install_driver.rs`（inspect / acquire 重建计划按“已部署”语义判定）、`app_installer.rs`（submit 按真实 `AppSubmitOrigin` 判定；`apps.inspect` 按用户来源标注）、`app_install_engine.rs`（UnsupportedTarget 带原因）；scheduler `install_plan_executor.rs` 执行计划前再判一次已于 2026-10-30 撤销，任务停在 Inspect | 分类看整份 AppDoc 的包（`app_execution_forms`），web 子包、目标过滤、runtime fallback 都绕不过；拒绝原因带稳定码 `product_container_app / product_service_app / product_mixed_packages / product_agent_origin / product_preinstalled_version` |
+| T4 调度 | **2026-10-30 已撤销**，见调度器解耦 TODO。现状：`system_config_agent.rs` 对带 script 包的非 Agent 应用 `need_container=false`（删除旧 author 白名单），`app.rs` `app_run_mode` 按落点节点 `support_container` 给 container / native，已放置实例不再改写；其它（准入、`Disable`、`schedule_status`、副本上限、失败隔离）都已删除 | 不被产品运行的应用由 control-panel 在 Inspect 拒绝；Lite 节点 `support_container=false`，容器 spec 没有可选节点 |
 | T4 容器入口 | node_daemon `product.rs`、`wslc.rs`（Lite 不探测 wslc）、`paios_images.rs`（Lite 不预载）、`app_loader.rs`（Docker / HostScript / 容器 Agent / 本地 app 在 Lite 一律 `NotSupport`，观察时报 NotExist + `not_supported`）、`node_control.rs`（两仓同步，黑盒停止在 Lite 不碰 docker）、`stop.py`、`rootfs/bin/{stop.py,stop_osx.sh,stop.ps1}`、control-panel `container.action` | Lite 下 node_daemon 自动进入 desktop 模式（`--desktop_daemon` 或 Lite 任一即可），用于当前用户执行器与 owner_agents 种子 |
-| T2 原生脚本 | node_daemon `native_app.rs`（记录、日志、就绪、有界停止、退避）、`app_loader.rs`（`RuntimeType::NativeScript`）、`service_pkg.rs`（`spawn_detached_logged`、`stop_process_tree_bounded`）、`app_mgr.rs`（上报结构化失败） | 选择条件：实例 `run_mode=native` 且有 script 包，且是产品清单中的应用。节点 Deno（`libexec/buckyos-tool/runtime/deno[.exe]`）在安装包目录 `deno run --no-prompt <清单权限> <entry>`；`DENO_DIR` 在 `data/cache/<owner>/<app>/deno`；env 同容器契约换宿主值（`BUCKYOS_HOST_GATEWAY=127.0.0.1` 等）；日志 `logs/apps/<runtime_key>/native.log`；记录 `local/app_native/<runtime_key>.json`（pid+启动时间+部署+端口） |
+| T2 原生脚本 | node_daemon `native_app.rs`（记录、日志、就绪、有界停止、退避）、`app_loader.rs`（`RuntimeType::NativeScript`）、`service_pkg.rs`（`spawn_detached_logged`、`stop_process_tree_bounded`）、`app_mgr.rs`（上报结构化失败） | 选择条件：实例 `run_mode=native` 且有 script 包，且是产品清单中的应用或安装者自己的 Deno script app。节点 Deno（`libexec/buckyos-tool/runtime/deno[.exe]`）在安装包目录 `deno run --no-prompt <清单权限> <entry>`；`DENO_DIR` 在 `data/cache/<owner>/<app>/deno`；env 同容器契约换宿主值（`BUCKYOS_HOST_GATEWAY=127.0.0.1` 等）；日志 `logs/apps/<runtime_key>/native.log`；记录 `local/app_native/<runtime_key>.json`（pid+启动时间+部署+端口） |
 | T2 端口契约 | node_daemon `app_loader.rs`（`primary_service_port`、`script_inner_port`）、systest `main.ts` | 与 Agent 相同的契约：app loader 把 `BUCKYOS_SERVICE_PORT` 交给脚本 App（`www` 服务或唯一服务；原生运行是实例端口，容器里是 AppDoc `inner_port`），App 在 `0.0.0.0:$BUCKYOS_SERVICE_PORT` 监听，不再按 `run_mode` 分支；多服务应用从 `app_instance_config.service_ports_config` 取各自端口。启动前逐服务按 `0.0.0.0` 检查端口可绑定，被占用即 `port_conflict`（应用/服务/端口），不换端口、不杀占用者 |
-| T3 单 Agent | control-panel `agent_mgr.rs`（`take_agent_slot`：与身份预留同一事务 `Create system/agent_slot`；`finish_removal`：运行时 App 卸载完成后才删槽位）、scheduler（只放置槽位持有者，且必须原生）、node_daemon（`check_product_admission` 启动前复核槽位；`stop_orphan_native_apps` 停掉不再属于本节点配置的原生进程）、`agent_runtimes.rs`（Lite 下 `container_available=false`，`agent.update` 把默认改成容器被拒） | 槽位不因崩溃 / 离线释放；同一 Agent 的多个 Session 不计数 |
+| T3 单 Agent | control-panel `agent_mgr.rs`（`take_agent_slot`：与身份预留同一事务 `Create system/agent_slot`；`finish_removal`：运行时 App 卸载完成后才删槽位）、scheduler（只放置槽位持有者且必须原生，2026-10-30 已撤销）、node_daemon（`check_product_admission` 启动前复核槽位；`stop_orphan_native_apps` 停掉不再属于本节点配置的原生进程）、`agent_runtimes.rs`（Lite 下 `container_available=false`，`agent.update` 把默认改成容器被拒） | 槽位不因崩溃 / 离线释放；同一 Agent 的多个 Session 不计数 |
 | T3 原生 Agent 就绪 | `observe_native`：端口可连才 Healthy，宽限 120 s 后报 `not_listening`；崩溃按退避重启 | 另修 `bin_overlay.rs` PATH 分隔符改 `split_paths`（Windows） |
 | T5 安装包 | `make_local_pkg.py --edition`（prepare 传给 make_config；Lite 的 `bin/paios-images/` 只留 README、不带镜像清单与 tar，拒绝 `--paios-images local`；staged 根有 `etc/product.json` 时作为包模块写进打包清单——各格式都只按清单取文件，原来不会带上它）、`make_local_deb.py` / `make_local_rpm.py`（文件名与 Docker 依赖按 payload 档位：Lite 的 Depends/Requires 不含 Docker，verify 按包内档位判 Docker 依赖）、子模块 `src/publish`：`package_common.py`（`buckyos-lite-…` 文件名、`staged_product_profile`）、NSIS 模板（Docker 检查拆为 `DOCKER_CHECK` / `DOCKER_FUNCTIONS`，按 payload 的 `etc/product.json` 渲染）、`make_local_osx_pkg.py`（把 `product.json` 放进 pkg Scripts，verify 规则）、macOS `buckyos_preinstall`（Lite 不查 Docker）与 `buckyos_postinstall`（改为 `node_daemon service register/start` 的用户 LaunchAgent 路线） | 子模块 HEAD `116e1da` 中 macOS pkg 脚本仍是 root LaunchDaemon + 已不存在的裸 `node_daemon` 路径，与 macOS TODO §7 所述实施不一致；本次按已落地的 Runtime.app/`service` 子命令重写 postinstall |
 | T5 UI / 手册 | Desktop `user_mgr.ts`（`fetchProductInfo`）、agent-setup（Lite 槽位占用提示、`agent_slot_occupied` 错误分类、i18n 中英）、App Service 安装检查显示 `target_issues`、mock 支持 `edition: 'lite'`；cmd_skills `buckyos_admin` / `buckyos_app_dev` / `opendan_agent_dev` | |
@@ -251,3 +253,59 @@ macOS DV（PVE VM 114，macOS 26.7.1 25G241，x86_64；无 Docker/colima/podman�
 - 重装时又发现一个 Windows 问题：Deno 把每个本地模块的绝对路径镜像到 `DENO_DIR\gen\file\…`，systest 运行过一次后路径约 290 字符，devkit `clean_app` 的 Python `rmtree` 删不掉，`start.py --all` 失败。修法：Windows 上原生脚本 App 带 `DENO_EMIT_CACHE_MODE=disable`（Deno 2.9.2 实测不再写 `gen\file`，启动时现场转译）。devkit 的 `rmtree` 不支持长路径这一点没改（在 buckyos-devkit 仓库）。
 - 验证：`cargo test -p node_daemon -- --test-threads=1`（148 项，新增 `a_script_app_is_handed_the_port_of_its_primary_service`、`a_script_app_in_a_container_is_handed_its_inner_port`）。
 
+## 7. 正式 CI 包干净虚拟机验收（2026-11-11）
+
+Bug 汇总已提交：[buckyos/buckyos#734](https://github.com/buckyos/buckyos/issues/734)。
+
+产物为用户提供的 CI `20261111-040013`、`0.7.0+build261110` Fog Works 签名包，BuckyOS commit `27aea9efbd3712aea97b08949c76dd86bbd74373`。从干净模板 213/214 新建克隆 **313 Windows / 314 macOS**，未改原测试机 113/114。本轮没有用源码构建替换发行文件，没有修产品代码。签名、SHA、环境、日志和截图见 [完整验收报告](evidence/desktop-lite-ci/2026-11-11/README.md)。
+
+### 7.1 已补齐的证据
+
+- 统一正式包可在安装时选择 Lite：Windows `/S /LITE`、macOS GUI Install Lite 均安装退出 0；真实 BuckyOSApp 启动成功，不再是占位桌面程序。Windows Authenticode、macOS 签名/公证验证通过。原 T5“CI 没有 Lite 包”的口径应更新为统一包的 Lite 安装模式验收，而非要求独立文件名。
+- 用户运行身份成立：Windows 基础服务、原生 Deno、OpenDAN 为登录用户 buckyos；macOS 为 liteci UID 502 的用户 LaunchAgent。安装器没有要求补装容器环境。
+- Windows 仅移走已确认的未激活占位文件后，用原包 CLI 正式激活；真实网关登录与鉴权、Lite 能力、Desktop、Text Editor 跨域 SSO、原生 systest 网页/浏览器 Runtime 检测通过。Jarvis ready 且只有一个原生 OpenDAN；第二个创建被 `agent_slot_occupied` 拒绝，UI 也显示占槽。
+- 干净 Windows 的 standard baseline **31 项通过**，`missing=[]`、`unmanaged=[]`，工具由包内 executor/Agent 链路落盘。正式 CLI、AICC 工具帮助入口实际可执行；FFmpeg/ImageMagick、PDF/ZIP 工具实际完成测试文件处理。未调用 AI provider，不能据此勾选真实对话/AI 能力。
+- macOS 在两个显式诊断绕过后，基础服务/网关可用；正式 `service stop/start` 能控制同一用户 Runtime。原始 systest 仍失败，证明失败没有拖垮基础服务。未替换原安装 Deno。
+
+### 7.2 本批发行缺陷（源码修复见 §8，仍待新签名包复验）
+
+- [ ] **两端正式 CLI 首次激活**：`provision status=unactivated`、`check ready=true`，但 activate 因安装包的 `etc/node_gateway_params.json`（`did:bns:unactivated.local`）返回 `TARGET_PARTIALLY_ACTIVATED`。统一检查/提交对占位文件的处理，补真实安装根目录回归。macOS 复现此项时仅给 CLI 进程加 jitless 隔离下面的故障；GUI/SN 激活未实测。
+- [ ] **macOS amd64 签名 Deno 执行失败**：版本查询正常，JavaScript eval、正式 CLI、原生 systest 均 panic。诊断对照定位到 hardened runtime 执行内存权限：仅 `allow-jit` 仍失败，加 `allow-unsigned-executable-memory` 才通过。需修签名流程并重发正式包验证，不以去签名或全局 jitless 作为验收通过。
+- [ ] **Windows 扩展工具探测误报**：`runtimes.check(full=true)` 把 convert/pdfinfo/pdftotext/pdftoppm/unzip 标成 stub/missing，但五项真实文件处理均退出 0。修 PowerShell stderr/退出码处理及 BusyBox unzip 探测参数；不能按本次 missing 列表判断缺包。见 [定位](evidence/desktop-lite-ci/2026-11-11/windows/extended-probe-analysis.md)。
+- [ ] **Desktop App Service 呈现**：发行界面残留 Mock/Prototype 文案；原生 systest 显示 Docker/unknown；Text Editor 已可打开却显示 deploying。占槽操作按钮还存在三行折行。见 [UI 证据](evidence/desktop-lite-ci/2026-11-11/windows/ui/report.json)。
+
+### 7.3 仍不能勾选完成的范围
+
+T5 整体保持未完成：macOS 完整 Agent/标准与扩展工具基线被上述运行问题阻断；BuckyOSApp 托盘启停/状态/权限完整联调、实际 computer 操作与 TCC 授权/撤销恢复、重启/升级/卸载仍待验收。两端真实 provider/Agent 对话、Session 恢复、并发抢槽与删除释放、static web 新增/升级/卸载等没有用此批正式包重跑，不沿用旧开发 DV 当作本批通过。Windows PDF 转图另有缺字体告警，简单样例成功不代表复杂文档完整。
+
+本轮只覆盖 Windows/macOS **amd64 签名包**；arm64、未签名包、Android、已有容器工具环境与完整版回归不在本轮结果内。测试 TLS 的 ALPN 错配、克隆时钟和初始 CLI 输入 BOM 均已作为测试配置问题单列，不记成发行缺陷。两台克隆及激活前快照保留供复现，临时传包服务已关闭。
+
+## 8. #734 源码修复（2026-11-11，未提交）
+
+四项缺陷的源码修复已落到 `buckyos`、`buckyos-websdk` 和 `pve-pack-system`，尚未生成新的正式签名安装包；§7.2 和 T5 的发行验收保持未完成。
+
+| 缺陷 | 修复与边界 |
+| --- | --- |
+| CLI 首次激活 | WebSDK 严格识别安装器的普通 JSON 占位文件，持有激活锁后复核，再用临时文件原子替换；真实身份、自定义配置、符号链接及提交中发生的内容变化均拒绝覆盖。修正持锁复查被 `ACTIVATION_IN_PROGRESS` 掩盖的问题，并同步 provision 分发产物。 |
+| macOS Deno | 两个制包签名入口仅为 Deno 增加 `allow-jit` 和 `allow-unsigned-executable-memory`；完成所有签名后校验权限、清除诊断用 `DENO_V8_FLAGS` 并执行 JS/Wasm，失败阻止制包。Intel 机器组装 arm64 时明确报告执行检查未运行。 |
+| Windows 工具探测 | PowerShell 探测函数局部处理 stderr，保留原生退出码和版本输出，不泄漏最后一个工具退出码；Windows BusyBox unzip 使用 `--help`。126/127 仍表示不可执行/占位工具。 |
+| Desktop App Service | 使用已有 `apps.status` 的部署身份和有效期核验运行证据；原生脚本显示 Script、静态网页按实际网关就绪显示 Running。真实模式不注入 Mock 库存，不显示无数据支撑的 Agent 绑定数；原型安装入口禁用或隐藏并说明 CLI 安装路径，占槽按钮改为提示下方单行布局。 |
+
+前端每 15 秒刷新，最多 4 个并行状态查询，并合并未完成的刷新；没有新增后端协议或包安装能力。数据映射和未覆盖的性能范围见 `src/frame/desktop/src/app/app-service/UI_DATAMODEL.md`。
+
+### 8.1 已完成验证
+
+- WebSDK：相关 Jest 49 项、Deno CLI 5 项通过；覆盖 Lite/完整版占位文件、已有身份、锁冲突、备份和提交失败保护；构建与 CLI 边界检查通过。
+- Windows 原生 CLI：VM313 登录用户 buckyos、包内 Deno 2.9.2，运行修复后的 CLI/SDK 隔离副本；安装器占位文件 `check ready` 且字节不变，`activate` 退出 0、提交 10 个文件，`status=configured`。重复激活退出 6 / `TARGET_ALREADY_ACTIVATED`，整棵身份文件指纹不变且没有第二份备份。CLI 禁止联网、读写权限限定临时根，没有更改实际安装身份。见 [原生激活回归](evidence/desktop-lite-ci/2026-11-11/windows/fix-activation-regression.json)。
+- Windows：`libopendan` baseline 14 项通过；VM313 登录用户的 PowerShell 5.1 实测五个工具均正确返回版本/退出码，stderr、退出码 1/126/127、缺失工具、调用者偏好及整体退出码回归通过。没有替换 VM 已安装二进制。
+- macOS：VM314 新 gate 拒绝原包 Deno，使用新权限签名的隔离副本通过 JS/Wasm；原 Deno SHA 未变。签名新测试 5 项通过。补充制包回归 54 通过、1 项缺 zsh 跳过，但使用的是隔离目录的可获取 package-kit `d6b05af`；固定提交 `a57b46b` 无法拉取，不能算固定依赖全量通过。详见 [签名修复验证](evidence/desktop-lite-ci/2026-11-11/macos/signing-fix-734.md)。
+- Desktop：运行证据映射 25 项通过；App Service、安装器、Agent 向导原有 71 项通过（两项文案/原型入口断言调整后单独复跑）。类型检查、相关 ESLint 和真实模式生产构建通过；ESLint 仅有原有测试的 8 项 `any` warning。
+- 真实 UI DV：本机 Chromium 运行当前源码前端，连接 VM313 的原包后端，通过正常密码登录与 Gateway/SDK 访问；1440×1000 和 375×812 两项通过。10 张截图已审阅，Script/StaticWeb/Running 正确、无 Mock 库存/文案、安装能力边界明确、占槽按钮单行；登录后控制台/网络错误和应用写 RPC 均为空。测试使用合法 Zone HTTPS origin 的临时转发及指定测试证书信任，不代表原生系统 CA 验收；转发已关闭。见 [真实 UI 回归报告](evidence/desktop-lite-ci/2026-11-11/windows/ui-fix-734/report.md)。
+
+### 8.2 仍需发行验证
+
+- 合入三个仓库的修复后重新构建 CI 包，验证两端全新安装与首次激活、Windows `runtimes.check(full=true)` 和更新后的 Desktop。
+- 正式 Developer ID 重签、公证及 arm64 执行尚未验证；VM314 没有正式签名身份，隔离副本采用 ad-hoc 签名。
+- §7.3 的完整平台验收、真实 provider、升级/卸载与 TCC 等范围仍保留，不能用本轮针对性回归替代。
+
+已检查相关 cmd_skills：CLI 命令/参数、工具清单和后端协议未改变，无需改命令手册；WebSDK 激活文档、制包 README 和 UI 数据模型已同步。原始发行失败证据及激活前快照保留；未提交、推送、发布或关闭 #734。

@@ -1,34 +1,26 @@
 use super::{
     AdapterDescriptor, AdapterStatus, CodecCall, CodecInput, CodecRegistration, ExecutionMode,
-    HttpRequest, HttpResponse, OperationCodec, OperationDescriptor, ProtocolError, ProtocolEvent,
-    ProtocolExecution, ProtocolOutput, ProtocolResultValue, ProtocolStream, StreamingHttpResponse,
+    HttpRequest, HttpResponse, OperationCodec, OperationDescriptor, ProtocolError,
+    ProtocolExecution, ProtocolResultValue, ProtocolStream, StreamingHttpResponse,
     OPENAI_RESPONSES_ADAPTER_ID, OPENAI_RESPONSES_OPERATION_ID,
 };
 use async_trait::async_trait;
 use buckyos_api::{AiContent, AiccCall, ApiType};
-use futures_util::StreamExt;
-use reqwest::{
-    header::{HeaderName, HeaderValue},
-    Url,
-};
+use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-pub(crate) const DEEPSEEK_RESPONSES_ADAPTER_ID: &str = "deepseek-responses";
-pub(crate) const DOUBAO_RESPONSES_ADAPTER_ID: &str = "doubao-responses";
 pub(crate) const OPENROUTER_RESPONSES_ADAPTER_ID: &str = "openrouter-responses";
-pub(crate) const QWEN_RESPONSES_ADAPTER_ID: &str = "qwen-responses";
+pub(crate) const BAILIAN_RESPONSES_ADAPTER_ID: &str = "bailian-responses";
 
-const QWEN_SESSION_CACHE_PARAMETER: &str = "session_cache";
-const QWEN_SESSION_CACHE_HEADER: &str = "x-dashscope-session-cache";
+const BAILIAN_SESSION_CACHE_PARAMETER: &str = "session_cache";
+const BAILIAN_SESSION_CACHE_HEADER: &str = "x-dashscope-session-cache";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ResponsesDialectKind {
-    DeepSeek,
-    Doubao,
     OpenRouter,
-    Qwen,
+    Bailian,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -40,84 +32,74 @@ pub(crate) struct ResponsesDialectContract {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum ResponsesOverridePoint {
-    EndpointPath,
-    ProviderStateNamespace,
     SessionCacheHeader,
 }
 
 impl ResponsesDialectKind {
     pub(crate) fn contract(self) -> ResponsesDialectContract {
         match self {
-            Self::DeepSeek => ResponsesDialectContract {
-                protocol_adapter_id: DEEPSEEK_RESPONSES_ADAPTER_ID,
-                base_adapter_id: OPENAI_RESPONSES_ADAPTER_ID,
-                override_points: BTreeSet::from([
-                    ResponsesOverridePoint::EndpointPath,
-                    ResponsesOverridePoint::ProviderStateNamespace,
-                ]),
-            },
-            Self::Doubao => ResponsesDialectContract {
-                protocol_adapter_id: DOUBAO_RESPONSES_ADAPTER_ID,
-                base_adapter_id: OPENAI_RESPONSES_ADAPTER_ID,
-                override_points: BTreeSet::from([ResponsesOverridePoint::ProviderStateNamespace]),
-            },
             Self::OpenRouter => ResponsesDialectContract {
                 protocol_adapter_id: OPENROUTER_RESPONSES_ADAPTER_ID,
                 base_adapter_id: OPENAI_RESPONSES_ADAPTER_ID,
-                override_points: BTreeSet::from([ResponsesOverridePoint::ProviderStateNamespace]),
+                override_points: BTreeSet::new(),
             },
-            Self::Qwen => ResponsesDialectContract {
-                protocol_adapter_id: QWEN_RESPONSES_ADAPTER_ID,
+            Self::Bailian => ResponsesDialectContract {
+                protocol_adapter_id: BAILIAN_RESPONSES_ADAPTER_ID,
                 base_adapter_id: OPENAI_RESPONSES_ADAPTER_ID,
-                override_points: BTreeSet::from([
-                    ResponsesOverridePoint::SessionCacheHeader,
-                    ResponsesOverridePoint::ProviderStateNamespace,
-                ]),
+                override_points: BTreeSet::from([ResponsesOverridePoint::SessionCacheHeader]),
             },
+        }
+    }
+
+    /// Media inputs the dialect encodes beyond the base Responses client:
+    /// Qwen Responses has `input_video` and `input_audio` items.
+    fn media_features(self) -> &'static [&'static str] {
+        match self {
+            Self::OpenRouter => &[],
+            Self::Bailian => &[
+                buckyos_api::features::AUDIO_UNDERSTAND,
+                buckyos_api::features::VIDEO_UNDERSTAND,
+            ],
         }
     }
 
     #[cfg(test)]
     fn provider_namespace(self) -> &'static str {
         match self {
-            Self::DeepSeek => "deepseek",
-            Self::Doubao => "doubao",
             Self::OpenRouter => "openrouter",
-            Self::Qwen => "qwen",
+            Self::Bailian => "qwen",
         }
     }
 }
 
 pub(crate) fn openai_responses_compatible_adapters(
 ) -> ProtocolResultValue<Vec<(AdapterDescriptor, CodecRegistration)>> {
-    [
-        ResponsesDialectKind::DeepSeek,
-        ResponsesDialectKind::Doubao,
-        ResponsesDialectKind::Qwen,
-    ]
-    .into_iter()
-    .map(responses_dialect_adapter)
-    .collect()
+    Ok(vec![responses_dialect_adapter(
+        ResponsesDialectKind::Bailian,
+    )?])
 }
 
 pub(crate) fn responses_dialect_adapter(
     dialect: ResponsesDialectKind,
 ) -> ProtocolResultValue<(AdapterDescriptor, CodecRegistration)> {
-    let reported_cost_currency = (dialect == ResponsesDialectKind::OpenRouter).then_some("USD");
-    let (base_descriptor, base_registration) =
-        super::openai_responses::openai_responses_adapter_with_reported_cost_currency(
-            reported_cost_currency,
-        );
+    let (base_descriptor, base_registration) = super::openai_responses::openai_platform_client(
+        OPENAI_RESPONSES_ADAPTER_ID,
+        None,
+        &[OPENAI_RESPONSES_OPERATION_ID],
+    );
     let mut operation = base_descriptor
         .operations
         .get(OPENAI_RESPONSES_OPERATION_ID)
         .cloned()
         .ok_or_else(|| ProtocolError::invalid_configuration("Responses operation is missing"))?;
-    if dialect != ResponsesDialectKind::OpenRouter {
-        for binding in &mut operation.bindings {
-            binding
-                .supported_features
-                .remove(buckyos_api::features::WEB_SEARCH);
+    for binding in &mut operation.bindings {
+        if binding.api_type == ApiType::Llm {
+            binding.supported_features.extend(
+                dialect
+                    .media_features()
+                    .iter()
+                    .map(|feature| feature.to_string()),
+            );
         }
     }
     let base_codecs = base_registration
@@ -134,20 +116,20 @@ pub(crate) fn responses_dialect_adapter(
         ));
     }
     let contract = dialect.contract();
-    let mut descriptor = AdapterDescriptor {
+    let descriptor = AdapterDescriptor {
         protocol_family_id: base_descriptor.protocol_family_id,
         protocol_adapter_id: contract.protocol_adapter_id.to_string(),
         interface_generation: "responses-v1".to_string(),
         base_adapter_id: Some(contract.base_adapter_id.to_string()),
-        component_adapter_ids: Vec::new(),
         status: AdapterStatus::Stable,
-        probe_priority: 200,
-        probe_path: None,
+        custom_provider_selectable: false,
+        default_base_url: super::DEFAULT_CLIENT_BASE_URL.to_owned(),
+        probe: None,
         credential: super::AdapterCredentialContract::bearer(),
         operations: BTreeMap::from([(operation.operation_id.clone(), operation.clone())]),
     };
     let strategy = dialect_strategy(dialect);
-    let mut registration = CodecRegistration {
+    let registration = CodecRegistration {
         operation_codecs: base_codecs
             .into_iter()
             .map(|base| {
@@ -161,66 +143,6 @@ pub(crate) fn responses_dialect_adapter(
             .collect(),
         native_task_codecs: Vec::new(),
     };
-    let media = match dialect {
-        ResponsesDialectKind::Doubao => Some((
-            "doubao",
-            super::DOUBAO_MEDIA_ADAPTER_ID,
-            super::doubao_media::doubao_media_registration(),
-        )),
-        ResponsesDialectKind::Qwen => Some((
-            "qwen",
-            super::QWEN_MEDIA_ADAPTER_ID,
-            super::qwen_media::qwen_media_registration(),
-        )),
-        _ => None,
-    };
-    if let Some((family, component_id, (operations, media_registration))) = media {
-        descriptor.protocol_family_id = family.to_owned();
-        descriptor.component_adapter_ids = vec![
-            OPENAI_RESPONSES_ADAPTER_ID.to_owned(),
-            component_id.to_owned(),
-        ];
-        for operation in operations {
-            descriptor
-                .operations
-                .insert(operation.operation_id.clone(), operation);
-        }
-        registration
-            .operation_codecs
-            .extend(media_registration.operation_codecs);
-        registration
-            .native_task_codecs
-            .extend(media_registration.native_task_codecs);
-    }
-    if dialect == ResponsesDialectKind::Qwen {
-        let (chat_descriptor, chat_registration) =
-            super::chat_completions_dialects::qwen_aggregated_chat_adapter();
-        for operation in chat_descriptor.operations.into_values() {
-            descriptor
-                .operations
-                .insert(operation.operation_id.clone(), operation);
-        }
-        registration
-            .operation_codecs
-            .extend(chat_registration.operation_codecs);
-    }
-    if dialect == ResponsesDialectKind::Doubao {
-        let (operations, speech_registration) = super::doubao_speech::doubao_speech_registration();
-        descriptor
-            .component_adapter_ids
-            .push(super::doubao_speech::DOUBAO_SPEECH_ADAPTER_ID.to_owned());
-        for operation in operations {
-            descriptor
-                .operations
-                .insert(operation.operation_id.clone(), operation);
-        }
-        registration
-            .operation_codecs
-            .extend(speech_registration.operation_codecs);
-        registration
-            .native_task_codecs
-            .extend(speech_registration.native_task_codecs);
-    }
     Ok((descriptor, registration))
 }
 
@@ -235,12 +157,9 @@ struct ResponsesDialectCodec {
 struct PreparedDialectRequest {
     body_extensions: BTreeMap<String, Value>,
     session_cache: Option<Value>,
-    enable_thinking: Option<Value>,
 }
 
 trait ResponsesDialectStrategy: Send + Sync {
-    fn provider_namespace(&self) -> &'static str;
-
     fn prepare_parameters(
         &self,
         _parameters: &mut BTreeMap<String, Value>,
@@ -258,45 +177,9 @@ trait ResponsesDialectStrategy: Send + Sync {
     }
 }
 
-struct StandardDialect(&'static str);
-
-impl ResponsesDialectStrategy for StandardDialect {
-    fn provider_namespace(&self) -> &'static str {
-        self.0
-    }
-}
-
-struct DeepSeekDialect;
-
-impl ResponsesDialectStrategy for DeepSeekDialect {
-    fn provider_namespace(&self) -> &'static str {
-        "deepseek"
-    }
-
-    fn transform_request(
-        &self,
-        call: &CodecCall<'_>,
-        mut request: HttpRequest,
-        _prepared: PreparedDialectRequest,
-    ) -> ProtocolResultValue<HttpRequest> {
-        let base = Url::parse(&call.context.base_url)
-            .map_err(|_| ProtocolError::invalid_configuration("DeepSeek base URL is invalid"))?;
-        if base.path().trim_matches('/').is_empty() {
-            let mut endpoint = base;
-            endpoint.set_path("/responses");
-            request.url = endpoint.to_string();
-        }
-        Ok(request)
-    }
-}
-
 struct OpenRouterDialect;
 
 impl ResponsesDialectStrategy for OpenRouterDialect {
-    fn provider_namespace(&self) -> &'static str {
-        "openrouter"
-    }
-
     fn prepare_parameters(
         &self,
         parameters: &mut BTreeMap<String, Value>,
@@ -304,7 +187,6 @@ impl ResponsesDialectStrategy for OpenRouterDialect {
         Ok(PreparedDialectRequest {
             body_extensions: take_openrouter_parameters(parameters)?,
             session_cache: None,
-            enable_thinking: None,
         })
     }
 
@@ -336,21 +218,16 @@ impl ResponsesDialectStrategy for OpenRouterDialect {
     }
 }
 
-struct QwenDialect;
+struct BailianDialect;
 
-impl ResponsesDialectStrategy for QwenDialect {
-    fn provider_namespace(&self) -> &'static str {
-        "qwen"
-    }
-
+impl ResponsesDialectStrategy for BailianDialect {
     fn prepare_parameters(
         &self,
         parameters: &mut BTreeMap<String, Value>,
     ) -> ProtocolResultValue<PreparedDialectRequest> {
         Ok(PreparedDialectRequest {
             body_extensions: BTreeMap::new(),
-            session_cache: parameters.remove(QWEN_SESSION_CACHE_PARAMETER),
-            enable_thinking: parameters.remove("enable_thinking"),
+            session_cache: parameters.remove(BAILIAN_SESSION_CACHE_PARAMETER),
         })
     }
 
@@ -362,24 +239,16 @@ impl ResponsesDialectStrategy for QwenDialect {
     ) -> ProtocolResultValue<HttpRequest> {
         let super::HttpBody::Json(body) = &mut request.body else {
             return Err(ProtocolError::invalid_configuration(
-                "Qwen request body must be JSON",
+                "Bailian request body must be JSON",
             ));
         };
-        rewrite_qwen_video_inputs(body, call)?;
-        if let Some(value) = prepared.enable_thinking {
-            if !value.is_boolean() {
-                return Err(ProtocolError::invalid_request(
-                    "enable_thinking must be a boolean",
-                ));
-            }
-            body["enable_thinking"] = value;
-        }
+        rewrite_bailian_media_inputs(body, call)?;
         if let Some(enabled) = prepared.session_cache {
             let enabled = enabled.as_bool().ok_or_else(|| {
-                ProtocolError::invalid_request("Qwen session_cache must be a boolean")
+                ProtocolError::invalid_request("Bailian session_cache must be a boolean")
             })?;
             request.headers.insert(
-                HeaderName::from_static(QWEN_SESSION_CACHE_HEADER),
+                HeaderName::from_static(BAILIAN_SESSION_CACHE_HEADER),
                 HeaderValue::from_static(if enabled { "enable" } else { "disable" }),
             );
         }
@@ -387,42 +256,80 @@ impl ResponsesDialectStrategy for QwenDialect {
     }
 }
 
-fn qwen_document_is_video(
-    source: &buckyos_api::ResourceRef,
-    context: &super::CodecContext,
-) -> ProtocolResultValue<bool> {
-    let mime = match source {
-        buckyos_api::ResourceRef::Url { url, mime_hint } => {
-            if let Some(mime) = mime_hint.as_deref() {
-                return Ok(mime.to_ascii_lowercase().starts_with("video/"));
-            }
-            return Ok(reqwest::Url::parse(url)
-                .ok()
-                .is_some_and(|url| url.path().to_ascii_lowercase().ends_with(".mp4")));
-        }
-        buckyos_api::ResourceRef::Base64 { mime, .. } => Some(mime.as_str()),
-        buckyos_api::ResourceRef::NamedObject { .. } => {
-            Some(context.materialized_resource(source)?.mime.as_str())
-        }
-    };
-    Ok(mime.is_some_and(|mime| mime.to_ascii_lowercase().starts_with("video/")))
+/// What a canonical document is to Qwen Responses: a video and a recording
+/// have their own input items; anything else stays an `input_file`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BailianMedia {
+    Video,
+    /// A recording, with the `format` Qwen asks for alongside it.
+    Audio(String),
+    File,
 }
 
-fn rewrite_qwen_video_inputs(value: &mut Value, call: &CodecCall<'_>) -> ProtocolResultValue<()> {
-    let mut video_documents = Vec::new();
+fn bailian_document_media(
+    source: &buckyos_api::ResourceRef,
+    context: &super::CodecContext,
+) -> ProtocolResultValue<BailianMedia> {
+    let mime = match source {
+        buckyos_api::ResourceRef::Url { url, mime_hint } => match mime_hint.as_deref() {
+            Some(mime) => mime.to_owned(),
+            None => {
+                let is_mp4 = reqwest::Url::parse(url)
+                    .ok()
+                    .is_some_and(|url| url.path().to_ascii_lowercase().ends_with(".mp4"));
+                return Ok(if is_mp4 {
+                    BailianMedia::Video
+                } else {
+                    BailianMedia::File
+                });
+            }
+        },
+        buckyos_api::ResourceRef::Base64 { mime, .. } => mime.clone(),
+        buckyos_api::ResourceRef::NamedObject { .. } => {
+            context.materialized_resource(source)?.mime.clone()
+        }
+    };
+    let mime = mime.to_ascii_lowercase();
+    let essence = mime.split(';').next().unwrap_or_default().trim();
+    Ok(match essence.split_once('/') {
+        Some(("video", _)) => BailianMedia::Video,
+        Some(("audio", subtype)) => BailianMedia::Audio(qwen_audio_format(subtype)),
+        _ => BailianMedia::File,
+    })
+}
+
+/// The `format` of a Qwen `input_audio` item (`wav`, `mp3`, ...), from the
+/// MIME subtype.
+fn qwen_audio_format(subtype: &str) -> String {
+    match subtype {
+        "wav" | "x-wav" | "wave" | "vnd.wave" => "wav".to_owned(),
+        "mpeg" | "mp3" | "x-mp3" | "mpeg3" => "mp3".to_owned(),
+        "3gpp" => "3gp".to_owned(),
+        subtype => subtype.trim_start_matches("x-").to_owned(),
+    }
+}
+
+/// Qwen Responses takes video and audio as `input_video` / `input_audio`
+/// items instead of `input_file`; the canonical form is a `Document` whose
+/// MIME says which.
+fn rewrite_bailian_media_inputs(
+    value: &mut Value,
+    call: &CodecCall<'_>,
+) -> ProtocolResultValue<()> {
+    let mut documents = Vec::new();
     if let AiccCall::ChatCompletionsCreate(request) = &call.input.canonical_request {
         for message in &request.messages {
             for content in &message.content {
                 match content {
                     AiContent::Document { source, .. } => {
-                        video_documents.push(qwen_document_is_video(source, call.context)?);
+                        documents.push(bailian_document_media(source, call.context)?);
                     }
                     AiContent::ToolResult { content, .. } => {
                         for result in content {
                             if let buckyos_api::AiToolResultContent::Document { source, .. } =
                                 result
                             {
-                                video_documents.push(qwen_document_is_video(source, call.context)?);
+                                documents.push(bailian_document_media(source, call.context)?);
                             }
                         }
                     }
@@ -432,44 +339,65 @@ fn rewrite_qwen_video_inputs(value: &mut Value, call: &CodecCall<'_>) -> Protoco
         }
     }
     let mut document_index = 0;
-    rewrite_qwen_video_values(value, &video_documents, &mut document_index);
+    rewrite_qwen_media_values(value, &documents, &mut document_index);
     Ok(())
 }
 
-fn rewrite_qwen_video_values(value: &mut Value, video_documents: &[bool], index: &mut usize) {
+fn rewrite_qwen_media_values(value: &mut Value, documents: &[BailianMedia], index: &mut usize) {
     match value {
         Value::Array(values) => values
             .iter_mut()
-            .for_each(|value| rewrite_qwen_video_values(value, video_documents, index)),
+            .for_each(|value| rewrite_qwen_media_values(value, documents, index)),
         Value::Object(object) => {
             let is_input_file = object.get("type").and_then(Value::as_str) == Some("input_file");
-            let is_video = is_input_file
-                && video_documents.get(*index).copied().unwrap_or_else(|| {
-                    object
+            let media = if is_input_file {
+                let media = documents.get(*index).cloned().unwrap_or_else(|| {
+                    let is_mp4 = object
                         .get("file_url")
                         .and_then(Value::as_str)
                         .is_some_and(|url| {
                             reqwest::Url::parse(url).ok().is_some_and(|url| {
                                 url.path().to_ascii_lowercase().ends_with(".mp4")
                             })
-                        })
+                        });
+                    if is_mp4 {
+                        BailianMedia::Video
+                    } else {
+                        BailianMedia::File
+                    }
                 });
-            if is_input_file {
                 *index += 1;
-            }
-            if is_video {
-                object.insert("type".to_owned(), Value::String("input_video".to_owned()));
-                if let Some(url) = object.remove("file_url") {
-                    object.insert("video_url".to_owned(), url);
+                media
+            } else {
+                BailianMedia::File
+            };
+            match media {
+                BailianMedia::Video => {
+                    object.insert("type".to_owned(), Value::String("input_video".to_owned()));
+                    if let Some(url) = object.remove("file_url") {
+                        object.insert("video_url".to_owned(), url);
+                    }
+                    if let Some(data) = object.remove("file_data") {
+                        object.insert("data".to_owned(), data);
+                    }
+                    object.remove("filename");
                 }
-                if let Some(data) = object.remove("file_data") {
-                    object.insert("data".to_owned(), data);
+                BailianMedia::Audio(format) => {
+                    object.insert("type".to_owned(), Value::String("input_audio".to_owned()));
+                    object.insert("format".to_owned(), Value::String(format));
+                    if let Some(url) = object.remove("file_url") {
+                        object.insert("audio_url".to_owned(), url);
+                    }
+                    if let Some(data) = object.remove("file_data") {
+                        object.insert("data".to_owned(), data);
+                    }
+                    object.remove("filename");
                 }
-                object.remove("filename");
+                BailianMedia::File => {}
             }
             object
                 .values_mut()
-                .for_each(|value| rewrite_qwen_video_values(value, video_documents, index));
+                .for_each(|value| rewrite_qwen_media_values(value, documents, index));
         }
         _ => {}
     }
@@ -477,10 +405,8 @@ fn rewrite_qwen_video_values(value: &mut Value, video_documents: &[bool], index:
 
 fn dialect_strategy(dialect: ResponsesDialectKind) -> Arc<dyn ResponsesDialectStrategy> {
     match dialect {
-        ResponsesDialectKind::DeepSeek => Arc::new(DeepSeekDialect),
-        ResponsesDialectKind::Doubao => Arc::new(StandardDialect("doubao")),
         ResponsesDialectKind::OpenRouter => Arc::new(OpenRouterDialect),
-        ResponsesDialectKind::Qwen => Arc::new(QwenDialect),
+        ResponsesDialectKind::Bailian => Arc::new(BailianDialect),
     }
 }
 
@@ -526,26 +452,14 @@ impl OperationCodec for ResponsesDialectCodec {
     }
 
     async fn decode(&self, response: HttpResponse) -> ProtocolResultValue<ProtocolExecution> {
-        let execution = self.base.decode(response).await?;
-        Ok(rewrite_execution_namespace(
-            execution,
-            self.dialect.provider_namespace(),
-        ))
+        self.base.decode(response).await
     }
 
     async fn decode_stream(
         &self,
         response: StreamingHttpResponse,
     ) -> ProtocolResultValue<ProtocolStream> {
-        let stream = self.base.decode_stream(response).await?;
-        let namespace = self.dialect.provider_namespace();
-        Ok(ProtocolStream {
-            events: Box::pin(
-                stream
-                    .events
-                    .map(move |event| event.map(|event| rewrite_event_namespace(event, namespace))),
-            ),
-        })
+        self.base.decode_stream(response).await
     }
 }
 
@@ -593,66 +507,6 @@ fn take_openrouter_parameters(
     Ok(extensions)
 }
 
-fn rewrite_execution_namespace(
-    execution: ProtocolExecution,
-    namespace: &'static str,
-) -> ProtocolExecution {
-    match execution {
-        ProtocolExecution::Immediate(mut output) => {
-            rewrite_value_namespace(&mut output.value, namespace);
-            ProtocolExecution::Immediate(output)
-        }
-        ProtocolExecution::Stream(stream) => {
-            ProtocolExecution::Stream(ProtocolStream {
-                events: Box::pin(stream.events.map(move |event| {
-                    event.map(|event| rewrite_event_namespace(event, namespace))
-                })),
-            })
-        }
-        ProtocolExecution::NativeTask(task) => ProtocolExecution::NativeTask(task),
-    }
-}
-
-fn rewrite_event_namespace(event: ProtocolEvent, namespace: &str) -> ProtocolEvent {
-    match event {
-        ProtocolEvent::Delta(mut value) => {
-            rewrite_value_namespace(&mut value, namespace);
-            ProtocolEvent::Delta(value)
-        }
-        ProtocolEvent::Progress(mut value) => {
-            rewrite_value_namespace(&mut value, namespace);
-            ProtocolEvent::Progress(value)
-        }
-        ProtocolEvent::Final(mut output) => {
-            rewrite_output_namespace(&mut output, namespace);
-            ProtocolEvent::Final(output)
-        }
-    }
-}
-
-fn rewrite_output_namespace(output: &mut ProtocolOutput, namespace: &str) {
-    rewrite_value_namespace(&mut output.value, namespace);
-}
-
-fn rewrite_value_namespace(value: &mut Value, namespace: &str) {
-    match value {
-        Value::Array(values) => {
-            for value in values {
-                rewrite_value_namespace(value, namespace);
-            }
-        }
-        Value::Object(values) => {
-            if values.get("provider").and_then(Value::as_str) == Some("openai") {
-                values.insert("provider".to_string(), Value::String(namespace.to_string()));
-            }
-            for value in values.values_mut() {
-                rewrite_value_namespace(value, namespace);
-            }
-        }
-        _ => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -688,6 +542,7 @@ mod tests {
 
     fn context(base_url: &str) -> CodecContext {
         CodecContext {
+            state_namespace: None,
             base_url: base_url.to_string(),
             state_coordinate: buckyos_api::ProviderStateCoordinate {
                 provider_profile_id: "test".into(),
@@ -708,7 +563,7 @@ mod tests {
     #[test]
     fn derived_adapters_declare_base_and_provider_media_components() {
         let adapters = openai_responses_compatible_adapters().unwrap();
-        assert_eq!(adapters.len(), 3);
+        assert_eq!(adapters.len(), 1);
         for (descriptor, registration) in adapters {
             assert_eq!(
                 descriptor.base_adapter_id.as_deref(),
@@ -717,64 +572,23 @@ mod tests {
             assert!(descriptor
                 .operations
                 .contains_key(OPENAI_RESPONSES_OPERATION_ID));
-            if descriptor.protocol_adapter_id == DEEPSEEK_RESPONSES_ADAPTER_ID {
-                assert_eq!(descriptor.operations.len(), 1);
+            assert_eq!(descriptor.operations.len(), 1);
+            for api_type in [ApiType::Llm, ApiType::VisionOcr, ApiType::VisionCaption] {
                 assert!(registration
                     .operation_codecs
                     .iter()
-                    .any(|codec| codec.api_type() == ApiType::Llm));
-                assert!(registration
-                    .operation_codecs
-                    .iter()
-                    .any(|codec| codec.api_type() == ApiType::VisionOcr));
-                assert!(registration
-                    .operation_codecs
-                    .iter()
-                    .any(|codec| codec.api_type() == ApiType::VisionCaption));
-                assert!(registration.native_task_codecs.is_empty());
-            } else {
-                let expected_operations = match descriptor.protocol_adapter_id.as_str() {
-                    // `responses.create` + 3 Doubao media operations
-                    // (`ark.images.generate`, `ark.contents.generate`,
-                    // `ark.embeddings.multimodal`) + 3 Doubao speech operations
-                    // (`tts.unidirectional`, `asr.recognize.flash`,
-                    // `asr.recognize.submit`).
-                    DOUBAO_RESPONSES_ADAPTER_ID => 7,
-                    QWEN_RESPONSES_ADAPTER_ID => 6,
-                    _ => 3,
-                };
-                assert_eq!(descriptor.operations.len(), expected_operations);
-                assert!(registration.operation_codecs.len() >= 1);
-                assert!(!registration.native_task_codecs.is_empty());
-                let expected_components =
-                    if descriptor.protocol_adapter_id == DOUBAO_RESPONSES_ADAPTER_ID {
-                        3
-                    } else {
-                        2
-                    };
-                assert_eq!(descriptor.component_adapter_ids.len(), expected_components);
-                if descriptor.protocol_adapter_id == QWEN_RESPONSES_ADAPTER_ID {
-                    assert!(descriptor
-                        .operations
-                        .contains_key("chat.completions.create"));
-                }
+                    .any(|codec| codec.api_type() == api_type));
             }
+            assert!(registration.native_task_codecs.is_empty());
         }
-        assert_eq!(
-            ResponsesDialectKind::DeepSeek.contract().override_points,
-            BTreeSet::from([
-                ResponsesOverridePoint::EndpointPath,
-                ResponsesOverridePoint::ProviderStateNamespace,
-            ])
-        );
-        assert!(ResponsesDialectKind::Qwen
+        assert!(ResponsesDialectKind::Bailian
             .contract()
             .override_points
             .contains(&ResponsesOverridePoint::SessionCacheHeader));
-        assert_eq!(
-            ResponsesDialectKind::OpenRouter.contract().override_points,
-            BTreeSet::from([ResponsesOverridePoint::ProviderStateNamespace])
-        );
+        assert!(ResponsesDialectKind::OpenRouter
+            .contract()
+            .override_points
+            .is_empty());
     }
 
     #[test]
@@ -784,22 +598,13 @@ mod tests {
         registry
             .register_codecs(base_descriptor, base_registration)
             .unwrap();
-        for (descriptor, registration) in [
-            super::super::doubao_media_adapter(),
-            super::super::doubao_speech_adapter(),
-            super::super::qwen_media_adapter(),
-        ] {
+        for (descriptor, registration) in [super::super::bailian_media_adapter()] {
             registry.register_codecs(descriptor, registration).unwrap();
         }
         for (descriptor, registration) in openai_responses_compatible_adapters().unwrap() {
             registry.register_derived(descriptor, registration).unwrap();
         }
-        for adapter_id in [
-            OPENAI_RESPONSES_ADAPTER_ID,
-            DEEPSEEK_RESPONSES_ADAPTER_ID,
-            DOUBAO_RESPONSES_ADAPTER_ID,
-            QWEN_RESPONSES_ADAPTER_ID,
-        ] {
+        for adapter_id in [OPENAI_RESPONSES_ADAPTER_ID, BAILIAN_RESPONSES_ADAPTER_ID] {
             assert!(registry
                 .operation_descriptor(adapter_id, OPENAI_RESPONSES_OPERATION_ID, ApiType::Llm,)
                 .is_ok());
@@ -816,10 +621,8 @@ mod tests {
     #[test]
     fn all_dialects_delegate_the_base_responses_contract() {
         for dialect in [
-            ResponsesDialectKind::DeepSeek,
-            ResponsesDialectKind::Doubao,
             ResponsesDialectKind::OpenRouter,
-            ResponsesDialectKind::Qwen,
+            ResponsesDialectKind::Bailian,
         ] {
             let (_, registration) = responses_dialect_adapter(dialect).unwrap();
             let request = registration.operation_codecs[0]
@@ -835,7 +638,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openrouter_assigns_usd_to_reported_numeric_cost() {
+    async fn openrouter_hands_its_numeric_cost_on_as_reported_cost() {
         let (_, registration) =
             responses_dialect_adapter(ResponsesDialectKind::OpenRouter).unwrap();
         let response = HttpResponse {
@@ -854,14 +657,14 @@ mod tests {
         else {
             panic!("expected immediate response")
         };
-        let cost = output.usage.unwrap().cost.unwrap();
-        assert_eq!(cost.amount, 0.001);
-        assert_eq!(cost.currency, "USD");
+        let usage = output.usage.unwrap();
+        assert_eq!(usage.reported_cost, Some(0.001));
+        assert!(usage.cost.is_none());
     }
 
     #[tokio::test]
     async fn qwen_normalizes_inline_image_state_and_replays_provider_wire() {
-        let (_, registration) = responses_dialect_adapter(ResponsesDialectKind::Qwen).unwrap();
+        let (_, registration) = responses_dialect_adapter(ResponsesDialectKind::Bailian).unwrap();
         let response = HttpResponse {
             status: reqwest::StatusCode::OK,
             headers: reqwest::header::HeaderMap::new(),
@@ -880,10 +683,14 @@ mod tests {
         };
         let mut qwen_context =
             context("https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1");
-        qwen_context.state_coordinate.adapter_type = QWEN_RESPONSES_ADAPTER_ID.to_owned();
+        qwen_context.state_coordinate.adapter_type = BAILIAN_RESPONSES_ADAPTER_ID.to_owned();
         qwen_context.state_coordinate.origin_provider = "qwen".to_owned();
-        crate::protocol::bind_provider_state_source(
+        crate::protocol::finish_provider_state(
             &mut output.value,
+            Some(&crate::protocol::StateNamespaceRename {
+                from: "openai".to_owned(),
+                to: "qwen".to_owned(),
+            }),
             &qwen_context.state_coordinate,
         );
 
@@ -926,9 +733,8 @@ mod tests {
     #[test]
     fn derived_provider_state_round_trips_back_to_the_wire_request() {
         for dialect in [
-            ResponsesDialectKind::DeepSeek,
-            ResponsesDialectKind::Doubao,
-            ResponsesDialectKind::Qwen,
+            ResponsesDialectKind::OpenRouter,
+            ResponsesDialectKind::Bailian,
         ] {
             let (_, registration) = responses_dialect_adapter(dialect).unwrap();
             let mut context = context("https://provider.example/v1");
@@ -968,26 +774,13 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_empty_base_path_uses_official_responses_endpoint() {
-        let (_, registration) = responses_dialect_adapter(ResponsesDialectKind::DeepSeek).unwrap();
-        let request = registration.operation_codecs[0]
-            .encode(&CodecCall {
-                api_type: ApiType::Llm,
-                input: &input(BTreeMap::new()),
-                context: &context("https://api.deepseek.com"),
-            })
-            .unwrap();
-        assert_eq!(request.url, "https://api.deepseek.com/responses");
-    }
-
-    #[test]
     fn qwen_maps_session_cache_to_header_without_leaking_it_to_base_body() {
-        let (_, registration) = responses_dialect_adapter(ResponsesDialectKind::Qwen).unwrap();
+        let (_, registration) = responses_dialect_adapter(ResponsesDialectKind::Bailian).unwrap();
         let request = registration.operation_codecs[0]
             .encode(&CodecCall {
                 api_type: ApiType::Llm,
                 input: &input(BTreeMap::from([(
-                    QWEN_SESSION_CACHE_PARAMETER.to_string(),
+                    BAILIAN_SESSION_CACHE_PARAMETER.to_string(),
                     Value::Bool(true),
                 )])),
                 context: &context(
@@ -996,18 +789,18 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            request.headers[QWEN_SESSION_CACHE_HEADER],
+            request.headers[BAILIAN_SESSION_CACHE_HEADER],
             HeaderValue::from_static("enable")
         );
         let crate::protocol::HttpBody::Json(body) = request.body else {
             panic!("expected JSON request")
         };
-        assert!(body.get(QWEN_SESSION_CACHE_PARAMETER).is_none());
+        assert!(body.get(BAILIAN_SESSION_CACHE_PARAMETER).is_none());
     }
 
     #[test]
     fn qwen_maps_video_mime_to_responses_video_input_without_filename_conventions() {
-        let (_, registration) = responses_dialect_adapter(ResponsesDialectKind::Qwen).unwrap();
+        let (_, registration) = responses_dialect_adapter(ResponsesDialectKind::Bailian).unwrap();
         let input = CodecInput {
             canonical_request: AiccCall::ChatCompletionsCreate(LlmChatInvokeRequest::new(
                 "logical.model",
@@ -1066,10 +859,86 @@ mod tests {
     }
 
     #[test]
+    fn qwen_maps_audio_mime_to_responses_audio_input_and_declares_media_features() {
+        let (descriptor, registration) =
+            responses_dialect_adapter(ResponsesDialectKind::Bailian).unwrap();
+        let declared = &descriptor.operations[OPENAI_RESPONSES_OPERATION_ID]
+            .binding(ApiType::Llm)
+            .unwrap()
+            .supported_features;
+        assert!(declared.contains(buckyos_api::features::AUDIO_UNDERSTAND));
+        assert!(declared.contains(buckyos_api::features::VIDEO_UNDERSTAND));
+        let (openrouter, _) = responses_dialect_adapter(ResponsesDialectKind::OpenRouter).unwrap();
+        let declared = &openrouter.operations[OPENAI_RESPONSES_OPERATION_ID]
+            .binding(ApiType::Llm)
+            .unwrap()
+            .supported_features;
+        assert!(!declared.contains(buckyos_api::features::AUDIO_UNDERSTAND));
+        assert!(!declared.contains(buckyos_api::features::VIDEO_UNDERSTAND));
+
+        let input = CodecInput {
+            canonical_request: AiccCall::ChatCompletionsCreate(LlmChatInvokeRequest::new(
+                "logical.model",
+                vec![AiMessage::new(
+                    AiRole::User,
+                    vec![
+                        AiContent::Text {
+                            text: "what is said".into(),
+                        },
+                        AiContent::Document {
+                            source: ResourceRef::base64("audio/x-wav".into(), "UklGRg==".into()),
+                            title: Some("voice.wav".into()),
+                        },
+                        AiContent::Document {
+                            source: ResourceRef::url(
+                                "https://example.test/media?id=77".into(),
+                                Some("audio/mpeg".into()),
+                            ),
+                            title: None,
+                        },
+                    ],
+                )],
+            )),
+            resolved_parameters: BTreeMap::from([(
+                "provider_model_id".to_string(),
+                Value::String("qwen3.8-omni-flash".to_string()),
+            )]),
+        };
+        let request = registration.operation_codecs[0]
+            .encode(&CodecCall {
+                api_type: ApiType::Llm,
+                input: &input,
+                context: &context(
+                    "https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+                ),
+            })
+            .unwrap();
+        let HttpBody::Json(body) = request.body else {
+            panic!("expected JSON request")
+        };
+        assert_eq!(
+            body["input"][0]["content"][1],
+            json!({
+                "type": "input_audio",
+                "format": "wav",
+                "data": "data:audio/x-wav;base64,UklGRg=="
+            })
+        );
+        assert_eq!(
+            body["input"][0]["content"][2],
+            json!({
+                "type": "input_audio",
+                "format": "mp3",
+                "audio_url": "https://example.test/media?id=77"
+            })
+        );
+    }
+
+    #[test]
     fn provider_parameter_policy_is_not_hardcoded_in_dialects() {
         for (dialect, parameter) in [
-            (ResponsesDialectKind::DeepSeek, "store"),
-            (ResponsesDialectKind::Qwen, "background"),
+            (ResponsesDialectKind::OpenRouter, "store"),
+            (ResponsesDialectKind::Bailian, "background"),
         ] {
             let (_, registration) = responses_dialect_adapter(dialect).unwrap();
             let request = registration.operation_codecs[0]
@@ -1083,55 +952,6 @@ mod tests {
                 panic!("expected JSON request")
             };
             assert_eq!(body[parameter], Value::Bool(true));
-        }
-    }
-
-    #[test]
-    fn provider_state_is_namespaced_to_the_derived_provider() {
-        let mut value = serde_json::json!({
-            "message": {"content": [{"provider": "openai", "value": {"type": "vendor_tool"}}]},
-            "provider_states": [{"provider": "openai", "value": {"type": "vendor_tool"}}]
-        });
-        rewrite_value_namespace(&mut value, "doubao");
-        assert_eq!(
-            value.pointer("/provider_states/0/provider"),
-            Some(&Value::String("doubao".to_string()))
-        );
-        assert_eq!(
-            value.pointer("/message/content/0/provider"),
-            Some(&Value::String("doubao".to_string()))
-        );
-    }
-}
-
-#[cfg(test)]
-mod review_stream_tests {
-    use super::*;
-    #[tokio::test]
-    async fn buffered_sse_rewrites_delta_and_final_namespaces() {
-        let value = serde_json::json!({"provider":"openai","value":{}});
-        let execution = ProtocolExecution::Stream(ProtocolStream {
-            events: Box::pin(futures_util::stream::iter([
-                Ok(ProtocolEvent::Delta(value.clone())),
-                Ok(ProtocolEvent::Final(ProtocolOutput {
-                    value,
-                    usage: None,
-                    artifacts: Vec::new(),
-                })),
-            ])),
-        });
-        let ProtocolExecution::Stream(mut stream) =
-            rewrite_execution_namespace(execution, "doubao")
-        else {
-            panic!()
-        };
-        while let Some(event) = stream.events.next().await {
-            let value = match event.unwrap() {
-                ProtocolEvent::Delta(value) => value,
-                ProtocolEvent::Final(output) => output.value,
-                _ => panic!(),
-            };
-            assert_eq!(value["provider"], "doubao");
         }
     }
 }

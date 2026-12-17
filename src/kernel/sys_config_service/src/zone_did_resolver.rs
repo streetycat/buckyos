@@ -1,6 +1,6 @@
 // Zone DID Resolver —— "伪装成 resolver 的 zone 内权威 cache"
 // （buckyos-base doc/简单介绍resolve-did.md §2.2/§3/§5/§7，速查规则 8；
-//   需求整理 notepads/zone-did-resolver需求.md）。
+//   需求整理 notepads/done/zone-did-resolver需求.md）。
 //
 // 对外两个入口，语义不同（buckyos-base doc/http_did_resolver_api.md §1.1）：
 //   GET /1.0/identifiers/{did}?type={doc_type}   resolver API，回答一律是
@@ -21,7 +21,7 @@
 //   503                            zone 对该名字没有意见（zone 外名字 / zone 身份
 //                                  尚不可用），客户端据此回退本机 cache 与 provider 链；
 //   400                            非法入参（key 类 DID 等，规则 10）；
-//   501 + historicalQuerySupported=false   带 iat 的历史查询：本 resolver 无历史
+//   501 + historicalQuerySupported=false   带 versionId / versionTime 的版本查询：本 resolver 无历史
 //                                  索引，按协议 §7 声明能力缺失，绝不能把当前
 //                                  状态伪装成历史快照；
 //   500                            zone 内条目损坏。注意：当前 ZoneResolverClient
@@ -36,6 +36,11 @@
 //   resolver/cache/{escaped_did}/{doc_type}/state   状态 JSON（见 ResolverCacheState 注释）
 //   resolver/cache/{escaped_did}/{doc_type}/doc     EncodedDocument 字符串（JWT 或 JSON）
 //   resolver/cache/{escaped_did}/{doc_type}/metadata  管理侧自由字段，resolver 不消费
+// did.json（默认 doc_type）登记在 `did` 槽位，发布方优先登记它：只有一种文档的
+// DID（群等 zone 子名字）只写 `did` 槽位，state.doc_type 声明文档的实际类型，按该
+// 类型的显式查询在本类型槽位缺失时也由它回答；有多种类型时各类型分槽登记，`did`
+// 槽位只写 state（doc_type 指向默认类型，不带 doc），did.json 跟随该类型槽位。
+// zone 自身不读 `did` 槽位（§6.3）。
 // escaped_did/doc_type 段的转义规则：'%' -> "%25"，'/' -> "%2F"（合法 DID 本身
 // 不含 '/'，did:web 的端口写法含 '%'，如 did:web:example.com%3A3000）。
 // zone 内短名的 cache 键用规范 DID：did:web:{short}.{zone_host}。
@@ -52,13 +57,12 @@
 // 尚未实现（有真实需求时再补）：Cache-Control 负状态缓存策略、按请求来源的
 // doc_type 可见性分级（需求 §7，需 gateway 注入来源信息后一起设计）。
 
-#![allow(unused)]
 
 use log::*;
 use name_lib::*;
 
 use async_trait::async_trait;
-use buckyos_api::{ZoneConfig, ZONE_OWNER_USER_ID_KEY};
+use buckyos_api::{AgentId, AgentSpec, ZoneConfig, ZONE_OWNER_USER_ID_KEY};
 use buckyos_http_server::{
     server_err, HttpServer, ServerError, ServerErrorCode, ServerResult, StreamInfo,
 };
@@ -68,9 +72,10 @@ use http_body_util::{combinators::BoxBody, BodyExt, Full};
 use jsonwebtoken::jwk::Jwk;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::str::FromStr;
+use std::time::Instant;
 use url::form_urlencoded;
 
+use crate::foreign_profile::{fetch_home_profile, home_zone_host, FOREIGN_PROFILES, PROXIED_HEADER};
 use crate::SYS_STORE;
 
 const AGENT_DOC_TYPE: &str = "agent";
@@ -79,6 +84,7 @@ const CONTENT_TYPE_JSON: &str = "application/json";
 const CONTENT_TYPE_DID_JWT: &str = "application/did+jwt";
 const CONTENT_TYPE_DID_JSON: &str = "application/did+ld+json";
 const RESOLVER_CACHE_PREFIX: &str = "resolver/cache";
+const DEFAULT_CACHE_SLOT: &str = "did";
 
 #[derive(Clone)]
 pub struct ZoneDidResolver {}
@@ -193,6 +199,15 @@ struct PublishedAnswer {
     migration_target: Option<DID>,
 }
 
+// `did` 槽位对一次查询的裁决。
+enum DefaultSlot {
+    Answer(ZoneAnswer),
+    // 多类型 DID：did.json 跟随该类型槽位
+    Follow(DidDocType),
+    // 与本次查询无关，继续结构化查询
+    Pass,
+}
+
 // 一次解析的回答，与文件头的状态码纪律一一对应。
 enum ZoneAnswer {
     Published(PublishedAnswer),
@@ -202,9 +217,45 @@ enum ZoneAnswer {
     Missing(DidDocType),
     NoOpinion(String),
     BadRequest(String),
-    // 带 iat 的历史查询：本 resolver 无历史索引（协议 §7 的 501 分支）
+    // 带 versionId / versionTime 的版本查询：本 resolver 无历史索引（协议 §7.4 的 501 分支）
     HistoricalNotSupported(String),
     Internal(String),
+}
+
+/// Version query of the resolver API (buckyos-base doc/http_did_resolver_api.md §2、§7): `versionId`
+/// asks for the version with exactly that iat, `versionTime` for the closest one before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VersionQuery {
+    Exact(u64),
+    Closest(u64),
+}
+
+/// `type` and the version query of `/1.0/identifiers/{did}`; `versionId` and `versionTime` are
+/// mutually exclusive iat values.
+fn parse_identifiers_query(
+    query: Option<&str>,
+) -> Result<(Option<String>, Option<VersionQuery>), String> {
+    let mut typ = None;
+    let mut version = None;
+    for (key, value) in form_urlencoded::parse(query.unwrap_or("").as_bytes()) {
+        let make: fn(u64) -> VersionQuery = match key.as_ref() {
+            "type" => {
+                typ = Some(value.into_owned());
+                continue;
+            }
+            "versionId" => VersionQuery::Exact,
+            "versionTime" => VersionQuery::Closest,
+            _ => continue,
+        };
+        let iat = value
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("{} must be an iat", key))?;
+        if version.replace(make(iat)).is_some() {
+            return Err("versionId and versionTime are mutually exclusive".to_string());
+        }
+    }
+    Ok((typ, version))
 }
 
 fn is_key_class_method(method: &str) -> bool {
@@ -212,9 +263,6 @@ fn is_key_class_method(method: &str) -> bool {
 }
 
 impl ZoneDidResolver {
-    pub fn new() -> Self {
-        Self {}
-    }
 
     async fn store_get(&self, key: &str) -> Result<Option<String>, String> {
         let store = SYS_STORE.lock().await;
@@ -222,6 +270,55 @@ impl ZoneDidResolver {
             .get(key.to_string())
             .await
             .map_err(|e| format!("sys_store get {} failed: {}", key, e))
+    }
+
+    pub(crate) async fn resolve_oauth_subject(
+        &self,
+        source_zone: &str,
+        did: &str,
+    ) -> Result<Value, String> {
+        let zone = self
+            .load_zone_identity()
+            .await?
+            .ok_or("Zone has no identity")?;
+        if zone.zone_doc.id.to_string() != source_zone {
+            return Err("external identity belongs to another Zone".into());
+        }
+        let Some((label, host)) = did.strip_prefix("did:web:").and_then(|s| s.split_once('.'))
+        else {
+            return Err("invalid OAuth DID".into());
+        };
+        let settings = self
+            .store_get(buckyos_api::SSO_SETTINGS_KEY)
+            .await?
+            .map(|raw| serde_json::from_str::<buckyos_api::SsoSettings>(&raw))
+            .transpose()
+            .map_err(|_| "invalid SSO settings")?
+            .unwrap_or_default();
+        if !settings.oauth_sources.iter().any(|s| {
+            s.webhost == host
+                && buckyos_api::valid_oauth_label(
+                    s.kind == buckyos_api::OAuthSourceKind::Google,
+                    label,
+                )
+        }) {
+            return Ok(Value::Null);
+        }
+        let Some(key) = self.store_get(&buckyos_api::oauth_label_key(did)).await? else {
+            return Ok(Value::Null);
+        };
+        let Some(raw) = self
+            .store_get(&format!("services/control_panel/oauth/subjects/{key}"))
+            .await?
+        else {
+            return Err("missing external subject record".into());
+        };
+        let record: Value =
+            serde_json::from_str(&raw).map_err(|_| "invalid external subject record")?;
+        if record["did"].as_str() != Some(did) {
+            return Err("invalid external subject index".into());
+        }
+        Ok(json!({"@context":["https://www.w3.org/ns/did/v1"],"id":did}))
     }
 
     async fn load_zone_identity(&self) -> Result<Option<ZoneIdentity>, String> {
@@ -323,41 +420,103 @@ impl ZoneDidResolver {
         Ok(Some((owner_doc, encoded)))
     }
 
-    async fn load_agent_doc(
+    async fn load_public_profile(
         &self,
-        key: &str,
-    ) -> Result<Option<(AgentDocument, EncodedDocument)>, String> {
-        let path = format!("agents/{}/doc", key);
-        let Some(doc_str) = self.store_get(path.as_str()).await? else {
+        user_id: &str,
+        subject: Option<&DID>,
+    ) -> Result<Option<(DID, Value)>, String> {
+        let path = format!("users/{}/profile", user_id);
+        let Some(raw) = self.store_get(path.as_str()).await? else {
             return Ok(None);
         };
-        let encoded = EncodedDocument::from_str(doc_str)
-            .map_err(|e| format!("parse {} failed: {}", path, e))?;
-        let agent_doc = AgentDocument::decode(&encoded, None)
-            .map_err(|e| format!("{} corrupt: {}", path, e))?;
-        Ok(Some((agent_doc, encoded)))
+        let profile: UserPrivateProfile =
+            serde_json::from_str(&raw).map_err(|e| format!("{} corrupt: {}", path, e))?;
+        let mut public = profile.to_public_profile();
+        if let Some(subject) = subject {
+            public.did = subject.clone();
+        }
+        let value = serde_json::to_value(&public)
+            .map_err(|e| format!("serialize public profile of {} failed: {}", user_id, e))?;
+        Ok(Some((public.did, value)))
     }
 
-    // agent 的真实 DID 与 store 短名键无关，按 id 扫描（zone 内 agent 数量很小）。
-    async fn find_agent_doc_by_did(
+    fn profile_active(mut profile: Value, did: DID) -> ZoneAnswer {
+        profile["iat"] = json!(buckyos_kit::buckyos_get_unix_timestamp());
+        Self::active(EncodedDocument::JsonLd(profile), &DidDocType::User, Some(did), true)
+    }
+
+    async fn profile_answer(&self, user_id: &str, subject: Option<&DID>) -> Option<ZoneAnswer> {
+        match self.load_public_profile(user_id, subject).await {
+            Ok(Some((did, profile))) => Some(Self::profile_active(profile, did)),
+            Ok(None) => None,
+            Err(e) => {
+                warn!("ZoneDidResolver public profile of {} unusable: {}", user_id, e);
+                None
+            }
+        }
+    }
+
+    async fn load_agent_doc(
         &self,
         did: &DID,
     ) -> Result<Option<(AgentDocument, EncodedDocument)>, String> {
-        let agent_ids = {
+        let agent_id = AgentId::from_agent_did(did)?;
+        let rows = {
             let store = SYS_STORE.lock().await;
-            store
-                .list_direct_children("agents".to_string())
-                .await
-                .map_err(|e| format!("list agents failed: {}", e))?
-        };
-        for agent_id in agent_ids {
-            if let Ok(Some((agent_doc, encoded))) = self.load_agent_doc(agent_id.as_str()).await {
-                if agent_doc.id == *did {
-                    return Ok(Some((agent_doc, encoded)));
-                }
+            let owners = store.list_direct_children("users".to_string()).await
+                .map_err(|e| format!("list users failed: {e}"))?;
+            let mut rows = Vec::new();
+            for owner in owners {
+                let path = buckyos_api::agent_spec_key(&owner, &agent_id);
+                let Some(spec) = store.get(path.clone()).await
+                    .map_err(|e| format!("read {path} failed: {e}"))? else { continue };
+                let owner_doc = store.get(format!("users/{owner}/doc")).await
+                    .map_err(|e| format!("read agent owner {owner} failed: {e}"))?;
+                rows.push((owner, spec, owner_doc));
             }
+            rows
+        };
+        Self::canonical_agent_doc(did, rows)
+    }
+
+    fn canonical_agent_doc(
+        did: &DID,
+        rows: Vec<(String, String, Option<String>)>,
+    ) -> Result<Option<(AgentDocument, EncodedDocument)>, String> {
+        let agent_id = AgentId::from_agent_did(did)?;
+        if rows.len() > 1 {
+            return Err(format!("Agent {agent_id} has multiple canonical owners"));
         }
-        Ok(None)
+        let Some((owner, raw_spec, raw_owner)) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let path = buckyos_api::agent_spec_key(&owner, &agent_id);
+        let spec: AgentSpec = serde_json::from_str(&raw_spec)
+            .map_err(|e| format!("invalid AgentSpec at {path}: {e}"))?;
+        spec.validate().map_err(|e| format!("invalid AgentSpec at {path}: {e}"))?;
+        let raw_owner = raw_owner.ok_or_else(|| format!("Agent owner {owner} has no document"))?;
+        let encoded_owner = EncodedDocument::from_str(raw_owner)
+            .map_err(|e| format!("invalid Agent owner {owner}: {e}"))?;
+        let owner_doc = OwnerDocument::decode(&encoded_owner, None)
+            .map_err(|e| format!("invalid Agent owner {owner}: {e}"))?;
+        if spec.agent_id != agent_id || spec.agent_did != *did
+            || spec.agent_doc.owner != owner_doc.id
+            || spec.binding.target_app_instance_id.owner_user_id() != owner
+        {
+            return Err(format!("AgentSpec at {path} does not match its identity or owner"));
+        }
+        let encoded = EncodedDocument::JsonLd(serde_json::to_value(&spec.agent_doc)
+            .map_err(|e| format!("serialize AgentDocument at {path}: {e}"))?);
+        Ok(Some((spec.agent_doc, encoded)))
+    }
+
+    async fn load_in_zone_agent_doc(
+        &self,
+        zone: &ZoneIdentity,
+        short: &str,
+    ) -> Result<Option<(AgentDocument, EncodedDocument)>, String> {
+        let did = zone_child_did(&zone.zone_doc.id, short).map_err(|e| e.to_string())?;
+        self.load_agent_doc(&did).await
     }
 
     async fn load_device_info(&self, key: &str) -> Result<Option<Value>, String> {
@@ -400,12 +559,20 @@ impl ZoneDidResolver {
         raw.replace('%', "%25").replace('/', "%2F")
     }
 
+    fn cache_slot(doc_type: &DidDocType) -> &str {
+        if *doc_type == DEFAULT_DID_DOC_TYPE {
+            DEFAULT_CACHE_SLOT
+        } else {
+            doc_type.as_str()
+        }
+    }
+
     fn cache_key_base(did: &DID, doc_type: &DidDocType) -> String {
         format!(
             "{}/{}/{}",
             RESOLVER_CACHE_PREFIX,
             Self::escape_cache_segment(did.to_string().as_str()),
-            Self::escape_cache_segment(doc_type.as_str())
+            Self::escape_cache_segment(Self::cache_slot(doc_type))
         )
     }
 
@@ -493,21 +660,100 @@ impl ZoneDidResolver {
         }))
     }
 
-    // 查 cache 登记。Ok(None) = 没有登记，继续结构化查询；Err = 登记存在但坏了
-    //（显式 override 损坏必须大声失败成 500，而不是静默绕过——那可能是一条吊销）。
-    async fn cache_lookup(
+    // `did` 槽位（state + 可选 doc）对一次查询的裁决。纯函数便于单测。
+    // state.doc_type 是 did.json 文档的实际类型，缺省为默认类型；active 且不带
+    // doc 时是多类型 DID 的指针。显式类型查询只认声明了同一类型且自带文档的登记。
+    fn default_slot_answer(
+        state_str: &str,
+        doc_str: Option<String>,
+        requested: &DidDocType,
+    ) -> Result<DefaultSlot, String> {
+        let state: Value = serde_json::from_str(state_str)
+            .map_err(|e| format!("state is not valid json: {}", e))?;
+        let declared = match state.get("doc_type") {
+            None | Some(Value::Null) => DEFAULT_DID_DOC_TYPE,
+            Some(Value::String(t)) => parse_doc_type(Some(t.clone())),
+            Some(_) => return Err("doc_type must be a string".to_string()),
+        };
+        let is_default = *requested == DEFAULT_DID_DOC_TYPE;
+        let active = state.get("document_status").and_then(Value::as_str) == Some("active");
+        if active && doc_str.is_none() && declared != DEFAULT_DID_DOC_TYPE {
+            return Ok(if is_default {
+                DefaultSlot::Follow(declared)
+            } else {
+                DefaultSlot::Pass
+            });
+        }
+        if !is_default && declared != *requested {
+            return Ok(DefaultSlot::Pass);
+        }
+        Self::cache_answer(state_str, doc_str, &declared).map(DefaultSlot::Answer)
+    }
+
+    async fn cache_entry(
         &self,
         did: &DID,
         doc_type: &DidDocType,
-    ) -> Result<Option<ZoneAnswer>, String> {
+    ) -> Result<Option<(String, Option<String>)>, String> {
         let base = Self::cache_key_base(did, doc_type);
         let Some(state_str) = self.store_get(format!("{}/state", base).as_str()).await? else {
             return Ok(None);
         };
         let doc_str = self.store_get(format!("{}/doc", base).as_str()).await?;
+        Ok(Some((state_str, doc_str)))
+    }
+
+    // 只查该类型自己的槽位。Ok(None) = 没有登记，继续结构化查询；Err = 登记存在
+    // 但坏了（显式 override 损坏必须大声失败成 500，而不是静默绕过——那可能是一条吊销）。
+    async fn typed_cache_lookup(
+        &self,
+        did: &DID,
+        doc_type: &DidDocType,
+    ) -> Result<Option<ZoneAnswer>, String> {
+        let Some((state_str, doc_str)) = self.cache_entry(did, doc_type).await? else {
+            return Ok(None);
+        };
         Self::cache_answer(state_str.as_str(), doc_str, doc_type)
             .map(Some)
-            .map_err(|e| format!("resolver cache {} corrupt: {}", base, e))
+            .map_err(|e| {
+                format!(
+                    "resolver cache {} corrupt: {}",
+                    Self::cache_key_base(did, doc_type),
+                    e
+                )
+            })
+    }
+
+    // did.json 优先：显式类型先查本类型槽位，缺失时由声明同一类型的 did.json
+    // 回答；默认查询读 `did` 槽位或它指向的类型槽位。
+    async fn cache_lookup(
+        &self,
+        did: &DID,
+        doc_type: &DidDocType,
+    ) -> Result<Option<ZoneAnswer>, String> {
+        if *doc_type != DEFAULT_DID_DOC_TYPE {
+            if let Some(answer) = self.typed_cache_lookup(did, doc_type).await? {
+                return Ok(Some(answer));
+            }
+        }
+        let Some((state_str, doc_str)) = self.cache_entry(did, &DEFAULT_DID_DOC_TYPE).await?
+        else {
+            return Ok(None);
+        };
+        let base = Self::cache_key_base(did, &DEFAULT_DID_DOC_TYPE);
+        match Self::default_slot_answer(state_str.as_str(), doc_str, doc_type)
+            .map_err(|e| format!("resolver cache {} corrupt: {}", base, e))?
+        {
+            DefaultSlot::Answer(answer) => Ok(Some(answer)),
+            DefaultSlot::Pass => Ok(None),
+            DefaultSlot::Follow(target) => match self.typed_cache_lookup(did, &target).await? {
+                Some(answer) => Ok(Some(answer)),
+                None => Err(format!(
+                    "resolver cache {} points at unpublished doc_type {}",
+                    base, target
+                )),
+            },
+        }
     }
 
     // ---------------- zone owner 的 Root Trust 保护（需求 §6.2） ----------------
@@ -607,18 +853,14 @@ impl ZoneDidResolver {
     // cache 命中同样不能成为替换 Root Trust 的通道：owner/user 类 active 命中若
     // 载荷是当前 zone owner 的 OwnerDocument，key material 一致才原样放行，
     // 否则换成合并文档（state 钉的 doc_hash 随 body 一起失效，改为现算）。
-    fn guard_cache_hit(
-        zone: &ZoneIdentity,
-        answer: ZoneAnswer,
-        doc_type: &DidDocType,
-    ) -> ZoneAnswer {
-        if !matches!(doc_type, DidDocType::Owner | DidDocType::User) {
-            return answer;
-        }
+    // 按回答的实际类型判断：did.json 登记也可能承载 owner 文档。
+    fn guard_cache_hit(zone: &ZoneIdentity, answer: ZoneAnswer) -> ZoneAnswer {
         let ZoneAnswer::Published(mut published) = answer else {
             return answer;
         };
-        if published.status != PublishedStatus::Active {
+        if !matches!(published.doc_type, DidDocType::Owner | DidDocType::User)
+            || published.status != PublishedStatus::Active
+        {
             return ZoneAnswer::Published(published);
         }
         let Some(document) = published.document.as_ref() else {
@@ -665,7 +907,7 @@ impl ZoneDidResolver {
 
     // ---------------- 解析主流程 ----------------
 
-    async fn resolve(&self, name: &str, doc_type: &DidDocType) -> ZoneAnswer {
+    async fn resolve(&self, name: &str, doc_type: &DidDocType, fetch_foreign: bool) -> ZoneAnswer {
         // zone 身份不可用（未初始化 / store 故障 / 配置损坏）时这个 cache 语义上
         // 就是不可用：503 让客户端回退自己的解析管线，而不是 500 堵死一切。
         let zone = match self.load_zone_identity().await {
@@ -694,8 +936,8 @@ impl ZoneDidResolver {
                 // §6.3：zone/boot 只来自 boot 状态机已接受的 boot/config，
                 // cache override 不得绕过 LKGS / smooth upgrade。
                 DidDocType::Zone | DidDocType::Boot => self.resolve_zone_itself(&zone, doc_type),
-                _ => match self.cache_lookup(&zone.zone_doc.id, doc_type).await {
-                    Ok(Some(answer)) => Self::guard_cache_hit(&zone, answer, doc_type),
+                _ => match self.typed_cache_lookup(&zone.zone_doc.id, doc_type).await {
+                    Ok(Some(answer)) => Self::guard_cache_hit(&zone, answer),
                     // owner DID 即 zone DID 时，zone 的 owner doc 就是这个 DID 的 owner doc
                     Ok(None) if zone.self_owned_owner_query(doc_type) => {
                         self.resolve_zone_owner(&zone, &zone.zone_doc.id, doc_type)
@@ -721,9 +963,13 @@ impl ZoneDidResolver {
                         ))
                     }
                 };
+                let subject = DID::is_did(name).then(|| DID::from_str(name).ok()).flatten();
                 match self.cache_lookup(&canonical, doc_type).await {
-                    Ok(Some(answer)) => Self::guard_cache_hit(&zone, answer, doc_type),
-                    Ok(None) => self.resolve_in_zone(&zone, short.as_str(), doc_type).await,
+                    Ok(Some(answer)) => Self::guard_cache_hit(&zone, answer),
+                    Ok(None) => {
+                        self.resolve_in_zone(&zone, short.as_str(), subject.as_ref(), doc_type)
+                            .await
+                    }
                     Err(e) => {
                         error!("ZoneDidResolver cache lookup for {} failed: {}", short, e);
                         ZoneAnswer::Internal(e)
@@ -731,8 +977,8 @@ impl ZoneDidResolver {
                 }
             }
             Ok(Target::Foreign(did)) => match self.cache_lookup(&did, doc_type).await {
-                Ok(Some(answer)) => Self::guard_cache_hit(&zone, answer, doc_type),
-                Ok(None) => self.resolve_foreign(&zone, &did, doc_type).await,
+                Ok(Some(answer)) => Self::guard_cache_hit(&zone, answer),
+                Ok(None) => self.resolve_foreign(&zone, &did, doc_type, fetch_foreign).await,
                 Err(e) => {
                     error!(
                         "ZoneDidResolver cache lookup for {} failed: {}",
@@ -788,6 +1034,7 @@ impl ZoneDidResolver {
         &self,
         zone: &ZoneIdentity,
         short: &str,
+        subject: Option<&DID>,
         doc_type: &DidDocType,
     ) -> ZoneAnswer {
         // zone 命名空间内（*.zone_host / 裸短名）的绑定是结构性的：miss 是权威 Missing；
@@ -801,11 +1048,15 @@ impl ZoneDidResolver {
                 .load_device_doc(short)
                 .await
                 .map(|doc| doc.map(|encoded| Self::active(encoded, doc_type, None, true))),
-            DidDocType::Owner | DidDocType::User => {
-                return self.resolve_in_zone_owner(zone, short, doc_type).await
+            DidDocType::User => {
+                if let Some(answer) = self.profile_answer(short, subject).await {
+                    return answer;
+                }
+                return self.resolve_in_zone_owner(zone, short, doc_type).await;
             }
+            DidDocType::Owner => return self.resolve_in_zone_owner(zone, short, doc_type).await,
             DidDocType::Custom(ref t) if t == AGENT_DOC_TYPE => self
-                .load_agent_doc(short)
+                .load_in_zone_agent_doc(zone, short)
                 .await
                 .map(|doc| doc.map(|(_, encoded)| Self::active(encoded, doc_type, None, true))),
             // 默认 doc_type（zone）：typeless 老客户端把设备逻辑名当默认类型查
@@ -887,7 +1138,7 @@ impl ZoneDidResolver {
         if let Some(encoded) = self.load_device_doc(short).await? {
             return Ok(Some(Self::active(encoded, &DidDocType::Device, None, true)));
         }
-        if let Some((_, encoded)) = self.load_agent_doc(short).await? {
+        if let Some((_, encoded)) = self.load_in_zone_agent_doc(zone, short).await? {
             return Ok(Some(Self::active(
                 encoded,
                 &DidDocType::Custom(AGENT_DOC_TYPE.to_string()),
@@ -920,6 +1171,7 @@ impl ZoneDidResolver {
         zone: &ZoneIdentity,
         did: &DID,
         doc_type: &DidDocType,
+        fetch_foreign: bool,
     ) -> ZoneAnswer {
         // zone 对 zone 外名字唯一能做的贡献：cache override（在 resolve 里已查过）
         // 或 store 里恰好持有该主体的文档（zone 成员的 owner doc、按真实 DID 注册
@@ -935,46 +1187,54 @@ impl ZoneDidResolver {
                 if zone.is_zone_owner(did) {
                     return self.resolve_zone_owner(zone, did, doc_type).await;
                 }
-                self.load_owner_doc(did.id.as_str())
+                let member = self
+                    .load_owner_doc(did.id.as_str())
                     .await
                     .ok()
                     .flatten()
-                    .filter(|(owner_doc, _)| owner_doc.id == *did)
-                    .map(|(owner_doc, encoded)| {
-                        Self::active(encoded, doc_type, Some(owner_doc.id), true)
-                    })
+                    .filter(|(owner_doc, _)| owner_doc.id == *did);
+                match member {
+                    Some(_) if *doc_type == DidDocType::User => {
+                        match self.profile_answer(did.id.as_str(), Some(did)).await {
+                            Some(answer) => Some(answer),
+                            None => member.map(|(owner_doc, encoded)| {
+                                Self::active(encoded, doc_type, Some(owner_doc.id), true)
+                            }),
+                        }
+                    }
+                    Some((owner_doc, encoded)) => {
+                        Some(Self::active(encoded, doc_type, Some(owner_doc.id), true))
+                    }
+                    None if *doc_type == DidDocType::User && fetch_foreign => {
+                        let own_zone = zone.zone_doc.id.clone();
+                        FOREIGN_PROFILES
+                            .get(did, Instant::now, || async move {
+                                let host = home_zone_host(did, &own_zone).await?;
+                                fetch_home_profile(&format!("https://{}", host), did).await
+                            })
+                            .await
+                            .map(|profile| Self::profile_active(profile, did.clone()))
+                    }
+                    None => None,
+                }
             }
-            DidDocType::Custom(ref t) if t == AGENT_DOC_TYPE => {
-                let by_key = self
-                    .load_agent_doc(did.id.as_str())
-                    .await
-                    .ok()
-                    .flatten()
-                    .filter(|(agent_doc, _)| agent_doc.id == *did);
-                let found = match by_key {
-                    Some(found) => Some(found),
-                    None => self.find_agent_doc_by_did(did).await.ok().flatten(),
-                };
-                found.map(|(_, encoded)| Self::active(encoded, doc_type, None, true))
-            }
-            // 默认 doc_type：只保留 typeless 老客户端按真实 DID 找 agent doc 的行为。
-            // 不做 owner doc 兜底——把 (did, zone) 回答成 owner 文档是错误类型的独占
-            // 回答，会堵死客户端对该名字真正 zone 文档的外部解析；owner 文档走显式
-            // type=owner 查询。
-            DidDocType::Zone => {
-                self.find_agent_doc_by_did(did)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|(_, encoded)| {
-                        Self::active(
-                            encoded,
-                            &DidDocType::Custom(AGENT_DOC_TYPE.to_string()),
-                            None,
-                            true,
-                        )
-                    })
-            }
+            DidDocType::Custom(ref t) if t == AGENT_DOC_TYPE => self
+                .load_agent_doc(did)
+                .await
+                .ok()
+                .flatten()
+                .map(|(_, encoded)| Self::active(encoded, doc_type, None, true)),
+            DidDocType::Zone => self
+                .load_agent_doc(did)
+                .await
+                .ok()
+                .flatten()
+                .map(|(_, encoded)| Self::active(
+                    encoded,
+                    &DidDocType::Custom(AGENT_DOC_TYPE.to_string()),
+                    None,
+                    true,
+                )),
             _ => None,
         };
         match hit {
@@ -989,7 +1249,7 @@ impl ZoneDidResolver {
 
     // 当前 zone owner 的 owner doc（按真实 DID 查询，如 did:bns:alice?type=owner）：
     // 存在 users/{system/zone_owner_user_id}/doc。store 有且 id 一致 → 锚定后的回答；
-    // miss / corrupt / id 不一致 → 本地最小文档。
+    // miss / corrupt / id 不一致（含 zone_owner_user_id 缺失或读不懂）→ 本地最小文档。
     async fn resolve_zone_owner(
         &self,
         zone: &ZoneIdentity,
@@ -997,20 +1257,28 @@ impl ZoneDidResolver {
         doc_type: &DidDocType,
     ) -> ZoneAnswer {
         let user_id = match self.store_get(ZONE_OWNER_USER_ID_KEY).await {
-            Ok(Some(raw)) => serde_json::from_str::<String>(&raw).ok(),
-            _ => None,
+            Ok(Some(raw)) => buckyos_api::validate_zone_owner_user_id(&raw),
+            Ok(None) => Err(format!("{ZONE_OWNER_USER_ID_KEY} is not set")),
+            Err(e) => Err(e),
+        };
+        if *doc_type == DidDocType::User {
+            if let Ok(user_id) = &user_id {
+                if let Some(answer) = self.profile_answer(user_id.as_str(), Some(did)).await {
+                    return answer;
+                }
+            }
         }
-        .unwrap_or_else(|| did.id.clone());
-        match self.load_owner_doc(user_id.as_str()).await {
+        let loaded = match user_id {
+            Ok(user_id) => self.load_owner_doc(user_id.as_str()).await,
+            Err(e) => Err(e),
+        };
+        match loaded {
             Ok(Some((owner_doc, encoded))) if owner_doc.id == *did => {
                 Self::guarded_owner_active(zone, owner_doc, encoded, doc_type)
             }
             other => {
                 if let Err(e) = &other {
-                    error!(
-                        "zone owner doc users/{}/doc unusable ({}); degrading to minimal owner doc",
-                        user_id, e
-                    );
+                    error!("zone owner doc unusable ({}); degrading to minimal owner doc", e);
                 }
                 match Self::minimal_zone_owner_doc(zone) {
                     Some(minimal) => {
@@ -1169,8 +1437,9 @@ impl ZoneDidResolver {
                     StatusCode::NOT_IMPLEMENTED,
                     CONTENT_TYPE_JSON,
                     json!({
-                        "error": reason,
-                        "buckyos": {"historicalQuerySupported": false},
+                        "didResolutionMetadata": {"error": "historicalQueryNotSupported"},
+                        "didDocument": null,
+                        "didDocumentMetadata": {"buckyos": {"historicalQuerySupported": false}},
                     })
                     .to_string(),
                 )
@@ -1305,7 +1574,7 @@ impl HttpServer for ZoneDidResolver {
     async fn serve_request(
         &self,
         req: http::Request<BoxBody<Bytes, ServerError>>,
-        info: StreamInfo,
+        _info: StreamInfo,
     ) -> ServerResult<http::Response<BoxBody<Bytes, ServerError>>> {
         let build_resp = |status: StatusCode,
                           content_type: &str,
@@ -1364,7 +1633,8 @@ impl HttpServer for ZoneDidResolver {
             );
         }
 
-        // GET /1.0/identifiers/{did}?type={doc_type}[&iat={ts}]
+        let fetch_foreign = req.headers().get(PROXIED_HEADER).is_none();
+        // GET /1.0/identifiers/{did}?type={doc_type}[&versionId={iat}|&versionTime={iat}]
         let path = req.uri().path().to_string();
         if path.starts_with("/1.0/identifiers/") {
             let did_str = path.trim_start_matches("/1.0/identifiers/").to_string();
@@ -1376,29 +1646,19 @@ impl HttpServer for ZoneDidResolver {
                 );
             }
 
-            let mut typ: Option<String> = None;
-            let mut iat: Option<String> = None;
-            if let Some(query) = req.uri().query() {
-                for (key, value) in form_urlencoded::parse(query.as_bytes()) {
-                    match key.as_ref() {
-                        "type" => typ = Some(value.into_owned()),
-                        "iat" => iat = Some(value.into_owned()),
-                        _ => {}
-                    }
+            // 协议 §7.4：无历史索引时必须区分"能力缺失"（501）与"历史 missing"
+            //（404）。本 resolver 只有当前状态，任何版本查询都不能用当前结果冒充
+            // 历史快照。
+            let answer = match parse_identifiers_query(req.uri().query()) {
+                Err(reason) => ZoneAnswer::BadRequest(reason),
+                Ok((_, Some(version))) => ZoneAnswer::HistoricalNotSupported(format!(
+                    "zone resolver keeps no historical index ({:?})",
+                    version
+                )),
+                Ok((typ, None)) => {
+                    self.resolve(did_str.as_str(), &parse_doc_type(typ), fetch_foreign)
+                        .await
                 }
-            }
-            let doc_type = parse_doc_type(typ);
-
-            // 协议 §7：无历史索引时必须区分"能力缺失"（501）与"历史 missing"
-            //（404）。本 resolver 只有当前状态，任何带 iat 的查询都不能用当前
-            // 结果冒充历史快照。
-            let answer = if let Some(iat) = iat {
-                ZoneAnswer::HistoricalNotSupported(format!(
-                    "zone resolver keeps no historical index (iat={} ignored is unsafe)",
-                    iat
-                ))
-            } else {
-                self.resolve(did_str.as_str(), &doc_type).await
             };
             let (status, content_type, body) = Self::answer_to_response(did_str.as_str(), answer);
             return build_resp(status, content_type, body);
@@ -1441,7 +1701,7 @@ impl HttpServer for ZoneDidResolver {
                 format!("did:web:{}", host)
             };
 
-            let answer = self.resolve(did_str.as_str(), &doc_type).await;
+            let answer = self.resolve(did_str.as_str(), &doc_type, fetch_foreign).await;
             let (status, content_type, body) =
                 Self::answer_to_static_response(did_str.as_str(), answer, jwt_only);
             return build_resp(status, content_type, body);
@@ -1468,635 +1728,5 @@ impl HttpServer for ZoneDidResolver {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const TEST_JWK: &str =
-        r#"{"kty":"OKP","crv":"Ed25519","x":"qJdNEtscIYwTo-I0K7iPEt_UZdBDRd4r16jdBfNR0tM"}"#;
-    // 与 TEST_JWK 不同的合法形状 Ed25519 公钥（32 字节全零），模拟权威源 key rotation
-    const OTHER_JWK: &str =
-        r#"{"kty":"OKP","crv":"Ed25519","x":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#;
-
-    fn test_zone_identity() -> ZoneIdentity {
-        let jwk = serde_json::from_str(TEST_JWK).unwrap();
-        let zone_doc = ZoneDocument::new(
-            DID::new("web", "test.buckyos.io"),
-            DID::new("bns", "testowner"),
-            jwk,
-        );
-        let raw_value = serde_json::to_value(&zone_doc).unwrap();
-        ZoneIdentity {
-            zone_doc,
-            raw: EncodedDocument::JsonLd(raw_value),
-            raw_is_zone_doc: true,
-        }
-    }
-
-    fn test_bns_zone_identity() -> ZoneIdentity {
-        let jwk = serde_json::from_str(TEST_JWK).unwrap();
-        let zone_doc = ZoneDocument::new(
-            DID::new("bns", "devtest13"),
-            DID::new("bns", "devtest13"),
-            jwk,
-        );
-        let raw_value = serde_json::to_value(&zone_doc).unwrap();
-        ZoneIdentity {
-            zone_doc,
-            raw: EncodedDocument::JsonLd(raw_value),
-            raw_is_zone_doc: true,
-        }
-    }
-
-    fn owner_doc_with_key(jwk_str: &str) -> OwnerDocument {
-        let jwk: Jwk = serde_json::from_str(jwk_str).unwrap();
-        let mut doc = OwnerDocument::new(
-            DID::new("bns", "testowner"),
-            "testowner".to_string(),
-            "Test Owner".to_string(),
-            jwk,
-        );
-        doc.avatar = Some("https://example.com/avatar.png".to_string());
-        doc.key_scope
-            .insert("#main_key".to_string(), vec!["*".to_string()]);
-        doc
-    }
-
-    #[test]
-    fn classify_routes_zone_and_namespace_names() {
-        let resolver = ZoneDidResolver::new();
-        let zone = test_zone_identity();
-
-        assert!(matches!(
-            resolver.classify(&zone, "did:web:test.buckyos.io"),
-            Ok(Target::ZoneItself)
-        ));
-        let Ok(Target::InZone(short)) = resolver.classify(&zone, "did:web:ood1.test.buckyos.io")
-        else {
-            panic!("expected in-zone short name");
-        };
-        assert_eq!(short, "ood1");
-        assert!(matches!(
-            resolver.classify(&zone, "ood1"),
-            Ok(Target::InZone(_))
-        ));
-        assert!(matches!(
-            resolver.classify(&zone, "did:web:other.example.com"),
-            Ok(Target::Foreign(_))
-        ));
-        assert!(matches!(
-            resolver.classify(&zone, "did:bns:alice"),
-            Ok(Target::Foreign(_))
-        ));
-
-        let bns_zone = test_bns_zone_identity();
-        assert!(matches!(
-            resolver.classify(&bns_zone, "did:bns:devtest13"),
-            Ok(Target::ZoneItself)
-        ));
-        let Ok(Target::InZone(short)) = resolver.classify(&bns_zone, "did:bns:ood1.devtest13")
-        else {
-            panic!("expected BNS device to be an in-zone child");
-        };
-        assert_eq!(short, "ood1");
-    }
-
-    #[test]
-    fn classify_rejects_key_class_dids() {
-        let resolver = ZoneDidResolver::new();
-        let zone = test_zone_identity();
-        assert!(resolver.classify(&zone, "did:dev:abcdefg").is_err());
-        assert!(resolver.classify(&zone, "did:key:z6Mk").is_err());
-    }
-
-    #[test]
-    fn parse_doc_type_maps_default_aliases() {
-        assert!(matches!(parse_doc_type(None), DidDocType::Zone));
-        assert!(matches!(
-            parse_doc_type(Some("did".to_string())),
-            DidDocType::Zone
-        ));
-        assert!(matches!(
-            parse_doc_type(Some("".to_string())),
-            DidDocType::Zone
-        ));
-        assert!(matches!(
-            parse_doc_type(Some("device".to_string())),
-            DidDocType::Device
-        ));
-        match parse_doc_type(Some("agent".to_string())) {
-            DidDocType::Custom(t) => assert_eq!(t, "agent"),
-            other => panic!("unexpected doc type {:?}", other.as_str()),
-        }
-    }
-
-    #[test]
-    fn escape_cache_segment_is_unambiguous_and_readable() {
-        // 常规 DID 原样保持人类可读
-        assert_eq!(
-            ZoneDidResolver::escape_cache_segment("did:bns:alice"),
-            "did:bns:alice"
-        );
-        // did:web 端口写法里的 '%' 必须转义，避免与转义序列混淆
-        assert_eq!(
-            ZoneDidResolver::escape_cache_segment("did:web:example.com%3A3000"),
-            "did:web:example.com%253A3000"
-        );
-        // '/' 不能穿透 store 键层级
-        assert_eq!(ZoneDidResolver::escape_cache_segment("a/b"), "a%2Fb");
-        let base = ZoneDidResolver::cache_key_base(&DID::new("bns", "alice"), &DidDocType::Owner);
-        assert_eq!(base, "resolver/cache/did:bns:alice/owner");
-    }
-
-    #[test]
-    fn published_envelope_carries_status_and_anchor() {
-        let jwt = "header.payload.sig".to_string();
-        let expected_hash = format!("sha256:{}", ZoneDidResolver::sha256_hex(jwt.as_str()));
-        let answer = PublishedAnswer {
-            status: PublishedStatus::Active,
-            document: Some(EncodedDocument::Jwt(jwt.clone())),
-            doc_type: DidDocType::Device,
-            version: Some(7),
-            effective_owner: Some(DID::new("bns", "testowner")),
-            authority_seq: Some(9),
-            doc_hash: None,
-            with_hash: true,
-            migration_target: None,
-        };
-        let envelope = ZoneDidResolver::published_envelope(&answer);
-        assert_eq!(
-            envelope["didResolutionMetadata"]["contentType"],
-            "application/did+jwt"
-        );
-        assert_eq!(envelope["didDocument"], Value::String(jwt));
-        let buckyos = &envelope["didDocumentMetadata"]["buckyos"];
-        assert_eq!(buckyos["documentStatus"], "active");
-        assert_eq!(buckyos["docType"], "device");
-        assert_eq!(buckyos["documentVersion"], 7);
-        assert_eq!(buckyos["effectiveOwner"], "did:bns:testowner");
-        assert_eq!(buckyos["authoritySeq"], 9);
-        assert_eq!(buckyos["docHash"], expected_hash);
-        assert_eq!(envelope["didDocumentMetadata"]["versionId"], "7");
-        assert_eq!(envelope["didDocumentMetadata"]["deactivated"], false);
-    }
-
-    #[test]
-    fn published_envelope_pins_cache_doc_hash_over_computed() {
-        let answer = PublishedAnswer {
-            status: PublishedStatus::Active,
-            document: Some(EncodedDocument::JsonLd(json!({"marker": "doc"}))),
-            doc_type: DidDocType::Owner,
-            version: None,
-            effective_owner: None,
-            authority_seq: None,
-            doc_hash: Some("sha256:pinned".to_string()),
-            with_hash: true,
-            migration_target: None,
-        };
-        let envelope = ZoneDidResolver::published_envelope(&answer);
-        assert_eq!(
-            envelope["didDocumentMetadata"]["buckyos"]["docHash"],
-            "sha256:pinned"
-        );
-    }
-
-    #[test]
-    fn missing_envelope_is_answer_not_transport_error() {
-        let envelope = ZoneDidResolver::missing_envelope(&DidDocType::Owner);
-        assert_eq!(envelope["didResolutionMetadata"]["error"], "notFound");
-        assert_eq!(envelope["didDocument"], Value::Null);
-        assert_eq!(
-            envelope["didDocumentMetadata"]["buckyos"]["documentStatus"],
-            "missing"
-        );
-    }
-
-    #[test]
-    fn answer_status_codes_follow_contract() {
-        // JWT 文档：进 DID Resolution Result 信封（didDocument 为 JWT 字符串）。
-        let active_jwt = ZoneDidResolver::active(
-            EncodedDocument::Jwt("a.b.c".to_string()),
-            &DidDocType::Device,
-            None,
-            false,
-        );
-        let (status, content_type, body) = ZoneDidResolver::answer_to_response("x", active_jwt);
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(content_type, CONTENT_TYPE_RESOLUTION);
-        let envelope: Value = serde_json::from_str(body.as_str()).unwrap();
-        assert_eq!(envelope["didDocument"], "a.b.c");
-        assert_eq!(
-            envelope["didResolutionMetadata"]["contentType"],
-            "application/did+jwt"
-        );
-        assert_eq!(
-            envelope["didDocumentMetadata"]["buckyos"]["documentStatus"],
-            "active"
-        );
-
-        // JSON 文档：完整 DID Resolution Result 信封
-        let active_json = ZoneDidResolver::active(
-            EncodedDocument::JsonLd(json!({"marker": "doc"})),
-            &DidDocType::Info,
-            None,
-            false,
-        );
-        let (status, content_type, body) = ZoneDidResolver::answer_to_response("x", active_json);
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(content_type, CONTENT_TYPE_RESOLUTION);
-        let envelope: Value = serde_json::from_str(body.as_str()).unwrap();
-        assert_eq!(envelope["didDocument"]["marker"], "doc");
-        assert_eq!(
-            envelope["didDocumentMetadata"]["buckyos"]["documentStatus"],
-            "active"
-        );
-        // Info 类没有"已发布 body"语义，不带 docHash
-        assert!(envelope["didDocumentMetadata"]["buckyos"]
-            .get("docHash")
-            .is_none());
-
-        let (status, _, _) =
-            ZoneDidResolver::answer_to_response("x", ZoneAnswer::Missing(DidDocType::Device));
-        assert_eq!(status, StatusCode::NOT_FOUND);
-
-        // zone 外名字必须是 503：客户端只对 502/503/504 回退本机解析
-        let (status, _, _) =
-            ZoneDidResolver::answer_to_response("x", ZoneAnswer::NoOpinion("not ours".to_string()));
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-
-        let (status, _, _) =
-            ZoneDidResolver::answer_to_response("x", ZoneAnswer::BadRequest("bad".to_string()));
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-
-        // iat 历史查询：501 + historicalQuerySupported=false（协议 §7）
-        let (status, _, body) = ZoneDidResolver::answer_to_response(
-            "x",
-            ZoneAnswer::HistoricalNotSupported("no history".to_string()),
-        );
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-        let value: Value = serde_json::from_str(body.as_str()).unwrap();
-        assert_eq!(value["buckyos"]["historicalQuerySupported"], false);
-
-        let (status, _, _) =
-            ZoneDidResolver::answer_to_response("x", ZoneAnswer::Internal("boom".to_string()));
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-
-        let (status, _, body) =
-            ZoneDidResolver::answer_to_response("self", ZoneAnswer::Bare(json!({"hostname": "h"})));
-        assert_eq!(status, StatusCode::OK);
-        assert!(body.contains("hostname"));
-    }
-
-    // ---------------- resolver/cache ----------------
-
-    #[test]
-    fn cache_active_entry_requires_inline_doc() {
-        let state = json!({"document_status": "active"}).to_string();
-        assert!(ZoneDidResolver::cache_answer(state.as_str(), None, &DidDocType::Owner).is_err());
-
-        let doc = json!({"marker": "cached", "iat": 3}).to_string();
-        let answer =
-            ZoneDidResolver::cache_answer(state.as_str(), Some(doc), &DidDocType::Owner).unwrap();
-        let ZoneAnswer::Published(published) = answer else {
-            panic!("expected published answer");
-        };
-        assert_eq!(published.status, PublishedStatus::Active);
-        // state 未给 document_version 时回落到文档 revision iat
-        assert_eq!(published.version, Some(3));
-    }
-
-    #[test]
-    fn document_version_falls_back_to_exp_derived_iat() {
-        let document = EncodedDocument::JsonLd(json!({
-            "exp": DEFAULT_EXPIRE_TIME + 7,
-        }));
-        assert_eq!(ZoneDidResolver::doc_version(&document), Some(7));
-    }
-
-    #[test]
-    fn cache_state_fields_flow_into_envelope() {
-        let state = json!({
-            "document_status": "active",
-            "document_version": 5,
-            "effective_owner": "did:bns:alice",
-            "authority_seq": 2,
-            "doc_hash": "sha256:pinned",
-            "updated_at": 0,
-            "updated_by": "admin",
-        })
-        .to_string();
-        let doc = json!({"marker": "cached", "iat": 5}).to_string();
-        let answer =
-            ZoneDidResolver::cache_answer(state.as_str(), Some(doc), &DidDocType::Owner).unwrap();
-        let (status, content_type, body) = ZoneDidResolver::answer_to_response("x", answer);
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(content_type, CONTENT_TYPE_RESOLUTION);
-        let envelope: Value = serde_json::from_str(body.as_str()).unwrap();
-        let buckyos = &envelope["didDocumentMetadata"]["buckyos"];
-        assert_eq!(buckyos["documentVersion"], 5);
-        assert_eq!(buckyos["effectiveOwner"], "did:bns:alice");
-        assert_eq!(buckyos["authoritySeq"], 2);
-        assert_eq!(buckyos["docHash"], "sha256:pinned");
-    }
-
-    #[test]
-    fn cache_rejects_document_version_that_differs_from_iat() {
-        let state = json!({
-            "document_status": "active",
-            "document_version": 6,
-        })
-        .to_string();
-        let doc = json!({"marker": "cached", "iat": 5}).to_string();
-        let error = ZoneDidResolver::cache_answer(state.as_str(), Some(doc), &DidDocType::Owner)
-            .err()
-            .unwrap();
-        assert!(error.contains("does not match document iat"));
-    }
-
-    #[test]
-    fn cache_missing_is_strong_negative_answer() {
-        let state = json!({"document_status": "missing"}).to_string();
-        let answer =
-            ZoneDidResolver::cache_answer(state.as_str(), None, &DidDocType::Zone).unwrap();
-        let (status, _, body) = ZoneDidResolver::answer_to_response("x", answer);
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        let envelope: Value = serde_json::from_str(body.as_str()).unwrap();
-        assert_eq!(
-            envelope["didDocumentMetadata"]["buckyos"]["documentStatus"],
-            "missing"
-        );
-    }
-
-    #[test]
-    fn cache_revocation_maps_to_410_with_deactivated() {
-        for negative in ["revoked", "tombstoned"] {
-            let state = json!({"document_status": negative}).to_string();
-            let answer =
-                ZoneDidResolver::cache_answer(state.as_str(), None, &DidDocType::Zone).unwrap();
-            let (status, _, body) = ZoneDidResolver::answer_to_response("x", answer);
-            assert_eq!(status, StatusCode::GONE);
-            let envelope: Value = serde_json::from_str(body.as_str()).unwrap();
-            assert_eq!(envelope["didDocumentMetadata"]["deactivated"], true);
-            assert_eq!(
-                envelope["didDocumentMetadata"]["buckyos"]["documentStatus"],
-                negative
-            );
-        }
-    }
-
-    #[test]
-    fn cache_migrated_requires_target_and_expired_allows_missing_doc() {
-        let state = json!({"document_status": "migrated"}).to_string();
-        assert!(ZoneDidResolver::cache_answer(state.as_str(), None, &DidDocType::Zone).is_err());
-
-        let state = json!({
-            "document_status": "migrated",
-            "migration_target": "did:bns:new-home",
-        })
-        .to_string();
-        let answer =
-            ZoneDidResolver::cache_answer(state.as_str(), None, &DidDocType::Zone).unwrap();
-        let (status, _, body) = ZoneDidResolver::answer_to_response("x", answer);
-        assert_eq!(status, StatusCode::OK);
-        let envelope: Value = serde_json::from_str(body.as_str()).unwrap();
-        assert_eq!(
-            envelope["didDocumentMetadata"]["buckyos"]["migrationTarget"],
-            "did:bns:new-home"
-        );
-
-        let state = json!({"document_status": "expired"}).to_string();
-        let answer =
-            ZoneDidResolver::cache_answer(state.as_str(), None, &DidDocType::Zone).unwrap();
-        let (status, _, body) = ZoneDidResolver::answer_to_response("x", answer);
-        assert_eq!(status, StatusCode::OK);
-        let envelope: Value = serde_json::from_str(body.as_str()).unwrap();
-        assert_eq!(
-            envelope["didDocumentMetadata"]["buckyos"]["documentStatus"],
-            "expired"
-        );
-        assert_eq!(envelope["didDocument"], Value::Null);
-    }
-
-    #[test]
-    fn cache_answer_rejects_corrupt_state() {
-        assert!(ZoneDidResolver::cache_answer("not json", None, &DidDocType::Zone).is_err());
-        let state = json!({"document_status": "banana"}).to_string();
-        assert!(ZoneDidResolver::cache_answer(state.as_str(), None, &DidDocType::Zone).is_err());
-        let state = json!({"other": 1}).to_string();
-        assert!(ZoneDidResolver::cache_answer(state.as_str(), None, &DidDocType::Zone).is_err());
-    }
-
-    // ---------------- zone owner 的 Root Trust 锚定 ----------------
-
-    #[test]
-    fn owner_doc_with_matching_key_is_served_verbatim() {
-        let zone = test_zone_identity();
-        let owner_doc = owner_doc_with_key(TEST_JWK);
-        let encoded = EncodedDocument::Jwt("stored.owner.jwt".to_string());
-        let answer =
-            ZoneDidResolver::guarded_owner_active(&zone, owner_doc, encoded, &DidDocType::Owner);
-        let ZoneAnswer::Published(published) = answer else {
-            panic!("expected published answer");
-        };
-        // key material 一致：原样返回（签名保留）
-        assert_eq!(
-            published.document,
-            Some(EncodedDocument::Jwt("stored.owner.jwt".to_string()))
-        );
-        assert_eq!(
-            published.effective_owner,
-            Some(DID::new("bns", "testowner"))
-        );
-    }
-
-    #[test]
-    fn owner_doc_with_rotated_key_is_merged_onto_local_root_trust() {
-        let zone = test_zone_identity();
-        let owner_doc = owner_doc_with_key(OTHER_JWK);
-        let encoded_value = serde_json::to_value(&owner_doc).unwrap();
-        let answer = ZoneDidResolver::guarded_owner_active(
-            &zone,
-            owner_doc,
-            EncodedDocument::JsonLd(encoded_value),
-            &DidDocType::Owner,
-        );
-        let ZoneAnswer::Published(published) = answer else {
-            panic!("expected published answer");
-        };
-        let Some(EncodedDocument::JsonLd(merged)) = published.document else {
-            panic!("expected merged json document");
-        };
-        // key material 锚定本地 Root Trust（zone doc 的默认 key）
-        let expected_jwk: Value = serde_json::from_str(TEST_JWK).unwrap();
-        assert_eq!(
-            merged["verificationMethod"][0]["publicKeyJwk"],
-            expected_jwk
-        );
-        assert_eq!(merged["authentication"], json!(["#main_key"]));
-        // 非密钥 profile 字段来自权威源
-        assert_eq!(merged["id"], "did:bns:testowner");
-        assert_eq!(merged["avatar"], "https://example.com/avatar.png");
-        // keyScope 回落到本地基线（清空）：扩 key scope 必须走维护流程
-        assert!(merged.get("keyScope").is_none());
-        assert!(merged.get("buckyos:scopes").is_none());
-    }
-
-    #[test]
-    fn self_owned_zone_answers_owner_queries_for_itself() {
-        let self_owned = test_bns_zone_identity();
-        assert!(self_owned.self_owned_owner_query(&DidDocType::Owner));
-        assert!(self_owned.self_owned_owner_query(&DidDocType::User));
-        assert!(!self_owned.self_owned_owner_query(&DidDocType::Device));
-        assert!(!test_zone_identity().self_owned_owner_query(&DidDocType::Owner));
-    }
-
-    #[test]
-    fn minimal_zone_owner_doc_projects_local_root_trust() {
-        let zone = test_zone_identity();
-        let minimal = ZoneDidResolver::minimal_zone_owner_doc(&zone).unwrap();
-        assert_eq!(minimal["id"], "did:bns:testowner");
-        let expected_jwk: Value = serde_json::from_str(TEST_JWK).unwrap();
-        assert_eq!(
-            minimal["verificationMethod"][0]["publicKeyJwk"],
-            expected_jwk
-        );
-        let binded = minimal["binded_zone_list"].as_array().unwrap();
-        assert_eq!(binded[0], "did:web:test.buckyos.io");
-    }
-
-    #[test]
-    fn cache_hit_for_zone_owner_doc_is_also_guarded() {
-        let zone = test_zone_identity();
-        let rotated = owner_doc_with_key(OTHER_JWK);
-        let doc_str = serde_json::to_string(&serde_json::to_value(&rotated).unwrap()).unwrap();
-        let state = json!({
-            "document_status": "active",
-            "doc_hash": "sha256:pinned-by-admin",
-        })
-        .to_string();
-        let answer =
-            ZoneDidResolver::cache_answer(state.as_str(), Some(doc_str), &DidDocType::Owner)
-                .unwrap();
-        let guarded = ZoneDidResolver::guard_cache_hit(&zone, answer, &DidDocType::Owner);
-        let ZoneAnswer::Published(published) = guarded else {
-            panic!("expected published answer");
-        };
-        let Some(EncodedDocument::JsonLd(merged)) = &published.document else {
-            panic!("expected merged json document");
-        };
-        let expected_jwk: Value = serde_json::from_str(TEST_JWK).unwrap();
-        assert_eq!(
-            merged["verificationMethod"][0]["publicKeyJwk"],
-            expected_jwk
-        );
-        // body 被替换后，管理员钉的 doc_hash 不再成立，必须改为对返回 body 现算
-        assert!(published.doc_hash.is_none());
-        assert!(published.with_hash);
-
-        // 非 zone owner 的 cache 命中不受影响
-        let other_state = json!({"document_status": "active"}).to_string();
-        let other_doc = serde_json::to_string(
-            &serde_json::to_value(&OwnerDocument::new(
-                DID::new("bns", "alice"),
-                "alice".to_string(),
-                "Alice".to_string(),
-                serde_json::from_str(OTHER_JWK).unwrap(),
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-        let answer = ZoneDidResolver::cache_answer(
-            other_state.as_str(),
-            Some(other_doc),
-            &DidDocType::Owner,
-        )
-        .unwrap();
-        let untouched = ZoneDidResolver::guard_cache_hit(&zone, answer, &DidDocType::Owner);
-        let ZoneAnswer::Published(published) = untouched else {
-            panic!("expected published answer");
-        };
-        let Some(EncodedDocument::JsonLd(doc)) = &published.document else {
-            panic!("expected json document");
-        };
-        let other_jwk: Value = serde_json::from_str(OTHER_JWK).unwrap();
-        assert_eq!(doc["verificationMethod"][0]["publicKeyJwk"], other_jwk);
-    }
-
-    // ---------------- 静态发布面 ----------------
-
-    #[test]
-    fn parse_well_known_file_maps_suffixes() {
-        assert_eq!(
-            parse_well_known_file("did.json").unwrap(),
-            ("did".to_string(), false)
-        );
-        assert_eq!(
-            parse_well_known_file("boot.jwt").unwrap(),
-            ("boot".to_string(), true)
-        );
-        assert_eq!(
-            parse_well_known_file("device").unwrap(),
-            ("device".to_string(), false)
-        );
-        assert!(parse_well_known_file("foo.bar.json").is_err());
-        assert!(parse_well_known_file("foo.png").is_err());
-        assert!(parse_well_known_file(".json").is_err());
-        assert!(parse_well_known_file("a/b").is_err());
-    }
-
-    #[test]
-    fn static_surface_serves_bare_documents_without_envelope() {
-        // JSON 文档 → 裸 JSON body
-        let active_json = ZoneDidResolver::active(
-            EncodedDocument::JsonLd(json!({"marker": "zone-doc"})),
-            &DidDocType::Zone,
-            None,
-            true,
-        );
-        let (status, content_type, body) =
-            ZoneDidResolver::answer_to_static_response("x", active_json, false);
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(content_type, CONTENT_TYPE_DID_JSON);
-        let value: Value = serde_json::from_str(body.as_str()).unwrap();
-        assert_eq!(value["marker"], "zone-doc");
-        assert!(value.get("didDocumentMetadata").is_none());
-
-        // JWT 文档 → JWT 原文
-        let active_jwt = ZoneDidResolver::active(
-            EncodedDocument::Jwt("a.b.c".to_string()),
-            &DidDocType::Boot,
-            None,
-            true,
-        );
-        let (status, content_type, body) =
-            ZoneDidResolver::answer_to_static_response("x", active_jwt, false);
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(content_type, CONTENT_TYPE_DID_JWT);
-        assert_eq!(body, "a.b.c");
-
-        // .jwt 强类型入口对 JSON 文档 404
-        let active_json = ZoneDidResolver::active(
-            EncodedDocument::JsonLd(json!({"marker": "zone-doc"})),
-            &DidDocType::Zone,
-            None,
-            true,
-        );
-        let (status, _, _) = ZoneDidResolver::answer_to_static_response("x", active_json, true);
-        assert_eq!(status, StatusCode::NOT_FOUND);
-
-        // miss 是裸 404，不带 resolution 信封（静态面没有状态语义）
-        let (status, _, body) = ZoneDidResolver::answer_to_static_response(
-            "x",
-            ZoneAnswer::Missing(DidDocType::Device),
-            false,
-        );
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert!(!body.contains("didDocumentMetadata"));
-
-        // 吊销登记在静态面映射为裸 410
-        let state = json!({"document_status": "revoked"}).to_string();
-        let answer =
-            ZoneDidResolver::cache_answer(state.as_str(), None, &DidDocType::Zone).unwrap();
-        let (status, _, _) = ZoneDidResolver::answer_to_static_response("x", answer, false);
-        assert_eq!(status, StatusCode::GONE);
-    }
-}
+#[path = "zone_did_resolver_tests.rs"]
+mod tests;

@@ -19,15 +19,15 @@
  * `EPOCH_MISMATCH` / `BASE_TOO_OLD` / lost access stop everything; nothing is discarded. */
 
 import { ServiceFailure, type AiwsClient } from '../api/client'
-import { OnlineWorkspaceSession, SESSION_STOP_CODES, SESSION_STOP_TEXT, browserOffline, refusedVersion, versionMismatch } from '../api/session'
-import type { CommitOptions, OfflineControls, ReadOk, SessionMode, SessionStatus, SubmissionEvent, WorkspaceSession } from '../api/session'
+import { OnlineWorkspaceSession, SESSION_STOP_CODES, SESSION_STOP_TEXT, refusedVersion, versionMismatch } from '../api/session'
+import type { CommitOptions, ImportedAsset, OfflineControls, ReadOk, SessionMode, SessionStatus, SubmissionEvent, UploadControl, WorkspaceSession } from '../api/session'
 import { TransportError } from '../api/transport'
 import { aiwsT, localizedLabels } from '../i18n'
 import {
   PROTOCOL_VERSION,
   type CollabState, type CommitEvent, type CommitOutcome, type CommitRequest, type CommitResult, type EntityEnvelope, type Json, type LockInfo,
-  type Operation, type PrepareResult, type QueryPage, type QueryParams, type RunView, type Selector, type Touched, type WorkspaceInfo, type WishChoices,
-  type AnnotationContent, type ListAnnotationsParams, type Capability, type ShowLockInfo, type WishAiccMode, type HostedExecConfig,
+  type Operation, type PrepareResult, type QueryPage, type QueryParams, type RunView, type Selector, type SqlParams, type Touched, type WorkspaceInfo,
+  type AnnotationContent, type ListAnnotationsParams, type ShowLockInfo, type ExtMigration, type ExtPackResult, type TemplateSpec,
 } from '../api/types'
 import { StorageFailure, describeStorageFailure, type ReplicaClient } from './client'
 import { forgetPrepared, noteTitle, type OpenedReplica, type ReplicaLock } from './holder'
@@ -87,6 +87,12 @@ function reverted(touched: Touched[]): Touched[] {
 }
 
 export class ReplicaWorkspaceSession implements WorkspaceSession {
+  onlineSession() { return this.isLive() ? this.direct : null }
+  /** Offline there is no service clock to ask: the device's own is all there is. */
+  async serverTime() { return null }
+  async assetStreamUrl() { return null }
+  /** Renditions come from the Zone: only while it is reachable (offline the originals in the replica stand in). */
+  async grantPreview(objectIds: string[]) { return this.isLive() ? this.direct.grantPreview(objectIds) : [] }
   readonly workspaceId: string
   readonly sessionId: string
   readonly offline: OfflineControls
@@ -110,10 +116,13 @@ export class ReplicaWorkspaceSession implements WorkspaceSession {
   private lockHolders = new Map<string, LockInfo>()
   private wakeAbort = new AbortController()
   private waitAbort: AbortController | null = null
+  /** The service has recorded this window's open (`ws.get_info { record_open }`, K6). */
+  private openRecorded = false
   private serial: Promise<unknown> = Promise.resolve()
   private readonly statusListeners = new Set<() => void>()
   private readonly changeListeners = new Set<(event: CommitEvent) => void>()
   private readonly submissionListeners = new Set<(event: SubmissionEvent) => void>()
+  private readonly aclListeners = new Set<() => void>()
   private readonly seqWaiters: { seq: number; resolve: () => void }[] = []
   private readonly onOnline = () => this.wake()
   private readonly offDeath: () => void
@@ -184,6 +193,13 @@ export class ReplicaWorkspaceSession implements WorkspaceSession {
     return () => { this.changeListeners.delete(listener) }
   }
 
+  /** The permissions moved (权限需求 R4): the long poll wakes on `acl_rev`, the reconnect reads the caller's Workspace
+   * capabilities again; `info()` has them when the listeners are told. */
+  subscribeAcl(listener: () => void) {
+    this.aclListeners.add(listener)
+    return () => { this.aclListeners.delete(listener) }
+  }
+
   whenApplied(seq: number): Promise<void> {
     if (this.confirmedSeq >= seq || this.currentStatus.kind === 'stopped' || this.closed) return Promise.resolve()
     this.wake()
@@ -196,7 +212,7 @@ export class ReplicaWorkspaceSession implements WorkspaceSession {
   private setStatus(status: SessionStatus) {
     const previous = this.currentStatus
     if (previous.kind === 'stopped') return
-    const same = previous.kind === status.kind && (status.kind !== 'offline' || (previous.kind === 'offline' && previous.detail === status.detail && previous.browserOffline === status.browserOffline))
+    const same = previous.kind === status.kind && (status.kind !== 'offline' || (previous.kind === 'offline' && previous.detail === status.detail && previous.zoneUnreachable === status.zoneUnreachable))
     this.currentStatus = status
     if (!same) this.statusListeners.forEach((listener) => listener())
   }
@@ -290,7 +306,7 @@ export class ReplicaWorkspaceSession implements WorkspaceSession {
         // its request simply has the abandoned long poll run out in the background)
         const poll = new AbortController()
         this.waitAbort = poll
-        const remote = this.client.waitChanges(this.ws, this.epoch, this.confirmedSeq, 25000, poll.signal)
+        const remote = this.client.waitChanges(this.ws, this.epoch, this.confirmedSeq, 25000, poll.signal, this.wsInfo.acl_rev)
         const wakeSignal = this.wakeAbort.signal
         const local = new Promise<null>((resolve) => { wakeSignal.addEventListener('abort', () => resolve(null), { once: true }) })
         const woke = await Promise.race([remote, local])
@@ -311,7 +327,7 @@ export class ReplicaWorkspaceSession implements WorkspaceSession {
           this.stop('REPLICA_BROKEN')
           break
         }
-        this.setStatus({ kind: 'offline', detail: error.message, browserOffline: browserOffline() })
+        this.setStatus({ kind: 'offline', detail: error.message, zoneUnreachable: error.kind === 'network' })
         // local edits do not hurry the next attempt; the browser's `online` event does
         await wait(backoff, this.wakeAbort.signal)
         backoff = Math.min(backoff * 2, 8000)
@@ -327,16 +343,24 @@ export class ReplicaWorkspaceSession implements WorkspaceSession {
   }
 
   private async reconnect() {
-    // 2. still allowed, same history?
-    const info = await this.client.wsGetInfo(this.ws)
+    // 2. still allowed, same history? (the first answer also records that this window opened it, UI 框架 PRD K6)
+    const info = await this.client.wsGetInfo(this.ws, { recordOpen: !this.openRecorded })
     if (!info.ok) { this.streamError(info.error.code, info.error.detail); return }
+    this.openRecorded = true
     if (versionMismatch(info)) { this.stop('VERSION_MISMATCH'); return }
     if (info.epoch !== this.epoch) { this.stop('EPOCH_MISMATCH'); return }
-    if (info.title !== this.wsInfo.title || info.capabilities.join() !== this.wsInfo.capabilities.join()) {
+    const shown = info.title !== this.wsInfo.title || info.capabilities.join() !== this.wsInfo.capabilities.join()
+    const aclMoved = (info.acl_rev ?? 0) !== (this.wsInfo.acl_rev ?? 0)
+    if (shown || aclMoved) {
       this.wsInfo = { ...info, head_seq: this.confirmedSeq }
       noteTitle(this.workspaceId, info.title)
       await this.replica.call('updateInfo', this.wsInfo)
-      this.emitChange({ seq: this.confirmedSeq, local: true, touched: [{ entity_id: 'root', change: 'renamed', rev: 0 }] })
+      if (shown) this.emitChange({ seq: this.confirmedSeq, local: true, touched: [{ entity_id: 'root', change: 'renamed', rev: 0 }] })
+      if (aclMoved) {
+        for (const listener of [...this.aclListeners]) {
+          try { listener() } catch (error) { console.error('[aiworkspace] permission listener failed', error) }
+        }
+      }
     }
     // 3. catch up and rebase
     await this.catchUp()
@@ -399,7 +423,7 @@ export class ReplicaWorkspaceSession implements WorkspaceSession {
   private async catchUp() {
     for (;;) {
       if (this.closed || this.isStopped()) return
-      const page = await this.client.getChanges(this.ws, this.epoch, this.confirmedSeq)
+      const page = await this.client.getChanges(this.ws, this.epoch, this.confirmedSeq, 200, this.wsInfo.order_version === 1)
       if (!page.ok) { this.streamError(page.error.code, page.error.detail); return }
       if (page.changes.length > 0) {
         await this.exclusive(async () => {
@@ -489,6 +513,12 @@ export class ReplicaWorkspaceSession implements WorkspaceSession {
     return this.replica.call('freshness', entityIds)
   }
   relations(entityId: string) { return this.replica.call('relations', entityId) }
+  /** SQL runs on the replica's own SQLite (Table 内核与扩展 TODO P0.5): it reads what this tab shows, this device's
+   * unsaved changes included, online or not. */
+  sql(params: SqlParams) {
+    return this.replica.call('sql', { tz: Intl.DateTimeFormat().resolvedOptions().timeZone, ...params })
+  }
+
   async listVersions(entityId: string) {
     if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.versions'))
     return this.direct.listVersions(entityId)
@@ -505,49 +535,75 @@ export class ReplicaWorkspaceSession implements WorkspaceSession {
     if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.writeUserState'))
     return this.direct.setUserState(entries)
   }
-  async listGrants() {
-    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.readGrants'))
-    return this.direct.listGrants()
-  }
-  async grant(subject: string, capabilities: Capability[], scopeEntityId?: string) {
-    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.changeGrants'))
-    return this.direct.grant(subject, capabilities, scopeEntityId)
-  }
-  async revoke(subject: string, scopeEntityId?: string) {
-    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.changeGrants'))
-    return this.direct.revoke(subject, scopeEntityId)
-  }
   async listSubjects() {
     if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.subjects'))
     return this.direct.listSubjects()
   }
-  async setWishAiccMode(mode: WishAiccMode) {
-    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.changeWishAicc'))
-    const applied = await this.direct.setWishAiccMode(mode)
-    this.wsInfo = { ...this.wsInfo, wish_aicc_mode: applied }
-    return applied
-  }
-  async setHostedExec(config: HostedExecConfig) {
-    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.changeWishAicc'))
-    const applied = await this.direct.setHostedExec(config)
-    this.wsInfo = { ...this.wsInfo, hosted_exec: applied }
-    return applied
-  }
   async publish(entityId: string, name?: string) {
-    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.changeWishAicc'))
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.onlineSetting'))
     return this.direct.publish(entityId, name)
   }
   async unpublish(entityId: string) {
-    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.changeWishAicc'))
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.onlineSetting'))
     return this.direct.unpublish(entityId)
   }
   async listPublications() {
-    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.changeWishAicc'))
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.onlineSetting'))
     return this.direct.listPublications()
   }
   async listReferrers(entityId: string) {
-    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.changeWishAicc'))
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.onlineSetting'))
     return this.direct.listReferrers(entityId)
+  }
+  // extension controls need the service (builds read objects at the NDM gateway; the library is the service's)
+  async extBuild(params: Record<string, Json>) {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.ext.offline'))
+    return this.direct.extBuild(params)
+  }
+  async extExport(entityIds: string[], purpose: 'package' | 'pull' = 'package') {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.ext.offline'))
+    return this.direct.extExport(entityIds, purpose)
+  }
+  async extImport(items: { pkg_id: string; ident: string }[]) {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.ext.offline'))
+    return this.direct.extImport(items)
+  }
+  async extInstallFrom(entityIds: string[], pkg: { name: string; version: string; title?: string }, templates?: TemplateSpec[]) {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.ext.offline'))
+    return this.direct.extInstallFrom(entityIds, pkg, templates)
+  }
+  async extUpgrade(items: { def_entity_id: string; pkg_id?: string }[], opts: { migration?: Record<string, ExtMigration>; force?: boolean; dry_run?: boolean }) {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.ext.offline'))
+    return this.direct.extUpgrade(items, opts)
+  }
+  async extLibraryBundle(pkgId: string, idents?: string[]) {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.ext.offline'))
+    return this.direct.extLibraryBundle(pkgId, idents)
+  }
+  async extExportTemplate(spec: TemplateSpec) {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.ext.offline'))
+    return this.direct.extExportTemplate(spec)
+  }
+  async extListLibrary() {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.ext.offline'))
+    return this.direct.extListLibrary()
+  }
+  async extPack(entityIds: string[], pkg: { name: string; version: string; title?: string }, templates?: TemplateSpec[]) {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.ext.offline'))
+    return this.direct.extPack(entityIds, pkg, templates)
+  }
+  async downloadPack(pack: ExtPackResult) { return this.direct.downloadPack(pack) }
+  async extUninstall(pkgId: string) {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.ext.offline'))
+    return this.direct.extUninstall(pkgId)
+  }
+  async extTemplateTheme(params: Parameters<WorkspaceSession['extTemplateTheme']>[0]) {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.ext.offline'))
+    return this.direct.extTemplateTheme(params)
+  }
+  async extAddFromTemplate(params: { pkg_id: string; template_id: string; parent_id: string; title?: string; params?: Record<string, Json> }) {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.ext.offline'))
+    return this.direct.extAddFromTemplate(params)
   }
 
   async getCollabState(entityId: string): Promise<CollabState> {
@@ -567,7 +623,7 @@ export class ReplicaWorkspaceSession implements WorkspaceSession {
 
   private offlineFailure(what: string): ServiceFailure {
     const status = this.currentStatus
-    const why = aiwsT(status.kind === 'stopped' ? 'aiworkspace.core.replica.why.stopped' : status.kind === 'offline' && status.browserOffline ? 'aiworkspace.core.replica.why.browserOffline' : 'aiworkspace.core.replica.why.unreachable')
+    const why = aiwsT(status.kind === 'stopped' ? 'aiworkspace.core.replica.why.stopped' : status.kind === 'offline' && status.zoneUnreachable ? 'aiworkspace.core.replica.why.zoneUnreachable' : 'aiworkspace.core.replica.why.unreachable')
     return new ServiceFailure({ code: 'BACKEND_UNREACHABLE', detail: aiwsT('aiworkspace.core.replica.offlineFailure', { what, why }) })
   }
 
@@ -630,12 +686,13 @@ export class ReplicaWorkspaceSession implements WorkspaceSession {
     return this.direct.undoCommit(commitId, options)
   }
 
-  private discardPending(key: string, force: boolean): Promise<Operation[] | null> {
+  private discardPending(key: string, force: boolean): Promise<{ operations: Operation[]; preconditions?: unknown[] } | null> {
     return this.exclusive(async () => {
       const result = await this.replica.call('discard', key, !force)
       this.clearStorageIssue()
       this.adopt(result.pending)
-      return result.removed ? result.removed.request.operations : null
+      const request = result.removed?.request
+      return request ? { operations: request.operations, ...(request.preconditions?.length ? { preconditions: request.preconditions } : {}) } : null
     })
   }
 
@@ -666,14 +723,52 @@ export class ReplicaWorkspaceSession implements WorkspaceSession {
   lockBreak(entityId: string) { return this.direct.lockBreak(entityId) }
   lockList() { return this.direct.lockList() }
 
-  async uploadAsset(file: Blob, fileName?: string) {
+  /** A staged asset becomes known to the replica as it is to the service: the local plan of the Commit that names it
+   * (a directory member, an asset reference) checks it as the service will. */
+  private async noteAsset(asset: { object_id: string; media_type: string; size: number }) {
+    await this.replica.call('noteAsset', { object_id: asset.object_id, media_type: asset.media_type, size: asset.size })
+  }
+
+  async uploadAsset(file: Blob, fileName?: string, control?: UploadControl) {
     if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.upload'))
-    return this.direct.uploadAsset(file, fileName)
+    const asset = await this.direct.uploadAsset(file, fileName, control)
+    await this.noteAsset(asset)
+    return asset
+  }
+
+  async uploadIntoDirectory(entityId: string, name: string, file: File, control?: UploadControl) {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.upload'))
+    const done = await this.direct.uploadIntoDirectory(entityId, name, file, control)
+    return done
+  }
+  /** Stills from the Zone: only while it is reachable (offline the originals in the replica stand in). */
+  async serviceStill(target: { objectId: string } | { path: string }, edge: number) { return this.isLive() ? this.direct.serviceStill(target, edge) : null }
+  outsider() { return this.direct.outsider() }
+  async fetchMountedFile(path: string): Promise<Blob> {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.assetNotCached'))
+    return this.direct.fetchMountedFile(path)
+  }
+
+  contentServer() { return this.direct.contentServer() }
+
+  async uploadTransient(file: Blob, fileName: string) {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.upload'))
+    return this.direct.uploadTransient(file, fileName)
   }
 
   async importAssets(files: File[], folder: boolean, signal?: AbortSignal) {
     if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.upload'))
-    return this.direct.importAssets(files, folder, signal)
+    const items = await this.direct.importAssets(files, folder, signal)
+    const note = async (item: ImportedAsset): Promise<void> => {
+      if (item.kind === 'file') await this.noteAsset(item)
+      else for (const child of item.children) await note(child)
+    }
+    for (const item of items) await note(item)
+    return items
+  }
+
+  call<T>(method: string, params: Record<string, unknown>): Promise<T> {
+    return this.direct.call<T>(method, params)
   }
 
   async fetchAsset(objectId: string): Promise<Blob> {
@@ -693,29 +788,25 @@ export class ReplicaWorkspaceSession implements WorkspaceSession {
     if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.readRun'))
     return this.direct.procGet(runId)
   }
-  async procApply(runId: string) {
-    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.procApply'))
-    return this.direct.procApply(runId)
-  }
   async procCancel(runId: string) {
     if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.cancelRun'))
     return this.direct.procCancel(runId)
   }
 
-  // wish runs happen on the service: offline nothing is started, read or applied (许愿格 §14.2)
-  async wishStart(program: 'wish.xllm@1' | 'wish.mock@1', params: Record<string, Json>) {
+  // wish runs happen on the service: offline nothing is started, read or rolled back (许愿格 §14.2)
+  async wishStart(program: 'wish.xllm@1', params: Record<string, Json>, idempotencyKey?: string) {
     if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.wishStart'))
     // the service must see what this device saved first: a run never works from an older wish
     if (this.offline.pending().some((row) => row.state === 'queued' || row.state === 'sending' || row.state === 'unknown')) throw new ServiceFailure({ code: 'PENDING_LOCAL_EDITS', retryable: true, detail: aiwsT('aiworkspace.core.replica.pendingLocalEdits') })
-    return this.direct.wishStart(program, params)
+    return this.direct.wishStart(program, params, idempotencyKey)
   }
-  async wishGet(runId: string, choices?: WishChoices) {
+  async wishGet(runId: string) {
     if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.readRun'))
-    return this.direct.wishGet(runId, choices)
+    return this.direct.wishGet(runId)
   }
-  async wishApply(runId: string, planDigest: string) {
-    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.wishApply'))
-    return this.direct.wishApply(runId, planDigest)
+  async procRollback(runId: string, confirm?: boolean) {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.wishcard.offline.rollback'))
+    return this.direct.procRollback(runId, confirm)
   }
   async wishList(wishId: string, limit?: number) {
     if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.listRuns'))
@@ -750,6 +841,40 @@ export class ReplicaWorkspaceSession implements WorkspaceSession {
     if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.wishStart'))
     return this.direct.procFiles(runId, attempt)
   }
+  async importObject(objId: string, aspect?: string) {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.core.replica.offline.wishStart'))
+    const asset = await this.direct.importObject(objId, aspect)
+    await this.noteAsset(asset)
+    if (asset.original) await this.noteAsset(asset.original)
+    return asset
+  }
+  // presence and the work log (UI 框架 PRD K2, K3): the service's, never queued
+  async presenceHeartbeat(surfaceId: string | null, name?: string) {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.activity.offline.presence'))
+    return this.direct.presenceHeartbeat(surfaceId, name)
+  }
+  async presenceLeave() {
+    if (!this.isLive()) return
+    return this.direct.presenceLeave()
+  }
+  async presenceList() {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.activity.offline.presence'))
+    return this.direct.presenceList()
+  }
+  async mapLocations(entityId: string) {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.activity.offline.presence'))
+    return this.direct.mapLocations(entityId)
+  }
+  async setMapLocation(...args: Parameters<WorkspaceSession['setMapLocation']>) {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.activity.offline.presence'))
+    return this.direct.setMapLocation(...args)
+  }
+  async workLog(params?: Parameters<WorkspaceSession['workLog']>[0]) {
+    if (!this.isLive()) throw this.offlineFailure(aiwsT('aiworkspace.activity.offline.workLog'))
+    return this.direct.workLog(params)
+  }
+
+  revoke() { this.stop('PERMISSION_DENIED') }
 
   close() {
     if (this.disposed) return
@@ -761,6 +886,7 @@ export class ReplicaWorkspaceSession implements WorkspaceSession {
     this.statusListeners.clear()
     this.changeListeners.clear()
     this.submissionListeners.clear()
+    this.aclListeners.clear()
     this.seqWaiters.splice(0).forEach((waiter) => waiter.resolve())
     // the lock is released only after the database is closed: the next holder must find the files free
     this.released = this.serial.then(() => this.replica.close()).catch(() => undefined).then(() => this.lock.release())

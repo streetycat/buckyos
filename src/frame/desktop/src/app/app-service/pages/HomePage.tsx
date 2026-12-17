@@ -6,18 +6,25 @@ import {
   CircleStop,
   Download,
   Loader2,
+  PackageOpen,
   Plus,
   RotateCcw,
   ServerCog,
 } from 'lucide-react'
 import { useI18n } from '../../../i18n/provider'
+import { useWindowMenu } from '../../../desktop/windows/MobileNavContext'
+import { useFormFactor } from '../../../models/DesktopUIDataModel'
 import { useServiceText } from '../useServiceText'
 import { AppIcon } from '../../../components/DesktopVisuals'
 import type { AppServiceNav } from '../components/layout/navigation'
 import { useAppServiceStore } from '../hooks/use-app-service-store'
-import type { AppServiceItem, InstallTask } from '../types'
+import type { AppServiceItem } from '../types'
 import { runtimeStatus } from '../mock/store'
 import type { AppInstallerDialogParams } from '../../../sysdlg'
+import { isMockRuntime } from '../../../runtime'
+import { desktopUIStore } from '../../../models/DesktopUIDataModel'
+import { useAppTasks, type AppTaskView } from '../data'
+import { REVOKED_DIAGNOSTIC } from '../realApps'
 
 function statusColor(status: AppServiceItem['status']) {
   switch (status) {
@@ -162,6 +169,12 @@ function AppCard({
           <p className="mt-1 truncate text-xs text-[var(--cp-muted)]">
             {t('app22.owner')}: {service.owner_user_id}
           </p>
+          {service.diagnostics.includes(REVOKED_DIAGNOSTIC) && (
+            <p className="mt-1 inline-flex items-center gap-1.5 text-xs font-semibold" style={{ color: 'var(--cp-danger)' }} data-testid="app-service-card-revoked">
+              <span aria-hidden="true" className="size-2 rounded-full" style={{ background: 'var(--cp-danger)' }} />
+              {t('appServiceManage.revoked.badge')}
+            </p>
+          )}
           <p
             className="mt-1 line-clamp-2 text-xs leading-5"
             style={{ color: 'var(--cp-muted)' }}
@@ -169,7 +182,7 @@ function AppCard({
             {serviceText(service).summary}
           </p>
         </div>
-        <StatusBadge service={service} />
+        {service.runtime.type !== 'model' && <StatusBadge service={service} />}
       </div>
 
       <div
@@ -177,6 +190,7 @@ function AppCard({
         style={{ borderColor: 'var(--cp-border)', color: 'var(--cp-muted)' }}
       >
         <span className="min-w-0 truncate">
+          {service.runtime.type === 'model' ? `${t('app22.runtimeType.model')} · ` : ''}
           {service.serviceInfo.node ??
             t('appService.home.localNode', 'Local node')}{' '}
           · v{service.version}
@@ -244,59 +258,69 @@ function ServiceLedger({ services }: { services: AppServiceItem[] }) {
 /** Finished tasks shown as banners; older ones stay reachable via Task Center. */
 const RECENT_FINISHED_BANNERS = 3
 
-function bannerTasks(tasks: InstallTask[]): InstallTask[] {
-  // `tasks` is sorted by updated_at desc.
+function bannerTasks(tasks: AppTaskView[]): AppTaskView[] {
+  // `tasks` is sorted by updatedAt desc.
   let finished = 0
+  const done = (task: AppTaskView) => ['succeeded', 'failed', 'canceled'].includes(task.state)
   return tasks.filter(
-    (task) =>
-      task.phase !== 'Terminal' || finished++ < RECENT_FINISHED_BANNERS,
+    (task) => !done(task) || finished++ < RECENT_FINISHED_BANNERS,
   )
+}
+
+/** What a task bar entry says: an install keeps the installer's words, the other kinds their own. */
+function taskMessage(task: AppTaskView): string {
+  if (task.kind === 'install') {
+    return {
+      succeeded: 'app22.installComplete',
+      failed: 'app22.installFailed',
+      canceled: 'app22.installCanceled',
+      waiting: 'app22.installWaiting',
+      running: 'app22.executing',
+      unknown: 'appServiceManage.tasks.unknown',
+    }[task.state]
+  }
+  return task.state === 'running'
+    ? `appServiceManage.tasks.${task.kind}`
+    : `appServiceManage.tasks.${task.state}`
 }
 
 function ActiveTaskBanner({
   task,
   onOpen,
 }: {
-  task: InstallTask
-  onOpen: () => void
+  task: AppTaskView
+  onOpen: (() => void) | null
 }) {
   const { t } = useI18n()
   return (
     <section
       data-testid="app-service-active-task"
+      data-kind={task.kind}
+      data-state={task.state}
       className="flex flex-wrap items-center justify-between gap-3 rounded-[20px] border border-[var(--cp-border)] bg-[var(--cp-surface)] p-4"
     >
       <div className="min-w-0 flex-1">
-        <h2 className="text-sm font-semibold">
-          {task.app.show_name} · {task.owner_user_id}
-        </h2>
+        <h2 className="break-words text-sm font-semibold">{task.title}</h2>
         <p className="mt-1 break-all text-xs text-[var(--cp-muted)]">
-          {task.task_id}
+          {task.taskId}
         </p>
-        <p className="mt-2 text-xs">
-          {t(
-            task.outcome === 'Succeeded'
-              ? 'app22.installComplete'
-              : task.outcome === 'Failed'
-                ? 'app22.installFailed'
-                : task.outcome === 'Canceled'
-                  ? 'app22.installCanceled'
-                  : task.phase === 'Waiting'
-                    ? 'app22.installWaiting'
-                    : 'app22.executing',
-          )}
-        </p>
+        <p className="mt-2 text-xs">{t(taskMessage(task))}</p>
       </div>
-      <button
-        type="button"
-        onClick={onOpen}
-        className="min-h-11 rounded-xl bg-[var(--cp-accent)] px-4 text-sm font-semibold text-[var(--cp-surface)]"
-      >
-        {t('app22.viewTask')}
-      </button>
+      {onOpen && (
+        <button
+          type="button"
+          onClick={onOpen}
+          className="min-h-11 rounded-xl bg-[var(--cp-accent)] px-4 text-sm font-semibold text-[var(--cp-surface)]"
+        >
+          {t(task.followInInstaller ? 'app22.viewTask' : 'appServiceManage.tasks.open')}
+        </button>
+      )}
     </section>
   )
 }
+
+const openInTaskCenter = (taskId: string) =>
+  desktopUIStore.openAppWindow('task-center', { launch: { requestId: crypto.randomUUID(), payload: { taskId } } })
 
 function LoadingState() {
   const { t } = useI18n()
@@ -402,52 +426,79 @@ interface HomePageProps {
 export function HomePage({ onNavigate, onOpenInstaller }: HomePageProps) {
   const store = useAppServiceStore()
   const { t } = useI18n()
+  const tasks = useAppTasks()
   const apps = store.getByLayer('app')
   const systemServices = store.getByLayer('system')
   const kernelServices = store.getByLayer('kernel')
 
   const openInstaller = () => onNavigate({ page: 'install' })
+  const openShelf = () => onNavigate({ page: 'shelf' })
+  // A phone's title row already names the App: its heading goes, and Add app leads the window's menu.
+  const isMobile = useFormFactor() === 'mobile'
+  useWindowMenu(
+    isMobile
+      ? [
+          { id: 'add', icon: 'add', label: t('appService.home.addApp', 'Add app') },
+          { id: 'shelf', icon: 'archive', label: t('appServiceManage.shelf.nav') },
+        ]
+      : [],
+    (id) => (id === 'shelf' ? openShelf() : openInstaller()),
+  )
 
   return (
     <div className="space-y-8">
-      <header className="flex items-start justify-between gap-5">
-        <div className="min-w-0">
-          <div
-            className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.18em]"
-            style={{ color: 'var(--cp-muted)' }}
-          >
-            <ServerCog size={14} aria-hidden="true" />
-            {t('appService.home.kicker', 'System control plane')}
+      {!isMobile && (
+        <header className="flex items-start justify-between gap-5">
+          <div className="min-w-0">
+            <div
+              className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.18em]"
+              style={{ color: 'var(--cp-muted)' }}
+            >
+              <ServerCog size={14} aria-hidden="true" />
+              {t('appService.home.kicker', 'System control plane')}
+            </div>
+            <h1
+              className="mt-2 font-display text-2xl font-semibold"
+              style={{ color: 'var(--cp-text)' }}
+            >
+              {t('appService.title', 'App Service')}
+            </h1>
+            <p
+              className="mt-1 max-w-xl text-sm leading-6"
+              style={{ color: 'var(--cp-muted)' }}
+            >
+              {t(
+                'appService.subtitle',
+                'Install applications, observe runtime state, and understand failures.',
+              )}
+            </p>
           </div>
-          <h1
-            className="mt-2 font-display text-2xl font-semibold"
-            style={{ color: 'var(--cp-text)' }}
-          >
-            {t('appService.title', 'App Service')}
-          </h1>
-          <p
-            className="mt-1 max-w-xl text-sm leading-6"
-            style={{ color: 'var(--cp-muted)' }}
-          >
-            {t(
-              'appService.subtitle',
-              'Install applications, observe runtime state, and understand failures.',
-            )}
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={openInstaller}
-          className="inline-flex min-h-11 shrink-0 items-center gap-2 rounded-xl px-3.5 text-sm font-semibold sm:px-4"
-          aria-label={t('appService.home.addApp', 'Add app')}
-          style={{ background: 'var(--cp-accent)', color: 'var(--cp-surface)' }}
-        >
-          <Plus size={18} aria-hidden="true" />
-          <span className="hidden sm:inline">
-            {t('appService.home.addApp', 'Add app')}
-          </span>
-        </button>
-      </header>
+          <div className="flex shrink-0 flex-wrap justify-end gap-2">
+            <button
+              type="button"
+              onClick={openShelf}
+              data-testid="app-service-open-shelf"
+              className="inline-flex min-h-11 items-center gap-2 rounded-xl px-3.5 text-sm font-semibold"
+              style={{ background: 'var(--cp-surface)', color: 'var(--cp-text)', border: '1px solid var(--cp-border)' }}
+            >
+              <PackageOpen size={16} aria-hidden="true" />
+              {t('appServiceManage.shelf.nav')}
+            </button>
+            <button
+              type="button"
+              onClick={openInstaller}
+              className="inline-flex min-h-11 shrink-0 items-center gap-2 rounded-xl px-3.5 text-sm font-semibold sm:px-4"
+              aria-label={t('appService.home.addApp', 'Add app')}
+              style={{ background: 'var(--cp-accent)', color: 'var(--cp-surface)' }}
+            >
+              <Plus size={18} aria-hidden="true" />
+              <span className="hidden sm:inline">
+                {t('appService.home.addApp', 'Add app')}
+              </span>
+            </button>
+          </div>
+        </header>
+      )}
 
       {store.viewStatus === 'loading' && <LoadingState />}
       {store.viewStatus === 'error' && (
@@ -458,7 +509,7 @@ export function HomePage({ onNavigate, onOpenInstaller }: HomePageProps) {
         <>
           <p className="text-xs leading-5 text-[var(--cp-muted)]">
             {t(
-              store.scope.role === 'admin'
+              !isMockRuntime() ? 'app22.visibility.real' : store.scope.role === 'admin'
                 ? 'app22.visibility.admin'
                 : 'app22.visibility.user',
             )}
@@ -482,11 +533,17 @@ export function HomePage({ onNavigate, onOpenInstaller }: HomePageProps) {
               </button>
             </section>
           ))}
-          {bannerTasks(store.getTasks()).map((task) => (
+          {bannerTasks(tasks).map((task) => (
             <ActiveTaskBanner
-              key={task.task_id}
+              key={task.taskId}
               task={task}
-              onOpen={() => void onOpenInstaller({ task_id: task.task_id })}
+              onOpen={
+                task.followInInstaller
+                  ? () => void onOpenInstaller({ task_id: task.taskId })
+                  : isMockRuntime()
+                    ? null
+                    : () => openInTaskCenter(task.taskId)
+              }
             />
           ))}
 
@@ -516,7 +573,7 @@ export function HomePage({ onNavigate, onOpenInstaller }: HomePageProps) {
             )}
           </section>
 
-          <section>
+          {(isMockRuntime() || systemServices.length > 0) && <section>
             <SectionHeading
               title={t('appService.layer.system', 'System Services')}
               count={systemServices.length}
@@ -526,9 +583,9 @@ export function HomePage({ onNavigate, onOpenInstaller }: HomePageProps) {
               )}
             />
             <ServiceLedger services={systemServices} />
-          </section>
+          </section>}
 
-          <section>
+          {(isMockRuntime() || kernelServices.length > 0) && <section>
             <SectionHeading
               title={t('appService.layer.kernel', 'Kernel')}
               count={kernelServices.length}
@@ -538,7 +595,7 @@ export function HomePage({ onNavigate, onOpenInstaller }: HomePageProps) {
               )}
             />
             <ServiceLedger services={kernelServices} />
-          </section>
+          </section>}
         </>
       )}
     </div>

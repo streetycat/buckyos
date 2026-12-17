@@ -17,6 +17,7 @@ import type {
 import type {
   FileEntry,
   FileExif,
+  FileMount,
   FileSource,
   SortDir,
   SortKey,
@@ -24,7 +25,7 @@ import type {
 } from '../../types'
 import type { FileItem, LocationCapabilities, LocationMeta } from '../FolderReader'
 import { classifyFileKind } from '../fileKinds'
-import { DFS_SCHEME } from '../urls'
+import { DEVICE_SCHEME, DFS_SCHEME } from '../urls'
 import { nfspBaseUrl } from './client'
 
 /** Stable serialized Ref identity — never a canonical path (§8.2). */
@@ -122,6 +123,13 @@ function publicUrlOf(attrs: Entry['target']['attrs']): string | undefined {
   return pub ? absoluteUrl(pub.url) : undefined
 }
 
+/** `attrs.mount` of a mount's folder (nfs-server `mount` extension). */
+export function mountOf(attrs: Entry['target']['attrs']): FileMount | undefined {
+  const raw = attrs?.mount as { id?: unknown; target?: unknown; state?: unknown; error?: unknown } | undefined
+  if (!raw || typeof raw.id !== 'string' || typeof raw.target !== 'string') return undefined
+  return { id: raw.id, target: raw.target, state: raw.state === 'online' ? 'online' : 'offline', ...(typeof raw.error === 'string' ? { error: raw.error } : {}) }
+}
+
 export interface EntryMapContext {
   /** DFS display path of the listed container, when it is a dfs folder. */
   containerDfsPath?: string
@@ -144,15 +152,17 @@ export function mapEntryToItem(entry: Entry, context: EntryMapContext): FileItem
         : `${context.containerDfsPath}/${entry.name}`
       : entry.name)
 
+  const mount = mountOf(target.attrs)
+  // A mount that is not connected is still the folder the user made, shown as unavailable.
   const isContainer =
-    target.kind === 'dir' || target.kind === 'collection' || target.kind === 'group'
+    target.kind === 'dir' || target.kind === 'collection' || target.kind === 'group' || !!mount
   const level = target.access_level
   const writable = !level || level === 'write' || level === 'manage'
   const fileEntry: FileEntry = {
     id: refIdOf(target.ref),
     copyRef: target.copy_ref ? JSON.stringify(target.copy_ref) : undefined,
     operations: {
-      copy: !broken && !!target.copy_ref && ['dir', 'file', 'symlink'].includes(target.kind) && path.startsWith('/') && !(context.containerDfsPath !== undefined && entry.binding === 'reference') ? 'available' : 'unsupported',
+      copy: !broken && !!target.copy_ref && ['dir', 'file', 'symlink'].includes(target.kind) && (path.startsWith('/') || path.startsWith(DEVICE_SCHEME)) && !(context.containerDfsPath !== undefined && entry.binding === 'reference') ? 'available' : 'unsupported',
       ...(writable ? {} : { rename: 'denied', move: 'denied', delete: 'denied' } as const),
     },
     accessLevel: level,
@@ -167,6 +177,11 @@ export function mapEntryToItem(entry: Entry, context: EntryMapContext): FileItem
   if (typeof target.attrs?.size === 'number' && target.kind === 'file') {
     fileEntry.sizeBytes = target.attrs.size
   }
+  // nfs_server still puts a whole-file digest (`sha256:`) here for plain files; that is not an object ID.
+  const objId = target.attrs?.obj_id
+  if (typeof objId === 'string' && objId && !objId.startsWith('sha256:')) fileEntry.objId = objId
+  const read = target.attrs?.access_urls?.find((url) => url.kind === 'read')
+  if (read && target.kind !== 'dir') fileEntry.readUrl = absoluteUrl(read.url)
   const thumbnail = target.attrs?.access_urls?.find((url) => url.kind === 'thumbnail')
   if (thumbnail) fileEntry.thumbnailUrl = absoluteUrl(thumbnail.url)
   const publicUrl = publicUrlOf(target.attrs)
@@ -174,6 +189,7 @@ export function mapEntryToItem(entry: Entry, context: EntryMapContext): FileItem
   if (broken) {
     fileEntry.link = { targetUrl: `${DFS_SCHEME}${path}`, broken: true }
   }
+  if (mount) fileEntry.mount = mount
   return {
     key: entry.entry_ref ?? refIdOf(target.ref),
     entry: fileEntry,

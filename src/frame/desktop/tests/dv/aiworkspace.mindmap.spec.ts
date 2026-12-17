@@ -1,4 +1,4 @@
-/* Mind maps on a real Zone (notepads/aiworkspace-mindmap-todo.md, doc/workspace/脑图实施记录与验收报告.md): the M0
+/* Mind maps on a real Zone (notepads/done/aiworkspace-mindmap-todo.md, design/workspace/脑图实施记录与验收报告.md): the M0
  * fixture committed with protocol 1.1 through the gateway and drawn by the Desktop, folding as each reader's own
  * state across two real accounts (and across a reload), a re-hang seen live by the other reader, a map built with
  * the keyboard, control.import / control.export, and a wish the real model answers with a mind map. */
@@ -207,17 +207,22 @@ test('[mindmap] a wish answered by the real model with a mind map', async ({ own
   const page = owner.page
   await openCanvas(owner, ws)
   await fitAll(page)
-  await page.getByTestId('aiws-canvas-block-blk-wish-map').dblclick()
-  await expect(page.getByTestId('aiws-wish-executor')).toHaveValue('xllm')
-  await page.getByTestId('aiws-wish-analyze').click()
-  await expect(page.getByTestId('aiws-wish-contract')).toContainText('control', { timeout: 180_000 })
-  await screenshot(page, info, 'mindmap-wish-analysis')
-  await page.getByTestId('aiws-wish-execute').click()
-  await expect(page.getByTestId('aiws-wish-candidate')).toBeVisible({ timeout: 300_000 })
-  await expect(page.getByTestId('aiws-wish-control-preview')).toBeVisible()
-  await screenshot(page, info, 'mindmap-wish-candidate')
-  await page.getByTestId('aiws-wish-apply').click()
-  await expect(page.getByTestId('aiws-wish-message')).toBeVisible({ timeout: 60_000 })
+  // the card, fitted to work with (selected by its title: its own controls take a click themselves)
+  const card = page.getByTestId('aiws-wish-card-wish-map')
+  await card.getByTestId('aiws-wish-title').click()
+  await page.getByTestId('aiws-zoom-menu').click()
+  await page.getByTestId('aiws-fit-selection').click()
+  // the three stages from its card, each written as it ends (许愿格交互升级 §3.3)
+  const history = async () => (await owner.client.ok<{ content: { payload: { history?: Record<string, { id: string; ok: boolean; error?: unknown }[]> } } }>('doc.read', { workspace_id: ws.workspace_id, entity_id: 'wish-map' })).content.payload.history ?? {}
+  for (const [tab, stage, ms] of [['prompt', 'analyze', 180_000], ['analysis', 'code', 300_000], ['macro', 'run', 120_000]] as const) {
+    const before = (await history())[stage]?.[0]?.id
+    await card.getByTestId(`aiws-wish-tab-${tab}`).click()
+    await expect(card.getByTestId('aiws-wish-next')).toHaveAttribute('data-action', stage)
+    await card.getByTestId('aiws-wish-next').click()
+    await expect.poll(async () => { const r = (await history())[stage]?.[0]; return r && r.id !== before ? (r.ok ? 'ok' : JSON.stringify(r.error)) : null }, { timeout: ms, intervals: [3_000] }).toBe('ok')
+    await screenshot(page, info, `mindmap-wish-${stage}`)
+  }
+  await expect(card).toHaveAttribute('data-tab', 'results')
   // a control carries no dependency record (only data entities do): the wish's last run binds it
   const wish = await owner.client.ok<{ content: { payload: { last_run: { result_bindings: { results: Record<string, { type: string; entity_id: string }> } } } } }>('doc.read', { workspace_id: ws.workspace_id, entity_id: 'wish-map' })
   const bound = Object.values(wish.content.payload.last_run.result_bindings.results).filter((b) => b.type === 'control')

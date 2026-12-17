@@ -23,6 +23,8 @@ export interface CyfsPathRef {
 export interface ObjectIdRef {
   kind: 'object-id'
   objectId: string
+  /** A member of an archive object: `/archive` (its root) or `/archive/<member path>` — as fixed as the object. */
+  innerPath?: string
   version?: string
 }
 
@@ -44,7 +46,13 @@ export interface BucketObjectRef {
  */
 export interface BlobRef {
   kind: 'blob'
-  value: { blob: Blob; name?: string; version?: string }
+  value: {
+    blob: Blob
+    name?: string
+    version?: string
+    /** The Zone address from which the host captured these bytes, when server-side conversion is available. */
+    zoneSource?: string
+  }
 }
 
 /** Future extension slot (§12): unknown kinds resolve to Unsupported. */
@@ -53,7 +61,7 @@ export interface ExtensionRef {
   value?: unknown
 }
 
-export function extensionRefField(ref: ContentRef, field: 'name' | 'reference'): string | undefined {
+export function extensionRefField(ref: ContentRef, field: 'name' | 'reference' | 'url'): string | undefined {
   const value = (ref as ExtensionRef).value
   if (!value || typeof value !== 'object') return undefined
   const found = (value as Record<string, unknown>)[field]
@@ -99,7 +107,7 @@ export interface PreviewSessionItemInput {
  * paged enumerator; the component only uses `listItems()` in v1.
  */
 export interface PreviewSessionProvider {
-  listItems(): Promise<PreviewSessionItemInput[]>
+  listItems(signal?: AbortSignal): Promise<PreviewSessionItemInput[]>
   /** Optional change signal; the component re-lists and keeps the current item. */
   subscribe?(listener: () => void): () => void
 }
@@ -165,7 +173,12 @@ export interface ResolvedPreviewSource {
   containerRef?: ContentRef
   /** Provider-specific opaque handle (e.g. NFSP ref) for later calls. */
   providerHandle?: unknown
+  /** A host-resolved source: the object id the viewer's own session can read, for Pipeline work. */
+  pipelineObjectId?: () => Promise<string>
 }
+
+/** What Pipeline work needs of a source: everything but the read reference (a host may describe it without reading). */
+export type PreviewPipelineSource = Omit<ResolvedPreviewSource, 'readRef'>
 
 // ─── Standard result types (§9.2) ───
 
@@ -177,6 +190,8 @@ export type PreviewRendererType =
   | 'audio'
   | 'video'
   | 'pdf'
+  | 'sheet'
+  | 'diagram'
 
 /** §9.4 success payload of a Pipeline (or the Direct path's synthesized one). */
 export interface PreviewResult {
@@ -251,8 +266,12 @@ export interface PreviewRuntimeProfile {
   pdfInline: boolean
 }
 
+/**
+ * `preview`: for a viewer. `thumbnail`: a still at the ladder edge for `viewport` (`thumbnailEdge`). `inline`: a small
+ * MP4 that plays muted in a feed or a bubble (a video or an animated GIF).
+ */
 export interface PreviewTargetProfile {
-  purpose: 'preview' | 'thumbnail'
+  purpose: 'preview' | 'thumbnail' | 'inline'
   viewport: { width: number; height: number; dpr: number }
   quality: 'fast' | 'balanced' | 'best'
   page?: number
@@ -260,9 +279,11 @@ export interface PreviewTargetProfile {
 }
 
 export interface EnsurePreviewWorkRequest {
-  source: ResolvedPreviewSource
+  source: PreviewPipelineSource
   runtimeProfile: PreviewRuntimeProfile
   targetProfile: PreviewTargetProfile
+  /** The classified media type (bytes / header / extension): picks the provider's conversion profile. */
+  mediaType?: string
   options?: {
     retry?: boolean
     expectedAttemptId?: string
@@ -350,6 +371,7 @@ export interface PreviewCapabilities {
   next: boolean
   export: boolean
   openWith: boolean
+  share: boolean
   fullscreen: boolean
 }
 
@@ -412,9 +434,12 @@ export interface PreviewHostAction {
   onInvoke: (context: { item: PreviewItemInfo; resolved?: ResolvedPreviewSource }) => void
 }
 
+/** An action on the original of the current item (Open with…, Share): never on a Pipeline result. */
 export interface PreviewOpenWithRequest {
   item: PreviewItemInfo
   resolved?: ResolvedPreviewSource
-  /** Best-known media type at the time of the request. */
+  /** The original's media type as classified (a converted Office document keeps its own type, not the PDF's). */
   mediaType?: string
 }
+
+export type PreviewShareRequest = PreviewOpenWithRequest

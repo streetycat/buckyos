@@ -3,12 +3,12 @@ mod inventory;
 mod runtime;
 
 #[cfg(test)]
-pub(crate) use crate::protocol::{claude_messages_adapter, register_sn_openai_adapter};
-#[cfg(test)]
-pub(crate) use builtin::openai_catalog_files;
+pub(crate) use builtin::AiccModelsDiscovery;
 pub(crate) use builtin::{
-    builtin_provider_codecs, builtin_provider_registry, resolve_sn_provider_instance_with_config,
-    BuiltinProviderRequest, SnCredentialBroker, SnProviderInstanceInput,
+    builtin_provider_codecs, builtin_provider_registry, install_cross_zone_login,
+    resolve_sn_provider_instance_with_config, BuiltinProviderRequest, ProbeLimits,
+    SnCredentialBroker, SnProviderInstanceInput, CUSTOM_PROVIDER_PROFILE_ID,
+    ZONE_AICC_PROVIDER_PROFILE_ID,
 };
 pub(crate) use inventory::{
     catalog_only_inventory, CatalogOnlyDiscovery, CredentialResolver, DiscoveredModel,
@@ -16,8 +16,10 @@ pub(crate) use inventory::{
     ProviderConnectionContract, ProviderConnectionInput, ProviderDiscovery,
     ProviderDiscoverySnapshot, ProviderFieldMode, ProviderFieldSchema, ProviderHealthState,
     ProviderInstanceConfig, ProviderInventorySnapshot, ProviderQuotaObservation,
-    ProviderQuotaObservationState, ResolvedProviderConnection, StaticCredentialResolver,
+    ProviderQuotaObservationState, StaticCredentialResolver,
 };
+#[cfg(test)]
+pub(crate) use inventory::ResolvedProviderConnection;
 use runtime::ProviderRuntime;
 pub(crate) use runtime::ProviderRuntimeManager;
 
@@ -45,7 +47,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
 
-const INVENTORY_SCHEMA_VERSION: u32 = 2;
+const INVENTORY_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DiscoveryMode {
@@ -101,6 +103,23 @@ pub(crate) struct ProviderProfile {
     pub refresh: RefreshPolicy,
     pub default_inventory: Option<ProviderDiscoverySnapshot>,
     pub accepts_any_adapter: bool,
+    /// The default client's base URL template; filled in with the client's
+    /// own default when the Provider names none.
+    pub default_protocol_adapter_base_url: Option<String>,
+    /// Further protocol clients of this Provider, after the default one.
+    pub extra_protocol_adapters: Vec<ProtocolClientProfile>,
+    pub state_namespace: Option<String>,
+    /// `false`: an instance may have no credential and sends no
+    /// authentication header.
+    pub credential_required: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ProtocolClientProfile {
+    pub protocol_adapter_id: String,
+    pub credential: Option<CredentialDescriptor>,
+    /// The client's base URL template (`{base}`, `{origin}`, or absolute).
+    pub base_url: Option<String>,
 }
 
 impl ProviderProfile {
@@ -152,6 +171,108 @@ impl ProviderProfile {
             })
     }
 
+    /// Gives every client without a base URL template its own default.
+    pub(crate) fn fill_client_base_urls(&mut self, codecs: &CodecRegistry) -> ProviderResult<()> {
+        let default_template = |adapter_id: &str| {
+            codecs
+                .adapter(adapter_id)
+                .map(|adapter| adapter.default_base_url.clone())
+                .ok_or_else(|| ProviderError::UnknownAdapter(adapter_id.to_owned()))
+        };
+        if self.default_protocol_adapter_base_url.is_none() {
+            self.default_protocol_adapter_base_url =
+                Some(default_template(&self.default_protocol_adapter_id)?);
+        }
+        for client in &mut self.extra_protocol_adapters {
+            if client.base_url.is_none() {
+                client.base_url = Some(default_template(&client.protocol_adapter_id)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// The base URL one of this Provider's clients calls for an instance
+    /// whose base URL is `base_url`.
+    pub(crate) fn client_base_url(
+        &self,
+        protocol_adapter_id: &str,
+        base_url: &str,
+    ) -> ProviderResult<String> {
+        let template = if protocol_adapter_id == self.default_protocol_adapter_id {
+            self.default_protocol_adapter_base_url.as_deref()
+        } else {
+            self.extra_protocol_adapters
+                .iter()
+                .find(|client| client.protocol_adapter_id == protocol_adapter_id)
+                .ok_or_else(|| {
+                    ProviderError::InvalidConfiguration(format!(
+                        "provider profile `{}` does not use protocol adapter `{protocol_adapter_id}`",
+                        self.provider_profile_id
+                    ))
+                })?
+                .base_url
+                .as_deref()
+        };
+        crate::protocol::render_client_base_url(
+            template.unwrap_or(crate::protocol::DEFAULT_CLIENT_BASE_URL),
+            base_url,
+        )
+        .map_err(|error| ProviderError::InvalidConfiguration(error.to_string()))
+    }
+
+    /// Every client's base URL for an instance base URL.
+    pub(crate) fn client_base_urls(&self, base_url: &str) -> ProviderResult<BTreeMap<String, String>> {
+        self.protocol_clients()
+            .iter()
+            .map(|id| Ok((id.to_owned(), self.client_base_url(id, base_url)?)))
+            .collect()
+    }
+
+    pub(crate) fn protocol_clients(&self) -> crate::protocol::ProtocolClientSet {
+        crate::protocol::ProtocolClientSet {
+            default: self.default_protocol_adapter_id.clone(),
+            extras: self
+                .extra_protocol_adapters
+                .iter()
+                .map(|client| client.protocol_adapter_id.clone())
+                .collect(),
+        }
+    }
+
+    /// How the instance secret is presented to one of its clients: the kind the
+    /// instance chose, else what this Provider declares for that client, else
+    /// the client's own credential contract.
+    pub(crate) fn credential_for_client(
+        &self,
+        protocol_adapter_id: &str,
+        requested: Option<CredentialKind>,
+        codecs: &CodecRegistry,
+    ) -> ProviderResult<CredentialDescriptor> {
+        if requested.is_some() || protocol_adapter_id == self.default_protocol_adapter_id {
+            return self.credential_for(requested).cloned();
+        }
+        let client = self
+            .extra_protocol_adapters
+            .iter()
+            .find(|client| client.protocol_adapter_id == protocol_adapter_id)
+            .ok_or_else(|| {
+                ProviderError::InvalidConfiguration(format!(
+                    "provider profile `{}` does not use protocol adapter `{protocol_adapter_id}`",
+                    self.provider_profile_id
+                ))
+            })?;
+        if let Some(credential) = &client.credential {
+            return Ok(credential.clone());
+        }
+        let adapter = codecs
+            .adapter(protocol_adapter_id)
+            .ok_or_else(|| ProviderError::UnknownAdapter(protocol_adapter_id.to_owned()))?;
+        Ok(CredentialDescriptor {
+            kind: adapter.credential.kind,
+            header_name: adapter.credential.header_name.clone(),
+        })
+    }
+
     fn with_credential(&self, requested: Option<CredentialKind>) -> ProviderResult<Self> {
         let credential = self.credential_for(requested)?.clone();
         let mut selected = self.clone();
@@ -164,6 +285,22 @@ impl ProviderProfile {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CredentialReference {
     pub reference: String,
+}
+
+const ANONYMOUS_CREDENTIAL_SCHEME: &str = "anonymous://";
+
+impl CredentialReference {
+    /// The reference of an instance without a credential; it resolves to no
+    /// authentication header.
+    pub(crate) fn anonymous(provider_instance_name: &str) -> Self {
+        Self {
+            reference: format!("{ANONYMOUS_CREDENTIAL_SCHEME}{provider_instance_name}"),
+        }
+    }
+
+    pub(crate) fn is_anonymous(&self) -> bool {
+        self.reference.starts_with(ANONYMOUS_CREDENTIAL_SCHEME)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -273,7 +410,9 @@ impl DynamicLoginContext {
             login_endpoint: login_endpoint.into(),
         };
         validate_id("provider_instance_name", &result.provider_instance_name)?;
-        validate_nonempty("user_name", &result.user_name)?;
+        if !result.user_name.is_empty() {
+            validate_nonempty("user_name", &result.user_name)?;
+        }
         validate_id("login_profile", &result.login_profile)?;
         validate_provider_url("login_endpoint", &result.login_endpoint)?;
         Ok(result)
@@ -384,7 +523,9 @@ impl ProviderRefreshFailure {
                 Self::UnknownDependency
             }
             ProviderError::Credential(_) => Self::Credential,
-            ProviderError::Discovery(_) | ProviderError::DiscoveryResponse(_) => Self::Discovery,
+            ProviderError::Discovery(_)
+            | ProviderError::DiscoveryResponse(_)
+            | ProviderError::IncompatibleProtocol(_) => Self::Discovery,
             ProviderError::Inventory(_) => Self::Inventory,
             ProviderError::Storage(_) => Self::Storage,
             ProviderError::Stopped => Self::Stopped,
@@ -437,7 +578,8 @@ pub(crate) struct ProviderDraftConfig {
     pub instance_rules: Option<buckyos_api::ProviderInstanceRules>,
     pub provider_instance_name: String,
     pub provider_profile_id: String,
-    pub protocol_adapter_id: String,
+    /// A custom instance's clients, default first; empty for a Known Provider.
+    pub protocol_clients: Vec<ProtocolClientProfile>,
     pub provider_rules_id: Option<String>,
     pub base_url: Option<String>,
     pub operation_base_urls: BTreeMap<String, String>,
@@ -454,7 +596,7 @@ impl fmt::Debug for ProviderDraftConfig {
             .debug_struct("ProviderDraftConfig")
             .field("provider_instance_name", &self.provider_instance_name)
             .field("provider_profile_id", &self.provider_profile_id)
-            .field("protocol_adapter_id", &self.protocol_adapter_id)
+            .field("protocol_clients", &self.protocol_clients)
             .field("provider_rules_id", &self.provider_rules_id)
             .field("base_url", &self.base_url)
             .field("operation_base_urls", &self.operation_base_urls)
@@ -468,11 +610,7 @@ impl fmt::Debug for ProviderDraftConfig {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ProviderDraftNegotiation {
-    pub provider_profile_id: String,
     pub protocol_adapter_id: String,
-    pub auth_mode: ProviderAuthMode,
-    pub connection: ResolvedProviderConnection,
-    pub catalog_revision_seq: u64,
     pub inventory: Arc<ProviderInventorySnapshot>,
 }
 
@@ -518,6 +656,24 @@ impl ExecutableProviderInstance {
         self.runtime.resolve_credential().await
     }
 
+    /// The instance credential as the given client of this instance presents it.
+    pub(crate) async fn resolve_client_credential(
+        &self,
+        protocol_adapter_id: &str,
+    ) -> ProviderResult<ResolvedCredential> {
+        self.runtime
+            .resolve_client_credential(protocol_adapter_id)
+            .await
+    }
+
+    /// The Provider refused the credential (HTTP 401, kRPC InvalidToken): a
+    /// dynamic login logs in again on the next resolve (§4.14). `true` when
+    /// the credential was a dynamic login, so signing in again may help.
+    pub(crate) async fn credential_rejected(&self) -> bool {
+        self.runtime.credential_rejected().await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn health(&self) -> ProviderHealth {
         self.runtime.health.read().await.clone()
     }
@@ -533,9 +689,13 @@ impl ExecutableProviderInstance {
     pub(crate) async fn open_artifact_url_reader(
         &self,
         codecs: &CodecRegistry,
+        protocol_adapter_id: &str,
         url: &str,
     ) -> ProtocolResultValue<ArtifactUrlReader> {
-        let credential = self.resolve_credential().await.map_err(|_| {
+        let credential = self
+            .resolve_client_credential(protocol_adapter_id)
+            .await
+            .map_err(|_| {
             ProtocolError::new(
                 ProtocolErrorKind::Authentication,
                 "Provider artifact credential is unavailable",
@@ -544,14 +704,15 @@ impl ExecutableProviderInstance {
         let max_response_bytes = 1024 * 1024 * 1024;
         let limits = CodecLimits {
             request_timeout: self.config.request_timeout,
-            max_request_bytes: 1024,
+            max_request_bytes: 64 * 1024,
             max_response_bytes,
         };
         let context = CodecContext {
+            state_namespace: None,
             base_url: self.config.base_url.clone(),
             state_coordinate: ProviderStateCoordinate {
                 provider_profile_id: self.profile.provider_profile_id.clone(),
-                adapter_type: self.config.protocol_adapter_id.clone(),
+                adapter_type: protocol_adapter_id.to_owned(),
                 origin_provider: self.profile.provider_profile_id.clone(),
                 origin_model: "artifact".to_owned(),
             },
@@ -567,7 +728,7 @@ impl ExecutableProviderInstance {
             ..HttpTransportConfig::default()
         })?;
         codecs
-            .open_artifact_url_reader(&self.config.protocol_adapter_id, url, &context, &transport)
+            .open_artifact_url_reader(protocol_adapter_id, url, &context, &transport)
             .await
     }
 }
@@ -606,114 +767,18 @@ fn validate_discovery(discovery: &ProviderDiscoverySnapshot) -> ProviderResult<(
                 model.provider_model_id
             )));
         }
+        if model.max_context_tokens == Some(0) {
+            return Err(ProviderError::DiscoveryResponse(format!(
+                "provider model `{}` has an empty context window",
+                model.provider_model_id
+            )));
+        }
         if let Some(pricing) = &model.pricing {
             crate::catalog::validate_pricing(&model.provider_model_id, pricing)
                 .map_err(|error| ProviderError::DiscoveryResponse(error.to_string()))?;
         }
     }
     Ok(())
-}
-
-pub(crate) fn resolve_operation(
-    adapter: &crate::protocol::AdapterDescriptor,
-    overrides: &BTreeMap<String, String>,
-    remote_methods: Option<&BTreeSet<String>>,
-    api_type: ApiType,
-    api_type_name: &str,
-    default_operation: Option<&str>,
-) -> ProviderResult<Option<String>> {
-    if let Some(operation) = overrides
-        .get(api_type.typed_method())
-        .or_else(|| overrides.get(api_type_name))
-    {
-        return Ok(Some(operation.clone()));
-    }
-    if let Some(default) = default_operation {
-        if !adapter.operations.get(default).is_some_and(|operation| {
-            operation
-                .bindings
-                .iter()
-                .any(|binding| binding.api_type == api_type)
-        }) {
-            return Err(ProviderError::Inventory(format!(
-                "adapter {:?} default operation {default:?} does not support api_type {api_type_name}",
-                adapter.protocol_adapter_id
-            )));
-        }
-    }
-    let matching = adapter
-        .operations
-        .values()
-        .filter(|operation| {
-            operation
-                .bindings
-                .iter()
-                .any(|binding| binding.api_type == api_type)
-        })
-        .map(|operation| {
-            let priority = operation
-                .bindings
-                .iter()
-                .filter(|binding| binding.api_type == api_type)
-                .map(|binding| binding.default_priority)
-                .max()
-                .unwrap_or_default();
-            (operation.operation_id.clone(), priority)
-        })
-        .collect::<Vec<_>>();
-    let matching = match remote_methods {
-        Some(methods) => {
-            let exact = matching
-                .iter()
-                .filter(|(operation, _)| methods.contains(operation))
-                .cloned()
-                .collect::<Vec<_>>();
-            if !exact.is_empty() {
-                exact
-            } else if methods.contains(api_type.typed_method()) || methods.contains(api_type_name) {
-                matching
-            } else {
-                Vec::new()
-            }
-        }
-        None => matching,
-    };
-    // One adapter may bind the same API type through several operations. The
-    // descriptor declares which of them an instance without an `operations`
-    // override defaults to, so a custom channel can refresh its catalog without
-    // hand-written provider rules.
-    let highest_priority = matching
-        .iter()
-        .map(|(_, priority)| *priority)
-        .max()
-        .unwrap_or_default();
-    let matching = if highest_priority == 0 {
-        matching
-    } else {
-        matching
-            .into_iter()
-            .filter(|(_, priority)| *priority == highest_priority)
-            .collect::<Vec<_>>()
-    };
-    if matching.len() > 1 {
-        if let Some(operation) = default_operation
-            .filter(|default| matching.iter().any(|(operation, _)| operation == default))
-        {
-            return Ok(Some(operation.to_owned()));
-        }
-    }
-    match matching.as_slice() {
-        [] => Ok(None),
-        [(operation, _)] => Ok(Some(operation.clone())),
-        _ => Err(ProviderError::Inventory(format!(
-            "adapter {:?} has multiple default operations {:?} for api_type `{api_type_name}`",
-            adapter.protocol_adapter_id,
-            matching
-                .iter()
-                .map(|(operation, _)| operation.clone())
-                .collect::<Vec<_>>()
-        ))),
-    }
 }
 
 fn retain_supported_features(

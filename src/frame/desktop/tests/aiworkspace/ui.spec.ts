@@ -4,8 +4,11 @@
  * commit counts are asserted through kRPC and the dev-override hooks, not only through the DOM. */
 
 import type { Page } from '@playwright/test'
-import { asUser, closeWorkspace, expect, fitAll, hooks, mainMenu, openCanvas, openWorkspacePage, test, workspaceOrigin, workspacePage, type Api } from './fixtures'
+import { MOCK_DESKTOP_FOLDER_KEY, openFromAllApps } from '../e2e/fixtures/desktop'
+import { asUser, closePermissions, closeWorkspace, expect, hooks, mainMenu, openCanvas, openPermissions, openWorkspacePage, setCanvasMode, showAllWorkspaces, test, wishCard, workspaceWindow, workspaceOrigin, workspacePage, type Api } from './fixtures'
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- RPC results
+type Json = any
 const ALICE = 'tok-alice'
 const BOB = 'tok-bob'
 
@@ -81,10 +84,10 @@ test('UI-P02 three floating toolbars and the bottom-right status area, no naviga
   await openCanvas(page, ALICE, ws.workspace_id)
   await expect(page.getByTestId('aiws-canvas-tools')).toHaveCount(0)
   for (const width of [0, 1024, 768, 390]) {
-    if (width) await page.getByTestId('aiws-root').evaluate((root, w) => { root.style.width = `${w}px`; root.style.flex = 'none' }, width)
+    if (width) await workspaceWindow(page, ws.workspace_id).getByTestId('aiws-root').evaluate((root, w) => { root.style.width = `${w}px`; root.style.flex = 'none' }, width)
     await page.waitForTimeout(400)
     await expect(page.getByTestId('aiws-workspace')).toHaveAttribute('data-size', width === 0 || width >= 1100 ? 'wide' : width >= 760 ? 'medium' : 'narrow')
-    const ids = ['aiws-main-toolbar', 'aiws-view-toolbar', 'aiws-object-toolbar', 'aiws-status']
+    const ids = ['aiws-main-toolbar', 'aiws-view-toolbar', 'aiws-object-toolbar', 'aiws-status-row']
     const boxes = await Promise.all(ids.map(async (id) => (await page.getByTestId(id).boundingBox())!))
     for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) expect(overlap(boxes[i], boxes[j]), `${ids[i]} × ${ids[j]} at ${width}`).toBe(false)
     // the status area is the bottom-right corner of the work area
@@ -92,23 +95,42 @@ test('UI-P02 three floating toolbars and the bottom-right status area, no naviga
     const status = boxes[3]
     expect(area.x + area.width - (status.x + status.width)).toBeLessThan(20)
     expect(area.y + area.height - (status.y + status.height)).toBeLessThan(20)
-    // the right panel: layout width when wide, a drawer otherwise; it always closes
-    await page.getByTestId('aiws-collab').click()
+    await mainMenu(page, 'aiws-menu-collab', 'aiws-menu-annotate')
     await expect(page.getByTestId('aiws-side-panel')).toBeVisible()
     await expect(page.getByTestId('aiws-side-panel')).toHaveClass(width === 0 || width >= 1100 ? /aiws-side(?! is-drawer)/ : /is-drawer/)
+    await page.keyboard.press('Escape')
     await page.getByTestId('aiws-side-close').click()
     await expect(page.getByTestId('aiws-side-panel')).toHaveCount(0)
   }
-  // a click on a Block selects that Block: the effective viewport and the hit coordinates agree
-  await fitAll(page)
+  // a click on a Block selects that Block: the effective viewport and the hit coordinates agree (in this narrow window
+  // the zoom control is in the collaboration zone's "more", so fit through the main menu)
+  await mainMenu(page, 'aiws-menu-view', 'aiws-menu-fit-all')
   const target = await page.getByTestId('aiws-canvas-block-blk-kpi').boundingBox()
   await page.mouse.click(target!.x + target!.width / 2, target!.y + target!.height / 2)
   await expect(page.getByTestId('aiws-selection-blk-kpi')).toBeVisible()
 })
 
+test('the collaboration toolbar adds a sticky note with one click, even with a block selected', async ({ page, api }) => {
+  const ws = await api.demo(ALICE, 'quarterly', `toolbar note ${Date.now()}`)
+  await openCanvas(page, ALICE, ws.workspace_id)
+  await page.getByTestId('aiws-canvas-block-blk-kpi').click()
+  await expect(page.getByTestId('aiws-selection-blk-kpi')).toBeVisible()
+  const addNote = page.getByTestId('aiws-annotate-start')
+  await expect(addNote).toHaveAccessibleName('添加便签')
+  await expect(addNote).toHaveAttribute('data-icon', 'note')
+  await expect(addNote).toHaveAttribute('title', '添加便签')
+  const notes = async () => (await cells(api, ws.workspace_id, 'sf-analysis')).filter((cell: { view_type: string }) => cell.view_type === 'note')
+  const before = await notes()
+  await addNote.click()
+  await expect(page.getByLabel('便签内容')).toBeFocused()
+  await expect(page.getByTestId('aiws-annotate-start-list')).toHaveCount(0)
+  await expect(page.getByTestId('aiws-side-panel')).toHaveCount(0)
+  expect(await notes()).toHaveLength(before.length + 1)
+})
+
 test('UI-P03 rename in place: Enter one commit, Esc none, a concurrent rename keeps my input; the preset icon is shared', async ({ page, api, browser }) => {
   const ws = await blankCanvas(api, `p03 ${Date.now()}`)
-  await api.rpc(ALICE, 'ws.grant', { workspace_id: ws.workspace_id, subject: 'bob', capabilities: ['read'] })
+  await api.rpc(ALICE, 'acl.set', { workspace_id: ws.workspace_id, changes: [{ subject: 'bob', allow: ['read'] }] })
   await openCanvas(page, ALICE, ws.workspace_id)
   const head = await api.headSeq(ALICE, ws.workspace_id)
   // Esc: nothing is written, the blur that follows saves nothing
@@ -176,14 +198,14 @@ test('UI-P04 New: a canvas with its content folder in one commit; a template cre
   expect(created.layout.mode).toBe('flow')
   expect(created.icon).toBe('kanban')
   expect(outline.find((e: { entity_id: string }) => e.entity_id === created.content_folder_id)?.parent_id).toBe('canvas-content')
-  // a template: always a new workspace, opened at once; the simulated content is labelled
-  await mainMenu(page, 'aiws-menu-new')
+  // a template: always a new workspace, opened at once
+  await mainMenu(page, 'aiws-menu-workspace', 'aiws-menu-new')
   await page.getByTestId('aiws-new-tab-template').click()
   await page.getByTestId('aiws-template-film').click()
-  await expect(page.getByTestId('aiws-template-film')).toContainText('含模拟内容')
   await page.getByLabel('工作区标题', { exact: true }).fill(`p04 模板 ${Date.now()}`)
   await page.getByTestId('aiws-create-template').click()
-  await expect(page.getByTestId('aiws-workspace')).not.toHaveAttribute('data-workspace-id', ws.workspace_id, { timeout: 60_000 })
+  await expect(page.getByTestId('aiws-workspace')).toHaveCount(2, { timeout: 60_000 })
+  await expect(workspaceWindow(page, ws.workspace_id).getByTestId('aiws-surface-name')).toHaveText('流式草稿')
   await expect(page.getByTestId('aiws-canvas-block-blk-wish-1')).toBeVisible()
   expect(await api.headSeq(ALICE, ws.workspace_id)).toBe(head + 1)
 })
@@ -211,12 +233,29 @@ test('UI-P05 insertion: one-shot placement (Esc writes nothing), the main menu, 
   const note = (await cells(api, ws.workspace_id, 'sf-p'))[0]
   expect(Math.abs(note.placement.x - 300)).toBeLessThan(3)
   expect(Math.abs(note.placement.y - 260)).toBeLessThan(3)
-  await expect(page.getByLabel('便签内容')).toBeFocused()
+  const paper = page.getByTestId(`aiws-note-${note.source_id}`)
+  const editor = paper.getByLabel('便签内容')
+  const body = async () => (await api.read(ALICE, ws.workspace_id, note.source_id)).content.payload.body
+  await expect(editor).toBeFocused()
+  expect(await body()).toBe('')
   await page.keyboard.type('放置后直接输入')
   await page.getByTestId('aiws-canvas').click({ position: { x: 900, y: 700 } })
-  await expect.poll(async () => (await api.read(ALICE, ws.workspace_id, note.source_id)).content.payload.body).toBe('放置后直接输入')
+  await expect.poll(body).toBe('放置后直接输入')
+  await paper.locator('.aiws-note-body').click()
+  await page.keyboard.press('Enter')
+  await expect(editor).toHaveValue('放置后直接输入')
+  await editor.fill('')
+  await editor.press('Escape')
+  await expect.poll(body).toBe('')
+  await expect(paper.locator('.aiws-note-body')).toHaveText('（空便签）')
+  await page.getByTestId('aiws-undo').click()
+  await expect.poll(body).toBe('放置后直接输入')
+  await expect(paper.locator('.aiws-note-body')).toHaveText('放置后直接输入')
   // main menu → 插入 → 布局 → 框: at the centre of the view, without asking for a title
-  await mainMenu(page, 'aiws-menu-insert', 'aiws-menu-insert-group-layout', 'aiws-main-insert-frame')
+  await mainMenu(page, 'aiws-menu-insert', 'aiws-menu-insert-group-layout')
+  // the third level is not clipped by the second
+  await expect(page.getByTestId('aiws-main-insert-frame')).toBeInViewport({ ratio: 1 })
+  await page.getByTestId('aiws-main-insert-frame').click()
   await expect.poll(async () => (await cells(api, ws.workspace_id, 'sf-p')).some((c: { view_type: string }) => c.view_type === 'frame')).toBe(true)
   // context menu on a blank spot: the shape lands where the menu was opened
   const spot = await screenOf(page, { x: 100, y: 700 })
@@ -229,7 +268,7 @@ test('UI-P05 insertion: one-shot placement (Esc writes nothing), the main menu, 
   // existing data: a view of the same table, no new data entity
   const tables = async () => (await api.outline(ALICE, ws.workspace_id)).filter((e: { type_id: string }) => e.type_id === 'buckyos.table-source').length
   expect(await tables()).toBe(1)
-  await mainMenu(page, 'aiws-menu-add-data')
+  await mainMenu(page, 'aiws-menu-insert', 'aiws-menu-add-data')
   await expect(page.getByTestId('aiws-catalog-existing')).toContainText('与原视图共享数据')
   await page.getByTestId('aiws-picker-data').selectOption('tbl')
   await page.getByTestId('aiws-picker-confirm').click()
@@ -266,12 +305,12 @@ test('UI-P06 hand tool and space pan, zoom from the presenter toolbar and the ma
   await page.getByTestId('aiws-zoom-150').click()
   await expect(page.getByTestId('aiws-zoom')).toHaveText('150%')
   await page.keyboard.press('Escape')
-  await mainMenu(page, 'aiws-menu-zoom', 'aiws-menu-zoom-50')
+  await mainMenu(page, 'aiws-menu-view', 'aiws-menu-zoom', 'aiws-menu-zoom-50')
   await expect(page.getByTestId('aiws-zoom')).toHaveText('50%')
   // the presenter toolbar can be hidden; the main menu keeps view navigation reachable
-  await mainMenu(page, 'aiws-menu-view', 'aiws-menu-pref-view-toolbar')
+  await mainMenu(page, 'aiws-menu-view', 'aiws-menu-zones', 'aiws-menu-pref-view-toolbar')
   await expect(page.getByTestId('aiws-view-toolbar')).toHaveCount(0)
-  await mainMenu(page, 'aiws-menu-zoom', 'aiws-menu-fit-all')
+  await mainMenu(page, 'aiws-menu-view', 'aiws-menu-fit-all')
   await expect(page.getByTestId('aiws-canvas')).not.toHaveAttribute('data-zoom', '0.50')
   await mainMenu(page, 'aiws-menu-view', 'aiws-menu-reset-layout')
   await expect(page.getByTestId('aiws-view-toolbar')).toBeVisible()
@@ -285,7 +324,8 @@ test('UI-P07 object clipboard: copy a group (new ids, shared data), cut across S
   await openCanvas(page, ALICE, ws.workspace_id)
   // group the KPI card and the wish, then copy and paste the group: one commit, new identities, same sources
   await page.getByTestId('aiws-canvas-block-blk-kpi').click()
-  await page.getByTestId('aiws-canvas-block-blk-wish').click({ modifiers: ['Shift'] })
+  // (the wish by its title: its request field takes a click itself)
+  await wishCard(page, 'wish-analysis').getByTestId('aiws-wish-title').click({ modifiers: ['Shift'] })
   await page.keyboard.press('Control+g')
   await expect.poll(async () => (await api.outline(ALICE, ws.workspace_id)).find((e: { entity_id: string }) => e.entity_id === 'blk-kpi')?.parent_id).not.toBe('sf-analysis')
   const groupId = (await api.outline(ALICE, ws.workspace_id)).find((e: { entity_id: string }) => e.entity_id === 'blk-kpi')?.parent_id as string
@@ -344,7 +384,7 @@ test('UI-P08 view mode hides creation, the data-source view keeps the session; p
   await openCanvas(page, ALICE, ws.workspace_id)
   const session = await page.getByTestId('aiws-workspace').getAttribute('data-session-id')
   await expect(page.getByTestId('aiws-tool-insert-richtext')).toBeVisible()
-  await mainMenu(page, 'aiws-menu-canvas-mode', 'aiws-mode-view')
+  await mainMenu(page, 'aiws-menu-surface', 'aiws-menu-canvas-mode', 'aiws-mode-view')
   await expect(page.getByTestId('aiws-mode-note')).toHaveText('查看')
   await expect(page.getByTestId('aiws-tool-insert-richtext')).toHaveCount(0)
   await expect(page.getByTestId('aiws-undo')).toBeVisible()
@@ -352,12 +392,14 @@ test('UI-P08 view mode hides creation, the data-source view keeps the session; p
   await expect(page.getByTestId('aiws-menu-insert')).toBeDisabled()
   await page.keyboard.press('Escape')
   await expect(page.getByTestId('aiws-main-menu')).toBeFocused()
-  // annotations stay available in view mode
-  await expect(page.getByTestId('aiws-annotate-start')).toBeEnabled()
+  await page.getByTestId('aiws-annotate-start').click()
+  await expect(page.getByTestId('aiws-note-draft')).toBeVisible()
+  await page.getByTestId('aiws-side-close').click()
   // path editing (第三期规划 §7.1); without a presentation path there is nothing to show yet, and the menu says why
-  await mainMenu(page, 'aiws-menu-canvas-mode', 'aiws-mode-presentation_edit')
+  await mainMenu(page, 'aiws-menu-surface', 'aiws-menu-canvas-mode', 'aiws-mode-presentation_edit')
   await expect(page.getByTestId('aiws-path-editor').or(page.getByTestId('aiws-presentation-placeholder'))).toBeVisible()
   await page.getByTestId('aiws-main-menu').click()
+  await page.getByTestId('aiws-menu-collab').click()
   await expect(page.getByTestId('aiws-top-play')).toBeDisabled()
   await expect(page.getByTestId('aiws-top-play')).toContainText('还没有演讲路径')
   await page.keyboard.press('Escape')
@@ -365,12 +407,12 @@ test('UI-P08 view mode hides creation, the data-source view keeps the session; p
   await closeWorkspace(page)
   await page.locator(`[data-testid="aiws-workspace-card"][data-workspace-id="${ws.workspace_id}"]`).getByTestId('aiws-open').click()
   await expect(page.getByTestId('aiws-canvas')).toHaveAttribute('data-mode', 'presentation_edit', { timeout: 30_000 })
-  await mainMenu(page, 'aiws-menu-canvas-mode', 'aiws-mode-view')
+  await mainMenu(page, 'aiws-menu-surface', 'aiws-menu-canvas-mode', 'aiws-mode-view')
   // data source and back: same session, the toolbar says where it leads
   const reopened = await page.getByTestId('aiws-workspace').getAttribute('data-session-id')
   await page.getByTestId('aiws-top-sources').click()
   await expect(page.getByTestId('aiws-sources')).toBeVisible()
-  await expect(page.getByTestId('aiws-top-canvas')).toHaveText('返回画布')
+  await expect(page.getByTestId('aiws-top-canvas')).toHaveAttribute('aria-label', '返回画布')
   await page.getByTestId('aiws-top-canvas').click()
   await expect(page.getByTestId('aiws-canvas')).toBeVisible()
   expect(await page.getByTestId('aiws-workspace').getAttribute('data-session-id')).toBe(reopened)
@@ -379,11 +421,13 @@ test('UI-P08 view mode hides creation, the data-source view keeps the session; p
 
 test('UI-P10/P11 collaboration opens the permissions; the share link points at the Surface, carries no token and grants nothing', async ({ page, api, browser }) => {
   const ws = await api.demo(ALICE, 'quarterly', `p10 ${Date.now()}`)
-  await api.rpc(ALICE, 'ws.grant', { workspace_id: ws.workspace_id, subject: 'bob', capabilities: ['read'] })
+  await api.rpc(ALICE, 'acl.set', { workspace_id: ws.workspace_id, changes: [{ subject: 'bob', allow: ['read'] }] })
   await openCanvas(page, ALICE, ws.workspace_id)
-  await page.getByTestId('aiws-collab').click()
-  await expect(page.getByTestId('aiws-side-panel').getByTestId('aiws-permissions')).toContainText('全部授权')
-  await expect(page.locator('[data-testid="aiws-grant"][data-subject="bob"]')).toBeVisible()
+  await openPermissions(page)
+  await expect(page.getByTestId('aiws-detail-permissions').getByTestId('aiws-permissions')).toHaveAttribute('data-complete', 'true')
+  await page.getByTestId('aiws-perm-tab-rules').click()
+  await expect(page.locator('[data-testid="aiws-perm-rule"][data-subject="bob"]')).toBeVisible()
+  await closePermissions(page)
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
   await page.evaluate(() => navigator.clipboard.writeText('before share'))
   await page.getByTestId('aiws-share').click()
@@ -410,13 +454,16 @@ test('UI-P10/P11 collaboration opens the permissions; the share link points at t
   await bob.goto(link)
   await expect(bob.getByTestId('aiws-workspace')).toHaveAttribute('data-workspace-id', ws.workspace_id, { timeout: 30_000 })
   await expect(bob.getByTestId('aiws-canvas')).toHaveAttribute('data-surface-id', 'sf-analysis')
-  await bob.getByTestId('aiws-collab').click()
-  await expect(bob.getByTestId('aiws-permissions')).toContainText('只显示对我生效的授权')
-  await expect(bob.getByTestId('aiws-grant-form')).toHaveCount(0)
+  await openPermissions(bob)
+  await expect(bob.getByTestId('aiws-permissions').getByTestId('aiws-perm-mine')).toBeVisible()
+  await expect(bob.getByTestId('aiws-perm-rule-add')).toHaveCount(0)
+  await closePermissions(bob)
   await expect(bob.getByTestId('aiws-tool-insert-note')).toHaveCount(0)
   await expect(bob.getByTestId('aiws-presence-unavailable')).toHaveCount(0)
   await bob.getByTestId('aiws-principal').click()
-  await expect(bob.getByTestId('aiws-presence-unavailable')).toContainText('授权名单不等于在线成员')
+  // the online members (K2): bob first; alice has the Workspace open too
+  await expect(bob.getByTestId('aiws-member-me')).toHaveAttribute('data-principal', 'bob')
+  await expect(bob.locator('[data-testid="aiws-member-row"][data-principal="alice"]')).toBeVisible({ timeout: 25_000 })
   await expect(bob.getByTestId('aiws-logout')).toBeDisabled()
   await context.close()
 })
@@ -431,12 +478,14 @@ test('UI-P16 one-click public link: a guest opens it without signing in, reads a
   await expect(page.getByTestId('aiws-share-panel')).toContainText('无需登录')
   const link = await page.getByTestId('aiws-share-link').inputValue()
   expect(link).not.toMatch(/tok-|gt_/)
-  // what the click wrote: a `public` grant with read + comment, nothing more; the link itself is unchanged
-  const grants = await api.rpc(ALICE, 'ws.list_grants', { workspace_id: ws.workspace_id })
-  expect(grants.grants.find((g: { subject: string }) => g.subject === 'public')?.capabilities).toEqual(['read', 'comment'])
+  // what the click wrote: anonymous access on and `@guest` with read + comment, nothing more; the link itself is unchanged
+  const all = await api.rpc(ALICE, 'acl.query', { workspace_id: ws.workspace_id, by: 'all' })
+  expect(all.anonymous).toBe(true)
+  expect(all.entries.find((e: { subject: string }) => e.subject === '@guest')?.allow).toEqual(['read', 'comment'])
   await page.keyboard.press('Escape')
-  await page.getByTestId('aiws-collab').click()
-  await expect(page.locator('[data-testid="aiws-grant"][data-subject="public"]')).toContainText('无需登录')
+  await openPermissions(page)
+  await expect(page.getByTestId('aiws-perm-anonymous')).toHaveAttribute('data-on', 'true')
+  await closePermissions(page)
 
   // a guest: no account, no test token, only the link (the dev override's guest mode stands in for "not signed in")
   const context = await browser.newContext({ viewport: { width: 1600, height: 1000 } })
@@ -452,7 +501,12 @@ test('UI-P16 one-click public link: a guest opens it without signing in, reads a
   const token = await guest.evaluate(() => window.localStorage.getItem('aiworkspace.guest'))
   expect(token).toMatch(/^gt_[A-Za-z0-9_-]{43}$/)
   expect(principal).not.toContain(token!.slice(3, 13))
-  // read and comment, nothing else: of the insert tools only the note (a note is an annotation), no new workspace, no way to manage the link
+  // a guest who may not update starts in view mode (控件机制 TODO Q27 修订, 11-12); in edit mode it reads and comments,
+  // nothing else: of the insert tools only the note (a note is an annotation), no new workspace, no way to manage the link
+  await expect(guest.getByTestId('aiws-mode-note')).toBeVisible()
+  await expect(guest.getByTestId('aiws-tool-insert-note')).toHaveCount(0)
+  await setCanvasMode(guest, 'edit')
+  await expect(guest.getByTestId('aiws-mode-note')).toHaveCount(0)
   await expect(guest.getByTestId('aiws-tool-insert-note')).toBeVisible()
   await expect(guest.getByTestId('aiws-tool-insert-richtext')).toHaveCount(0)
   await expect(guest.getByTestId('aiws-tool-catalog')).toHaveCount(0)
@@ -473,9 +527,9 @@ test('UI-P16 one-click public link: a guest opens it without signing in, reads a
   await expect(guest.getByTestId('aiws-identity-name')).toHaveText('路人甲')
   await expect(guest.getByTestId('aiws-login')).toBeVisible()
   await guest.keyboard.press('Escape')
-  await guest.getByTestId('aiws-canvas-block-blk-wish').click()
+  await wishCard(guest, 'wish-analysis').getByTestId('aiws-wish-title').click()
   await guest.getByTestId('aiws-near-annotate').click()
-  await guest.getByLabel('批注内容').fill('访客的批注')
+  await guest.getByLabel('评论内容').fill('访客的批注')
   await guest.getByTestId('aiws-annotation-save').click()
   await expect(guest.getByTestId('aiws-annotation').filter({ hasText: '访客的批注' }).getByTestId('aiws-annotation-author')).toHaveText('路人甲')
   const notes = (await api.outline(ALICE, ws.workspace_id)).filter((e: { type_id: string }) => e.type_id === 'buckyos.annotation')
@@ -499,7 +553,7 @@ test('UI-P16 one-click public link: a guest opens it without signing in, reads a
   const placed = await noteCell()
   const sheet = (await api.read(ALICE, ws.workspace_id, placed.source_id)).content.payload
   expect([sheet.author, sheet.author_name]).toEqual([principal, '路人甲'])
-  await expect(guest.getByTestId(`aiws-note-${placed.source_id}`)).toContainText('路人甲')
+  await expect(guest.getByTestId(`aiws-note-${placed.source_id}`).getByLabel('路人甲')).toBeVisible()
   await expect(page.getByTestId(`aiws-note-${placed.source_id}`)).toContainText('访客的便签')
   // its own note moves under its hand; the owner's Blocks do not
   const box = (await guest.getByTestId(`aiws-canvas-block-${placed.entity_id}`).boundingBox())!
@@ -518,7 +572,7 @@ test('UI-P16 one-click public link: a guest opens it without signing in, reads a
   await expect(guest.getByTestId('aiws-near-more')).toBeVisible()
   await guest.keyboard.press('Delete')
   expect(await api.headSeq(ALICE, ws.workspace_id)).toBe(head)
-  expect((await cells(api, ws.workspace_id, 'sf-analysis')).find((c: { entity_id: string }) => c.entity_id === 'blk-wish').placement.x).toBe(980)
+  expect((await cells(api, ws.workspace_id, 'sf-analysis')).find((c: { entity_id: string }) => c.entity_id === 'blk-wish').placement.x).toBe(1040)
   // and the guest removes its note: the Block and the note go together
   await guest.getByTestId(`aiws-canvas-block-${placed.entity_id}`).click()
   await guest.keyboard.press('Delete')
@@ -541,32 +595,32 @@ test('UI-P16 one-click public link: a guest opens it without signing in, reads a
   await context.close()
 })
 
-test('UI-P12 the AI entry creates a wish where it is placed and opens its task; with a wish selected it opens that one', async ({ page, api }) => {
+test('UI-P12 the wish tool places a new wish where it is clicked: its card takes the request at once, and nothing runs by itself', async ({ page, api }) => {
   const ws = await api.demo(ALICE, 'quarterly', `p12 ${Date.now()}`)
   await openCanvas(page, ALICE, ws.workspace_id)
-  // a selected wish: the AI entry opens its existing task flow, nothing is created
-  const head = await api.headSeq(ALICE, ws.workspace_id)
-  await page.getByTestId('aiws-canvas-block-blk-wish').click()
-  await page.getByTestId('aiws-tool-insert-wish').click()
-  // on a free canvas the task opens in the right panel (标准对象的交互改进 R6)
-  const wishPanel = page.locator('[data-testid="aiws-side-panel"][data-tab="wish"]')
-  await expect(wishPanel.getByTestId('aiws-wish-prompt')).toHaveValue(/经营分析/)
-  expect(await api.headSeq(ALICE, ws.workspace_id)).toBe(head)
-  await page.getByTestId('aiws-side-close').click()
-  await page.keyboard.press('Escape')
   await page.getByTestId('aiws-canvas').click({ position: { x: 600, y: 750 } })
-  // nothing selected: place a new wish; its panel opens for the task, nothing runs by itself
   await page.getByTestId('aiws-tool-insert-wish').click()
   const at = await screenOf(page, { x: 40, y: 700 })
   await page.mouse.move(at.x, at.y)
   await page.mouse.click(at.x, at.y)
   await expect.poll(async () => (await api.outline(ALICE, ws.workspace_id)).filter((e: { type_id: string }) => e.type_id === 'buckyos.wish').length).toBe(2)
   const created = (await api.outline(ALICE, ws.workspace_id)).find((e: { type_id: string; entity_id: string }) => e.type_id === 'buckyos.wish' && e.entity_id !== 'wish-analysis')
+  expect((await api.read(ALICE, ws.workspace_id, created.entity_id)).content.payload.executor).toBe('xllm')
   const block = (await cells(api, ws.workspace_id, 'sf-analysis')).find((c: { source_id: string }) => c.source_id === created.entity_id)
   await expect(page.getByTestId(`aiws-canvas-block-${block.entity_id}`)).toBeVisible()
-  await expect(wishPanel.getByTestId(`aiws-wish-${created.entity_id}`)).toBeVisible()
-  await expect(wishPanel.getByTestId('aiws-wish-prompt')).toBeVisible()
-  expect((await api.read(ALICE, ws.workspace_id, created.entity_id)).content.payload.last_run ?? null).toBeNull()
+  // the card, not a panel: the request is typed into it at once
+  const card = wishCard(page, created.entity_id)
+  await expect(card.getByTestId('aiws-wish-prompt')).toBeFocused()
+  await page.keyboard.type('按区域汇总销售额')
+  await card.getByTestId('aiws-wish-title').click()
+  await expect.poll(async () => (await api.read(ALICE, ws.workspace_id, created.entity_id)).content.payload.prompt).toBe('按区域汇总销售额')
+  await expect(page.getByTestId('aiws-side-panel')).toHaveCount(0)
+  // nothing ran: the next step is the analysis
+  await expect(card.getByTestId('aiws-wish-next')).toHaveAttribute('data-action', 'analyze')
+  await expect(card.getByTestId('aiws-wish-run')).toHaveCount(0)
+  const payload = (await api.read(ALICE, ws.workspace_id, created.entity_id)).content.payload
+  expect(payload.last_run ?? null).toBeNull()
+  expect(payload.history ?? null).toBeNull()
 })
 
 test('UI-P13 keyboard: menus by arrows and Esc with focus back on the trigger; V/H only with the canvas focused; help lists the shortcuts', async ({ page, api }) => {
@@ -575,9 +629,9 @@ test('UI-P13 keyboard: menus by arrows and Esc with focus back on the trigger; V
   await page.getByTestId('aiws-main-menu').focus()
   await page.keyboard.press('Enter')
   await expect(page.getByTestId('aiws-main-menu-list')).toBeVisible()
-  await expect(page.getByTestId('aiws-menu-new-canvas')).toBeFocused()
+  await expect(page.getByTestId('aiws-menu-workspace')).toBeFocused()
   await page.keyboard.press('ArrowDown')
-  await expect(page.getByTestId('aiws-menu-new')).toBeFocused()
+  await expect(page.getByTestId('aiws-menu-surface')).toBeFocused()
   await page.keyboard.press('Escape')
   await expect(page.getByTestId('aiws-main-menu-list')).toHaveCount(0)
   await expect(page.getByTestId('aiws-main-menu')).toBeFocused()
@@ -607,10 +661,23 @@ test('UI-P01b closing with nothing unsaved asks nothing; the list keeps a New en
   await expect(page.getByTestId('aiws-leave-dialog')).toHaveCount(0)
   await expect(page.getByTestId('aiws-list')).toBeVisible()
   await page.getByTestId('aiws-new').click()
-  await expect(page.getByTestId('aiws-new-dialog')).toBeVisible()
+  await expect(page.getByTestId('aiws-new-dialog')).toHaveRole('dialog')
+  await expect(page.getByTestId('aiws-new-page')).toHaveCount(0)
   await expect(page.getByTestId('aiws-new-tab-canvas')).toHaveCount(0)
-  await page.getByTestId('aiws-new-tab-template').click()
+  await expect(page.getByTestId('aiws-new-tab-template')).toHaveAttribute('aria-selected', 'true')
+  await page.getByTestId('aiws-template-category-demo').click()
+  const cards = page.getByTestId('aiws-template-list').getByRole('button')
+  await expect(cards).toHaveCount(4)
+  const rows = await cards.evaluateAll((items) => items.map((item) => item.getBoundingClientRect().top))
+  expect(rows.slice(0, 3)).toEqual([rows[0], rows[0], rows[0]])
+  expect(rows[3]).toBeGreaterThan(rows[0])
+  await expect(page.getByTestId('aiws-create-template')).toHaveCount(0)
+  await page.getByTestId('aiws-template-film').press('Enter')
+  await expect(page.getByTestId('aiws-template-detail')).toContainText('剧本')
   await expect(page.getByTestId('aiws-create-template')).toHaveText('从模板创建工作区')
+  await page.getByTestId('aiws-template-back').click()
+  await expect(page.getByTestId('aiws-template-category-demo')).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByTestId('aiws-template-film')).toBeFocused()
   await page.keyboard.press('Escape')
   await expect(page.getByTestId('aiws-new-dialog')).toHaveCount(0)
 })
@@ -624,6 +691,8 @@ test('UI-P15 a workspace in a browser tab of its own: the address names what is 
   await page.goto('/workspace')
   await expect(page.getByTestId('aiws-tab').getByTestId('aiws-list')).toBeVisible({ timeout: 30_000 })
   await expect(page).toHaveTitle('AI 工作区 · alice')
+  // (the account has opened other workspaces before: the home may start on "Recent", §9.1)
+  await showAllWorkspaces(page)
   // opening goes to the workspace's own origin (T4-8); its address names the workspace
   await card(a.workspace_id).getByTestId('aiws-open').click()
   await expect(page.getByTestId('aiws-workspace')).toHaveAttribute('data-workspace-id', a.workspace_id, { timeout: 30_000 })
@@ -632,7 +701,7 @@ test('UI-P15 a workspace in a browser tab of its own: the address names what is 
   // (the Zone's name is not known on the workspace's origin in the mock runtime)
   await expect(page).toHaveTitle(/p14a .* · AI 工作区/)
   // the workspace fills the tab
-  const box = (await page.getByTestId('aiws-root').boundingBox())!
+  const box = (await page.getByTestId('aiws-root').filter({ has: page.getByTestId('aiws-workspace') }).boundingBox())!
   const viewport = page.viewportSize()!
   expect(Math.round(box.width)).toBe(viewport.width)
   expect(Math.round(box.height)).toBe(viewport.height)
@@ -641,6 +710,12 @@ test('UI-P15 a workspace in a browser tab of its own: the address names what is 
   await expect(page.getByTestId('aiws-list')).toBeVisible()
   await expect.poll(() => pathOf(page)).toBe('/workspace')
   await expect(page).toHaveTitle('AI 工作区 · alice')
+  // the list keeps the category picked (UI framework PRD §9.3, §12); "Recent" has the first one, not the second
+  await expect(page.getByTestId('aiws-home-tab-all')).toHaveAttribute('aria-selected', 'true')
+  await page.getByTestId('aiws-home-tab-recent').click()
+  await expect(page.getByTestId('aiws-home-grid-recent').locator(':scope > *').first()).toHaveAttribute('data-workspace-id', a.workspace_id)
+  await expect(card(b.workspace_id)).toHaveCount(0)
+  await showAllWorkspaces(page)
   await card(b.workspace_id).getByTestId('aiws-open').click()
   await expect(page.getByTestId('aiws-workspace')).toHaveAttribute('data-workspace-id', b.workspace_id, { timeout: 30_000 })
   await expect.poll(() => new URL(page.url()).origin).toBe(workspaceOrigin(b.workspace_id))
@@ -652,9 +727,10 @@ test('UI-P15 a workspace in a browser tab of its own: the address names what is 
   await page.goForward()
   await page.goForward()
   await expect(page.getByTestId('aiws-workspace')).toHaveAttribute('data-workspace-id', b.workspace_id, { timeout: 30_000 })
-  // switching from the main menu's New dialog / fork lands in the address too: here, the menu's "open workspace" + list
-  await mainMenu(page, 'aiws-menu-open-workspace')
+  // switching from the main menu's New dialog / clone lands in the address too: here, the menu's "open workspace" + list
+  await mainMenu(page, 'aiws-menu-workspace', 'aiws-menu-open-workspace')
   await expect(page.getByTestId('aiws-list')).toBeVisible()
+  await showAllWorkspaces(page)
   await card(a.workspace_id).getByTestId('aiws-open').click()
   await expect.poll(() => new URL(page.url()).origin).toBe(workspaceOrigin(a.workspace_id))
   // a reload reopens what the address names, without the list in between
@@ -663,7 +739,7 @@ test('UI-P15 a workspace in a browser tab of its own: the address names what is 
   await expect(page.getByTestId('aiws-list')).toHaveCount(0)
   await expect(page.getByTestId('aiws-workspace')).toHaveAttribute('data-workspace-id', a.workspace_id, { timeout: 30_000 })
   // back to the Desktop from the main menu
-  await mainMenu(page, 'aiws-menu-home')
+  await mainMenu(page, 'aiws-menu-workspace', 'aiws-menu-home')
   await expect.poll(() => pathOf(page)).toBe('/')
   await expect(page.getByTestId('desktop-app-aiworkspace')).toBeVisible({ timeout: 30_000 })
   await expect(page).toHaveTitle('alice')
@@ -675,7 +751,7 @@ test('UI-P15 a workspace in a browser tab of its own: the address names what is 
   await expect(page.getByTestId('aiws-canvas')).toHaveAttribute('data-surface-id', 'sf-detail')
   await expect(page.getByTestId('aiws-menu-home')).toHaveCount(0)
   const opened = context.waitForEvent('page')
-  await mainMenu(page, 'aiws-menu-new-tab')
+  await mainMenu(page, 'aiws-menu-workspace', 'aiws-menu-new-tab')
   const tab = await opened
   await expect(tab.getByTestId('aiws-tab').getByTestId('aiws-workspace')).toHaveAttribute('data-workspace-id', b.workspace_id, { timeout: 30_000 })
   await expect(tab.getByTestId('aiws-canvas')).toHaveAttribute('data-surface-id', 'sf-detail')
@@ -724,6 +800,8 @@ test('P0 stacking (connector plan §9.3): painting and hit testing follow the Bl
   const head = await api.headSeq(ALICE, ws.workspace_id)
   const aOnly = await screenOf(page, { x: 240, y: 300 })
   await page.mouse.click(aOnly.x, aOnly.y, { button: 'right' })
+  // more than twelve items: "arrange" is a submenu (UI 框架 PRD §10.3)
+  await page.getByTestId('aiws-menu-group-arrange').click()
   await page.getByTestId('aiws-menu-front').click()
   await expect.poll(async () => api.headSeq(ALICE, ws.workspace_id)).toBe(head + 1)
   await expect.poll(() => paintedAt(ab)).toBe('shp-a')
@@ -731,7 +809,214 @@ test('P0 stacking (connector plan §9.3): painting and hit testing follow the Bl
   expect(await frameOrder()).toEqual(before)
   // and send it back
   await page.mouse.click(aOnly.x, aOnly.y, { button: 'right' })
+  await page.getByTestId('aiws-menu-group-arrange').click()
   await page.getByTestId('aiws-menu-back').click()
   await expect.poll(() => paintedAt(ab)).toBe('shp-b')
   expect(await selectedBy(ab)).toBe('shp-b')
+})
+
+test('UI-P17 the object toolbar in two columns: sixteen buttons without scrolling (design / run joined the pointer group, UI framework PRD Q3); select / pan, the table group with the standard tables, the shape group with the library open beside it', async ({ page, api }) => {
+  const ws = await blankCanvas(api, `p17 ${Date.now()}`)
+  await openCanvas(page, ALICE, ws.workspace_id)
+  const bar = page.getByTestId('aiws-object-toolbar')
+  // the sixteen buttons, top to bottom (the collapse handle is not one of them)
+  const ids = await bar.locator(':scope > .aiws-tool-group button.aiws-tool').evaluateAll((els) => els.map((el) => el.getAttribute('data-testid')))
+  expect(ids).toEqual(['aiws-tool-pointer', 'aiws-run-toggle', 'aiws-tool-pen', 'aiws-tool-insert-shape-text', 'aiws-tool-insert-richtext', 'aiws-tool-insert-asset', 'aiws-tool-table', 'aiws-tool-insert-mindmap',
+    'aiws-tool-insert-shape', 'aiws-tool-insert-connector', 'aiws-tool-insert-frame', 'aiws-tool-insert-wish', 'aiws-tool-insert-note', 'aiws-tool-catalog', 'aiws-undo', 'aiws-redo'])
+  // no scroll bar at this window height, nor at a lower one
+  for (const height of [1000, 760]) {
+    await page.setViewportSize({ width: 1600, height })
+    await expect.poll(() => bar.evaluate((el) => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(0)
+  }
+  const canvas = page.getByTestId('aiws-canvas')
+
+  // select / pan: the button opens its column; it shows and goes back to the last one used
+  await page.getByTestId('aiws-tool-pointer').click()
+  const pointerColumn = page.getByTestId('aiws-tool-pointer-column')
+  await expect(pointerColumn).toBeVisible()
+  const barBox = (await bar.boundingBox())!
+  expect((await pointerColumn.boundingBox())!.x).toBeGreaterThan(barBox.x + barBox.width)
+  await pointerColumn.getByTestId('aiws-tool-hand').click()
+  await expect(pointerColumn).toHaveCount(0)
+  await expect(canvas).toHaveAttribute('data-tool', 'hand')
+  await page.getByTestId('aiws-tool-pen').click()
+  await expect(canvas).toHaveAttribute('data-tool', 'pen')
+  await page.getByTestId('aiws-tool-pointer').click()
+  await expect(canvas).toHaveAttribute('data-tool', 'hand')
+  await expect(pointerColumn.getByTestId('aiws-tool-hand')).toHaveAttribute('aria-pressed', 'true')
+  await pointerColumn.getByTestId('aiws-tool-select').click()
+  await expect(canvas).toHaveAttribute('data-tool', 'select')
+
+  // the table group: views, then the standard tables (the schemas the system knows)
+  await page.getByTestId('aiws-tool-table').click()
+  const tableColumn = page.getByTestId('aiws-tool-table-column')
+  expect(await tableColumn.locator('button').evaluateAll((els) => els.map((el) => el.getAttribute('data-testid')))).toEqual(
+    ['aiws-tool-insert-table', 'aiws-tool-insert-calendar', 'aiws-tool-insert-todo', 'aiws-tool-insert-map', 'aiws-tool-insert-table-todo', 'aiws-tool-insert-table-calendar'])
+  await page.screenshot({ path: 'test-results/aiworkspace/p17-table-column.png' })
+  // a to-do table: a new standard table shown as a table view; the view keeps no `standard`
+  await tableColumn.getByTestId('aiws-tool-insert-table-todo').click()
+  await page.mouse.click(700, 300)
+  const tables = async () => (await api.outline(ALICE, ws.workspace_id)).filter((e: Json) => e.type_id === 'buckyos.table-source' && e.schema_id === 'buckyos.todo@1')
+  await expect.poll(async () => (await tables()).length).toBe(1)
+  const [todo] = await tables()
+  await expect.poll(async () => (await cells(api, ws.workspace_id, 'sf-p')).length).toBe(1)
+  const [view] = await cells(api, ws.workspace_id, 'sf-p')
+  expect(view.view_type).toBe('table')
+  expect(view.source_id).toBe(todo.entity_id)
+  expect((await api.read(ALICE, ws.workspace_id, view.entity_id)).content.payload.config?.standard).toBeUndefined()
+  // again: the workspace has one, so it asks — that one in a new view, or a new table
+  await page.keyboard.press('Escape')
+  await page.getByTestId('aiws-tool-table').click()
+  await tableColumn.getByTestId('aiws-tool-insert-table-todo').click()
+  await page.mouse.click(700, 700)
+  const chooser = page.getByTestId('aiws-source-chooser')
+  await expect(chooser.locator('[data-testid^="aiws-source-"]')).toHaveCount(2)
+  await chooser.getByTestId(`aiws-source-${todo.entity_id}`).click()
+  await expect.poll(async () => (await cells(api, ws.workspace_id, 'sf-p')).map((c: Json) => c.source_id)).toEqual([todo.entity_id, todo.entity_id])
+  expect(await tables()).toHaveLength(1)
+
+  // the shape group: the basic shapes first, the libraries in the same column; kept inside the canvas area
+  await page.keyboard.press('Escape')
+  await page.getByTestId('aiws-tool-insert-shape').click()
+  const shapeColumn = page.getByTestId('aiws-tool-shape-picker')
+  await expect(shapeColumn.getByTestId('aiws-shape-kind-diamond')).toBeVisible()
+  await expect(shapeColumn.getByTestId('aiws-library-select')).toHaveValue('')
+  await shapeColumn.getByTestId('aiws-library-select').selectOption('flowchart')
+  await expect(shapeColumn.getByTestId('aiws-library-shape-mxgraph.flowchart.decision')).toBeVisible()
+  const area = (await canvas.boundingBox())!
+  const column = (await shapeColumn.boundingBox())!
+  expect(column.y + column.height).toBeLessThanOrEqual(area.y + area.height)
+  await page.screenshot({ path: 'test-results/aiworkspace/p17-shape-column.png' })
+  await shapeColumn.getByTestId('aiws-library-shape-mxgraph.flowchart.decision').click()
+  await page.mouse.click(1100, 300)
+  await expect.poll(async () => (await cells(api, ws.workspace_id, 'sf-p')).filter((c: Json) => c.view_type === 'shape').length).toBe(1)
+})
+
+test('workspace apps keep two same-title windows, drafts, selections and edits separate', async ({ page, api }) => {
+  const title = '同名工作区 ' + Date.now()
+  const a = await api.demo(ALICE, 'quarterly', title)
+  const b = await api.demo(ALICE, 'quarterly', title)
+  const aId = 'aiws-' + a.workspace_id.slice(3)
+  const bId = 'aiws-' + b.workspace_id.slice(3)
+  const first = workspaceWindow(page, a.workspace_id)
+  const second = workspaceWindow(page, b.workspace_id)
+  await openCanvas(page, ALICE, a.workspace_id)
+  await mainMenu(page, 'aiws-menu-workspace', 'aiws-menu-add-desktop')
+  await expect(page.getByTestId('desktop-app-' + aId)).toHaveCount(1)
+  await mainMenu(page, 'aiws-menu-workspace')
+  await expect(first.getByTestId('aiws-menu-add-desktop')).toBeDisabled()
+  await page.keyboard.press('Escape')
+  await page.keyboard.press('Escape')
+  const links = () => page.evaluate(key => {
+    const folder = JSON.parse(localStorage.getItem(key)!) as { entries: Record<string, { text?: string }> }
+    return Object.values(folder.entries).flatMap(row => row.text ? [JSON.parse(row.text)] : [])
+  }, MOCK_DESKTOP_FOLDER_KEY)
+  expect((await links()).filter(link => link.app === aId)).toEqual([{ app: aId }])
+  await page.reload({ waitUntil: 'networkidle' })
+  await page.getByTestId('desktop-app-' + aId).click()
+  await expect(first.getByTestId('aiws-workspace')).toHaveAttribute('data-workspace-id', a.workspace_id)
+  await expect(first).toHaveAttribute('data-window-id', new RegExp('\\|' + aId + '\\|'))
+  await first.getByTestId('aiws-canvas-block-blk-kpi').click()
+  await expect(first.getByTestId('aiws-selection-blk-kpi')).toBeVisible()
+  await first.getByTestId('aiws-surface-switch').click()
+  await first.getByTestId('aiws-surface-new').click()
+  const draft = first.getByLabel('新画布标题')
+  await draft.fill('保留在 A 的草稿')
+  await first.getByRole('button', { name: /^(Minimize|最小化)$/ }).click()
+  await expect(first).toBeHidden()
+  await page.getByTestId('desktop-taskbar-avatar').click()
+  await page.getByTestId('taskbar-all-apps').click()
+  await page.getByTestId('all-apps-search').fill(title)
+  for (const id of [aId, bId]) await expect(page.getByTestId('all-apps-item-' + id)).toContainText(id)
+  await page.getByTestId('all-apps-item-' + bId).click()
+  await expect(second.getByTestId('aiws-workspace')).toHaveAttribute('data-workspace-id', b.workspace_id)
+  await expect(second).toHaveAttribute('data-window-id', new RegExp('\\|' + bId + '\\|'))
+  await expect(second.getByTestId('aiws-selection-blk-kpi')).toHaveCount(0)
+  const name = second.getByTestId('aiws-surface-name')
+  const initial = await name.innerText()
+  await name.click()
+  await second.getByTestId('aiws-surface-name-input').fill('另一个画布名')
+  await page.keyboard.press('Enter')
+  await expect(name).toHaveText('另一个画布名')
+  await second.getByTestId('aiws-canvas-block-blk-kpi').click()
+  await page.keyboard.press('Control+z')
+  await expect(name).toHaveText(initial)
+  const before = (await second.boundingBox())!
+  await second.getByTestId('window-drag-' + bId).hover({ position: { x: 150, y: 12 } })
+  await page.mouse.down()
+  await page.mouse.move(before.x + 90, before.y + 36, { steps: 8 })
+  await page.mouse.up()
+  const moved = (await second.boundingBox())!
+  expect(moved.x).not.toBe(before.x)
+  await second.getByTestId('window-resize-bottom-right-' + bId).hover()
+  await page.mouse.down()
+  await page.mouse.move(moved.x + moved.width - 100, moved.y + moved.height - 80, { steps: 8 })
+  await page.mouse.up()
+  const resized = (await second.boundingBox())!
+  expect(resized.width).toBeLessThan(moved.width)
+  expect(resized.height).toBeLessThan(moved.height)
+  await openFromAllApps(page, aId)
+  await expect(first).toBeVisible()
+  await expect(draft).toHaveValue('保留在 A 的草稿')
+  await expect(first.getByTestId('aiws-selection-blk-kpi')).toBeVisible()
+  await expect(page.getByTestId('aiws-workspace')).toHaveCount(2)
+  await page.keyboard.press('Escape')
+  await first.getByTestId('window-drag-' + aId).getByRole('button', { name: /^(Close|关闭)$/ }).click()
+  await expect(first).toHaveCount(0)
+  await expect(second.getByTestId('aiws-workspace')).toBeVisible()
+  expect(await second.boundingBox()).toEqual(resized)
+})
+
+test('an explicit workspace launch waits for the directory and targets only that canvas', async ({ page, api }) => {
+  const a = await api.demo(ALICE, 'quarterly', 'Recent')
+  const b = await api.demo(ALICE, 'quarterly', 'Explicit')
+  await openCanvas(page, ALICE, a.workspace_id)
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const opened: string[] = []
+  await page.route('**/kapi/aiworkspace', async route => {
+    const { method, params } = route.request().postDataJSON()
+    if (method === 'ws.list' && !params.joined_zones) await gate
+    if (method === 'ws.get_info' && params.record_open) opened.push(params.workspace_id)
+    await route.continue()
+  })
+  const request = new URLSearchParams({ 'open-app': 'aiws-' + b.workspace_id.slice(3), path: '/w/s?id=sf-detail&p.year=2026' })
+  await page.goto('/?' + request)
+  await expect(page.getByTestId('desktop-app-files')).toBeVisible()
+  expect(opened).toEqual([])
+  release()
+  await expect(workspaceWindow(page, b.workspace_id).getByTestId('aiws-canvas')).toHaveAttribute('data-surface-id', 'sf-detail')
+  await expect(page.getByTestId('aiws-workspace')).toHaveCount(1)
+  expect(opened).toEqual([b.workspace_id])
+  expect(new URL(page.url()).searchParams.has('open-app')).toBe(false)
+})
+
+test('a shared workspace can be pinned and added from its taskbar, losing access removes the window but keeps the file', async ({ page, api }) => {
+  const ws = await api.demo(BOB, 'quarterly', 'Shared quarterly ' + Date.now())
+  const workspace_id = ws.workspace_id
+  const appId = 'aiws-' + workspace_id.slice(3)
+  const shared = await api.rpc(BOB, 'acl.set', { workspace_id, changes: [{ subject: 'alice', allow: ['read'] }] })
+  expect(shared.ok).toBe(true)
+  await page.addInitScript(() => localStorage.setItem('buckyos.desktop.taskbar-pinned.v1', 'true'))
+  await openCanvas(page, ALICE, workspace_id)
+  const task = page.getByTestId('taskbar-app-' + appId)
+  await expect(page.getByTestId('taskbar-app-running-' + appId)).toBeVisible()
+  await task.click({ button: 'right' })
+  await page.getByTestId('taskbar-menu-pin-app').click()
+  await task.click({ button: 'right' })
+  await page.getByTestId('taskbar-menu-desktop').click()
+  await expect(page.getByTestId('desktop-app-' + appId)).toHaveCount(1)
+  const win = workspaceWindow(page, workspace_id)
+  await win.getByTestId('window-drag-' + appId).getByRole('button', { name: /^(Close|关闭)$/ }).click()
+  await expect(win).toHaveCount(0)
+  await expect(task).toBeVisible()
+  await task.click()
+  await expect(win.getByTestId('aiws-workspace')).toHaveAttribute('data-workspace-id', workspace_id)
+  const revoked = await api.rpc(BOB, 'acl.set', { workspace_id, changes: [{ subject: 'alice', allow: [], deny: [] }] })
+  expect(revoked.ok).toBe(true)
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await expect(win).toHaveCount(0)
+  await expect(task).toHaveCount(0)
+  await expect(page.getByTestId('desktop-app-' + appId)).toHaveCount(0)
+  await expect(page.getByTestId('desktop-unavailable-' + appId)).toHaveCount(1)
 })

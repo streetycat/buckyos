@@ -20,18 +20,7 @@ fn response(value: Value) -> HttpResponse {
 }
 
 fn registry() -> CodecRegistry {
-    let mut registry = CodecRegistry::default();
-    for (descriptor, codecs) in [
-        doubao_media_adapter(),
-        qwen_media_adapter(),
-        glm_media_adapter(),
-        minimax_media_adapter(),
-        doubao_speech_adapter(),
-        openai_responses_adapter(),
-    ] {
-        registry.register_codecs(descriptor, codecs).unwrap();
-    }
-    registry
+    crate::protocol::builtin_codecs_for_test()
 }
 
 fn cost(price: Value, usage: &AiUsage) -> f64 {
@@ -60,7 +49,7 @@ async fn native_failures_preserve_business_errors_and_pending_poll_intervals() {
             3,
         ),
         (
-            "qwen-media",
+            "bailian-media",
             "dashscope.video_synthesis",
             json!({"output":{"task_status":"FAILED","code":"DataInspectionFailed","message":"blocked media"}}),
             json!({"output":{"task_status":"RUNNING"}}),
@@ -68,7 +57,7 @@ async fn native_failures_preserve_business_errors_and_pending_poll_intervals() {
             5,
         ),
         (
-            "glm-media",
+            "glm-video",
             "videos.generate",
             json!({"task_status":"FAIL","error":{"code":"1301","message":"blocked media"}}),
             json!({"task_status":"PROCESSING"}),
@@ -143,7 +132,7 @@ async fn video_result_usage_matches_billable_dimensions() {
             10.0,
         ),
         (
-            "qwen-media",
+            "bailian-media",
             "dashscope.video_synthesis",
             json!({"output":{"video_url":"https://example.com/result.mp4"},"usage":{"duration":5,"video_duration":0}}),
             json!({"currency":"CNY","unit":"video_second","amount":0.6}),
@@ -174,7 +163,7 @@ async fn video_result_usage_matches_billable_dimensions() {
     }
     let NativeTaskOutput::Status { result_usage, .. } = registry
         .decode_native(
-            "openai-responses",
+            "openai-videos",
             "videos.create",
             ApiType::VideoGenerate,
             NativeTaskOperation::Status,
@@ -191,7 +180,7 @@ async fn video_result_usage_matches_billable_dimensions() {
 #[tokio::test]
 async fn qwen_partial_images_and_seedream_images_are_billed_per_successful_image() {
     let registry = registry();
-    let NativeTaskOutput::Result(output) = registry.decode_native("qwen-media", "dashscope.image_synthesis", ApiType::ImageTextToImage, NativeTaskOperation::Result, response(json!({"output":{"results":[{"url":"https://example.com/result.png"},{"code":"DataInspectionFailed","message":"blocked"}]}}))).await.unwrap() else { panic!() };
+    let NativeTaskOutput::Result(output) = registry.decode_native("bailian-media", "dashscope.image_synthesis", ApiType::ImageTextToImage, NativeTaskOperation::Result, response(json!({"output":{"results":[{"url":"https://example.com/result.png"},{"code":"DataInspectionFailed","message":"blocked"}]}}))).await.unwrap() else { panic!() };
     assert_eq!(output.artifacts.len(), 1);
     assert_eq!(
         cost(
@@ -222,7 +211,7 @@ async fn glm_query_does_not_require_submit_id_and_minimax_cancelled_is_terminal(
         state, result_ref, ..
     } = registry
         .decode_native(
-            "glm-media",
+            "glm-video",
             "videos.generate",
             ApiType::VideoGenerate,
             NativeTaskOperation::Status,
@@ -313,6 +302,7 @@ async fn tts_uses_requested_format_final_usage_and_http_error_status() {
 
 fn context() -> CodecContext {
     CodecContext {
+        state_namespace: None,
         base_url: "https://example.com/v1".into(),
         state_coordinate: buckyos_api::ProviderStateCoordinate {
             provider_profile_id: "test".into(),
@@ -342,19 +332,19 @@ fn media_request_lowering_uses_integer_duration_and_provider_sizes() {
             "doubao-seedance-2.0",
         ),
         (
-            "qwen-media",
+            "bailian-media",
             "dashscope.video_synthesis",
             "qwen",
             "wan2.6-t2v",
         ),
-        ("glm-media", "videos.generate", "glm", "cogvideox-3"),
+        ("glm-video", "videos.generate", "glm", "cogvideox-3"),
     ] {
         let contract = crate::video::test_support::model_contract(driver, model);
         let mut request = buckyos_api::VideoGenerateRequest::new("m@p", Some("cat".into()));
         request.output = Some(buckyos_api::VideoOutputSpec {
             duration_seconds: Some(5.0),
-            aspect_ratio: (adapter == "qwen-media").then(|| "16:9".into()),
-            size: (adapter == "qwen-media").then(|| buckyos_api::VideoSize::short_edge(720)),
+            aspect_ratio: (adapter == "bailian-media").then(|| "16:9".into()),
+            size: (adapter == "bailian-media").then(|| buckyos_api::VideoSize::short_edge(720)),
             ..Default::default()
         });
         let input = CodecInput {
@@ -384,7 +374,7 @@ fn media_request_lowering_uses_integer_duration_and_provider_sizes() {
         else {
             panic!()
         };
-        if adapter == "qwen-media" {
+        if adapter == "bailian-media" {
             assert_eq!(body["parameters"]["duration"].as_u64(), Some(5));
             assert_eq!(body["parameters"]["size"], "1280*720");
             assert!(body["parameters"].get("ratio").is_none());
@@ -428,7 +418,7 @@ fn media_request_lowering_uses_integer_duration_and_provider_sizes() {
     };
     let HttpBody::Json(body) = registry
         .encode_native(
-            "qwen-media",
+            "bailian-media",
             "dashscope.image_synthesis",
             ApiType::ImageTextToImage,
             &NativeTaskInput {
@@ -459,7 +449,7 @@ fn media_request_lowering_uses_integer_duration_and_provider_sizes() {
     qwen_context.base_url = "https://example.com/compatible-mode/v1".into();
     let request = registry
         .encode_native(
-            "qwen-media",
+            "bailian-media",
             "dashscope.image_generation",
             ApiType::ImageTextToImage,
             &NativeTaskInput {

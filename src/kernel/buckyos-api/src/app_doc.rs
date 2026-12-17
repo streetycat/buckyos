@@ -1,7 +1,5 @@
 use crate::{PermissionItem, RdbInstanceConfig};
 use ::kRPC::*;
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use name_lib::DID;
 use ndn_lib::{BaseContentObject, Curator, NamedObject, ObjId, Reference};
 use package_lib::PackageId;
@@ -10,7 +8,6 @@ use std::{
     collections::HashMap,
     fmt,
     ops::{Deref, DerefMut},
-    path::PathBuf,
 };
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
@@ -31,6 +28,9 @@ pub const APP_CAPABILITY_MINI_GPU_TFLOPS: &str = "gpp.tflops";
 pub const APP_CAPABILITY_PUBLIC_INTERNET: &str = "internet";
 pub const APP_CAPABILITY_AI_LLM: &str = "ai.llm";
 
+/// The sub-package of an `aiws` package: the AIWS bundle (`aiws-manifest.json` + `controls/<dir>/<file>`).
+pub const AIWS_SUB_PKG: &str = "aiws";
+
 //buckyos 支持的应用类型,to_string后填写在app_doc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +40,14 @@ pub enum AppType {
     AppService, // 应用服务
     Web,     //静态网页
     Agent,   // AI Agent
+    /// AI Workspace 扩展控件包（`pkg_list.aiws`）：安装进 aiworkspace 服务的本机控件库，不建 AppSpec、不起服务。
+    Aiws,
+    /// 扩展工具包（`pkg_list.ext_tools_<os>_<arch>`，见 `ext_tools.rs`）：发布到 Repo，由节点 reconciler 安装，不建 AppSpec、不起服务。
+    ExtTools,
+    /// skill 包（`pkg_list.agent_skills`）：装到某个 Agent 上，由该 Agent 的服务落地（`skills.install_plan` / `skills.install`）。
+    AgentSkills,
+    /// 权重模型（`pkg_list.model`，内容是 `cydir`，见 `local_models.rs`）：只按标识安装，原生运行一个推理引擎，不进桌面。
+    Model,
 }
 
 impl TryFrom<&str> for AppType {
@@ -51,6 +59,10 @@ impl TryFrom<&str> for AppType {
             "dapp" => AppType::AppService,
             "web" => AppType::Web,
             "agent" => AppType::Agent,
+            "aiws" => AppType::Aiws,
+            "ext_tools" => AppType::ExtTools,
+            "agent_skills" => AppType::AgentSkills,
+            "model" => AppType::Model,
             _ => return Err("Invalid app doc type"),
         })
     }
@@ -63,6 +75,10 @@ impl fmt::Display for AppType {
             AppType::AppService => "dapp",
             AppType::Web => "web",
             AppType::Agent => "agent",
+            AppType::Aiws => "aiws",
+            AppType::ExtTools => "ext_tools",
+            AppType::AgentSkills => "agent_skills",
+            AppType::Model => "model",
         };
         write!(f, "{}", value)
     }
@@ -184,15 +200,15 @@ pub struct ServiceConfigTips {
     pub service_endpoints: HashMap<String, ServiceEndpointInfo>,
 
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub data_mount_points: HashMap<PathBuf, Option<MountPointInfo>>,
+    pub data_mount_points: HashMap<String, Option<MountPointInfo>>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     //local_cache mount默认需要读写权限
-    pub local_cache_mount_points: HashMap<PathBuf, Option<MountPointInfo>>,
+    pub local_cache_mount_points: HashMap<String, Option<MountPointInfo>>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub external_mount_points: HashMap<PathBuf, Option<MountPointInfo>>,
+    pub external_mount_points: HashMap<String, Option<MountPointInfo>>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub rdb_instances: HashMap<String, RdbInstanceConfig>,
-    /// Application object buckets (doc/arch/应用对象桶 Bucket 设计.md §4.3).
+    /// Application object buckets (design/arch/应用对象桶 Bucket 设计.md §4.3).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub buckets: HashMap<String, bucket_store::BucketDecl>,
     /// App pool limit over the app_data + temp buckets; required when any is declared (D17).
@@ -316,10 +332,10 @@ pub fn derived_selector_for_key(key: &str) -> Option<PackageSelector> {
         "amd64_apple_app" => Some(PackageSelector::for_platform("macos", "x86_64")),
         "aarch64_apple_app" => Some(PackageSelector::for_platform("macos", "aarch64")),
         // 平台无关内容：空 selector 匹配所有目标。
-        "web" | "agent" | "agent_skills" | "agent_tools" | "script" => {
+        "web" | "agent" | "agent_skills" | "script" | AIWS_SUB_PKG | crate::MODEL_SUB_PKG_KEY => {
             Some(PackageSelector::default())
         }
-        _ => None,
+        _ => crate::ext_tools_platform_of_key(key).map(|p| PackageSelector::for_platform(p.os, p.arch)),
     }
 }
 
@@ -349,8 +365,6 @@ pub struct SubPkgList {
     pub agent: Option<SubPkgDesc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_skills: Option<SubPkgDesc>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent_tools: Option<SubPkgDesc>,
     #[serde(flatten)]
     pub others: HashMap<String, SubPkgDesc>,
 }
@@ -433,7 +447,6 @@ impl SubPkgList {
             "web" => self.web.as_ref(),
             "agent" => self.agent.as_ref(),
             "agent_skills" => self.agent_skills.as_ref(),
-            "agent_tools" => self.agent_tools.as_ref(),
             _ => self.others.get(key),
         }
     }
@@ -475,9 +488,6 @@ impl SubPkgList {
         }
         if let Some(pkg) = &self.agent_skills {
             list.push(("agent_skills".to_string(), pkg));
-        }
-        if let Some(pkg) = &self.agent_tools {
-            list.push(("agent_tools".to_string(), pkg));
         }
         for (k, v) in self.others.iter() {
             list.push((k.clone(), v));
@@ -578,6 +588,105 @@ pub struct AppPresentation {
     pub license: String,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppWindowInstance {
+    #[default]
+    Single,
+    Multi,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppWindowMode {
+    #[default]
+    Windowed,
+    Maximized,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppMobileHeader {
+    /// Floats over the page, which runs to the top of the screen.
+    #[default]
+    Immersive,
+    /// On its own ground; the page starts below it.
+    Standard,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppMobileBrowserOpen {
+    Desktop,
+    Tab,
+}
+
+pub const APP_WINDOW_MAX_SIZE: u32 = 16384;
+
+/// How the Shell and the client show the App (`window`). An absent field is the
+/// default and stays absent: the declaration is part of the AppDoc ObjectId.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AppWindowDeclaration {
+    /// Default `single`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<AppWindowInstance>,
+    /// Default `windowed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_mode: Option<AppWindowMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_height: Option<u32>,
+    /// Default true; false: the size is fixed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resizable: Option<bool>,
+    /// Default true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_minimize: Option<bool>,
+    /// Default true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_maximize: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobile_header: Option<AppMobileHeader>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobile_browser_open: Option<AppMobileBrowserOpen>,
+}
+
+impl AppWindowDeclaration {
+    fn validate(&self) -> Result<()> {
+        for (name, value) in [
+            ("width", self.width),
+            ("height", self.height),
+            ("min_width", self.min_width),
+            ("min_height", self.min_height),
+        ] {
+            if value.is_some_and(|v| v == 0 || v > APP_WINDOW_MAX_SIZE) {
+                return Err(RPCErrors::ReasonError(format!(
+                    "AppDoc window.{name} must be 1..={APP_WINDOW_MAX_SIZE}"
+                )));
+            }
+        }
+        for (min_name, min, name, value) in [
+            ("min_width", self.min_width, "width", self.width),
+            ("min_height", self.min_height, "height", self.height),
+        ] {
+            if let (Some(min), Some(value)) = (min, value) {
+                if min > value {
+                    return Err(RPCErrors::ReasonError(format!(
+                        "AppDoc window.{min_name} is larger than window.{name}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AppDocWire {
@@ -620,6 +729,8 @@ struct AppDocWire {
     pub permissions: Vec<PermissionItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub content_handlers: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub window: Option<AppWindowDeclaration>,
     pub selector_type: SelectorType,
     pub service_config_tips: ServiceConfigTips,
 }
@@ -654,6 +765,8 @@ pub struct AppDoc {
     pub permissions: Vec<PermissionItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub content_handlers: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<AppWindowDeclaration>,
 
     //UI 应该根据service_config_tips的提示，来构造UI，得到最终的ServiceConfig
     pub selector_type: SelectorType,
@@ -695,6 +808,7 @@ impl<'de> Deserialize<'de> for AppDoc {
             req_capbilities: wire.req_capbilities,
             permissions: wire.permissions,
             content_handlers: wire.content_handlers,
+            window: wire.window,
             selector_type: wire.selector_type,
             service_config_tips: wire.service_config_tips,
         })
@@ -718,58 +832,6 @@ impl DerefMut for AppDoc {
 impl NamedObject for AppDoc {
     fn get_obj_type() -> &'static str {
         OBJ_TYPE_APP_DOC
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
-#[serde(deny_unknown_fields)]
-pub struct AppDocSignatureEnvelope {
-    pub schema_version: u32,
-    pub app_doc_object_id: ObjId,
-    pub signer: DID,
-    pub controller: DID,
-    pub verification_method: String,
-    pub algorithm: String,
-    pub signature: String,
-}
-
-impl AppDocSignatureEnvelope {
-    pub fn validate_for(&self, app_doc: &AppDoc) -> Result<()> {
-        app_doc.validate()?;
-        let (object_id, _) = app_doc.gen_obj_id();
-        let author = app_doc.author_did()?;
-        if self.schema_version != APP_DOC_SCHEMA_VERSION
-            || self.app_doc_object_id != object_id
-            || self.signer != author
-            || self.controller != app_doc.controller
-            || !self
-                .verification_method
-                .starts_with(&format!("{}#", self.controller.to_string()))
-            || self.algorithm != "EdDSA"
-            || self.signature.is_empty()
-        {
-            return Err(RPCErrors::ReasonError(
-                "AppDoc signature envelope does not match the AppDoc authority".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn verify_for(&self, app_doc: &AppDoc, verifying_key: &[u8; 32]) -> Result<()> {
-        self.validate_for(app_doc)?;
-        let verifying_key = VerifyingKey::from_bytes(verifying_key).map_err(|error| {
-            RPCErrors::ReasonError(format!("invalid AppDoc Ed25519 verifying key: {error}"))
-        })?;
-        let signature_bytes = URL_SAFE_NO_PAD.decode(&self.signature).map_err(|error| {
-            RPCErrors::ReasonError(format!("invalid AppDoc base64url signature: {error}"))
-        })?;
-        let signature = Signature::from_slice(&signature_bytes).map_err(|error| {
-            RPCErrors::ReasonError(format!("invalid AppDoc Ed25519 signature: {error}"))
-        })?;
-        let (_, canonical_body) = app_doc.gen_obj_id();
-        verifying_key
-            .verify(canonical_body.as_bytes(), &signature)
-            .map_err(|_| RPCErrors::ReasonError("AppDoc signature verification failed".to_string()))
     }
 }
 
@@ -840,6 +902,9 @@ impl AppDoc {
             return Err(RPCErrors::ReasonError(
                 "AppDoc contains invalid required envelope/body fields".to_string(),
             ));
+        }
+        if let Some(window) = &self.window {
+            window.validate()?;
         }
         if self.app_type != AppType::Service && self.pkg_list.iter().is_empty() {
             return Err(RPCErrors::ReasonError(
@@ -972,6 +1037,7 @@ pub struct AppDocBuilder {
     req_capbilities: HashMap<String, i64>,
     permissions: Vec<PermissionItem>,
     content_handlers: Vec<serde_json::Value>,
+    window: Option<AppWindowDeclaration>,
     selector_type: Option<SelectorType>,
     service_config_tips: ServiceConfigTips,
     pkg_list: SubPkgList,
@@ -1019,6 +1085,7 @@ impl AppDocBuilder {
             req_capbilities: HashMap::new(),
             permissions: vec![],
             content_handlers: vec![],
+            window: None,
             selector_type: None,
             service_config_tips: ServiceConfigTips::default(),
             pkg_list: SubPkgList::default(),
@@ -1125,6 +1192,11 @@ impl AppDocBuilder {
         self
     }
 
+    pub fn window(mut self, window: AppWindowDeclaration) -> Self {
+        self.window = Some(window);
+        self
+    }
+
     pub fn apply_default_permissions(mut self, apply: bool) -> Self {
         self.apply_default_permissions = apply;
         self
@@ -1134,14 +1206,14 @@ impl AppDocBuilder {
     pub fn add_data_mount_point(mut self, mount_point: impl Into<String>) -> Self {
         self.service_config_tips
             .data_mount_points
-            .insert(PathBuf::from(mount_point.into()), None);
+            .insert(mount_point.into(), None);
         self
     }
 
     pub fn add_local_cache_mount_point(mut self, mount_point: impl Into<String>) -> Self {
         self.service_config_tips
             .local_cache_mount_points
-            .insert(PathBuf::from(mount_point.into()), None);
+            .insert(mount_point.into(), None);
         self
     }
 
@@ -1232,8 +1304,15 @@ impl AppDocBuilder {
         self
     }
 
-    pub fn agent_tools_pkg(mut self, desc: SubPkgDesc) -> Self {
-        self.pkg_list.agent_tools = Some(desc);
+    /// The bundle of an `aiws` package (AI Workspace controls).
+    pub fn aiws_pkg(mut self, desc: SubPkgDesc) -> Self {
+        self.pkg_list.others.insert(AIWS_SUB_PKG.to_string(), desc);
+        self
+    }
+
+    /// The payload of an `ext_tools` package for one platform (`EXT_TOOLS_PLATFORMS`).
+    pub fn ext_tools_pkg(mut self, platform: &crate::ExtToolsPlatform, desc: SubPkgDesc) -> Self {
+        self.pkg_list.others.insert(platform.key.to_string(), desc);
         self
     }
 
@@ -1280,9 +1359,19 @@ impl AppDocBuilder {
             || self.pkg_list.aarch64_apple_app.is_some();
         let has_agent = self.pkg_list.agent.is_some();
         let has_agent_skills = self.pkg_list.agent_skills.is_some();
-        let has_agent_tools = self.pkg_list.agent_tools.is_some();
+        let has_aiws = self.pkg_list.others.contains_key(AIWS_SUB_PKG);
+        let has_model = self.pkg_list.others.contains_key(crate::MODEL_SUB_PKG_KEY);
 
         let mut errors: Vec<String> = vec![];
+        if has_model && self.app_type != AppType::Model {
+            errors.push("`pkg_list.model` belongs to a `model` App (change AppType)".to_string());
+        }
+        if has_aiws && self.app_type != AppType::Aiws {
+            errors.push("`pkg_list.aiws` belongs to an `aiws` package (change AppType)".to_string());
+        }
+        if self.app_type != AppType::ExtTools && self.pkg_list.others.keys().any(|k| crate::is_ext_tools_sub_pkg(k)) {
+            errors.push("`pkg_list.ext_tools_*` belongs to an `ext_tools` package (change AppType)".to_string());
+        }
         match self.app_type {
             AppType::Service => {
                 if has_web {
@@ -1294,9 +1383,9 @@ impl AppDocBuilder {
                 if has_docker {
                     errors.push("Service app must not include docker images (remove `amd64_docker_image`/`aarch64_docker_image` or change AppType)".to_string());
                 }
-                if has_agent || has_agent_skills || has_agent_tools {
+                if has_agent || has_agent_skills {
                     errors.push(
-                        "Service app must not include Agent packages (remove `pkg_list.agent`, `pkg_list.agent_skills`, and `pkg_list.agent_tools` or change AppType)"
+                        "Service app must not include Agent packages (remove `pkg_list.agent` and `pkg_list.agent_skills` or change AppType)"
                             .to_string(),
                     );
                 }
@@ -1314,9 +1403,9 @@ impl AppDocBuilder {
                 if has_native_app {
                     errors.push("AppService app must not include `*_win_app`/`*_apple_app` packages (remove them or change AppType)".to_string());
                 }
-                if has_agent || has_agent_skills || has_agent_tools {
+                if has_agent || has_agent_skills {
                     errors.push(
-                        "AppService app must not include Agent packages (remove `pkg_list.agent`, `pkg_list.agent_skills`, and `pkg_list.agent_tools` or change AppType)"
+                        "AppService app must not include Agent packages (remove `pkg_list.agent` and `pkg_list.agent_skills` or change AppType)"
                             .to_string(),
                     );
                 }
@@ -1338,15 +1427,54 @@ impl AppDocBuilder {
                             .to_string(),
                     );
                 }
-                if has_agent || has_agent_skills || has_agent_tools {
+                if has_agent || has_agent_skills {
                     errors.push(
-                        "Web app must not include Agent packages (remove `pkg_list.agent`, `pkg_list.agent_skills`, and `pkg_list.agent_tools` or change AppType)"
+                        "Web app must not include Agent packages (remove `pkg_list.agent` and `pkg_list.agent_skills` or change AppType)"
                             .to_string(),
                     );
                 }
 
                 self.selector_type = Some(SelectorType::Static);
                 self.service_config_tips = ServiceConfigTips::default();
+            }
+            AppType::Aiws => {
+                // one bundle of controls and nothing that runs (design/pikg/format.md §5, aiworkspace README “Extension controls”)
+                let other_keys = self.pkg_list.others.keys().any(|k| k != AIWS_SUB_PKG);
+                if !has_aiws {
+                    errors.push("aiws package must include `pkg_list.aiws`".to_string());
+                }
+                if has_docker || has_script || has_web || has_native_app || has_agent || has_agent_skills || other_keys {
+                    errors.push("aiws package must contain only `pkg_list.aiws` (no docker, script, web, native or Agent packages)".to_string());
+                }
+            }
+            // one payload per platform and nothing that runs (design/pikg/format.md §5)
+            AppType::ExtTools => {
+                if has_docker || has_script || has_web || has_native_app || has_agent || has_agent_skills || has_aiws {
+                    errors.push("ext_tools package must contain only `pkg_list.ext_tools_<os>_<arch>` (no docker, script, web, native, Agent or aiws packages)".to_string());
+                }
+                if self.pkg_list.others.is_empty() {
+                    errors.push("ext_tools package must include a payload for at least one platform".to_string());
+                }
+                if let Some(key) = self.pkg_list.others.keys().find(|k| crate::ext_tools_platform_of_key(k).is_none()) {
+                    errors.push(format!("ext_tools package has an unknown sub package `{key}` (one of `ext_tools_<os>_<arch>`)"));
+                }
+            }
+            AppType::Model => {
+                let other_keys = self.pkg_list.others.keys().any(|k| k != crate::MODEL_SUB_PKG_KEY);
+                if !has_model {
+                    errors.push("model App must include `pkg_list.model`".to_string());
+                }
+                if has_docker || has_script || has_web || has_native_app || has_agent || has_agent_skills || has_aiws || other_keys {
+                    errors.push("model App must contain only `pkg_list.model`".to_string());
+                }
+            }
+            AppType::AgentSkills => {
+                if !has_agent_skills {
+                    errors.push("agent_skills package must include `pkg_list.agent_skills`".to_string());
+                }
+                if has_docker || has_script || has_web || has_native_app || has_agent || has_aiws || !self.pkg_list.others.is_empty() {
+                    errors.push("agent_skills package must contain only `pkg_list.agent_skills`".to_string());
+                }
             }
             AppType::Agent => {
                 if !has_agent {
@@ -1417,6 +1545,7 @@ impl AppDocBuilder {
             req_capbilities: self.req_capbilities,
             permissions: self.permissions,
             content_handlers: self.content_handlers,
+            window: self.window,
             selector_type: self.selector_type.unwrap_or_default(),
             service_config_tips: self.service_config_tips,
             pkg_list: self.pkg_list,
@@ -1439,585 +1568,5 @@ impl AppDoc {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn pinned_package(pkg_id: &str) -> SubPkgDesc {
-        SubPkgDesc::new(pkg_id)
-            .package_meta_object_id(ObjId::new_by_raw("pkg".to_string(), vec![1; 32]))
-    }
-
-    #[test]
-    fn required_endpoint_does_not_imply_exposure() {
-        let endpoint = ServiceEndpointInfo {
-            protocol: ServiceProtocol::Tcp,
-            inner_port: 445,
-            required: true,
-            description: HashMap::new(),
-            expose: None,
-        };
-
-        let value = serde_json::to_value(&endpoint).unwrap();
-        assert!(value.get("description").is_none());
-        let decoded: ServiceEndpointInfo = serde_json::from_value(value).unwrap();
-        assert!(decoded.required);
-        assert!(decoded.expose.is_none());
-    }
-
-    #[test]
-    fn appdoc_v1_golden_fixture_and_signature_are_stable() {
-        let source = include_str!("../../../../doc/fixtures/appdoc-v1.json");
-        let expected_jcs = include_str!("../../../../doc/fixtures/appdoc-v1.jcs").trim_end();
-        let expected_id = include_str!("../../../../doc/fixtures/appdoc-v1.object-id").trim();
-        let envelope_source =
-            include_str!("../../../../doc/fixtures/appdoc-v1.signature-envelope.json");
-        let verifying_key = URL_SAFE_NO_PAD
-            .decode(include_str!("../../../../doc/fixtures/appdoc-v1.verifying-key").trim())
-            .unwrap();
-        let verifying_key: [u8; 32] = verifying_key.try_into().unwrap();
-
-        let app_doc: AppDoc = serde_json::from_str(source).unwrap();
-        let envelope: AppDocSignatureEnvelope = serde_json::from_str(envelope_source).unwrap();
-        let (object_id, canonical) = app_doc.gen_obj_id();
-        assert_eq!(canonical, expected_jcs);
-        assert_eq!(object_id.to_string(), expected_id);
-        envelope.verify_for(&app_doc, &verifying_key).unwrap();
-
-        let mut wrong_controller = envelope.clone();
-        wrong_controller.controller = DID::from_str("did:web:other.example").unwrap();
-        assert!(wrong_controller
-            .verify_for(&app_doc, &verifying_key)
-            .is_err());
-        let mut wrong_signer = envelope.clone();
-        wrong_signer.signer = DID::from_str("did:web:other.example").unwrap();
-        assert!(wrong_signer.verify_for(&app_doc, &verifying_key).is_err());
-        let mut wrong_signature = envelope;
-        wrong_signature.signature.replace_range(..1, "A");
-        assert!(wrong_signature
-            .verify_for(&app_doc, &verifying_key)
-            .is_err());
-    }
-
-    #[test]
-    fn rootfs_appdoc_fixture_follows_v1_schema() {
-        let source =
-            include_str!("../../../rootfs/local/did_docs/filebrowser.buckyos.bns.did.doc.json");
-        let app_doc: AppDoc = serde_json::from_str(source).unwrap();
-        app_doc.validate().unwrap();
-    }
-
-    #[test]
-    fn appdoc_v1_accepts_base_content_metadata_and_rejects_package_meta_fields() {
-        let source = include_str!("../../../../doc/fixtures/appdoc-v1.json");
-        let value: serde_json::Value = serde_json::from_str(source).unwrap();
-
-        let mut missing = value.clone();
-        missing.as_object_mut().unwrap().remove("controller");
-        assert!(serde_json::from_value::<AppDoc>(missing).is_err());
-
-        let mut unknown = value.clone();
-        unknown["unexpected"] = json!(true);
-        assert!(serde_json::from_value::<AppDoc>(unknown).is_err());
-
-        let mut content = value.clone();
-        content["name"] = json!("portable-app-release");
-        content["copyright"] = json!("Copyright 2026 Example");
-        content["tags"] = json!(["productivity", "web"]);
-        content["categories"] = json!(["web"]);
-        content["base_on"] = json!(ObjId::new_by_raw("appdoc".to_string(), vec![7; 32]));
-        content["directory"] = json!({"catalog": {}});
-        content["references"] = json!({"homepage": {}});
-        let content_doc: AppDoc = serde_json::from_value(content.clone()).unwrap();
-        content_doc.validate().unwrap();
-        assert_eq!(content_doc.name, "portable-app-release");
-        assert_eq!(content_doc.tags, vec!["productivity", "web"]);
-        assert_eq!(serde_json::to_value(&content_doc).unwrap(), content);
-        let plain_doc: AppDoc = serde_json::from_value(value.clone()).unwrap();
-        assert_ne!(content_doc.gen_obj_id().0, plain_doc.gen_obj_id().0);
-
-        let mut package_meta = value.clone();
-        package_meta["deps"] = json!({});
-        package_meta["size"] = json!(0);
-        package_meta["content"] = json!("");
-        assert!(serde_json::from_value::<AppDoc>(package_meta).is_err());
-
-        let app_doc: AppDoc = serde_json::from_value(value).unwrap();
-        let (object_id, _) = app_doc.gen_obj_id();
-        assert!(app_doc
-            .validate_resolved_identity(
-                &DID::from_str("did:web:other.example").unwrap(),
-                &object_id,
-            )
-            .is_err());
-        assert!(app_doc
-            .validate_resolved_identity(
-                app_doc.app_did(),
-                &ObjId::new_by_raw("appdoc".to_string(), vec![9; 32]),
-            )
-            .is_err());
-    }
-
-    #[test]
-    fn test_app_doc_builder_web_enforces_static_and_preserves_permissions() {
-        let owner = DID::from_str("did:web:example.com").unwrap();
-        let doc = AppDoc::builder(
-            AppType::Web,
-            "demo-web",
-            "0.1.0",
-            "did:web:example.com",
-            &owner,
-        )
-        .show_name("Demo Web")
-        .description("en", "Demo Web Description")
-        .description("zh", "演示网页应用描述")
-        .web_pkg(pinned_package("all.web.demo-web.example.com.bns.did#0.1.0"))
-        .add_permission(PermissionItem {
-            scope_path: "fs.data".to_string(),
-            required: true,
-            actions: vec!["read".to_string()],
-            exp: None,
-        })
-        .build()
-        .unwrap();
-
-        println!(
-            "built web app_doc:\n{}",
-            serde_json::to_string_pretty(&doc).unwrap()
-        );
-
-        assert_eq!(doc.selector_type, SelectorType::Static);
-        assert_eq!(doc.permissions.len(), 1);
-        assert_eq!(doc.name, "demo-web");
-        assert_eq!(doc.categories, vec!["web"]);
-
-        let sys_testdoc = r#"
-{
-  "did": "did:bns:buckyos_systest.buckyos.ai",
-    "doc_type": "app",
-    "name": "buckyos_systest",
-    "version": "0.5.1",
-    "meta": {
-      "detail": "BuckyOS System Test App"
-    },
-    "create_time": 1743008063,
-    "last_update_time": 1743008063,
-    "exp": 1837616063,
-    "tag": "latest",
-    "author": "did:web:buckyos.ai",
-    "owner": "did:web:buckyos.ai",
-    "show_name": "BuckyOS System Test",
-    "selector_type": "static",
-    "service_config_tips": {
-    },
-    "pkg_list": {
-      "web": {
-        "pkg_id": "nightly-linux-amd64.buckyos_systest#0.5.1"
-      }
-    }
-  }     
-"#;
-        assert!(serde_json::from_str::<AppDoc>(sys_testdoc).is_err());
-    }
-
-    #[test]
-    fn test_app_doc_builder_service_minimal_ok_and_rejects_docker_web() {
-        let owner = DID::from_str("did:web:example.com").unwrap();
-
-        // A service must carry executable content, but no docker or web package.
-        let doc = AppDoc::builder(
-            AppType::Service,
-            "demo-service",
-            "0.1.0",
-            "did:web:example.com",
-            &owner,
-        )
-        .show_name("Demo Service")
-        .sdk_version("0.5.1")
-        .script_pkg(pinned_package(
-            "all.script.demo-service.example.com.bns.did#0.1.0",
-        ))
-        .build()
-        .unwrap();
-        println!(
-            "built service app_doc:\n{}",
-            serde_json::to_string_pretty(&doc).unwrap()
-        );
-        assert_eq!(doc.get_app_type(), AppType::Service);
-        assert_eq!(doc.sdk_version.as_deref(), Some("0.5.1"));
-
-        // Service must reject docker image.
-        let err = AppDoc::builder(
-            AppType::Service,
-            "demo-service-bad",
-            "0.1.0",
-            "did:web:example.com",
-            &owner,
-        )
-        .amd64_docker_image(SubPkgDesc::new("demo_service_bad-img#0.1.0"))
-        .build()
-        .err()
-        .unwrap();
-        assert!(
-            format!("{:?}", err).contains("must not include docker images"),
-            "unexpected error: {:?}",
-            err
-        );
-
-        // Service must reject web package.
-        let err = AppDoc::builder(
-            AppType::Service,
-            "demo-service-bad2",
-            "0.1.0",
-            "did:web:example.com",
-            &owner,
-        )
-        .web_pkg(SubPkgDesc::new("demo_service_bad2-web#0.1.0"))
-        .build()
-        .err()
-        .unwrap();
-        assert!(
-            format!("{:?}", err).contains("must not include `pkg_list.web`"),
-            "unexpected error: {:?}",
-            err
-        );
-    }
-
-    #[test]
-    fn test_app_doc_builder_appservice_requires_runtime_and_sets_default_permissions() {
-        let owner = DID::from_str("did:web:example.com").unwrap();
-
-        // AppService must require a runnable package.
-        let err = AppDoc::builder(
-            AppType::AppService,
-            "demo-dapp-bad",
-            "0.1.0",
-            "did:web:example.com",
-            &owner,
-        )
-        .build()
-        .err()
-        .unwrap();
-        assert!(
-            format!("{:?}", err).contains("must include a runtime package"),
-            "unexpected error: {:?}",
-            err
-        );
-
-        // AppService should build with docker and auto-fill default permissions when not provided.
-        let doc = AppDoc::builder(
-            AppType::AppService,
-            "demo-dapp",
-            "0.1.0",
-            "did:web:example.com",
-            &owner,
-        )
-        .amd64_docker_image(
-            pinned_package("nightly-linux-amd64.image.demo-dapp.example.com.bns.did#0.1.0")
-                .docker_image_name("buckyos/demo_dapp:0.1.0"),
-        )
-        .build()
-        .unwrap();
-
-        println!(
-            "built appservice app_doc:\n{}",
-            serde_json::to_string_pretty(&doc).unwrap()
-        );
-        assert_eq!(doc.get_app_type(), AppType::AppService);
-
-        let scopes: Vec<&str> = doc
-            .permissions
-            .iter()
-            .map(|p| p.scope_path.as_str())
-            .collect();
-        assert!(
-            scopes.contains(&"fs.data"),
-            "permissions: {:?}",
-            doc.permissions
-        );
-        assert!(
-            scopes.contains(&"fs.cache"),
-            "permissions: {:?}",
-            doc.permissions
-        );
-        assert!(
-            scopes.contains(&"fs.library"),
-            "permissions: {:?}",
-            doc.permissions
-        );
-
-        let script_doc = AppDoc::builder(
-            AppType::AppService,
-            "demo-script-dapp",
-            "0.1.0",
-            "did:web:example.com",
-            &owner,
-        )
-        .script_pkg(pinned_package(
-            "all.script.demo-script-dapp.example.com.bns.did#0.1.0",
-        ))
-        .build()
-        .unwrap();
-        assert!(script_doc.pkg_list.script.is_some());
-        assert!(script_doc
-            .pkg_list
-            .iter()
-            .iter()
-            .any(|(key, _)| key == "script"));
-        assert_eq!(script_doc.get_app_type(), AppType::AppService);
-    }
-
-    #[test]
-    fn test_app_doc_builder_web_requires_web_pkg() {
-        let owner = DID::from_str("did:web:example.com").unwrap();
-        let err = AppDoc::builder(
-            AppType::Web,
-            "demo-web-bad",
-            "0.1.0",
-            "did:web:example.com",
-            &owner,
-        )
-        .build()
-        .err()
-        .unwrap();
-        assert!(
-            format!("{:?}", err).contains("Web app must include `pkg_list.web`"),
-            "unexpected error: {:?}",
-            err
-        );
-    }
-
-    #[test]
-    fn test_subpkg_list_get_and_iter_cover_all_known_keys() {
-        let mut pkg_list = SubPkgList {
-            amd64_docker_image: Some(SubPkgDesc::new("demo-img-amd64#0.1.0")),
-            aarch64_docker_image: Some(SubPkgDesc::new("demo-img-aarch64#0.1.0")),
-            amd64_linux_app: Some(SubPkgDesc::new("demo-linux-amd64#0.1.0")),
-            aarch64_linux_app: Some(SubPkgDesc::new("demo-linux-aarch64#0.1.0")),
-            amd64_win_app: Some(SubPkgDesc::new("demo-win-amd64#0.1.0")),
-            aarch64_win_app: Some(SubPkgDesc::new("demo-win-aarch64#0.1.0")),
-            aarch64_apple_app: Some(SubPkgDesc::new("demo-mac-aarch64#0.1.0")),
-            amd64_apple_app: Some(SubPkgDesc::new("demo-mac-amd64#0.1.0")),
-            web: Some(SubPkgDesc::new("demo-web#0.1.0")),
-            agent: Some(SubPkgDesc::new("demo-agent#0.1.0")),
-            agent_skills: Some(SubPkgDesc::new("demo-agent-skills#0.1.0")),
-            agent_tools: Some(SubPkgDesc::new("demo-agent-tools#0.1.0")),
-            ..Default::default()
-        };
-        pkg_list
-            .others
-            .insert("custom".to_string(), SubPkgDesc::new("demo-custom#0.1.0"));
-
-        assert_eq!(
-            pkg_list
-                .get("amd64_linux_app")
-                .map(|pkg| pkg.pkg_id.as_str()),
-            Some("demo-linux-amd64#0.1.0")
-        );
-        assert_eq!(
-            pkg_list
-                .get("aarch64_win_app")
-                .map(|pkg| pkg.pkg_id.as_str()),
-            Some("demo-win-aarch64#0.1.0")
-        );
-        assert_eq!(
-            pkg_list
-                .get("amd64_apple_app")
-                .map(|pkg| pkg.pkg_id.as_str()),
-            Some("demo-mac-amd64#0.1.0")
-        );
-        assert_eq!(
-            pkg_list.get("agent").map(|pkg| pkg.pkg_id.as_str()),
-            Some("demo-agent#0.1.0")
-        );
-        assert_eq!(
-            pkg_list.get("agent_skills").map(|pkg| pkg.pkg_id.as_str()),
-            Some("demo-agent-skills#0.1.0")
-        );
-        assert_eq!(
-            pkg_list.get("agent_tools").map(|pkg| pkg.pkg_id.as_str()),
-            Some("demo-agent-tools#0.1.0")
-        );
-
-        let keys: Vec<String> = pkg_list.iter().into_iter().map(|(key, _)| key).collect();
-        assert!(keys.iter().any(|key| key == "amd64_linux_app"));
-        assert!(keys.iter().any(|key| key == "aarch64_win_app"));
-        assert!(keys.iter().any(|key| key == "amd64_apple_app"));
-        assert!(keys.iter().any(|key| key == "agent"));
-        assert!(keys.iter().any(|key| key == "agent_skills"));
-        assert!(keys.iter().any(|key| key == "agent_tools"));
-        assert!(keys.iter().any(|key| key == "custom"));
-    }
-
-    #[test]
-    fn test_app_doc_identity_is_required_and_validated() {
-        // 缺 did 必须拒绝；旧 id 字段不再兼容。
-        let missing_did = json!({
-            "id": "did:bns:demo.tester",
-            "doc_type": "app",
-            "name": "demo",
-            "version": "0.1.0",
-            "owner": "did:bns:tester",
-            "create_time": 1743008063u64,
-            "last_update_time": 1743008063u64,
-            "show_name": "Demo",
-            "selector_type": "single",
-            "pkg_list": {}
-        });
-        assert!(serde_json::from_value::<AppDoc>(missing_did).is_err());
-
-        // 缺 doc_type 必须拒绝。
-        let missing_doc_type = json!({
-            "did": "did:bns:demo.tester",
-            "name": "demo",
-            "version": "0.1.0",
-            "owner": "did:bns:tester",
-            "create_time": 1743008063u64,
-            "last_update_time": 1743008063u64,
-            "show_name": "Demo",
-            "selector_type": "single",
-            "pkg_list": {}
-        });
-        assert!(serde_json::from_value::<AppDoc>(missing_doc_type).is_err());
-
-        // doc_type 不是 app 必须拒绝。
-        let wrong_doc_type = json!({
-            "did": "did:bns:demo.tester",
-            "doc_type": "zone",
-            "name": "demo",
-            "version": "0.1.0",
-            "owner": "did:bns:tester",
-            "create_time": 1743008063u64,
-            "last_update_time": 1743008063u64,
-            "show_name": "Demo",
-            "selector_type": "single",
-            "pkg_list": {}
-        });
-        assert!(serde_json::from_value::<AppDoc>(wrong_doc_type).is_err());
-    }
-
-    #[test]
-    fn test_app_doc_builder_derives_frozen_bns_app_did() {
-        let owner = DID::from_str("did:bns:tester").unwrap();
-        let doc = AppDoc::builder(AppType::Web, "demo-web", "0.1.0", "tester", &owner)
-            .web_pkg(pinned_package("all.web.demo-web.tester.bns.did#0.1.0"))
-            .build()
-            .unwrap();
-        assert_eq!(doc.app_did(), &DID::new("bns", "demo-web.tester"));
-        assert_eq!(doc.doc_type.to_string(), "app");
-
-        // 显式 app_did 覆盖派生规则。
-        let explicit = DID::from_str("did:bns:custom-app-name").unwrap();
-        let doc = AppDoc::builder(AppType::Web, "demo-web", "0.1.0", "tester", &owner)
-            .app_did(explicit.clone())
-            .web_pkg(pinned_package("all.web.custom-app-name.bns.did#0.1.0"))
-            .build()
-            .unwrap();
-        assert_eq!(doc.app_did(), &explicit);
-    }
-
-    #[test]
-    fn test_app_doc_obj_id_uses_appdoc_type_and_version_fields_stay_separate() {
-        let owner = DID::from_str("did:bns:tester").unwrap();
-        let doc = AppDoc::builder(AppType::Web, "demo-web", "0.1.0", "tester", &owner)
-            .web_pkg(pinned_package("all.web.demo-web.tester.bns.did#0.1.0"))
-            .build()
-            .unwrap();
-
-        let (obj_id, canonical) = doc.gen_obj_id();
-        assert_eq!(obj_id.obj_type, OBJ_TYPE_APP_DOC);
-        // canonical body 内只有语义版本字段 version；document_version 是 resolver
-        // metadata 的字段，绝不能出现在 App Document body 里。
-        let value: serde_json::Value = serde_json::from_str(&canonical).unwrap();
-        assert_eq!(value.get("version").and_then(|v| v.as_str()), Some("0.1.0"));
-        assert!(value.get("document_version").is_none());
-        assert_eq!(value.get("doc_type").and_then(|v| v.as_str()), Some("app"));
-        assert_eq!(
-            value.get("did").and_then(|v| v.as_str()),
-            Some("did:bns:demo-web.tester")
-        );
-        assert!(value.get("id").is_none());
-    }
-
-    #[test]
-    fn test_effective_selector_derivation_and_explicit_override() {
-        // 已知 key 派生。
-        let desc = SubPkgDesc::new("demo-img#0.1.0");
-        let selector =
-            SubPkgList::effective_selector("aarch64_docker_image", &desc).expect("derived");
-        assert!(selector.matches_platform("linux", "arm64"));
-        assert!(!selector.matches_platform("linux", "amd64"));
-
-        // 平台无关 key 匹配一切。
-        let web_selector = SubPkgList::effective_selector("web", &desc).expect("web derived");
-        assert!(web_selector.matches_platform("windows", "x86_64"));
-
-        // 未知 key 无显式 selector 不参与选择。
-        assert!(SubPkgList::effective_selector("my_model", &desc).is_none());
-
-        // 显式 selector 覆盖派生表。
-        let mut desc = SubPkgDesc::new("demo-img#0.1.0");
-        desc.selector = Some(PackageSelector::for_platform("windows", "amd64"));
-        let selector = SubPkgList::effective_selector("aarch64_docker_image", &desc).unwrap();
-        assert!(selector.matches_platform("windows", "x86_64"));
-        assert!(!selector.matches_platform("linux", "aarch64"));
-
-        // required 缺省为 true。
-        assert!(desc.is_required());
-        desc.required = Some(false);
-        assert!(!desc.is_required());
-    }
-
-    #[test]
-    fn test_app_doc_builder_agent_requires_agent_pkg() {
-        let owner = DID::from_str("did:web:example.com").unwrap();
-        let err = AppDoc::builder(
-            AppType::Agent,
-            "demo-agent-bad",
-            "0.1.0",
-            "did:web:example.com",
-            &owner,
-        )
-        .build()
-        .err()
-        .unwrap();
-        assert!(
-            format!("{:?}", err).contains("Agent app must include `pkg_list.agent`"),
-            "unexpected error: {:?}",
-            err
-        );
-    }
-
-    #[test]
-    fn test_app_doc_builder_agent_builds_with_agent_packages() {
-        let owner = DID::from_str("did:web:example.com").unwrap();
-        let doc = AppDoc::builder(
-            AppType::Agent,
-            "demo-agent",
-            "0.1.0",
-            "did:web:example.com",
-            &owner,
-        )
-        .agent_pkg(pinned_package(
-            "all.agent.demo-agent.example.com.bns.did#0.1.0",
-        ))
-        .agent_skills_pkg(pinned_package(
-            "all.skills.demo-agent.example.com.bns.did#0.1.0",
-        ))
-        .build()
-        .unwrap();
-
-        assert_eq!(doc.get_app_type(), AppType::Agent);
-        assert_eq!(
-            doc.pkg_list.agent.as_ref().map(|pkg| pkg.pkg_id.as_str()),
-            Some("all.agent.demo-agent.example.com.bns.did#0.1.0")
-        );
-        assert_eq!(
-            doc.pkg_list
-                .agent_skills
-                .as_ref()
-                .map(|pkg| pkg.pkg_id.as_str()),
-            Some("all.skills.demo-agent.example.com.bns.did#0.1.0")
-        );
-    }
-}
+#[path = "app_doc_tests.rs"]
+mod tests;

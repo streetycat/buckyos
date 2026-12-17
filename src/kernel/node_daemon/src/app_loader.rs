@@ -2,7 +2,7 @@ use crate::native_app::{
     exec_error, port_free, NativeProcess, NativeReadiness, ERR_ENTRY, ERR_INTERPRETER,
     ERR_NOT_ADMITTED, ERR_PORT_CONFIG, ERR_PORT_CONFLICT, ERR_SPAWN, NATIVE_APP_STATE_DIR,
 };
-use crate::paios_images::{self, exttool_volume_name, PaiosDocker, PaiosImageKind, ResolvedImage};
+use crate::paios_images::{self, PaiosDocker, PaiosImageKind, ResolvedImage};
 use crate::run_item::{ControlRuntItemErrors, Result};
 use crate::service_pkg::new_system_package_env;
 use crate::wslc;
@@ -15,9 +15,10 @@ use buckyos_api::{
     SubPkgDesc, BUCKYOS_APP_DID_ENV, BUCKYOS_APP_ID_ENV, BUCKYOS_APP_INSTANCE_ID_ENV,
     BUCKYOS_APP_TOKEN_ENV, BUCKYOS_DATA_DIR_ENV, BUCKYOS_KEVENT_DAEMON_ADDR_ENV,
     BUCKYOS_OWNER_USER_ID_ENV, KEVENT_SERVICE_NATIVE_PORT, APP_PERMISSION_USER_HOME,
+    check_local_cache_mount_target, check_mount_container_path, zone_mount_data_path,
 };
 use buckyos_kit::{buckyos_get_unix_timestamp, get_buckyos_root_dir, get_buckyos_system_etc_dir};
-use log::{debug, error, info, warn};
+use log::{debug, info, warn};
 use ndn_lib::{load_named_object_from_obj_str, NamedObject, ObjId};
 use package_lib::{MediaInfo, PackageEnv, PackageId, PackageMeta, PkgError};
 use serde::Deserialize;
@@ -27,7 +28,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 
@@ -57,7 +58,7 @@ const WORKER_CONTAINER_EXTTOOL_ROOT: &str = "/opt/buckyos/tools";
 /// the image's own Deno, so `runtime/` (a host binary) is never mounted.
 const BUCKYOS_TOOL_RELATIVE_DIR: &str = "libexec/buckyos-tool";
 const WORKER_CONTAINER_BUCKYOS_TOOL_ROOT: &str = "/opt/buckyos/libexec/buckyos-tool";
-const BUCKYOS_TOOL_MOUNT_ENTRIES: [&str; 4] = ["cli", "dist", "package.json", "distribution.json"];
+const BUCKYOS_TOOL_MOUNT_ENTRIES: [&str; 5] = ["cli", "dist", "src", "package.json", "distribution.json"];
 /// Read-only view of the agent's installed `pkg_list.agent_skills` sub package.
 const WORKER_CONTAINER_AGENT_SKILLS_ROOT: &str = "/mnt/buckyos/agent_skills";
 const NODE_GATEWAY_PORT: u16 = 3180;
@@ -112,6 +113,15 @@ pub(crate) const DOCKER_LABEL_IMAGE_DIGEST: &str = "buckyos.image_digest";
 pub(crate) const DOCKER_LABEL_EXTTOOL_VOLUME: &str = "buckyos.exttool_volume";
 pub(crate) const DOCKER_LABEL_APP_DOC_OBJECT_ID: &str = "buckyos.app_doc_object_id";
 pub(crate) const DOCKER_LABEL_SPEC_GENERATION: &str = "buckyos.spec_generation";
+
+/// What a natively run script app runs by.
+#[derive(Clone, Debug)]
+enum NativeScript {
+    /// The product manifest of a preinstalled one.
+    Preinstalled(buckyos_api::PreinstalledScriptApp),
+    /// The package of a user's own one.
+    Own,
+}
 
 #[derive(Clone)]
 enum LoaderConfig {
@@ -173,9 +183,13 @@ pub(crate) enum RuntimeType {
     /// zone owner's Agent on its host-native runtime, `AppRunMode::Native`):
     /// the node's own `bin/opendan/opendan`, no worker image.
     NativeAgent,
-    /// A product's preinstalled script app run by the node's own Deno
-    /// (`AppRunMode::Native`, BuckyOS Desktop Lite).
+    /// A script app run by the node's own Deno (`AppRunMode::Native`,
+    /// BuckyOS Desktop Lite): one of the product's preinstalled ones or a
+    /// user's own.
     NativeScript,
+    /// A `model` App: an inference engine process of this node
+    /// (`model_runtime`).
+    Model,
     Vm,
 }
 
@@ -199,6 +213,7 @@ pub(crate) struct PlatformTarget {
 }
 
 impl PlatformTarget {
+    #[cfg(test)]
     pub(crate) const fn new(os: PlatformOs, arch: PlatformArch) -> Self {
         Self { os, arch }
     }
@@ -216,15 +231,10 @@ impl PlatformTarget {
         Self { os, arch }
     }
 
-    fn python_program(self) -> &'static str {
-        match self.os {
-            PlatformOs::Windows => "python",
-            PlatformOs::Linux | PlatformOs::Macos => "python3",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(test)]
 pub(crate) enum ControlOperation {
     Deploy,
     Start,
@@ -233,11 +243,13 @@ pub(crate) enum ControlOperation {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg(test)]
 pub(crate) struct CommandSpec {
     pub program: String,
     pub args: Vec<String>,
 }
 
+#[cfg(test)]
 impl CommandSpec {
     fn new(program: impl Into<String>, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
@@ -248,6 +260,7 @@ impl CommandSpec {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg(test)]
 pub(crate) struct ControlCommandPreview {
     pub runtime: RuntimeType,
     pub commands: Vec<CommandSpec>,
@@ -279,7 +292,7 @@ pub(crate) struct AppDeploymentObservation {
 }
 
 impl AppDeploymentObservation {
-    fn without_container(state: ServiceInstanceState) -> Self {
+    pub(crate) fn without_container(state: ServiceInstanceState) -> Self {
         Self {
             state,
             health: DeploymentHealth::Unknown,
@@ -289,7 +302,7 @@ impl AppDeploymentObservation {
         }
     }
 
-    fn native(
+    pub(crate) fn native(
         state: ServiceInstanceState,
         health: DeploymentHealth,
         deployment_error: Option<DeploymentError>,
@@ -390,6 +403,8 @@ pub struct AppLoader {
     native_deno_override: Option<PathBuf>,
     /// Tests: the product profile (else the installed one).
     product_override: Option<ProductProfile>,
+    /// Tests: the model runtime (else the node's).
+    model_env_override: Option<Arc<crate::model_runtime::ModelEnv>>,
 }
 
 impl AppLoader {
@@ -416,6 +431,7 @@ impl AppLoader {
             native_state_root_override: None,
             native_deno_override: None,
             product_override: None,
+            model_env_override: None,
         }
     }
 
@@ -434,19 +450,23 @@ impl AppLoader {
             native_state_root_override: None,
             native_deno_override: None,
             product_override: None,
+            model_env_override: None,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn with_platform(mut self, platform: PlatformTarget) -> Self {
         self.platform = platform;
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_container_support_override(mut self, support_container: bool) -> Self {
         self.support_container_override = Some(support_container);
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_worker_image_repo_override(mut self, image_repo: impl Into<String>) -> Self {
         self.worker_image_repo_override = Some(image_repo.into());
         self
@@ -454,6 +474,7 @@ impl AppLoader {
 
     /// BuckyOS root whose `bin/paios-images/` and `etc/devenv.json` choose the
     /// paios images (tests).
+    #[cfg(test)]
     pub(crate) fn with_paios_images_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.paios_root_override = Some(root.into());
         self
@@ -461,6 +482,7 @@ impl AppLoader {
 
     /// The program and process-record directory of a native Agent Service
     /// (tests).
+    #[cfg(test)]
     pub(crate) fn with_native_agent(mut self, program: impl Into<PathBuf>, state_root: impl Into<PathBuf>) -> Self {
         self.native_program_override = Some(program.into());
         self.native_state_root_override = Some(state_root.into());
@@ -468,12 +490,20 @@ impl AppLoader {
     }
 
     /// The Deno and process-record directory of native script apps (tests).
+    #[cfg(test)]
     pub(crate) fn with_native_script(mut self, deno: impl Into<PathBuf>, state_root: impl Into<PathBuf>) -> Self {
         self.native_deno_override = Some(deno.into());
         self.native_state_root_override = Some(state_root.into());
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_model_env(mut self, env: Arc<crate::model_runtime::ModelEnv>) -> Self {
+        self.model_env_override = Some(env);
+        self
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_product(mut self, product: ProductProfile) -> Self {
         self.product_override = Some(product);
         self
@@ -482,6 +512,10 @@ impl AppLoader {
     /// Start the app with an empty instance volume (§7.5 Safe Mode).
     /// The instance volume is isolated per safe-mode session so the real
     /// instance volume is preserved for later diagnosis.
+    #[expect(
+        dead_code,
+        reason = "design/app_service/paios容器需求.md §5.8/§7.5: nothing enables Safe Mode yet"
+    )]
     pub(crate) fn with_safe_mode(mut self, safe_mode: bool) -> Self {
         self.safe_mode = safe_mode;
         self
@@ -526,6 +560,13 @@ impl AppLoader {
                     self.prepare_exttool_volume().await?;
                 }
             }
+            RuntimeType::Model => {
+                // Returns at once: the engine build and the weights are looked for in the background.
+                let env = self.model_env();
+                crate::model_runtime::ModelInstance::new(&env, self.model_config()?)
+                    .deploy()
+                    .await?;
+            }
             RuntimeType::Vm => {
                 return Err(ControlRuntItemErrors::NotSupport(
                     "vm runtime is reserved but not implemented".to_string(),
@@ -537,6 +578,10 @@ impl AppLoader {
     }
 
     pub async fn start(&self) -> Result<()> {
+        if let Some(doc) = self.local_app_doc() {
+            buckyos_api::check_app_sdk(doc.sdk_version.as_deref(), buckyos_api::MINIMUM_APP_SDK)
+                .map_err(ControlRuntItemErrors::NotSupport)?;
+        }
         let runtime = self.resolve_runtime()?;
         info!(
             "app_loader start app={} user={} runtime={:?}",
@@ -549,6 +594,12 @@ impl AppLoader {
             RuntimeType::Agent => self.start_agent().await,
             RuntimeType::NativeAgent => self.start_native_agent().await,
             RuntimeType::NativeScript => self.start_native_script().await,
+            RuntimeType::Model => {
+                let env = self.model_env();
+                crate::model_runtime::ModelInstance::new(&env, self.model_config()?)
+                    .start()
+                    .await
+            }
             RuntimeType::Vm => Err(ControlRuntItemErrors::NotSupport(
                 "vm runtime is reserved but not implemented".to_string(),
             )),
@@ -573,6 +624,12 @@ impl AppLoader {
                 process.clear_failure();
                 Ok(())
             }
+            RuntimeType::Model => {
+                let env = self.model_env();
+                crate::model_runtime::ModelInstance::new(&env, self.model_config()?)
+                    .stop()
+                    .await
+            }
             RuntimeType::Vm => Err(ControlRuntItemErrors::NotSupport(
                 "vm runtime is reserved but not implemented".to_string(),
             )),
@@ -588,8 +645,18 @@ impl AppLoader {
             Ok(runtime) => runtime,
             // Nothing of a runtime this node cannot run exists here: a stopped
             // instance needs nothing, a started one fails at deploy with the
-            // same reason, which the report carries meanwhile.
+            // same reason, which the report carries meanwhile. The process it
+            // ran natively before (an Agent whose host runtime was closed)
+            // does not run on beside that.
             Err(ControlRuntItemErrors::NotSupport(message)) => {
+                let process = self.native_process();
+                if let Some(record) = process.running() {
+                    warn!(
+                        "app {} no longer runs natively here ({message}): stopping pid {}",
+                        self.app_id, record.pid
+                    );
+                    process.stop().await?;
+                }
                 return Ok(AppDeploymentObservation::native(
                     ServiceInstanceState::NotExist,
                     DeploymentHealth::Unhealthy,
@@ -614,7 +681,13 @@ impl AppLoader {
             RuntimeType::NativeScript => {
                 return self.observe_native(self.script_pkg_id()).await;
             }
-            _ => {}
+            RuntimeType::Model => {
+                let env = self.model_env();
+                return crate::model_runtime::ModelInstance::new(&env, self.model_config()?)
+                    .observe()
+                    .await;
+            }
+            RuntimeType::Docker | RuntimeType::HostScript | RuntimeType::Agent | RuntimeType::Vm => {}
         }
         let mut worker = None;
         let desc = match runtime {
@@ -657,7 +730,7 @@ impl AppLoader {
                 ));
                 desc
             }
-            RuntimeType::NativeAgent | RuntimeType::NativeScript | RuntimeType::Vm => {
+            RuntimeType::NativeAgent | RuntimeType::NativeScript | RuntimeType::Model | RuntimeType::Vm => {
                 return Err(ControlRuntItemErrors::NotSupport(
                     "vm runtime is reserved but not implemented".to_string(),
                 ));
@@ -734,6 +807,7 @@ impl AppLoader {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn preview_operation(
         &self,
         operation: ControlOperation,
@@ -790,18 +864,29 @@ impl AppLoader {
                 vec![CommandSpec::new("pkg-install", [pkg_id])]
             }
             (RuntimeType::NativeScript, ControlOperation::Start) => {
-                let manifest = self.native_script_manifest().map_err(|(_, message)| {
+                let script = self.native_script().map_err(|(_, message)| {
                     ControlRuntItemErrors::NotSupport(message)
                 })?;
+                let package_root = Path::new("<script package>");
+                let (entry, permissions) = match &script {
+                    NativeScript::Preinstalled(manifest) => {
+                        (manifest.entry.clone(), manifest.permissions.clone())
+                    }
+                    NativeScript::Own => ("<entry>".to_string(), self.own_script_permissions(package_root)),
+                };
                 vec![CommandSpec::new(
                     self.native_deno().to_string_lossy(),
-                    native_script_args(&manifest, &Path::new("<script package>").join(&manifest.entry)),
+                    native_script_args(&permissions, &package_root.join(entry)),
                 )]
             }
             (RuntimeType::NativeScript, ControlOperation::Stop) => {
                 vec![CommandSpec::new("kill", ["<recorded process group>"])]
             }
             (RuntimeType::NativeScript, ControlOperation::Status) => Vec::new(),
+            (RuntimeType::Model, ControlOperation::Stop) => {
+                vec![CommandSpec::new("kill", ["<recorded engine process group>"])]
+            }
+            (RuntimeType::Model, _) => Vec::new(),
             (RuntimeType::Vm, _) => {
                 return Err(ControlRuntItemErrors::NotSupport(
                     "vm runtime is reserved but not implemented".to_string(),
@@ -981,6 +1066,9 @@ impl AppLoader {
 
     fn resolve_runtime(&self) -> Result<RuntimeType> {
         let app_type = self.effective_app_type();
+        if app_type == AppType::Model {
+            return Ok(RuntimeType::Model);
+        }
         let has_docker = self.docker_image_desc().is_some();
         let has_host_script = self.host_script_pkg_id().is_some();
         let has_agent_pkg = self.agent_pkg_id().is_some();
@@ -1151,7 +1239,6 @@ impl AppLoader {
                 .amd64_win_app
                 .as_ref()
                 .or(pkg_list.aarch64_win_app.as_ref()),
-            (PlatformOs::Linux, _) => None,
         }
     }
 
@@ -1351,14 +1438,9 @@ impl AppLoader {
             args.push(format!("{instance_port}:{container_port}"));
         }
 
-        for (container_path, host_path, permission) in self.build_volume_mounts()? {
+        for volume in self.bind_volumes(&self.build_volume_mounts()?, host_selinux_enabled())? {
             args.push("-v".to_string());
-            args.push(format!(
-                "{}:{}:{}",
-                host_path.to_string_lossy(),
-                container_path,
-                permission
-            ));
+            args.push(volume);
         }
 
         for (key, value) in env_vars.iter() {
@@ -1377,7 +1459,7 @@ impl AppLoader {
 
         args.push(image_name.clone());
         let output = run_command("docker", &args, None, None).await?;
-        ensure_success("docker run", &output)?;
+        ensure_run_success("docker run", &output)?;
         info!(
             "docker container {} started for app {} with image {}",
             container_name, self.app_id, image_name
@@ -1391,7 +1473,7 @@ impl AppLoader {
 
     async fn start_host_script(&self) -> Result<()> {
         // Mirror start_agent: re-run deploy so the worker image, pkg install
-        // and the shared buckyos-exttool volume are all guaranteed before
+        // and the shared buckyos-tools volume are all guaranteed before
         // we hand off to run_worker_container. Without this, a host-script
         // app whose very first start happened before the exttool volume was
         // seeded (e.g. the image pull lost the race with another app's
@@ -1512,7 +1594,30 @@ impl AppLoader {
             Ok(RuntimeType::NativeAgent | RuntimeType::NativeScript) => {
                 self.native_process().failure().map(|failure| failure.error)
             }
-            _ => None,
+            Ok(RuntimeType::Model) => match &self.config {
+                LoaderConfig::Service(config) => {
+                    crate::model_runtime::ModelInstance::new(&self.model_env(), config).failure()
+                }
+                LoaderConfig::Local(_) => None,
+            },
+            Ok(RuntimeType::Docker | RuntimeType::HostScript | RuntimeType::Agent | RuntimeType::Vm)
+            | Err(_) => None,
+        }
+    }
+
+    fn model_env(&self) -> Arc<crate::model_runtime::ModelEnv> {
+        self.model_env_override
+            .clone()
+            .unwrap_or_else(crate::model_runtime::ModelEnv::production)
+    }
+
+    fn model_config(&self) -> Result<&AppServiceInstanceConfig> {
+        match &self.config {
+            LoaderConfig::Service(config) => Ok(config),
+            LoaderConfig::Local(_) => Err(ControlRuntItemErrors::NotSupport(format!(
+                "model app {} runs only as a service instance",
+                self.app_id
+            ))),
         }
     }
 
@@ -1719,6 +1824,14 @@ impl AppLoader {
             env.insert("BUCKYOS_AGENT_SKILLS_PKG_DIR".to_string(), skills.to_string_lossy().to_string());
         }
         env.insert(OPENDAN_SERVICE_MODE_ENV.to_string(), "native".to_string());
+        if cfg!(windows) || crate::node_executor_host::desktop_mode(cfg!(target_os = "macos"))
+            || crate::host_account::runs_as_node_daemon(crate::host_account::load().as_ref()) {
+            let runtime = get_buckyos_api_runtime().map_err(|e| (ERR_SPAWN, e.to_string()))?;
+            if let Some(device) = runtime.device_config.as_ref() {
+                env.insert("OPENDAN_NATIVE_NODE_DID".into(), device.id.to_string());
+                env.insert("OPENDAN_COMPUTER_IPC".into(), buckyos_api::node_executor_ipc::local_executor_endpoint(&get_buckyos_root_dir()));
+            }
+        }
 
         let program = self.native_agent_program();
         let args = self.native_agent_args(&agent_root, service_port);
@@ -1731,24 +1844,83 @@ impl AppLoader {
             .map_err(|error| (ERR_SPAWN, error.to_string()))
     }
 
-    /// The product manifest entry of this script app; only a preinstalled
-    /// script app runs natively.
-    fn native_script_manifest(
-        &self,
-    ) -> std::result::Result<buckyos_api::PreinstalledScriptApp, (&'static str, String)> {
+    /// What this script app runs by natively: its product manifest entry,
+    /// or, where the product admits a user's own script apps, its package
+    /// (whose owner `check_product_admission` checks before it starts).
+    fn native_script(&self) -> std::result::Result<NativeScript, (&'static str, String)> {
         let product = self.product().map_err(|error| (ERR_NOT_ADMITTED, error.to_string()))?;
-        product
-            .preinstalled_script_app(&self.app_did_string())
-            .cloned()
-            .ok_or_else(|| {
-                (
-                    ERR_NOT_ADMITTED,
-                    format!(
-                        "app {} is not a preinstalled script app of this BuckyOS edition",
-                        self.app_id
-                    ),
-                )
-            })
+        if let Some(manifest) = product.preinstalled_script_app(&self.app_did_string()) {
+            return Ok(NativeScript::Preinstalled(manifest.clone()));
+        }
+        if !product.capabilities.user_service_apps {
+            return Ok(NativeScript::Own);
+        }
+        Err((
+            ERR_NOT_ADMITTED,
+            format!(
+                "app {} is not a preinstalled script app of this BuckyOS edition",
+                self.app_id
+            ),
+        ))
+    }
+
+    /// The entry of a user's own script app in its installed package; one
+    /// Deno does not run (Python included) is refused.
+    fn own_script_entry(&self, package_root: &Path) -> std::result::Result<String, (&'static str, String)> {
+        let config = fs::read_to_string(package_root.join(buckyos_api::SCRIPT_CONFIG_FILE)).ok();
+        let entry = buckyos_api::script_package_entry(config.as_deref(), |name| {
+            package_root.join(name).is_file()
+        })
+        .ok_or_else(|| {
+            (
+                ERR_ENTRY,
+                format!(
+                    "app {} has no entry: name it in {} or add main.ts",
+                    self.app_id,
+                    buckyos_api::SCRIPT_CONFIG_FILE
+                ),
+            )
+        })?;
+        if buckyos_api::script_entry_interpreter(&entry).is_none() {
+            let denied = buckyos_api::AdmissionDenied::ScriptNotDeno { entry };
+            return Err((ERR_NOT_ADMITTED, format!("app {}: {denied} ({})", self.app_id, denied.code())));
+        }
+        Ok(entry)
+    }
+
+    /// Deno permissions of a user's own script app: the network, its env,
+    /// its package to read and its data, cache and log directories to read
+    /// and write. Nothing else of the node (other users, the named stores,
+    /// keys) and no subprocesses.
+    fn own_script_permissions(&self, package_root: &Path) -> Vec<String> {
+        // A directory reached through a symlink is granted as both paths.
+        let join = |dirs: &[PathBuf]| {
+            let mut paths: Vec<String> = Vec::new();
+            for dir in dirs {
+                let canonical = if cfg!(windows) { None } else { fs::canonicalize(dir).ok() };
+                for path in std::iter::once(dir.clone()).chain(canonical) {
+                    let path = path.to_string_lossy().to_string();
+                    if !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
+            }
+            paths.join(",")
+        };
+        let writable = [
+            self.app_data_dir(),
+            self.app_cache_dir(),
+            self.worker_log_dir(),
+            self.worker_storage_dir(),
+        ];
+        let mut readable = vec![package_root.to_path_buf()];
+        readable.extend(writable.iter().cloned());
+        vec![
+            "--allow-net".to_string(),
+            "--allow-env".to_string(),
+            format!("--allow-read={}", join(&readable)),
+            format!("--allow-write={}", join(&writable)),
+        ]
     }
 
     fn native_deno(&self) -> PathBuf {
@@ -1760,8 +1932,8 @@ impl AppLoader {
         })
     }
 
-    /// Runs a preinstalled script app with the node's own Deno, from its
-    /// installed package (cwd), on the instance ports of its run config
+    /// Runs a script app with the node's own Deno, from its installed
+    /// package (cwd), on the instance ports of its run config
     /// (`app_instance_config.service_ports_config`, which the app reads and
     /// binds on loopback itself).
     async fn start_native_script(&self) -> Result<()> {
@@ -1769,7 +1941,7 @@ impl AppLoader {
     }
 
     async fn try_start_native_script(&self) -> std::result::Result<(), (&'static str, String)> {
-        let manifest = self.native_script_manifest()?;
+        let script = self.native_script()?;
         let pkg_id = self
             .script_pkg_id()
             .ok_or_else(|| (ERR_ENTRY, self.pkg_not_found("script package").to_string()))?;
@@ -1785,16 +1957,31 @@ impl AppLoader {
                 format!("the node's Deno is missing at {}", deno.display()),
             ));
         }
-        let entry = package_root.join(&manifest.entry);
+        let configured = self.service_ports_config();
+        let (entry, services) = match &script {
+            NativeScript::Preinstalled(manifest) => (manifest.entry.clone(), manifest.services.clone()),
+            NativeScript::Own => {
+                let entry = self.own_script_entry(&package_root)?;
+                let mut services: Vec<String> = configured.keys().cloned().collect();
+                services.sort();
+                if services.is_empty() {
+                    return Err((
+                        ERR_PORT_CONFIG,
+                        format!("app {} has no service port in its run config", self.app_id),
+                    ));
+                }
+                (entry, services)
+            }
+        };
+        let entry = package_root.join(&entry);
         if !entry.is_file() {
             return Err((
                 ERR_ENTRY,
                 format!("entry {} of app {} is missing", entry.display(), self.app_id),
             ));
         }
-        let configured = self.service_ports_config();
         let mut ports = BTreeMap::new();
-        for service in &manifest.services {
+        for service in &services {
             let port = configured.get(service).copied().ok_or_else(|| {
                 (
                     ERR_PORT_CONFIG,
@@ -1830,7 +2017,12 @@ impl AppLoader {
         env.insert("SCRIPT_PACKAGE_ROOT".to_string(), package_root.to_string_lossy().to_string());
         env.insert("SCRIPT_DATA_ROOT".to_string(), self.app_data_dir().to_string_lossy().to_string());
 
-        let args = native_script_args(&manifest, &entry);
+        // After its directories exist, so they are granted as Deno resolves them.
+        let permissions = match &script {
+            NativeScript::Preinstalled(manifest) => manifest.permissions.clone(),
+            NativeScript::Own => self.own_script_permissions(&package_root),
+        };
+        let args = native_script_args(&permissions, &entry);
         let log = self.worker_log_dir().join("native.log");
         process
             .spawn(&deno, &args, &env, &package_root, &log, &self.deployment_key(), ports)
@@ -1900,13 +2092,13 @@ impl AppLoader {
             instance_volume, WORKER_CONTAINER_INSTANCE_VOLUME_ROOT
         ));
 
-        // Shared ExtTool Volume — one per ExtTool image id, seeded during
-        // deploy from paios/exttool (pre-warmed uv/deno caches, optional tool
-        // packages) and mounted read-only per the §9 permission matrix; new
-        // tool packages are installed by the control plane, not by apps.
+        // The node's tools volume (buckyos-tools; on Linux a bind of
+        // $BUCKYOS_ROOT/tools), seeded once from paios/exttool when it is
+        // created and mounted read-only per the §9 permission matrix;
+        // extension packages are installed by node_daemon's reconciler, not
+        // by apps.
         //
-        // When ExtTool is unavailable the volume is absent and we skip the
-        // mount. The Worker image bakes a minimal /opt/buckyos/tools layout of
+        // When the volume does not exist we skip the mount. The Worker image bakes a minimal /opt/buckyos/tools layout of
         // its own and entrypoint.sh no-ops without a tool cache, so apps that
         // don't exercise baked tools still start.
         if let Some(volume) = exttool_volume.as_ref() {
@@ -1920,14 +2112,9 @@ impl AppLoader {
         }
 
         // Bind mounts (pkg source ro, logs, storage, data, declared mounts).
-        for (container_path, host_path, permission) in mounts {
+        for volume in self.bind_volumes(&mounts, host_selinux_enabled())? {
             args.push("-v".to_string());
-            args.push(format!(
-                "{}:{}:{}",
-                host_path.to_string_lossy(),
-                container_path,
-                permission
-            ));
+            args.push(volume);
         }
 
         // Port publishing. Agents publish their service_port; scripts
@@ -1977,7 +2164,7 @@ impl AppLoader {
         args.push(image_name.clone());
 
         let output = self.run_docker(&args).await?;
-        ensure_success("docker run (worker)", &output)?;
+        ensure_run_success("docker run (worker)", &output)?;
 
         info!(
             "worker container {} started (image={}, app_type={})",
@@ -2143,19 +2330,33 @@ impl AppLoader {
         spec: &AppServiceSpec,
     ) -> Result<()> {
         let product = self.product()?;
-        let admission = product
-            .admit_app(&spec.app_doc, AdmissionOrigin::Deployed)
-            .map_err(|denied| {
-                ControlRuntItemErrors::NotSupport(format!(
-                    "app {}: {denied} ({})",
-                    self.app_id,
-                    denied.code()
-                ))
-            })?;
+        // A user's own script app is the AppDoc owner's: compared with the
+        // DID of the user it is installed for.
+        let installer = if !product.capabilities.user_service_apps && spec.app_doc.pkg_list.script.is_some() {
+            let key = format!("users/{}/doc", spec.owner_user_id);
+            match client.get(&key).await {
+                Ok(value) => buckyos_api::user_did_from_doc_value(&key, &value.value).ok(),
+                Err(SystemConfigError::KeyNotFound(_)) => None,
+                Err(error) => {
+                    return Err(ControlRuntItemErrors::ExecuteError(
+                        "authorize_start".to_string(),
+                        format!("read the DID of {} failed: {error}", spec.owner_user_id),
+                    ))
+                }
+            }
+        } else {
+            None
+        };
+        let admission = self.product_admission(&product, &spec.app_doc, installer.as_ref())?;
         if admission == AppAdmission::Agent && product.capabilities.max_running_agents.is_some() {
             client.invalidate_cache(AGENT_SLOT_KEY).await;
             let slot = match client.get(AGENT_SLOT_KEY).await {
-                Ok(value) => serde_json::from_str::<AgentSlot>(&value.value).ok(),
+                Ok(value) => Some(serde_json::from_str::<AgentSlot>(&value.value).map_err(|error| {
+                    ControlRuntItemErrors::ExecuteError(
+                        "authorize_start".to_string(),
+                        format!("invalid {AGENT_SLOT_KEY}: {error}"),
+                    )
+                })?),
                 Err(SystemConfigError::KeyNotFound(_)) => None,
                 Err(error) => {
                     return Err(ControlRuntItemErrors::ExecuteError(
@@ -2172,6 +2373,25 @@ impl AppLoader {
             }
         }
         Ok(())
+    }
+
+    /// `admit_app_with` for a deployed spec, refused as `NotSupport`.
+    pub(crate) fn product_admission(
+        &self,
+        product: &ProductProfile,
+        app_doc: &AppDoc,
+        installer: Option<&name_lib::DID>,
+    ) -> Result<AppAdmission> {
+        let facts = buckyos_api::AdmissionFacts { installer, script_entry: None };
+        product
+            .admit_app_with(app_doc, AdmissionOrigin::Deployed, facts)
+            .map_err(|denied| {
+                ControlRuntItemErrors::NotSupport(format!(
+                    "app {}: {denied} ({})",
+                    self.app_id,
+                    denied.code()
+                ))
+            })
     }
 
     fn media_pkg_id(&self, role: PackageRole) -> Option<String> {
@@ -2465,50 +2685,59 @@ impl AppLoader {
             })
     }
 
+    fn declared_mounts(&self) -> Result<Vec<(String, PathBuf, &'static str, bool)>> {
+        let invalid = ControlRuntItemErrors::ParserConfigError;
+        let config = self.install_config();
+        let data_root = get_buckyos_root_dir().join("data");
+        let app_data = self.container_app_data_dir();
+        let cache_root = self.app_local_cache_dir();
+        let mut mounts = Vec::new();
+        for (container_path, mount) in &config.data_mount_point {
+            check_mount_container_path(container_path).map_err(invalid)?;
+            mounts.push((
+                container_path.clone(),
+                zone_mount_data_path(&mount.target_path, &data_root).map_err(invalid)?,
+                mount_access_to_docker(
+                    &mount.access,
+                    default_mount_permission(container_path, &app_data),
+                ),
+                true,
+            ));
+        }
+        for (container_path, mount) in &config.local_cache_mount_point {
+            check_mount_container_path(container_path).map_err(invalid)?;
+            check_local_cache_mount_target(&mount.target_path).map_err(invalid)?;
+            let relative = match mount.target_path.trim_matches('/') {
+                "" => container_path.trim_matches('/'),
+                relative => relative,
+            };
+            mounts.push((
+                container_path.clone(),
+                cache_root.join(relative),
+                mount_access_to_docker(&mount.access, "rw"),
+                false,
+            ));
+        }
+        for (container_path, mount) in &config.external_mount_point {
+            check_mount_container_path(container_path).map_err(invalid)?;
+            mounts.push((
+                container_path.clone(),
+                zone_mount_data_path(&mount.target_path, &data_root).map_err(invalid)?,
+                mount_access_to_docker(&mount.access, "ro"),
+                true,
+            ));
+        }
+        Ok(mounts)
+    }
+
     fn build_volume_mounts(&self) -> Result<Vec<(String, PathBuf, &'static str)>> {
         let mut mounts = self.default_volume_mounts();
-
-        for (container_path, config) in &self.install_config().data_mount_point {
-            let container_path = container_path.to_string_lossy().to_string();
-            let host_relative = config.target_path.to_string_lossy();
-            let host_path = resolve_external_mount_host_path(&container_path, &host_relative)?;
-            let permission = mount_access_to_docker(
-                &config.access,
-                default_mount_permission(&container_path, &self.container_app_data_dir()),
-            );
+        let mut zone_mounts = HashMap::new();
+        for (container_path, host_path, permission, in_zone) in self.declared_mounts()? {
+            if in_zone {
+                zone_mounts.insert(container_path.clone(), host_path.clone());
+            }
             mounts.insert(container_path, (host_path, permission));
-        }
-
-        let base_local_cache_dir = self.app_local_cache_dir();
-        for (container_path, config) in &self.install_config().local_cache_mount_point {
-            let container_path = container_path.to_string_lossy().to_string();
-            let relative_path = if config.target_path.as_os_str().is_empty() {
-                container_path.trim_start_matches('/').to_string()
-            } else {
-                config
-                    .target_path
-                    .to_str()
-                    .unwrap_or_default()
-                    .trim_start_matches('/')
-                    .to_string()
-            };
-            mounts.insert(
-                container_path,
-                (
-                    base_local_cache_dir.join(&relative_path),
-                    mount_access_to_docker(&config.access, "rw"),
-                ),
-            );
-        }
-
-        for (container_path, config) in &self.install_config().external_mount_point {
-            let container_path = container_path.to_string_lossy().to_string();
-            let host_relative = config.target_path.to_string_lossy();
-            let host_path = resolve_external_mount_host_path(&container_path, &host_relative)?;
-            mounts.insert(
-                container_path,
-                (host_path, mount_access_to_docker(&config.access, "ro")),
-            );
         }
 
         validate_system_config_mount()?;
@@ -2518,8 +2747,12 @@ impl AppLoader {
 
         let mut result = Vec::new();
         for (container_path, (host_path, permission)) in mounts {
-            ensure_directory(&host_path, permission == "rw")?;
-            let resolved_host_path = canonicalize_mount_path(host_path.as_path());
+            let resolved_host_path = if zone_mounts.get(&container_path) == Some(&host_path) {
+                prepare_zone_mount(&host_path, permission == "rw")?
+            } else {
+                ensure_directory(&host_path, permission == "rw")?;
+                canonicalize_mount_path(host_path.as_path())
+            };
             result.push((
                 trim_trailing_slash(container_path.as_str()).to_string(),
                 resolved_host_path,
@@ -2612,13 +2845,13 @@ impl AppLoader {
             .join(self.runtime_key())
     }
 
+    /// The instance's own storage. A worker never gets the node's `storage/`
+    /// itself: the named stores are there (#835).
     fn worker_storage_dir(&self) -> PathBuf {
-        let storage = get_buckyos_root_dir().join("storage");
-        if self.effective_app_type() == AppType::Agent {
-            storage.join("apps").join(self.runtime_key())
-        } else {
-            storage
-        }
+        get_buckyos_root_dir()
+            .join("storage")
+            .join("apps")
+            .join(self.runtime_key())
     }
 
     fn agent_home_access(&self) -> Option<&'static str> {
@@ -2700,42 +2933,11 @@ impl AppLoader {
             (canonicalize_mount_path(data_root.as_path()), "rw"),
         );
 
-        // Developer-declared data mount points (e.g. zone shared data) map from
-        // container paths into BUCKYOS_ROOT on the host. Host paths are bounded
-        // to BUCKYOS_ROOT (R-27/R-28) and default to ro unless explicitly `:rw`.
-        for (container_path, config) in &self.install_config().data_mount_point {
-            let container_path = container_path.to_string_lossy().to_string();
-            let host_relative = config.target_path.to_string_lossy();
-            let host_path = resolve_external_mount_host_path(&container_path, &host_relative)?;
-            let permission = mount_access_to_docker(
-                &config.access,
-                default_mount_permission(&container_path, &self.container_app_data_dir()),
-            );
-            mounts.insert(container_path, (host_path, permission));
-        }
-
-        let base_local_cache_dir = self.app_local_cache_dir();
-        for (container_path, config) in &self.install_config().local_cache_mount_point {
-            let container_path = container_path.to_string_lossy().to_string();
-            let relative_path = if config.target_path.as_os_str().is_empty() {
-                container_path.trim_start_matches('/').to_string()
-            } else {
-                config
-                    .target_path
-                    .to_str()
-                    .unwrap_or_default()
-                    .trim_start_matches('/')
-                    .to_string()
-            };
-            let host_path = base_local_cache_dir.join(&relative_path);
-            let permission = mount_access_to_docker(&config.access, "rw");
-            mounts.insert(container_path, (host_path, permission));
-        }
-        for (container_path, config) in &self.install_config().external_mount_point {
-            let container_path = container_path.to_string_lossy().to_string();
-            let host_relative = config.target_path.to_string_lossy();
-            let host_path = resolve_external_mount_host_path(&container_path, &host_relative)?;
-            let permission = mount_access_to_docker(&config.access, "ro");
+        let mut zone_mounts = HashMap::new();
+        for (container_path, host_path, permission, in_zone) in self.declared_mounts()? {
+            if in_zone {
+                zone_mounts.insert(container_path.clone(), host_path.clone());
+            }
             mounts.insert(container_path, (host_path, permission));
         }
 
@@ -2797,6 +2999,12 @@ impl AppLoader {
                     resolved,
                     permission,
                 ));
+            } else if zone_mounts.get(&container_path) == Some(&host_path) {
+                result.push((
+                    trim_trailing_slash(&container_path).to_string(),
+                    prepare_zone_mount(&host_path, permission == "rw")?,
+                    permission,
+                ));
             } else {
                 if !host_path.is_file() {
                     ensure_directory(&host_path, permission == "rw")?;
@@ -2818,6 +3026,66 @@ impl AppLoader {
         // expose a separate accessor for the instance-volume mount spec.
         let _ = instance_volume_mount;
         Ok(result)
+    }
+
+    /// The `-v` arguments of an app container's bind mounts. Under SELinux a
+    /// container may only write `container_file_t`, and what BuckyOS creates
+    /// is `usr_t` or `tmp_t` (#834, #835). So a writable folder of the Zone's
+    /// data (the app's own data, the Agent's home when it may write it, a
+    /// folder the user let the app write) and the instance's own logs,
+    /// storage and local cache take Docker's shared label (`z`). Docker
+    /// relabels them on every start, which also covers a retry and a backup
+    /// restored onto this node. The label is shared (not `Z`) because several
+    /// apps may mount the same folder. Read-only mounts are left as they are
+    /// (containers can read `usr_t`), and so is a Zone folder linked from
+    /// outside `data`: its labels are the user's, and when the container
+    /// cannot write it the deploy log names the mount.
+    fn bind_volumes(
+        &self,
+        mounts: &[(String, PathBuf, &'static str)],
+        selinux: bool,
+    ) -> Result<Vec<String>> {
+        let mut shared_label_roots = Vec::new();
+        if selinux {
+            for root in [
+                get_buckyos_root_dir().join("data"),
+                self.worker_log_dir(),
+                self.worker_storage_dir(),
+                self.app_local_cache_dir(),
+            ] {
+                shared_label_roots.push(resolve_mount_boundary_path(&root)?);
+            }
+        }
+        mounts
+            .iter()
+            .map(|(container_path, host_path, permission)| {
+                let labelled = shared_label_roots.iter().any(|root| host_path.starts_with(root));
+                if selinux && *permission == "rw" && !labelled {
+                    let current = selinux_type(host_path);
+                    if current.as_deref() != Some(CONTAINER_FILE_TYPE) {
+                        warn!(
+                            "{}: {} is mounted read-write at {}, but under SELinux the container can write it only if it is {}; it is {}. BuckyOS does not relabel folders outside the Zone's data",
+                            self.app_id,
+                            host_path.display(),
+                            container_path,
+                            CONTAINER_FILE_TYPE,
+                            current.as_deref().unwrap_or("unlabelled")
+                        );
+                    }
+                }
+                let mode = if *permission == "rw" && labelled {
+                    "rw,z"
+                } else {
+                    permission
+                };
+                Ok(format!(
+                    "{}:{}:{}",
+                    bind_mount_source(host_path)?,
+                    container_path,
+                    mode
+                ))
+            })
+            .collect()
     }
 
     /// Canonical name of the per-app instance volume (§6.1). In safe mode
@@ -2864,6 +3132,7 @@ impl AppLoader {
         })
     }
 
+    #[cfg(test)]
     fn worker_image_name(&self) -> Result<String> {
         Ok(self.worker_image()?.reference)
     }
@@ -2883,9 +3152,13 @@ impl AppLoader {
     pub(crate) async fn prepare_exttool_volume(&self) -> Result<Option<String>> {
         let worker = self.worker_image()?;
         let exttool = self.paios_image(PaiosImageKind::Exttool)?;
-        self.paios_docker()
+        let volume = self
+            .paios_docker()
             .prepare_exttool(exttool.as_ref(), worker.reference.as_str())
-            .await
+            .await?;
+        // A script app starts on what the volume has: give the seed its moment. Never a reason not to start.
+        crate::ext_tools::wait_first_seed(Duration::from_secs(120)).await;
+        Ok(volume)
     }
 
     /// Worker image id + ExtTool volume for a new worker container.
@@ -3184,6 +3457,7 @@ impl AppLoader {
         Ok(())
     }
 
+    #[cfg(test)]
     fn preview_docker_deploy(&self) -> Result<Vec<CommandSpec>> {
         let desc = self
             .docker_image_desc()
@@ -3220,6 +3494,7 @@ impl AppLoader {
         Ok(commands)
     }
 
+    #[cfg(test)]
     fn preview_docker_start(&self) -> Result<Vec<CommandSpec>> {
         let desc = self
             .docker_image_desc()
@@ -3284,6 +3559,7 @@ impl AppLoader {
         ])
     }
 
+    #[cfg(test)]
     fn preview_docker_status(&self) -> Vec<CommandSpec> {
         let filter = format!("name=^{}$", self.container_name());
         let image_name = self
@@ -3297,6 +3573,7 @@ impl AppLoader {
         ]
     }
 
+    #[cfg(test)]
     fn preview_host_script_deploy(&self) -> Result<Vec<CommandSpec>> {
         let pkg_id = self
             .host_script_pkg_id()
@@ -3306,14 +3583,17 @@ impl AppLoader {
         Ok(commands)
     }
 
+    #[cfg(test)]
     fn preview_host_script_start(&self) -> Result<Vec<CommandSpec>> {
         self.preview_worker_start("script", self.script_inner_port(), self.host_script_desc())
     }
 
+    #[cfg(test)]
     fn preview_host_script_status(&self) -> Result<Vec<CommandSpec>> {
         self.preview_worker_status()
     }
 
+    #[cfg(test)]
     fn preview_agent_deploy(&self) -> Result<Vec<CommandSpec>> {
         let pkg_id = self
             .agent_pkg_id()
@@ -3329,6 +3609,7 @@ impl AppLoader {
     /// Worker + ExtTool preparation without pulling: pinned images load from
     /// their tarball when missing, local images must exist; the ExtTool volume
     /// is seeded once per ExtTool image id.
+    #[cfg(test)]
     fn preview_paios_images(&self) -> Result<Vec<CommandSpec>> {
         let ensure = |image: &ResolvedImage| match image.pinned.as_ref() {
             Some(pinned) => CommandSpec::new(
@@ -3359,38 +3640,44 @@ impl AppLoader {
                     "run".to_string(),
                     "--rm".to_string(),
                     "-v".to_string(),
-                    format!("{volume}:{WORKER_CONTAINER_EXTTOOL_ROOT}"),
+                    format!("{volume}:{}", paios_images::TOOLS_SEED_TARGET),
                     "--entrypoint".to_string(),
                     "/bin/sh".to_string(),
                     exttool.reference.clone(),
                     "-c".to_string(),
-                    format!("touch {WORKER_CONTAINER_EXTTOOL_ROOT}/.buckyos-seeded-<image id 12>"),
+                    format!(
+                        "cp -a {WORKER_CONTAINER_EXTTOOL_ROOT}/. {seed}/ && touch {seed}/{marker}",
+                        seed = paios_images::TOOLS_SEED_TARGET,
+                        marker = paios_images::TOOLS_VOLUME_MARKER
+                    ),
                 ],
             ));
         }
         Ok(commands)
     }
 
-    fn preview_exttool_volume(&self, exttool: &ResolvedImage) -> String {
-        match exttool.pinned.as_ref() {
-            Some(pinned) => exttool_volume_name(pinned.platform.image_id.as_str()),
-            None => format!("{}-<image id 12>", paios_images::EXTTOOL_VOLUME_PREFIX),
-        }
+    #[cfg(test)]
+    fn preview_exttool_volume(&self, _exttool: &ResolvedImage) -> String {
+        paios_images::TOOLS_VOLUME.to_string()
     }
 
+    #[cfg(test)]
     fn preview_agent_start(&self) -> Result<Vec<CommandSpec>> {
         let service_port = self.select_agent_service_port();
         self.preview_worker_start("agent", Some(service_port), self.agent_desc())
     }
 
+    #[cfg(test)]
     fn preview_agent_stop(&self) -> CommandSpec {
         CommandSpec::new("docker", ["rm", "-f", self.container_name().as_str()])
     }
 
+    #[cfg(test)]
     fn preview_agent_status(&self) -> Result<Vec<CommandSpec>> {
         self.preview_worker_status()
     }
 
+    #[cfg(test)]
     fn preview_worker_start(
         &self,
         app_type_label: &str,
@@ -3543,6 +3830,7 @@ impl AppLoader {
         ])
     }
 
+    #[cfg(test)]
     fn preview_worker_status(&self) -> Result<Vec<CommandSpec>> {
         let filter = format!("name=^{}$", self.container_name());
         Ok(vec![
@@ -3555,6 +3843,7 @@ impl AppLoader {
         ])
     }
 
+    #[cfg(test)]
     fn preview_env_keys(&self, role: PackageRole) -> Vec<String> {
         let mut keys = vec![
             "BUCKYOS_ZONE_CONFIG".to_string(),
@@ -3579,6 +3868,7 @@ impl AppLoader {
         keys
     }
 
+    #[cfg(test)]
     fn preview_docker_pull_ref(&self, image_name: &str, desc: &SubPkgDesc) -> String {
         let image_ref = match self.zone_docker_repo_base_url() {
             Some(base) => format!("{}/{}", base.trim_end_matches('/'), image_name),
@@ -3594,13 +3884,6 @@ impl AppLoader {
 
 #[cfg(test)]
 impl AppLoader {
-    pub(crate) fn test_worker_image_name(&self) -> String {
-        self.worker_image_name().unwrap()
-    }
-
-    pub(crate) fn test_instance_volume_name(&self) -> String {
-        self.instance_volume_name()
-    }
 
     pub(crate) fn test_default_tmp_mount(&self) -> (PathBuf, &'static str) {
         self.default_volume_mounts().remove("/tmp").unwrap()
@@ -3622,6 +3905,12 @@ impl AppLoader {
             .map(|_| ())
     }
 
+    /// The entry `start` runs for a user's own script app installed at
+    /// `package_root`, or the refusal code and message.
+    pub(crate) fn test_own_script_entry(&self, package_root: &Path) -> std::result::Result<String, (&'static str, String)> {
+        self.own_script_entry(package_root)
+    }
+
     pub(crate) fn test_running_native_agent_pid(&self) -> Option<i32> {
         self.native_process().running().map(|r| r.pid)
     }
@@ -3635,6 +3924,14 @@ impl AppLoader {
         pkg_root: &Path,
     ) -> Result<Vec<(String, PathBuf, &'static str)>> {
         self.build_worker_volume_mounts(pkg_root, PackageRole::AgentPkg, None)
+    }
+
+    pub(crate) fn test_bind_volumes(
+        &self,
+        mounts: &[(String, PathBuf, &'static str)],
+        selinux: bool,
+    ) -> Result<Vec<String>> {
+        self.bind_volumes(mounts, selinux)
     }
 
     pub(crate) fn test_docker_volume_mounts(&self) -> Result<Vec<(String, PathBuf, &'static str)>> {
@@ -3660,6 +3957,242 @@ impl AppLoader {
     }
 }
 
+/// What the other App instances on this node still use, so removing one App leaves it alone.
+#[derive(Debug, Default)]
+pub(crate) struct NodePackageUse {
+    package_meta_ids: HashSet<String>,
+    package_names: HashSet<String>,
+    docker_images: HashSet<String>,
+}
+
+impl NodePackageUse {
+    /// The packages and images of every instance on this node but `removed` and the ones being removed too.
+    pub(crate) fn of_others<'a>(
+        configs: impl IntoIterator<Item = &'a AppServiceInstanceConfig>,
+        removed: &buckyos_api::AppInstanceId,
+    ) -> Self {
+        let mut used = Self::default();
+        for config in configs {
+            if config.node_execution_spec.app_instance_id == *removed || config.removal.is_some() {
+                continue;
+            }
+            for desc in config.node_execution_spec.packages.values() {
+                if let Some(meta_id) = &desc.pkg_objid {
+                    used.package_meta_ids.insert(meta_id.to_string());
+                }
+                if let Ok(pkg_id) = PackageId::parse(&desc.pkg_id) {
+                    used.package_names.insert(pkg_id.name);
+                }
+                if let Some(image) = &desc.docker_image_name {
+                    used.docker_images.insert(image.clone());
+                }
+            }
+        }
+        used
+    }
+}
+
+/// Removes a file, a directory tree or a link; `Ok(false)` when nothing was there.
+fn remove_path(path: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path).map(|_| true),
+        Ok(_) => fs::remove_file(path).map(|_| true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+impl AppLoader {
+    fn removal_marker_path(&self) -> PathBuf {
+        get_buckyos_root_dir()
+            .join("local")
+            .join("node_daemon")
+            .join("app_removals")
+            .join(format!("{}.json", self.runtime_key()))
+    }
+
+    /// This node already carried out the removal of `task_id`.
+    pub(crate) fn removal_done(&self, task_id: &str) -> bool {
+        fs::read_to_string(self.removal_marker_path())
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|value| value.get("task_id").and_then(Value::as_str).map(str::to_string))
+            .as_deref()
+            == Some(task_id)
+    }
+
+    pub(crate) fn mark_removal_done(&self, task_id: &str) {
+        let path = self.removal_marker_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Err(error) = fs::write(&path, json!({"task_id": task_id}).to_string()) {
+            warn!("record removal of {} failed: {error}", self.app_id);
+        }
+    }
+
+    /// M4: what an uninstalled App leaves on this node, removed after its instance stopped. Paths are
+    /// computed from `BUCKYOS_ROOT` the way the loader laid them out. `delete` removes the App's own
+    /// data (data and cache directories, logs, the instance volume); `retain` keeps them for a
+    /// reinstall. Mounts the administrator chose at install time are user files and always kept.
+    /// Packages and images no other instance on this node uses are removed either way.
+    pub(crate) async fn remove_instance(
+        &self,
+        request: &buckyos_api::AppRemovalRequest,
+        node_id: &str,
+        in_use: &NodePackageUse,
+    ) -> buckyos_api::AppNodeRemovalReport {
+        let LoaderConfig::Service(config) = &self.config else {
+            unreachable!("only scheduled App instances are removed");
+        };
+        let app_instance_id = config.node_execution_spec.app_instance_id.clone();
+        let mut report = buckyos_api::AppNodeRemovalReport {
+            app_instance_id: app_instance_id.clone(),
+            node_id: node_id.to_string(),
+            task_id: request.task_id.clone(),
+            data_disposition: request.data_disposition,
+            deleted_paths: Vec::new(),
+            kept_paths: Vec::new(),
+            removed_volumes: Vec::new(),
+            removed_packages: Vec::new(),
+            removed_images: Vec::new(),
+            errors: Vec::new(),
+            completed_at: 0,
+        };
+        let runtime = self.resolve_runtime().ok();
+        let uses_docker = runtime.as_ref().is_some_and(|runtime| {
+            !matches!(
+                runtime,
+                RuntimeType::NativeAgent | RuntimeType::NativeScript | RuntimeType::Model
+            )
+        });
+        if runtime == Some(RuntimeType::Model) {
+            let LoaderConfig::Service(config) = &self.config else {
+                unreachable!("a model app is always a service instance");
+            };
+            let env = self.model_env();
+            report
+                .errors
+                .extend(crate::model_runtime::ModelInstance::new(&env, config).remove().await);
+        } else if uses_docker {
+            let container = self.container_name();
+            match self
+                .run_docker(&["rm".to_string(), "-f".to_string(), container.clone()])
+                .await
+            {
+                Ok(output)
+                    if output.status.success()
+                        || output.stderr.contains("No such container")
+                        || output.stderr.contains("no such container") => {}
+                Ok(output) => report
+                    .errors
+                    .push(format!("docker rm {container}: {}", output.stderr.trim())),
+                Err(error) => report.errors.push(format!("docker rm {container}: {error}")),
+            }
+        } else if runtime.is_some() {
+            let process = self.native_process();
+            if let Err(error) = process.stop().await {
+                report.errors.push(format!("stop: {error}"));
+            }
+            process.clear_failure();
+        }
+        let root = get_buckyos_root_dir();
+        let mut owned = buckyos_api::app_owned_data_paths(
+            &self.owner_user_id,
+            &self.app_id,
+            self.effective_app_type(),
+        );
+        owned.push(format!("logs/apps/{}", self.runtime_key()));
+        owned.push(format!("storage/apps/{}", self.runtime_key()));
+        if request.data_disposition == buckyos_api::AppDataDisposition::Delete {
+            for relative in owned {
+                match remove_path(&root.join(&relative)) {
+                    Ok(true) => report.deleted_paths.push(relative),
+                    Ok(false) => {}
+                    Err(error) => report.errors.push(format!("remove {relative}: {error}")),
+                }
+            }
+            let local_cache = self.app_local_cache_dir();
+            match remove_path(&local_cache) {
+                Ok(true) => report
+                    .deleted_paths
+                    .push(local_cache.to_string_lossy().to_string()),
+                Ok(false) => {}
+                Err(error) => report
+                    .errors
+                    .push(format!("remove {}: {error}", local_cache.display())),
+            }
+            if uses_docker {
+                let volume = buckyos_api::app_instance_volume_name(&app_instance_id);
+                match self
+                    .run_docker(&["volume".to_string(), "rm".to_string(), volume.clone()])
+                    .await
+                {
+                    Ok(output) if output.status.success() => report.removed_volumes.push(volume),
+                    Ok(output) if output.stderr.contains("no such volume")
+                        || output.stderr.contains("No such volume") => {}
+                    Ok(output) => report
+                        .errors
+                        .push(format!("docker volume rm {volume}: {}", output.stderr.trim())),
+                    Err(error) => report.errors.push(format!("docker volume rm {volume}: {error}")),
+                }
+            }
+        } else {
+            report.kept_paths.extend(owned);
+        }
+        for mount in self.install_config().data_mount_point.values() {
+            report.kept_paths.push(mount.target_path.clone());
+        }
+
+        let bin = buckyos_kit::get_buckyos_system_bin_dir();
+        for desc in config.node_execution_spec.packages.values() {
+            if let (Some(image), true) = (&desc.docker_image_name, uses_docker) {
+                if !in_use.docker_images.contains(image) {
+                    match self
+                        .run_docker(&["image".to_string(), "rm".to_string(), image.clone()])
+                        .await
+                    {
+                        Ok(output) if output.status.success() => {
+                            report.removed_images.push(image.clone())
+                        }
+                        Ok(_) | Err(_) => {}
+                    }
+                }
+            }
+            let (Some(meta_id), Ok(pkg_id)) = (&desc.pkg_objid, PackageId::parse(&desc.pkg_id))
+            else {
+                continue;
+            };
+            if in_use.package_meta_ids.contains(&meta_id.to_string()) {
+                continue;
+            }
+            let Ok(name) = package_lib::PackageName::parse(&pkg_id.name) else {
+                continue;
+            };
+            let object_dir = bin
+                .join("pkgs")
+                .join(name.to_string())
+                .join(meta_id.to_filename());
+            match remove_path(&object_dir) {
+                Ok(true) => report.removed_packages.push(desc.pkg_id.clone()),
+                Ok(false) => {}
+                Err(error) => report
+                    .errors
+                    .push(format!("remove package {}: {error}", desc.pkg_id)),
+            }
+            let friendly = bin.join(&name.unique_name);
+            let points_here = fs::read_link(&friendly)
+                .map(|target| target == object_dir || bin.join(&target) == object_dir)
+                .unwrap_or(false);
+            if points_here || !in_use.package_names.contains(&pkg_id.name) {
+                let _ = remove_path(&friendly);
+            }
+        }
+        report.completed_at = buckyos_get_unix_timestamp();
+        report
+    }
+}
+
 pub(crate) fn docker_image_tar_candidates_for_arch(
     app_id: &str,
     arch: PlatformArch,
@@ -3673,10 +4206,6 @@ pub(crate) fn docker_image_tar_candidates_for_arch(
         candidates.push("aarch64_docker_image.tar".to_string());
     }
     candidates
-}
-
-pub(crate) fn docker_image_tar_candidates(app_id: &str) -> Vec<String> {
-    docker_image_tar_candidates_for_arch(app_id, PlatformTarget::current().arch)
 }
 
 fn canonical_sha256_digest(value: &str) -> Option<String> {
@@ -3874,12 +4403,6 @@ pub(crate) fn expected_env_pkg_name(env: &PackageEnv, package_id: &PackageId) ->
     }
 }
 
-pub(crate) fn docker_desc_requires_exact_match(desc: &SubPkgDesc) -> bool {
-    !desc.pkg_id.trim().is_empty()
-        || desc.pkg_objid.is_some()
-        || normalize_digest(desc.docker_image_digest.as_deref()).is_some()
-}
-
 fn docker_runtime_package_matches(identity: &DockerRuntimeIdentity, desc: &SubPkgDesc) -> bool {
     if !desc.pkg_id.trim().is_empty()
         && identity.labels.get(DOCKER_LABEL_PKG_ID).map(String::as_str)
@@ -3959,43 +4482,13 @@ pub(crate) fn docker_runtime_matches_deployment(
             == Some(expected_spec_generation.as_str())
 }
 
-/// `deno run` of a preinstalled script app: the manifest's permissions,
-/// never a prompt (there is no terminal), then the entry.
-pub(crate) fn native_script_args(manifest: &buckyos_api::PreinstalledScriptApp, entry: &Path) -> Vec<String> {
+/// `deno run` of a natively run script app: its permissions, never a
+/// prompt (there is no terminal), then the entry.
+pub(crate) fn native_script_args(permissions: &[String], entry: &Path) -> Vec<String> {
     let mut args = vec!["run".to_string(), "--no-prompt".to_string()];
-    args.extend(manifest.permissions.iter().cloned());
+    args.extend(permissions.iter().cloned());
     args.push(entry.to_string_lossy().to_string());
     args
-}
-
-pub(crate) fn command_matches_agent_process(cmd: &[String], app_id: &str) -> bool {
-    command_arg_value(cmd, "--app-id") == Some(app_id)
-}
-
-pub(crate) fn command_matches_exact_agent_process(
-    cmd: &[String],
-    app_id: &str,
-    _agent_env_root: &Path,
-    expected_agent_root: Option<&Path>,
-    expected_pkg_objid: Option<&str>,
-) -> bool {
-    if !command_matches_agent_process(cmd, app_id) {
-        return false;
-    }
-
-    let Some(agent_bin) = command_arg_value(cmd, "--agent-bin") else {
-        return false;
-    };
-
-    if let Some(expected_agent_root) = expected_agent_root {
-        if path_matches_value(expected_agent_root, agent_bin) {
-            return true;
-        }
-    }
-
-    expected_pkg_objid
-        .map(|pkg_objid| normalize_path_value(agent_bin).contains(pkg_objid))
-        .unwrap_or(false)
 }
 
 fn mount_access_to_docker(access: &str, default: &'static str) -> &'static str {
@@ -4021,62 +4514,34 @@ fn default_mount_permission(
     "ro"
 }
 
-/// Resolve a developer-declared host path (relative to BUCKYOS_ROOT) into an
-/// absolute path, rejecting anything that would escape BUCKYOS_ROOT via `..`
-/// or absolute segments. This is the boundary check that keeps a buggy or
-/// malicious install_config from binding the container to arbitrary host
-/// directories (R-27/R-28 minimum-privilege model).
-fn resolve_external_mount_host_path(container_path: &str, host_relative: &str) -> Result<PathBuf> {
-    use std::path::Component;
-
-    let root = get_buckyos_root_dir();
-    let stripped = host_relative.trim_start_matches('/');
-    let relative = Path::new(stripped);
-
-    for component in relative.components() {
-        match component {
-            Component::Normal(_) => {}
-            Component::CurDir => {}
-            Component::ParentDir => {
-                return Err(ControlRuntItemErrors::ParserConfigError(format!(
-                    "mount host path for container {container_path:?} contains parent-dir segment (`..`); \
-                     external mounts must stay within BUCKYOS_ROOT"
-                )));
-            }
-            Component::RootDir | Component::Prefix(_) => {
-                return Err(ControlRuntItemErrors::ParserConfigError(format!(
-                    "mount host path for container {container_path:?} has an absolute segment; \
-                     external mounts must be relative to BUCKYOS_ROOT"
-                )));
-            }
+fn prepare_zone_mount(host_path: &Path, writable: bool) -> Result<PathBuf> {
+    let data_root = get_buckyos_root_dir().join("data");
+    let unavailable = |reason: String| {
+        ControlRuntItemErrors::ExecuteError(
+            "mount".to_string(),
+            format!(
+                "Zone folder cyfs://{} is not available on this node: {reason}",
+                buckyos_api::data_path_to_dfs(&data_root, host_path).unwrap_or_default()
+            ),
+        )
+    };
+    if !host_path.is_dir() {
+        if host_path
+            .ancestors()
+            .any(|path| path.is_symlink() && !path.exists())
+        {
+            return Err(unavailable("its mount is offline".to_string()));
         }
+        if host_path.exists() {
+            return Err(unavailable("it is not a folder".to_string()));
+        }
+        ensure_directory(host_path, writable)?;
     }
-
-    let host_path = root.join(relative);
-
-    // Defence in depth: even after the per-component check, verify the joined
-    // path still starts with BUCKYOS_ROOT once any `.` components are flattened.
-    let flattened: PathBuf = host_path
-        .components()
-        .filter(|c| !matches!(c, Component::CurDir))
-        .collect();
-    if !flattened.starts_with(&root) {
-        return Err(ControlRuntItemErrors::ParserConfigError(format!(
-            "mount host path {} escapes BUCKYOS_ROOT {}",
-            flattened.display(),
-            root.display()
-        )));
-    }
-
-    Ok(host_path)
+    fs::canonicalize(host_path).map_err(|error| unavailable(error.to_string()))
 }
 
 fn trim_trailing_slash(value: &str) -> &str {
     value.trim_end_matches('/')
-}
-
-fn trim_path_separators(value: &str) -> &str {
-    value.trim_end_matches(|ch| ch == '/' || ch == '\\')
 }
 
 fn canonicalize_mount_path(path: &Path) -> PathBuf {
@@ -4084,6 +4549,97 @@ fn canonicalize_mount_path(path: &Path) -> PathBuf {
         return path.to_path_buf();
     }
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The host side of a `-v <host>:<container>:<mode>` bind. The Windows
+/// runtimes (WSLC, Docker Desktop) parse that spec themselves and refuse the
+/// verbatim `\\?\` form `fs::canonicalize` returns there (#763), so the
+/// boundary checks keep the resolved path and only the argument is written in
+/// the ordinary form.
+fn bind_mount_source(path: &Path) -> Result<String> {
+    let raw = path.to_string_lossy();
+    if !cfg!(windows) {
+        return Ok(raw.into_owned());
+    }
+    windows_bind_mount_source(&raw).map_err(ControlRuntItemErrors::ParserConfigError)
+}
+
+/// The same test as the Linux installer's (#808). When dockerd itself runs
+/// without SELinux support, the `z` this enables is a no-op.
+/// The SELinux type a container may write.
+const CONTAINER_FILE_TYPE: &str = "container_file_t";
+
+/// The SELinux type of `path` (`usr_t`, `container_file_t`, ...), if it has
+/// a label.
+fn selinux_type(path: &Path) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let name = std::ffi::CString::new("security.selinux").ok()?;
+        let mut label = [0u8; 256];
+        // SAFETY: both names are NUL-terminated and `label` is writable for its length.
+        let len = unsafe {
+            libc::getxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                label.as_mut_ptr().cast(),
+                label.len(),
+            )
+        };
+        let label = label.get(..usize::try_from(len).ok()?)?;
+        let label = String::from_utf8_lossy(label);
+        label
+            .trim_end_matches('\0')
+            .split(':')
+            .nth(2)
+            .map(str::to_string)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+pub(crate) fn host_selinux_enabled() -> bool {
+    cfg!(target_os = "linux") && Path::new("/sys/fs/selinux/enforce").exists()
+}
+
+/// `\\?\D:\x` is `D:\x` and `\\?\UNC\server\share\x` is `\\server\share\x`.
+/// A name the ordinary form would read differently (a trailing dot or space,
+/// a DOS device name) is refused: the runtime would mount another path than
+/// the one checked.
+pub(crate) fn windows_bind_mount_source(raw: &str) -> std::result::Result<String, String> {
+    let Some(rest) = raw.strip_prefix(r"\\?\") else {
+        return Ok(raw.to_string());
+    };
+    let (ordinary, names) = if let Some(unc) = rest.strip_prefix(r"UNC\") {
+        (format!(r"\\{unc}"), unc)
+    } else {
+        let bytes = rest.as_bytes();
+        if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\'
+        {
+            return Err(format!(
+                "cannot bind-mount {raw}: the container runtime takes a drive or UNC path"
+            ));
+        }
+        (rest.to_string(), &rest[3..])
+    };
+    const DEVICES: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    for name in names.split('\\').filter(|name| !name.is_empty()) {
+        let stem = name.split('.').next().unwrap_or(name).trim_end();
+        if name.ends_with(['.', ' ']) || DEVICES.iter().any(|device| stem.eq_ignore_ascii_case(device))
+        {
+            return Err(format!(
+                "cannot bind-mount {raw}: without the \\\\?\\ prefix `{name}` names another file"
+            ));
+        }
+    }
+    Ok(ordinary)
 }
 
 fn resolve_mount_boundary_path(path: &Path) -> Result<PathBuf> {
@@ -4145,27 +4701,6 @@ fn validate_agent_private_mount(path: &Path) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-fn normalize_path_value(value: &str) -> String {
-    let normalized = if Path::new(value).is_absolute() {
-        canonicalize_mount_path(Path::new(value))
-            .to_string_lossy()
-            .to_string()
-    } else {
-        value.to_string()
-    };
-    let trimmed = trim_path_separators(normalized.as_str());
-    if cfg!(target_os = "windows") {
-        trimmed.to_ascii_lowercase()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn path_matches_value(expected_path: &Path, actual_value: &str) -> bool {
-    normalize_path_value(expected_path.to_string_lossy().as_ref())
-        == normalize_path_value(actual_value)
 }
 
 fn ensure_directory(path: &Path, make_world_writable: bool) -> Result<()> {
@@ -4238,10 +4773,13 @@ fn validate_system_config_mount() -> Result<()> {
     let host_path = get_buckyos_system_etc_dir();
     for name in ["start_config.json", "ca_key.pem"] {
         if host_path.join(name).exists() {
-            return Err(ControlRuntItemErrors::ParserConfigError(format!(
-                "move {} from etc to the security directory before mounting etc into containers",
-                host_path.join(name).display()
-            )));
+            return Err(ControlRuntItemErrors::ParserConfigError(
+                buckyos_api::completed_install::pre_release_data(
+                    host_path.join(name).display(),
+                    "it in etc",
+                    "it in the security directory",
+                ),
+            ));
         }
     }
     let template_path = host_path.join("scheduler/boot.template.toml");
@@ -4254,10 +4792,13 @@ fn validate_system_config_mount() -> Result<()> {
             ))
         })?;
         if template.contains("-----BEGIN PRIVATE KEY-----") {
-            return Err(ControlRuntItemErrors::ParserConfigError(format!(
-                "move private boot template {} to security/scheduler and restore the public template before mounting etc into containers",
-                template_path.display()
-            )));
+            return Err(ControlRuntItemErrors::ParserConfigError(
+                buckyos_api::completed_install::pre_release_data(
+                    template_path.display(),
+                    "a private key in it",
+                    "the public template, with the private one in security/scheduler",
+                ),
+            ));
         }
     }
     Ok(())
@@ -4412,6 +4953,30 @@ pub(crate) fn ensure_success(step: &str, output: &CommandOutput) -> Result<()> {
     ))
 }
 
+/// A failed `docker run` is reported to the Zone as the instance's deployment
+/// error and shown to the user, so it says what the runtime said. The command
+/// line, logged before it ran, carries the app's environment, its login
+/// assertion among it, and stays out.
+fn ensure_run_success(step: &str, output: &CommandOutput) -> Result<()> {
+    if output.status.success() {
+        return Ok(());
+    }
+    let code = output
+        .status
+        .code()
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "terminated by signal".to_string());
+    let said = [output.stderr.trim(), output.stdout.trim()]
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(ControlRuntItemErrors::ExecuteError(
+        step.to_string(),
+        format!("{step} failed (code={code}): {said}"),
+    ))
+}
+
 fn format_command_failure(step: &str, output: &CommandOutput) -> String {
     let code = output
         .status
@@ -4510,19 +5075,6 @@ fn docker_image_id_matches_digest(image_id: &str, expected_digest: &str) -> bool
         return image_hash == expected_hash;
     }
     false
-}
-
-fn command_arg_value<'a>(cmd: &'a [String], key: &str) -> Option<&'a str> {
-    for (index, arg) in cmd.iter().enumerate() {
-        if arg == key {
-            return cmd.get(index + 1).map(String::as_str);
-        }
-        let prefix = format!("{key}=");
-        if let Some(value) = arg.strip_prefix(prefix.as_str()) {
-            return Some(value);
-        }
-    }
-    None
 }
 
 fn shell_quote(value: &str) -> String {

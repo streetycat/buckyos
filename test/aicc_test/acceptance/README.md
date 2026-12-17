@@ -8,7 +8,7 @@
 
 T2 的模型库存基准来自 Runner 直接调用 `provider_capability_baseline.json` 配置的 Provider 官方目录接口。Provider 没有可用的 API Key 目录、但有明确且当前有效的官方模型文档时，baseline 可使用 `format = frozen` 的固定模型清单，并必须记录 `checked_at` 和未实时确认的 `risk`；Runner 不会在目录失败时自动回退到冻结清单。Runner 先取得这份独立官方库存，再确定本轮每个 Provider instance，对每个选中 instance 调用 `provider.refresh_models` 直到首次成功，之后读取刷新后的 AICC `models.list` 参与双向 diff。不同 Provider 并行刷新；单个 Provider 串行有限重试并指数退避，间隔不小于该 Provider 的 `min_interval_ms`，首次成功后本轮不再主动刷新。最大尝试次数和基础间隔由 `runner.inventory_refresh_max_attempts`、`runner.inventory_refresh_retry_delay_ms` 配置；最终失败会在执行 case 前终止。官方目录抓取失败或为空时不会回退到 AICC inventory。目录请求默认复用本地 TOML 的 Provider 凭据，也可用 `official_catalog_credentials.<provider>.api_token`（或 `AICC_<PROVIDER>_CATALOG_TOKEN`）单独覆盖，凭据不会写入报告；SN 当前目录同时接受 Provider API Key 与 SSO session token；使用 API Key 时复用本地 TOML 的 Provider 凭据即可，需要独立目录身份时再配置覆盖。`provider_credentials.apply_to_aicc_settings` 只控制 Provider API token 是否同时临时注入 AICC，不影响目录认证。
 
-这组测试对应 `doc/aicc/aicc_e2e_test_requirements.md`：
+这组测试对应 `test/aicc_test/acceptance/aicc_e2e_test_requirements.md`：
 
 - `preflight.ts`：从规范文档校验 24 个 canonical API，并检查静态 T1 case、T1.5 官方协议契约、Provider 能力基线和 fixture 完整性；不读取 AICC 实现代码或实现 metadata。
 - `mock_provider.ts`：T1 使用的通用确定性 Mock。
@@ -16,7 +16,7 @@ T2 的模型库存基准来自 Runner 直接调用 `provider_capability_baseline
 - `provider_protocol_contracts.json`：T1.5 独立协议契约、官方证据 revision、测试用 Provider Profile/模型映射、请求字段类型、正常响应、异步 lifecycle、Provider 专属错误 fixture，以及同一 session `<source provider, source model> x <target provider, target model>` 切换矩阵。Runner 不按模型名或厂商名选择协议分支。
 - `t15_mock_provider.ts`：T1.5 高保真 Mock；按所选官方契约严格校验 method、path、认证、content type、必需字段、字段类型、未知字段、provider_state namespace、tool call/result 关系和 streaming/async 事件顺序，并独立记录 submit、poll、result、cancel wire，然后返回对应 Provider 的正常、stream、异步或错误响应。
 - `run_t15_gateway.ts`：临时注册目标 Provider instance，用精确模型固定 adapter，经 Gateway 执行 T1.5 并审计 Mock capture；每个运行时可独立调用的 variant 形成独立协议单元，并执行同一对话内跨 Provider/model 切换矩阵。
-- `cloud_update_fixture_service.ts`：启动独立 `cyfs-gateway` `cyfs-dir` NDN 服务，以 process chain 将协议路径绑定到 Named Object，并为 T1/T1.5 发布 index、manifest、catalog 与 tombstone。
+- `config_feed_fixture_service.ts`：配置订阅（[config_feed](../../../design/arch/config_feed.md)）的发布端。每个测试发布者用 `config-feed keygen` 生成自己的 Ed25519 密钥，在自己的源目录（从仓库复制 `feed.layout.json` 和 `feed.lock.json`，只放本次要发布的文件）里依次 `lock` → `build` → `sign` → `verify`，再由一个普通静态 HTTP 服务按 `<url>/aicc/<channel>/snapshot.jwt`、`<url>/aicc/items/…` 发布；服务记录每个请求的头，用来断言取配置不带任何 Zone 凭据。`config_feed_cases.ts` 生成要发布的配置项，`config_feed_transaction.ts` 负责登记发布者和地址、调用 `metadata_feed.*` / `metadata_items.list`、等待收敛，以及隐藏会遮住发布项的本地覆盖。
 - `run_gateway.ts`：经 Zone Gateway 登录真实 AICC；默认只生成 T2 计划，只有显式允许时才调用真实 Provider。
 - `provider_capability_baseline.json`：按 Provider 参数化的版本化能力证据基线。
 - `logical_entrypoint_baseline.json`：依据冻结逻辑目录契约独立维护的公开逻辑入口基线，显式记录 canonical API type 的默认入口和每个入口声明的 API type；不从 AICC metadata、运行时 inventory 或路径前缀推导。
@@ -84,11 +84,34 @@ pnpm run acceptance:gateway -- --config aicc_acceptance.local.toml
 
 T1.5 可以用 `--start-local-mock` 启动本机 Mock；只有 AICC 服务也能访问 runner loopback 时才可将其作为 Provider endpoint。`UrlOnly` 输入用例需要通过 `--public-named-object-base-url` 显式传入 Provider 可访问的 Zone HTTPS Named Object 入口；runner 会临时写入该配置并在结束时原样恢复。所有返回 URL artifact 的 success fixture 都使用独立 artifact origin，runner 必须通过 `/kapi/aicc/artifact/open` 下载并验证非空内容，同时 Mock 会拒绝泄漏到跨域下载请求中的 Provider Authorization。独立 artifact origin 默认监听 Provider Mock 端口的下一个端口，单独启动 Mock 时可用 `--artifact-port` 覆盖。配置变更需要环境变量 `AICC_T15_ALLOW_CONFIG_MUTATION=true` 与命令行 `--allow-config-mutation` 同时授权。Runner 创建带 `run_id` 的临时 Provider instance，并在正常结束或异常退出时调用 `provider.delete`，等待运行时 inventory 中该实例消失，再重置 Mock。它顺序执行单元，固定全局和 Provider 并发为 1，并用 `--provider-min-interval-ms` 控制同 Provider 请求间隔。按 Provider 回归使用 `--provider <driver>`；目标重测可以重复传 `--case <case_id>`，未知或超出 Provider 范围的 case 会使执行失败。
 
-T1 的 `t1.config.cloud_update_dynamic_catalog` 通过 NDN 连续发布两个完整 cloud revision：修改已有 Model Driver 的逻辑挂载、删除并恢复已有模型项，并动态增加 Provider Rules 和 Known Provider 文件；断言 cache 原子提交、全局 metadata sequence 收敛、动态 Provider 路由和真实 Mock 访问。T1.5 的 `t1.5.openai.openai.responses.v1.llm.cloud-update` 覆盖云端 Provider Rules 更新，并从真实 Adapter 的捕获请求确认 `service_tier` 已生效。两者都在结束时发布更高 revision 的 tombstone、禁用更新并恢复原始 system-config。
+T1 的配置订阅用例都经过 `metadata_feed.check_now`，每一步断言 `CheckReport` 里这个地址的结果、`metadata_feed.status`（地址和发布者的来源、已接受快照的 `iat`）、`metadata_items.list`（每项的来源和被遮住的候选）以及收敛（每个可路由 Provider 的 `metadata_applied_seq` 等于 `generation`）。发布者的 DID 带 `run_id`，所以每轮都是新的发布者，不受上一轮高水位影响。用例共用一次准备：第一个被选中的用例启动静态服务、登记测试发布者（信用 200，高于默认官方发布者的 100）和地址、发布并接受 v1；准备失败时其余用例记为 skipped。
 
-NDN fixture 默认使用 `/opt/buckyos`；临时 devtest root 可通过 `AICC_NDN_GATEWAY_BINARY`、`AICC_NDN_NAMED_STORE_CONFIG`、`AICC_NDN_GATEWAY_CONTROL_URL`、`AICC_NDN_SYSTEM_ROOT` 和 `AICC_CLOUD_CACHE_ROOT` 覆盖。T1 也可在 TOML `[fixtures]` 中配置对应的小写字段。fixture 使用当前 cyfs-gateway 文档定义的 `cyfs-dir` process chain 语义路径绑定，因此运行环境的 gateway binary 必须包含该契约。
+| case | 覆盖 |
+| --- | --- |
+| `t1.config.config_feed.accept_and_route` | v1 修改已有 Model Driver 的逻辑挂载并删除一个模型、同步修改 SN Provider Rules，新增只在订阅里存在的 Provider Rules + Known Provider；在新 profile 上建 Provider 实例，路由到新挂载并真实访问 Mock；再发布 v2（换挂载、恢复模型、改 Known Provider 名称）重复断言。`provider.catalog` 的 `generation` 等于 metadata `generation`；取快照和对象的请求不带凭据 |
+| `t1.config.config_feed.mirror_unchanged` | 同一份签名文件夹从第二个地址取到：两个地址都是 `unchanged`，`generation` 不变 |
+| `t1.config.config_feed.reject_tampered_and_replayed` | 新快照里一个配置项被改过（ObjId 与内容不符）被拒；把旧的 `snapshot.jwt` 放回去被当作 rollback 拒收；生效配置和发布者高水位都不变 |
+| `t1.config.config_feed.reject_untrusted_publisher` | 不在信用表里的发布者（kid 找不到）和信用为 -1 的发布者签的快照都被拒，生效配置不变 |
+| `t1.config.config_feed.trust_order` | 第二个测试发布者信用 150，其更新的项被信用 200 的测试发布者遮住（`lower_trust`）。把后者的信用设成 -1 后，下一次拉取选中前者的项（`not_trusted`）。恢复信用后再换回来 |
+| `t1.config.config_feed.republish_rollback` | 用旧内容重新 `lock` / `build` / `sign` 发布：拿到新的 `iat`，旧内容重新生效 |
+| `t1.config.config_feed.local_override_shadows` | system-config `services/aicc/driver_metadata` 覆盖 `model_driver/openai`：生效项来源是 `local/system_config`，被遮住的候选里有测试发布者（`local_override`）；删掉覆盖后发布的项回来 |
+
+结束时从信用表里去掉测试发布者并再 `check_now` 一次：它们缓存的快照不再参与合成，按原来的订阅和预装版本重新合成，断言没有任何项仍来自测试发布者；清理失败记为 `t1.cleanup.config_feed`。T1.5 的 `t1.5.openai.openai.responses.v1.llm.config-feed` 用同样的方式发布 OpenAI Provider Rules（`gpt-5.6` 下发 `service_tier=default`），确认它来自测试发布者后从真实 Adapter 的捕获请求检查 `service_tier`，用例结束就撤掉发布者并等收敛。
+
+发布者和地址默认写进 AICC 节点的本机测试文件 `$BUCKYOS_ROOT/etc/config_feed/local.json`（只在这个节点生效，不需要 Control Panel 会话；文件里原有的条目保留，结束时恢复原始字节，原来没有就删掉）。`[fixtures].config_feed_settings = "control_panel"`（T1.5 用 `AICC_CONFIG_FEED_SETTINGS=control_panel`）改为经 Control Panel 的 `config_feed.publishers.set` / `config_feed.sources.set` 写 `system/publisher_trust`、`system/config_feed/sources`，每次带上读到的 `version`，结束时写回原来的文档；这条路径需要管理员的 Control Panel 登录。AICC 取的是 `http://<config_feed_public_host>:<端口>/<名字>`：AICC 与 runner 不在同一主机时，把 `config_feed_bind_host` 设成 `0.0.0.0`、`config_feed_public_host` 设成 AICC 能访问的地址（T1.5 用 `AICC_CONFIG_FEED_BIND_HOST`、`AICC_CONFIG_FEED_PUBLIC_HOST`）。`config-feed` 默认用 `cargo run -p config_feed --bin config-feed` 在 `src/` 下运行，已有构建好的二进制时用 `config_feed_bin` / `AICC_CONFIG_FEED_BIN` 指定。
+
+Metadata 按 `(kind, id)` 整份选择；本地两层（system-config 1000、本地目录 900）永远在订阅之上。用例会按发布项的身份隔离这两层的覆盖：本地文件按内容身份识别并重命名为同目录隐藏备份，system-config 的 `services/aicc/driver_metadata` 中移除对应整份文档，保留其他文档；之后 `service.reload_settings`。清理时恢复本地原文件及 system-config 原始字符串并再次刷新；准备阶段失败同样回滚。执行用户需要能读写 `$BUCKYOS_ROOT/etc/config_feed/` 和 `$BUCKYOS_ROOT/etc/aicc/driver_metadata/local` 的相关目录；路径由 `[fixtures].system_root` / `AICC_SYSTEM_ROOT` 定位（默认 `/opt/buckyos`）。发布的配置项都是仓库 `src/frame/aicc/driver_metadata/` 文件的整份拷贝或改写，所以被测 AICC 要用同一棵源码树构建。
+
+`pnpm run acceptance:self-test` 离线覆盖这些部件；设置 `AICC_ACCEPTANCE_CONFIG_FEED_CLI=1` 时还会真正运行 `config-feed`，生成、签名、校验一个发布文件夹并经静态服务读回，以及确认被篡改的文件夹 `verify` 不过。
 
 T1.5 与其它层共用 `schema_version=1` 的 acceptance report，输出到 `<report-dir>/<run-id>/`，包含 `summary.json`、Markdown 摘要、逐 case evidence 和零费用 finance 文件；即使初始化失败，也会记录 runner failure、未执行 manifest 单元和 cleanup 结果。
+
+Gemini 部分按 2026-11-28 核对的官方文档同步到当前协议客户端：
+
+- `gemini.interactions.v1beta` 的 `generation_config.thinking_level_values_by_model` 按 [thinking 文档](https://ai.google.dev/gemini-api/docs/thinking#thinking-levels) 的表逐模型列出允许档位，命中时整份替换 `thinking_level_values`：`gemini-4-neon`、`gemini-4-hydrogen` 是 low/medium/high/xhigh，Gemini 4 Carbon/Argon、3.8 Flash、3.1 Pro 和 2.5 系列是 low/medium/high（都不接受 minimal）。
+- Mock 按 Interactions `Content` 联合类型校验 `user_input` / `model_output` 的 content 和 `function_result` 的 result：媒体块的 `type` 必须是 MIME 对应的 image / audio / video / document，字段只能是官方定义的那些（没有 `display_name`），audio 可以带正整数的 `sample_rate`、`channels`。
+- Interactions 的错误形态是 `{error:{code:"snake_case",message}}`（[API errors](https://ai.google.dev/gemini-api/docs/api-errors)），用 `google-gemini-interactions` 这组错误 fixture；`embedContent` / `batchEmbedContents` 属于 `gemini-generate-content`，仍是 Google RPC 形态（`google-gemini`）。
+- 自定义 Gemini 实例只能用 `gemini-generate-content`（`custom_protocol_adapter_id`），自定义用例只从这个客户端的合同派生；`models.generateContent` 的 LLM 合同还没有写，自定义 Gemini 目前只覆盖向量。
 
 T1.5 契约的 endpoint、header、body、response、stream event、异步状态和错误形态只允许依据 Provider 官方 API 文档、官方 schema/SDK 协议定义和官方错误文档更新。AICC 设计文档只用于确定 typed method、adapter/operation 边界、稳定错误码和 Provider instance 配置，不用于生成 Provider wire 期望。官方资料不明确的协议点不得从 AICC 实现、metadata、日志或旧 Mock 猜测。成功用例同时检查 Provider 响应被映射成对应 canonical typed 输出、usage 和异步 operation 归因；错误用例检查 `provider_start_failed`、Provider 原始错误码摘要和 canonical `retriable`。
 
@@ -107,6 +130,8 @@ T1 会临时写入带 `run_id` 的 Mock Provider instance，并在 `finally` 中
 T2 会为 OpenAI、Claude、Google Gemini、Fal、MiniMax、OpenRouter、Kimi、GLM、DeepSeek、Doubao、Qwen、TypeSafe 和 SN 生成全部 active 基础物理模型的最小 `ProviderInstance × model × API-Type` 矩阵；是否实际执行由 `--provider`、凭据和真实调用开关共同决定。可用报告中的 `targeted_retest_command`，或重复传入 `--case <case_id>`，只重跑失败单元。没有账号或明确禁止执行的 Provider 仍保留基线和用例，但不应开启真实调用。
 
 普通 `chat.completions.create` 用例显式关闭 AICC 默认附加的 `web_search`，避免把基础聊天错误地限定为必须支持联网搜索；联网搜索作为独立 capability 分支验证。Provider 凭据临时写入后，runner 会等待 system-config 与 AICC runtime settings 收敛，再验证 settings 字节恢复、运行时 inventory、Named Data 和消息资源清理。
+
+T2 的 Named Data 读取默认使用 NDM Proxy。运行环境只提供原生 NDN GET 时，可在 TOML `[fixtures]` 设置 `named_data_read_mode = "ndn"`；runner 使用现有 `cyfs-dir` 服务和测试期 Gateway 路由读取制品，并在结束时移除路由（默认 `/opt/buckyos`，临时 devtest root 可用 `AICC_NDN_GATEWAY_BINARY`、`AICC_NDN_NAMED_STORE_CONFIG`、`AICC_NDN_GATEWAY_CONTROL_URL`、`AICC_NDN_SYSTEM_ROOT` 或 `[fixtures]` 的同名小写字段覆盖）。此选项不改变 Provider 请求，也不补齐 NDM Proxy 删除接口；无法清理的对象仍会如实报告。 临时路由安装后，Gateway 的旧 HTTP 长连接可能仍使用旧路由并返回 403；本地测试可把 `[fixtures].ndn_public_gateway_url` 设置为 `http://localhost:3180`，与 RPC 的 `http://127.0.0.1:3180` 使用不同连接池。该配置仍经过同一个 Gateway，不修改 NDN 实现。
 
 T2 在提供用户名和密码时会提前续期 Gateway 登录，并在服务明确返回 token 过期时重新登录后重发同一请求，保留原 idempotency key；Provider 协议或推理错误不会触发此重发。RPC、任务查询和 NDN 下载使用同一份更新后的登录凭据。仅提供 session token 时无法自动重新登录，应确保其有效期覆盖整轮测试。计划调用数和费用包含按模型/源 API 去重的生成物前置调用。
 
@@ -138,12 +163,16 @@ node --experimental-strip-types acceptance/run_openrouter_decision_smoke.ts --co
 
 第一条只刷新、预览和解析路由；第二条须遵守 E2E skill 的本次 T2 授权，最多一次
 Provider attempt、60 秒、USD 0.01。它临时将已有实例的 timeout 设为 60 秒，并锁定
-实例、预算、禁止 fallback/failover；结束通过既有 settings transaction 恢复。
+实例和预算，请求带 `policy.no_fallback`；结束通过既有 settings transaction 恢复。
 凭据读取忽略的 TOML `[auth]`，结果写入忽略的 `reports/openrouter-jev-smoke.json`。
 DV 自签名证书需按本地测试证书配置运行环境，不改变生产 HTTP transport。
 
-SN 真实测试需要区分账户权限：OpenAI 模型使用设备身份动态登录的 `sn-ai-provider-main`；受限测试 key 使用独立实例。不得把测试 key 注入动态登录实例。两类凭据分别读取各自的官方模型目录并形成 T2 矩阵；动态登录实例的目录 token 只用于目录校验，真实推理由 AICC 自行登录。
+SN 真实测试按凭据权限分别建立实例：`GLOBAL_OPEN` 与 `US_FULL` 各自读取官方模型目录并形成 T2 矩阵，只在临时测试实例注入对应 key，不修改设备身份动态登录的 `sn-ai-provider-main`。Realtime 仅提供 WebSocket 推理，仍按 `unsupported_canonical_protocol` 排除；旧的 OCR、图片和 Wan 禁用标记不能沿用，必须与当前官方依据及对应 T1.5/T2 用例一起复核。相同物理模型的 Pro/吞吐别名在 T1.5 验证参数，在 T2 按能力基线去重。
 
 Native task 的 TaskMgr 暂时进度上报失败由执行器保持原远端任务继续轮询，不能重新提交模型任务；故障注入单测覆盖可重试及不可重试路径。
+
+T1.5 的 `async_poll_timeout` 验证 runner 等待期限届满时任务仍在运行，并且至少已经发出一次合法的 Provider poll；它不把 runner 等待超时当作 AICC 的失败终态。等待窗口为 15 秒，覆盖 Qwen 默认 5 秒首次轮询及后续轮询。该 case 结束后先删除本轮临时 Provider 并等待旧任务终止，再切换 Mock 场景和重建实例，避免未结束任务读到后续 case 的响应。AICC 自身轮询截止时间的终态、结算和输入释放由执行器单测验证。
+
+跨 Provider 资源回归可在源协议契约声明 `cross_provider_target`，显式指定目标 Provider、contract 和 API。SN 图片源使用已启用的 `gpt-image-2`，向 OpenAI 图片编辑传递稳定资源引用；图片 API 未声明供应商制品 ID 时，不伪造 ID 复用断言。跨渠道用例同时检查源端和目标端的禁用策略，已禁用的 Wan 视频组合继续按策略跳过。
 
 定向验证某个物理模型的所有预设时，可用 `--model <provider-model-id>` 隔离库存；它要求同时指定一个 `--provider` 和明确的 `--case`。Runner 保留选中模型的官方预设契约，并通过临时实例规则排除其他模型，防止其他模型掩盖缺口或阻塞无关的定向回归。未知模型和未知 case 仍会失败。默认参数用途的网关回归以 `server_default_mode` 标记，验证高级配置回读、模型/预设发现、基础模型准入和最终请求不注入思考档位。

@@ -204,6 +204,12 @@ impl RuntimeProviderExecutionPort {
         mentions_media_ref && mentions_invalid_ref
     }
 
+    /// The Provider refused the credential before it reported any usage: a
+    /// billed attempt is never repeated.
+    fn is_credential_rejection(error: &ProtocolError) -> bool {
+        error.kind == ProtocolErrorKind::Authentication && error.usage.is_none()
+    }
+
     fn has_passthrough_url(call: &ResolvedProviderCall) -> bool {
         call.resource_requirements.iter().any(|requirement| {
             matches!(requirement.resource, buckyos_api::ResourceRef::Url { .. })
@@ -515,6 +521,39 @@ impl RuntimeProviderExecutionPort {
         Ok(retry)
     }
 
+    /// The bytes of an artifact one of the caller's own calls produced
+    /// (`artifact/open` by `obj_id`); another caller's object is "not found".
+    pub(crate) async fn open_artifact_object(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+        obj_id: &str,
+    ) -> Result<crate::protocol::ArtifactUrlReader, AiccError> {
+        let not_found = || AiccError::new(AiccErrorCode::ResourceInvalid, "the artifact was not found");
+        let owner = self.storage.artifact_owner(obj_id).await.map_err(|_| {
+            AiccError::new(AiccErrorCode::InternalError, "artifact owner lookup failed")
+        })?;
+        if owner.as_ref().map(|(tenant, user)| (tenant.as_str(), user.as_str())) != Some((tenant_id, user_id)) {
+            return Err(not_found());
+        }
+        let object = ndn_lib::ObjId::new(obj_id).map_err(|_| not_found())?;
+        let stored = self
+            .resource_store
+            .inspect(&object)
+            .await
+            .map_err(|_| not_found())?;
+        let bytes = self
+            .resource_store
+            .read(&object, ResourceLimits::default().max_single_bytes)
+            .await
+            .map_err(|error| AiccError::new(AiccErrorCode::ResourceInvalid, error.to_string()))?;
+        Ok(crate::protocol::ArtifactUrlReader {
+            content_type: stored.mime().map(str::to_owned),
+            content_length: Some(bytes.len() as u64),
+            body: Box::pin(futures_util::stream::once(async move { Ok(Bytes::from(bytes)) })),
+        })
+    }
+
     pub(crate) async fn open_artifact_url_reader(
         &self,
         tenant_id: &str,
@@ -567,10 +606,14 @@ impl RuntimeProviderExecutionPort {
                     "artifact ProviderInstance is unavailable",
                 )
             })?;
-        if provider.config.protocol_adapter_id != source.protocol_adapter_id {
+        if !provider
+            .profile
+            .protocol_clients()
+            .contains(&source.protocol_adapter_id)
+        {
             return Err(AiccError::new(
                 AiccErrorCode::ProviderError,
-                "artifact ProviderInstance Adapter has changed",
+                "artifact ProviderInstance no longer uses the Adapter that produced it",
             ));
         }
         let artifact_origin = reqwest::Url::parse(url)
@@ -584,7 +627,7 @@ impl RuntimeProviderExecutionPort {
             })
             .unwrap_or_else(|| "<invalid>".to_owned());
         let mut reader = provider
-            .open_artifact_url_reader(self.codecs.as_ref(), url)
+            .open_artifact_url_reader(self.codecs.as_ref(), &source.protocol_adapter_id, url)
             .await
             .map_err(|error| {
                 log::warn!(
@@ -846,12 +889,15 @@ impl RuntimeProviderExecutionPort {
                     ArtifactSpec {
                         name,
                         mime: mime.clone(),
-                        attributes: Map::new(),
+                        attributes: crate::resource::audio_format_attributes(
+                            previous_metadata.as_ref(),
+                        ),
                         embedding: None,
                     },
                 )
                 .await
-                .map_err(|_| {
+                .map_err(|error| {
+                    log::warn!("inline artifact write failed: {error}");
                     ProtocolError::invalid_configuration("inline artifact write failed")
                 })?;
             let buckyos_api::ResourceRef::NamedObject { obj_id } = &artifact.resource else {
@@ -868,8 +914,16 @@ impl RuntimeProviderExecutionPort {
                     now_ms() as i64,
                 )
                 .await
-                .map_err(|_| {
-                    ProtocolError::invalid_configuration("inline artifact ownership write failed")
+                .map_err(|error| {
+                    log::error!("inline artifact ownership registration failed: obj_id={obj_id} error={error}");
+                    ProtocolError::new(
+                        if error.is_retryable() {
+                            ProtocolErrorKind::Transport
+                        } else {
+                            ProtocolErrorKind::InvalidConfiguration
+                        },
+                        "inline artifact ownership write failed",
+                    )
                 })?;
             replace_resource_ref_value(&mut output.value, &old_resource, &artifact.resource)?;
             if artifact.mime.is_none() {
@@ -909,7 +963,8 @@ impl RuntimeProviderExecutionPort {
                     },
                 )
                 .await
-                .map_err(|_| {
+                .map_err(|error| {
+                    log::warn!("inline artifact write failed: {error}");
                     ProtocolError::invalid_configuration("inline artifact write failed")
                 })?;
             let buckyos_api::ResourceRef::NamedObject { obj_id } = &artifact.resource else {
@@ -926,8 +981,16 @@ impl RuntimeProviderExecutionPort {
                     now_ms() as i64,
                 )
                 .await
-                .map_err(|_| {
-                    ProtocolError::invalid_configuration("inline artifact ownership write failed")
+                .map_err(|error| {
+                    log::error!("inline artifact ownership registration failed: obj_id={obj_id} error={error}");
+                    ProtocolError::new(
+                        if error.is_retryable() {
+                            ProtocolErrorKind::Transport
+                        } else {
+                            ProtocolErrorKind::InvalidConfiguration
+                        },
+                        "inline artifact ownership write failed",
+                    )
                 })?;
             replace_resource_ref_value(&mut output.value, &resource, &artifact.resource)?;
             append_materialized_artifact_metadata(&mut output.value, &artifact);
@@ -1075,26 +1138,26 @@ impl RuntimeProviderExecutionPort {
         let resume = binding
             .resume
             .as_ref()
-            .ok_or(NativeTaskResumeError::CredentialUnavailable)?;
+            .ok_or(NativeTaskResumeError::ResumeContextUnavailable)?;
         let snapshot = self.runtime.capture().await;
         let provider = snapshot
             .providers
             .get(&binding.provider_instance_name)
-            .ok_or(NativeTaskResumeError::CredentialUnavailable)?;
+            .ok_or(NativeTaskResumeError::ProviderInstanceMissing)?;
         let credential = match &resume.credential {
             Some(expected) => {
                 let reference = &provider.config.credential.reference;
                 if reference != &expected.reference
                     || credential_fingerprint(reference) != expected.fingerprint
                 {
-                    return Err(NativeTaskResumeError::CredentialUnavailable);
+                    return Err(NativeTaskResumeError::CredentialChanged);
                 }
                 let resolved = provider
-                    .resolve_credential()
+                    .resolve_client_credential(&binding.protocol_adapter_id)
                     .await
-                    .map_err(|_| NativeTaskResumeError::CredentialUnavailable)?;
+                    .map_err(|_| NativeTaskResumeError::CredentialUnresolved)?;
                 if resume_credential_kind(resolved.audit().kind) != expected.kind {
-                    return Err(NativeTaskResumeError::CredentialUnavailable);
+                    return Err(NativeTaskResumeError::CredentialChanged);
                 }
                 Some(resolved)
             }
@@ -1102,23 +1165,18 @@ impl RuntimeProviderExecutionPort {
         };
         let request_timeout = Duration::from_millis(resume.request_timeout_ms);
         let max_request_bytes = usize::try_from(resume.max_request_bytes)
-            .map_err(|_| NativeTaskResumeError::CredentialUnavailable)?;
+            .map_err(|_| NativeTaskResumeError::ResumeContextUnavailable)?;
         let max_response_bytes = usize::try_from(resume.max_response_bytes)
-            .map_err(|_| NativeTaskResumeError::CredentialUnavailable)?;
-        let model = provider
-            .inventory
-            .models
-            .iter()
-            .find(|model| model.provider_model_id == binding.provider_model_id)
-            .ok_or(NativeTaskResumeError::CredentialUnavailable)?;
+            .map_err(|_| NativeTaskResumeError::ResumeContextUnavailable)?;
         Ok((
             CodecContext {
+                state_namespace: provider.profile.state_namespace.clone(),
                 base_url: resume.base_url.clone(),
                 state_coordinate: buckyos_api::ProviderStateCoordinate {
                     provider_profile_id: provider.profile.provider_profile_id.clone(),
                     adapter_type: binding.protocol_adapter_id.clone(),
-                    origin_provider: model.model_driver_id.clone(),
-                    origin_model: model.origin_model_id.clone(),
+                    origin_provider: binding.origin_provider.clone(),
+                    origin_model: binding.origin_model.clone(),
                 },
                 credential,
                 resources: BTreeMap::new(),
@@ -1180,8 +1238,14 @@ impl RuntimeProviderExecutionPort {
             .await
             .map_err(NativeTaskResumeError::Protocol)?;
         if let NativeTaskOutput::Result(result) = &mut output {
-            crate::protocol::bind_provider_state_source(
+            crate::protocol::finish_provider_state(
                 &mut result.value,
+                crate::protocol::StateNamespaceRename::for_call(
+                    &self.codecs,
+                    &binding.protocol_adapter_id,
+                    &context,
+                )
+                .as_ref(),
                 &context.state_coordinate,
             );
         }
@@ -1239,7 +1303,7 @@ impl RuntimeProviderExecutionPort {
         let access = binding
             .resume
             .as_ref()
-            .ok_or(NativeTaskResumeError::CredentialUnavailable)?
+            .ok_or(NativeTaskResumeError::ResumeContextUnavailable)?
             .resource_access_context
             .clone();
         self.materialize_url_fallback(&requirements, &access, &mut context, &fallback.target)
@@ -1288,7 +1352,7 @@ impl RuntimeProviderExecutionPort {
         let mut resume = binding
             .resume
             .clone()
-            .ok_or(NativeTaskResumeError::CredentialUnavailable)?;
+            .ok_or(NativeTaskResumeError::ResumeContextUnavailable)?;
         resume.url_fallback = None;
         Ok((handle, resume))
     }
@@ -1371,8 +1435,14 @@ impl RuntimeProviderExecutionPort {
                             .map_err(ProviderStartFailure::after_accept)?;
                             return Ok(ProviderExecution::Immediate(output));
                         }
-                        crate::protocol::bind_provider_state_source(
+                        crate::protocol::finish_provider_state(
                             &mut output.value,
+                            crate::protocol::StateNamespaceRename::for_call(
+                                &self.codecs,
+                                &call.protocol_adapter_id,
+                                &call.context,
+                            )
+                            .as_ref(),
                             &call.context.state_coordinate,
                         );
                         if is_video_api(call.api_type) {
@@ -1436,12 +1506,18 @@ impl RuntimeProviderExecutionPort {
                     .await
                     .map_err(ProviderStartFailure::after_accept)?;
                 let source = call.context.state_coordinate.clone();
+                let rename = crate::protocol::StateNamespaceRename::for_call(
+                    &self.codecs,
+                    &call.protocol_adapter_id,
+                    &call.context,
+                );
                 let storage = self.storage.clone();
                 let provider_instance_name = call.provider_instance_name.clone();
                 let protocol_adapter_id = call.protocol_adapter_id.clone();
                 let resource_context = call.resource_access_context.clone();
                 let events = stream.events.then(move |event| {
                     let source = source.clone();
+                    let rename = rename.clone();
                     let storage = storage.clone();
                     let provider_instance_name = provider_instance_name.clone();
                     let protocol_adapter_id = protocol_adapter_id.clone();
@@ -1450,11 +1526,16 @@ impl RuntimeProviderExecutionPort {
                         let mut event = event?;
                         match &mut event {
                             ProtocolEvent::Delta(value) | ProtocolEvent::Progress(value) => {
-                                crate::protocol::bind_provider_state_source(value, &source);
+                                crate::protocol::finish_provider_state(
+                                    value,
+                                    rename.as_ref(),
+                                    &source,
+                                );
                             }
                             ProtocolEvent::Final(output) => {
-                                crate::protocol::bind_provider_state_source(
+                                crate::protocol::finish_provider_state(
                                     &mut output.value,
+                                    rename.as_ref(),
                                     &source,
                                 );
                             }
@@ -1694,6 +1775,40 @@ impl ProviderExecutionPort for RuntimeProviderExecutionPort {
                 Err(error) => result = Err(ProviderStartFailure::before_accept(error, false)),
             }
         }
+        if result
+            .as_ref()
+            .err()
+            .is_some_and(|failure| Self::is_credential_rejection(&failure.error))
+        {
+            // The Provider refused the session: a dynamic login (SN, another
+            // AICC's cross-Zone login, §4.14) signs in again and the same
+            // Provider and model are called once more with the new credential;
+            // a static API Key would only be refused again.
+            let snapshot = self.runtime.capture().await;
+            if let Some(provider) = snapshot.providers.get(&call.provider_instance_name) {
+                if provider.credential_rejected().await {
+                    match provider
+                        .resolve_client_credential(&attempted_call.protocol_adapter_id)
+                        .await
+                    {
+                        Ok(credential) => {
+                            log::warn!(
+                                "Provider refused the dynamic login; signing in again once: provider={} model={}",
+                                call.provider_instance_name,
+                                call.exact_model
+                            );
+                            attempted_call.context.credential = Some(credential);
+                            result = self.start_once(&attempted_call, &cancellation).await;
+                        }
+                        Err(error) => log::warn!(
+                            "Provider refused the dynamic login and signing in again failed: provider={} error={}",
+                            call.provider_instance_name,
+                            error
+                        ),
+                    }
+                }
+            }
+        }
         let result = match result {
             Ok(ProviderExecution::Stream(stream)) => {
                 // Providers may fetch URL-backed input after the response stream
@@ -1863,12 +1978,12 @@ impl ProviderExecutionPort for RuntimeProviderExecutionPort {
                                 &binding
                                     .resume
                                     .as_ref()
-                                    .ok_or(NativeTaskResumeError::CredentialUnavailable)?
+                                    .ok_or(NativeTaskResumeError::ResumeContextUnavailable)?
                                     .resource_access_context,
                                 output,
                             )
                             .await
-                            .map_err(NativeTaskResumeError::Protocol)?;
+                            .map_err(NativeTaskResumeError::ResultMaterialization)?;
                         let mut output = output;
                         Self::remember_provider_artifacts(
                             self.storage.as_ref(),
@@ -1878,7 +1993,7 @@ impl ProviderExecutionPort for RuntimeProviderExecutionPort {
                             &binding
                                 .resume
                                 .as_ref()
-                                .ok_or(NativeTaskResumeError::CredentialUnavailable)?
+                                .ok_or(NativeTaskResumeError::ResumeContextUnavailable)?
                                 .resource_access_context,
                             &mut output,
                         )
@@ -2014,30 +2129,39 @@ fn merge_native_result_usage(
     status_usage: Option<buckyos_api::AiUsage>,
     fallback_video_seconds: Option<f64>,
 ) {
-    let reported_cost = status_usage.as_ref().and_then(|usage| usage.reported_cost);
-    let settled_cost = status_usage.as_ref().and_then(|usage| usage.cost.clone());
-    let video_seconds = status_usage
-        .and_then(|usage| usage.video_seconds)
-        .or(fallback_video_seconds);
-    if reported_cost.is_none() && settled_cost.is_none() && video_seconds.is_none() {
+    let mut status = status_usage.unwrap_or_default();
+    status.video_seconds = status.video_seconds.or(fallback_video_seconds);
+    if status == buckyos_api::AiUsage::default() {
         return;
     }
     let usage = output.usage.get_or_insert_with(Default::default);
-    if usage.reported_cost.is_none() {
-        usage.reported_cost = reported_cost;
+    macro_rules! fill {
+        ($($field:ident),*) => {
+            let buckyos_api::AiUsage { $($field),* } = status;
+            $(if usage.$field.is_none() {
+                usage.$field = $field;
+            })*
+        };
     }
-    if usage.cost.is_none() {
-        usage.cost = settled_cost;
-    }
-    if usage.video_seconds.is_none() {
-        usage.video_seconds = video_seconds;
-    }
+    fill!(input_tokens, output_tokens, total_tokens, cache_read_input_tokens,
+        cache_write_input_tokens, cache_write_1h_input_tokens, reasoning_tokens,
+        audio_input_tokens, image_input_tokens, video_input_tokens, audio_output_tokens,
+        image_output_tokens, video_output_tokens, image_units, audio_seconds, video_seconds,
+        reference_images, request_units, characters, compute_seconds, megapixels,
+        reported_cost, cost);
 }
 
 fn merge_continuation_usage(target: &mut buckyos_api::AiUsage, source: buckyos_api::AiUsage) -> Result<(), ProtocolError> {
+    let buckyos_api::AiUsage {
+        input_tokens, output_tokens, total_tokens, cache_read_input_tokens,
+        cache_write_input_tokens, cache_write_1h_input_tokens, reasoning_tokens,
+        audio_input_tokens, image_input_tokens, video_input_tokens, audio_output_tokens,
+        image_output_tokens, video_output_tokens, image_units, reference_images, request_units,
+        characters, audio_seconds, video_seconds, compute_seconds, megapixels, reported_cost, cost,
+    } = source;
     macro_rules! add {
         ($($field:ident),*) => {$(
-            target.$field = match (target.$field, source.$field) {
+            target.$field = match (target.$field, $field) {
                 (None, None) => None,
                 (left, right) => Some(left.unwrap_or(0).checked_add(right.unwrap_or(0))
                     .ok_or_else(|| ProtocolError::invalid_response("continuation usage overflow"))?),
@@ -2046,19 +2170,20 @@ fn merge_continuation_usage(target: &mut buckyos_api::AiUsage, source: buckyos_a
     }
     add!(input_tokens, output_tokens, total_tokens, cache_read_input_tokens,
         cache_write_input_tokens, cache_write_1h_input_tokens, reasoning_tokens,
-        audio_input_tokens, image_input_tokens, audio_output_tokens, image_output_tokens,
-        image_units, request_units, characters);
+        audio_input_tokens, image_input_tokens, video_input_tokens, audio_output_tokens,
+        image_output_tokens, video_output_tokens, image_units, reference_images, request_units,
+        characters);
     macro_rules! add_float {
         ($($field:ident),*) => {$(
-            if source.$field.is_some() {
-                let sum = target.$field.unwrap_or(0.0) + source.$field.unwrap_or(0.0);
+            if let Some(value) = $field {
+                let sum = target.$field.unwrap_or(0.0) + value;
                 if !sum.is_finite() { return Err(ProtocolError::invalid_response("continuation usage overflow")); }
                 target.$field = Some(sum);
             }
         )*};
     }
-    add_float!(audio_seconds, video_seconds, reported_cost);
-    if let Some(cost) = source.cost {
+    add_float!(audio_seconds, video_seconds, compute_seconds, megapixels, reported_cost);
+    if let Some(cost) = cost {
         if let Some(target_cost) = target.cost.as_mut() {
             if target_cost.currency != cost.currency {
                 return Err(ProtocolError::invalid_response("continuation usage currency mismatch"));
@@ -2071,7 +2196,9 @@ fn merge_continuation_usage(target: &mut buckyos_api::AiUsage, source: buckyos_a
 }
 
 fn health_failure_kind(error: &ProtocolError) -> HealthFailureKind {
-    if error.is_account_exhausted() {
+    if error.is_balance_exhausted() {
+        HealthFailureKind::BalanceExhausted
+    } else if error.is_account_exhausted() {
         HealthFailureKind::Permanent
     } else if error.is_model_unavailable() {
         HealthFailureKind::ModelUnavailable
@@ -2099,244 +2226,8 @@ fn credential_fingerprint(reference: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_result_usage_keeps_result_values_and_fills_status_settlement() {
-        let mut output = ProtocolOutput {
-            value: Value::Null,
-            usage: Some(buckyos_api::AiUsage {
-                request_units: Some(1),
-                ..Default::default()
-            }),
-            artifacts: Vec::new(),
-        };
-        merge_native_result_usage(
-            &mut output,
-            Some(buckyos_api::AiUsage {
-                reported_cost: Some(0.5),
-                cost: Some(buckyos_api::AiCost::new(0.5, "USD")),
-                video_seconds: Some(8.0),
-                ..Default::default()
-            }),
-            Some(10.0),
-        );
-        let usage = output.usage.as_ref().unwrap();
-        assert_eq!(usage.request_units, Some(1));
-        assert_eq!(usage.reported_cost, Some(0.5));
-        assert_eq!(usage.cost, Some(buckyos_api::AiCost::new(0.5, "USD")));
-        assert_eq!(usage.video_seconds, Some(8.0));
-
-        let mut existing = ProtocolOutput {
-            value: Value::Null,
-            usage: Some(buckyos_api::AiUsage {
-                reported_cost: Some(0.25),
-                cost: Some(buckyos_api::AiCost::new(0.25, "CNY")),
-                video_seconds: Some(4.0),
-                ..Default::default()
-            }),
-            artifacts: Vec::new(),
-        };
-        merge_native_result_usage(
-            &mut existing,
-            Some(buckyos_api::AiUsage {
-                reported_cost: Some(0.5),
-                cost: Some(buckyos_api::AiCost::new(0.5, "USD")),
-                video_seconds: Some(8.0),
-                ..Default::default()
-            }),
-            None,
-        );
-        let usage = existing.usage.unwrap();
-        assert_eq!(usage.reported_cost, Some(0.25));
-        assert_eq!(usage.cost, Some(buckyos_api::AiCost::new(0.25, "CNY")));
-        assert_eq!(usage.video_seconds, Some(4.0));
-
-        let mut empty = ProtocolOutput {
-            value: Value::Null,
-            usage: None,
-            artifacts: Vec::new(),
-        };
-        merge_native_result_usage(&mut empty, None, None);
-        assert!(empty.usage.is_none());
-    }
-
-    #[test]
-    fn artifact_materialization_does_not_recollect_replaced_value_resource() {
-        let inline = buckyos_api::ResourceRef::Base64 {
-            mime: "audio/mpeg".to_owned(),
-            data_base64: "dGVzdA==".to_owned(),
-        };
-        let named = buckyos_api::ResourceRef::NamedObject {
-            obj_id: ndn_lib::ObjId::new("cyfile:010203").unwrap(),
-        };
-        let mut value = serde_json::to_value(&inline).unwrap();
-
-        replace_resource_ref_value(&mut value, &inline, &named).unwrap();
-
-        let mut remaining = Vec::new();
-        collect_inline_base64_resource_refs(&value, &mut remaining);
-        assert!(remaining.is_empty());
-    }
-
-    #[test]
-    fn decision_result_is_checked_before_success_including_alias_version_drift() {
-        let request = buckyos_api::DecisionEvaluateRequest::new(
-            "jev-latest@test",
-            serde_json::json!({"kind":"url","url":"opaque state"}),
-            vec![buckyos_api::DecisionQuestion::Boolean {
-                id: "q".into(),
-                instructions: serde_json::json!("Test"),
-                criteria: None,
-            }],
-        );
-        let output = |value| ProtocolOutput {
-            value,
-            usage: None,
-            artifacts: Vec::new(),
-        };
-        let valid = serde_json::json!({"model":"jev-1.13.0","answers":[{"id":"q","type":"boolean","probability_true":0.8}]});
-        assert!(RuntimeProviderExecutionPort::validate_decision_output(
-            &request,
-            "jev-1.13.0",
-            output(valid.clone())
-        )
-        .is_ok());
-        assert!(RuntimeProviderExecutionPort::validate_decision_output(
-            &request,
-            "jev-2.0.0",
-            output(valid)
-        )
-        .is_err());
-        for answers in [
-            serde_json::json!([]),
-            serde_json::json!([{"id":"q","type":"boolean","probability_true":1.1}]),
-            serde_json::json!([{"id":"other","type":"boolean","probability_true":0.8}]),
-        ] {
-            assert!(RuntimeProviderExecutionPort::validate_decision_output(
-                &request,
-                "jev-1.13.0",
-                output(serde_json::json!({"answers":answers}))
-            )
-            .is_err());
-        }
-    }
-
-    #[test]
-    fn health_failure_kind_scopes_account_exhaustion_and_model_capability_errors() {
-        let exhausted = ProtocolError::new(
-            ProtocolErrorKind::Transport,
-            "OpenAI 1113: 余额不足或无可用资源包,请充值。",
-        );
-        assert_eq!(
-            health_failure_kind(&exhausted),
-            HealthFailureKind::Permanent
-        );
-
-        let thinking_unsupported = ProtocolError::new(
-            ProtocolErrorKind::Transport,
-            "OpenAI 1210: 该模型始终思考，不支持关闭思考；请使用 low、high 或 max。",
-        );
-        assert_eq!(
-            health_failure_kind(&thinking_unsupported),
-            HealthFailureKind::ModelUnavailable
-        );
-
-        let timeout = ProtocolError::new(ProtocolErrorKind::Timeout, "timed out");
-        assert_eq!(health_failure_kind(&timeout), HealthFailureKind::Transient);
-    }
-
-    #[test]
-    fn artifact_reference_retry_detection_is_narrow() {
-        let expired = ProtocolError::invalid_request("video id expired");
-        assert!(RuntimeProviderExecutionPort::should_retry_without_provider_artifact_id(&expired));
-
-        let missing = ProtocolError::invalid_request("file reference not found");
-        assert!(RuntimeProviderExecutionPort::should_retry_without_provider_artifact_id(&missing));
-
-        let context_length = ProtocolError::invalid_request("context_length_exceeded");
-        assert!(
-            !RuntimeProviderExecutionPort::should_retry_without_provider_artifact_id(
-                &context_length
-            )
-        );
-
-        let auth = ProtocolError::new(ProtocolErrorKind::Authentication, "invalid API key");
-        assert!(!RuntimeProviderExecutionPort::should_retry_without_provider_artifact_id(&auth));
-    }
-
-    #[test]
-    fn url_fallback_requires_an_explicit_resource_rejection() {
-        for error in [
-            ProtocolError::invalid_request("input image URL is inaccessible"),
-            ProtocolError::new(
-                ProtocolErrorKind::ProviderRejected,
-                "failed to download source image",
-            ),
-        ] {
-            assert!(RuntimeProviderExecutionPort::should_retry_url_fallback(
-                &error
-            ));
-        }
-        assert!(!RuntimeProviderExecutionPort::should_retry_url_fallback(
-            &ProtocolError::new(ProtocolErrorKind::Timeout, "image URL timed out")
-        ));
-        assert!(!RuntimeProviderExecutionPort::should_retry_url_fallback(
-            &ProtocolError::new(
-                ProtocolErrorKind::ProviderRejected,
-                "content policy rejected"
-            )
-        ));
-    }
-
-    #[test]
-    fn url_fallback_target_follows_the_protocol_input_form() {
-        let public_url = Some("https://zone.example/ndn".to_owned());
-        assert_eq!(
-            RuntimeProviderExecutionPort::fallback_target_for_input_form(
-                ResourceInputForm::UrlOrBytes,
-                public_url.clone(),
-            ),
-            Some(NativeTaskUrlFallbackTarget::Bytes)
-        );
-        assert_eq!(
-            RuntimeProviderExecutionPort::fallback_target_for_input_form(
-                ResourceInputForm::UrlOnly,
-                public_url.clone(),
-            ),
-            Some(NativeTaskUrlFallbackTarget::PublicNamedObject {
-                base_url: public_url.unwrap(),
-            })
-        );
-        assert_eq!(
-            RuntimeProviderExecutionPort::fallback_target_for_input_form(
-                ResourceInputForm::UrlOnly,
-                None,
-            ),
-            None
-        );
-        assert_eq!(
-            RuntimeProviderExecutionPort::fallback_target_for_input_form(
-                ResourceInputForm::BytesOnly,
-                Some("https://zone.example/ndn".to_owned()),
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn provider_artifact_origin_comparison_ignores_paths_and_default_ports() {
-        assert!(super::inference::same_url_origin(
-            "https://dashscope.aliyuncs.com/api/v1/files/a.png?token=x",
-            "https://dashscope.aliyuncs.com:443/api/v1"
-        ));
-        assert!(!super::inference::same_url_origin(
-            "https://cdn.example.com/a.png?token=x",
-            "https://dashscope.aliyuncs.com/api/v1"
-        ));
-    }
-}
+#[path = "provider_execution_tests.rs"]
+mod tests;
     #[test]
     fn continuation_usage_sums_both_calls_and_rejects_currency_changes() {
         let mut target = buckyos_api::AiUsage {input_tokens:Some(4),output_tokens:Some(3),total_tokens:Some(7),
@@ -2348,4 +2239,60 @@ mod tests {
         assert_eq!(target.cost.as_ref().unwrap().amount, 0.02);
         assert!(merge_continuation_usage(&mut target,buckyos_api::AiUsage {
             cost:Some(buckyos_api::AiCost::new(1.0,"CNY")),..Default::default()}).is_err());
+    }
+
+    #[test]
+    fn continuation_usage_adds_every_media_dimension() {
+        let source = buckyos_api::AiUsage {
+            reference_images: Some(1),
+            video_input_tokens: Some(3),
+            video_output_tokens: Some(5),
+            compute_seconds: Some(0.25),
+            megapixels: Some(2.0),
+            reported_cost: Some(0.5),
+            ..Default::default()
+        };
+        let mut target = buckyos_api::AiUsage::default();
+        merge_continuation_usage(&mut target, source.clone()).unwrap();
+        merge_continuation_usage(&mut target, source).unwrap();
+        assert_eq!(target.reference_images, Some(2));
+        assert_eq!(target.video_input_tokens, Some(6));
+        assert_eq!(target.video_output_tokens, Some(10));
+        assert_eq!(target.compute_seconds, Some(0.5));
+        assert_eq!(target.megapixels, Some(4.0));
+        assert_eq!(target.reported_cost, Some(1.0));
+        assert_eq!(target.input_tokens, None);
+    }
+
+    #[test]
+    fn native_result_usage_fills_every_dimension_the_result_lacks() {
+        let mut output = ProtocolOutput {
+            value: Value::Null,
+            usage: Some(buckyos_api::AiUsage {
+                image_units: Some(1),
+                request_units: Some(1),
+                ..Default::default()
+            }),
+            artifacts: Vec::new(),
+        };
+        merge_native_result_usage(
+            &mut output,
+            Some(buckyos_api::AiUsage {
+                compute_seconds: Some(3.42),
+                megapixels: Some(1.5),
+                audio_seconds: Some(6.9),
+                input_tokens: Some(12),
+                image_units: Some(4),
+                request_units: Some(2),
+                ..Default::default()
+            }),
+            None,
+        );
+        let usage = output.usage.unwrap();
+        assert_eq!(usage.compute_seconds, Some(3.42));
+        assert_eq!(usage.megapixels, Some(1.5));
+        assert_eq!(usage.audio_seconds, Some(6.9));
+        assert_eq!(usage.input_tokens, Some(12));
+        assert_eq!(usage.image_units, Some(1));
+        assert_eq!(usage.request_units, Some(1));
     }

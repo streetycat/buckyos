@@ -44,7 +44,7 @@ async fn a01_work_session_completes_with_tool_call() {
     let last = st.last_run.clone().expect("last run kept");
     assert!(sd.runs().exists(&last), "last run directory kept");
     let rec = sd.runs().record(&last).unwrap();
-    assert!(rec.inflight.is_empty(), "inflight cleared: {:?}", rec.inflight);
+    assert!(sd.runs().in_flight(&last).unwrap().is_none(), "no call left in flight");
     assert!(rec.host_commit_pending.is_none());
     assert_eq!(rec.host.as_ref().unwrap().assembled_by, "libopendan");
     assert!(sd.report().unwrap().contains("hello.txt contains hi"));
@@ -86,8 +86,9 @@ async fn a01_work_session_completes_with_tool_call() {
     assert_eq!(e.status.rev, st.rev);
     assert_eq!(e.status.run_state, RunState::Finished);
     assert!(e.status.last_runner.is_some());
-    // Perception: run digest + task outcome.
-    assert_eq!(agent.perception().last_seq(sd.sid()).await.unwrap(), 2);
+    // No Runtime perception: a finished Work without `ctl perceive` leaves
+    // no perception file.
+    assert!(!agent.layout().perception_file(sd.sid()).exists());
     // binding + session bin prepared.
     let b = sd.binding_opt().unwrap().unwrap();
     assert_eq!(b.runtime_id, "rt-test-native");
@@ -96,6 +97,29 @@ async fn a01_work_session_completes_with_tool_call() {
     let r2 = drive(&sd, &deps, StopWhen::Idle).await;
     assert!(r2.is_finished());
     assert_eq!(llm.count(), 2);
+}
+
+/// The assembled system is final text, never an xllm template: a literal
+/// `{{now}}` (AIWS action config in a skill, say) or `\{{x}}` in the
+/// objective reaches the model as written instead of failing the run.
+#[tokio::test]
+async fn literal_braces_in_system_text_are_not_xllm_templates() {
+    let env = Env::new();
+    let sd = env
+        .create_work(work_spec("set props to `{{now}}`, keep `\\{{x}}` and `{{{y}}}`"))
+        .await;
+    let llm = ScriptedLlm::new(|req, _| {
+        let sys = common::plan::system_of(req);
+        assert!(
+            sys.contains("set props to `{{now}}`, keep `\\{{x}}` and `{{{y}}}`"),
+            "{sys}"
+        );
+        text("done")
+    });
+    let r = drive(&sd, &env.deps(llm.clone()), StopWhen::Finished).await;
+    assert!(r.is_finished(), "{r:?}");
+    assert_eq!(llm.count(), 1);
+    assert_eq!(sd.state().unwrap().outcome, Some(Outcome::Succeeded));
 }
 
 #[tokio::test]
@@ -183,7 +207,7 @@ async fn a02_two_runners_share_one_agent_root_concurrently() {
         let e = agent.sessions().lookup(sd.sid()).await.unwrap().unwrap();
         assert_eq!(e.status.run_state, RunState::Finished);
         assert_eq!(e.status.rev, sd.state().unwrap().rev);
-        assert_eq!(agent.perception().last_seq(sd.sid()).await.unwrap(), 2);
+        assert!(!agent.layout().perception_file(sd.sid()).exists());
     }
     // Both runner identities appear as last runners.
     let runners: std::collections::BTreeSet<String> = futures_join(&agent, &dirs).await;

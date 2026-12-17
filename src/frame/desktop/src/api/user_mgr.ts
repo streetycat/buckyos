@@ -3,7 +3,7 @@ import type { AssignableUserType, ContactProjectionRule, UserType } from './user
 import { isMockRuntime } from '../runtime.ts'
 
 /** Agent and own-profile calls; the mock runtime answers them from an in-browser control panel. */
-async function callControlPanel<T>(
+export async function callControlPanel<T>(
   method: string,
   params: Record<string, unknown>,
   options: RpcCallOptions = {},
@@ -112,6 +112,8 @@ export interface UserInfo {
 export interface UsersListResponse {
   total: number
   users: UserInfo[]
+  /** `system/zone_owner_user_id`; only the owner changes the owner's password. */
+  zone_owner?: string | null
 }
 
 /** Full user detail as returned by `user.get`. */
@@ -172,6 +174,8 @@ export interface UserInviteRecord {
   state: 'pending' | 'accepted' | string
   target_user_id?: string | null
   target_did?: string | null
+  oauth_email?: string | null
+  bind_existing?: boolean
   show_name?: string | null
   default_user_type: UserType | string
   groups?: string[]
@@ -184,6 +188,9 @@ export interface UserInviteResponse {
   expired?: boolean
   zone_did?: string
   zone_host?: string
+  verified_did?: string | null
+  oauth_source?: string | null
+  source_enabled?: boolean
   invite_url?: string
   ok?: boolean
   user_id?: string
@@ -256,48 +263,57 @@ export interface AgentSettings {
   /** After a user task ends, the Agent posts a privacy-free note about it to its HomeStation. */
   auto_share_results?: boolean
   msg_tunnels: AgentMsgTunnelSummary[]
-  /** Execution runtimes beyond the Agent's container, by runtime id (`host` = the owner's desktop). */
+  /** The runtimes assigned to this Agent beyond its container, by runtime id (`host` = the owner's desktop). */
   runtimes?: Record<string, AgentRuntimeSetting>
-  /** The runtime new sessions start in (`container` when none is chosen). */
+  /** The runtime new sessions start in (`container` when none is chosen or the chosen one is off). */
   default_runtime_id?: string
+  /** The default as configured; it stays while that runtime is switched off. */
+  configured_default_runtime_id?: string | null
 }
 
 export type ComputerAccess = 'none' | 'observe' | 'control'
 
-/** What the owner declares a runtime provides: decides which cmd_skills its sessions take. */
-export type RuntimeBaseline = 'standard' | 'extended'
-
+/** Which Agent uses a runtime; what the runtime allows is the runtime's own configuration. */
 export interface AgentRuntimeSetting {
   enabled: boolean
-  computer: ComputerAccess
   target: { kind: 'node'; node_id: string; node_did: string } | { kind: 'executor'; executor_id: string }
-  baseline?: RuntimeBaseline | null
 }
 
-/** One machine the owner's Agents may run on (`agent.runtime_directory`). */
-export interface AgentRuntimeOffer {
+/** A runtime as it declares itself: a node, or a device joined by daemon URL (`exec-<executor_id>`). */
+export interface AgentRuntimeInfo {
   runtime_id: string
   kind: 'node' | 'executor'
   node_id?: string
   node_did?: string
   device_type?: string
+  executor_id?: string | null
   name?: string
-  computer_max: ComputerAccess
+  computer: ComputerAccess
   workdir_roots?: string[]
-  /** The policy exists but the administrator closed it. */
+  read_only?: boolean
+  expires_at_ms?: number | null
+  /** A node that executes as a chosen OS account. */
+  run_as?: boolean
+  /** A node whose policy is closed, or a device that is revoked or expired. */
   closed: boolean
   /** `linux | windows | apple` as the node reports it. */
   os?: string
-  /** The node no longer offers it (the Agent's setting still names it). */
-  withdrawn?: boolean
+}
+
+/** One runtime of the owner's directory as one Agent sees it (`agent.runtime_directory`). */
+export interface AgentRuntimeOffer extends AgentRuntimeInfo {
+  assigned: boolean
   enabled: boolean
-  computer: ComputerAccess
-  baseline: RuntimeBaseline
+  /** The other Agent that has this device switched on. */
+  in_use_by: string | null
+  /** No longer in the directory (the Agent's setting still names it). */
+  withdrawn?: boolean
 }
 
 export interface AgentRuntimeDirectory {
   runtimes: AgentRuntimeOffer[]
   default_runtime_id: string | null
+  configured_default_runtime_id?: string | null
   container: string
   /** A node of this zone runs Agent containers. */
   container_available?: boolean
@@ -309,12 +325,41 @@ export interface AgentRuntimeDirectory {
   agent_service?: { mode: 'native' | 'container'; node_id?: string }
 }
 
+export interface AgentRuntimeAssignment {
+  agent_id: string
+  /** The Agent's own id for the runtime. */
+  runtime_id: string
+  enabled: boolean
+  default: boolean
+}
+
+export interface AgentRuntimeCatalogEntry extends AgentRuntimeInfo {
+  /** Devices only. */
+  online: boolean | null
+  assigned_to: AgentRuntimeAssignment[]
+}
+
+/** The caller's runtimes with who uses what (`agent.runtime_catalog`). */
+export interface AgentRuntimeCatalog {
+  runtimes: AgentRuntimeCatalogEntry[]
+  container: string
+  container_available?: boolean
+  host_by_default?: boolean
+}
+
+/** `{ "<id>": { enabled } | null }`: assign (on or off) or remove; a runtime entry takes nothing else. */
+export type AgentRuntimeChanges = Record<string, { enabled: boolean } | null>
+
 export interface AgentTemplateBinding {
   template_id: string
   source: AgentTemplateSource
   app_did: string
   version: string
   loaded_version?: string | null
+  /** The version the template is at now; null when the template is gone. */
+  latest_version?: string | null
+  /** The template has another version than the one the Agent is built from. */
+  update_available?: boolean
 }
 
 /** The Agent's constructed App; null until that App is installed. */
@@ -355,8 +400,69 @@ export interface AgentTemplate {
   description: string
   version: string
   icon?: string | null
-  loader: string
+  /** Absent when the template cannot be opened (`error`): listed so that it can be deleted, never offered. */
+  loader?: string
   is_default: boolean
+  used_by?: AgentTemplateUser[]
+  /** Installed and used by no Agent. */
+  deletable?: boolean
+  installed_at?: number
+  owner_user_id?: string
+  /** What the installation recorded: levels, signer, source (rule 3). */
+  pikg?: {
+    security_level?: string
+    risk_level?: string
+    signer_did?: string | null
+    approved_by?: string
+    approved_at?: number
+  } | null
+  error?: string
+}
+
+/** One of the caller's Agents built from a template. */
+export interface AgentTemplateUser {
+  agent_id: string
+  display_name: string
+  version: string
+  follows_template: boolean
+  update_available: boolean
+}
+
+export type AgentTemplateKeptReason = 'modified' | 'modified_removed' | 'skill_package'
+
+export interface AgentTemplatePlanItem {
+  path: string
+  /** `agent.toml`: keys the template changed that keep the Agent's own value. */
+  kept_keys?: string[]
+  reason?: AgentTemplateKeptReason
+}
+
+/** What a template update does to the Agent's files (XA6): `available: false` with a reason when it cannot be told. */
+export interface AgentTemplateChanges {
+  available: boolean
+  reason?: 'agent_root_elsewhere' | 'opendan_unavailable' | 'satisfied' | string
+  added?: AgentTemplatePlanItem[]
+  updated?: AgentTemplatePlanItem[]
+  kept?: AgentTemplatePlanItem[]
+  removed?: AgentTemplatePlanItem[]
+  unchanged?: number
+}
+
+export interface AgentTemplateUpdatePlan {
+  agent_id: string
+  from: { template_id: string; version: string; app_doc_object_id: string }
+  to: { template_id: string; source: AgentTemplateSource; version: string; app_doc_object_id: string }
+  satisfied: boolean
+  changes: AgentTemplateChanges
+  plan_digest: string
+}
+
+export interface AgentTemplateUpdateResult {
+  action: 'satisfied' | 'template_update_started' | 'template_updated'
+  agent_id: string
+  template_id: string
+  version: string
+  runtime_task_id?: string | null
 }
 
 export interface AgentTemplatesResponse {
@@ -392,7 +498,7 @@ export interface AgentCreateRequest {
   template_auto_update: boolean
   desktop_entry?: AgentDesktopEntry
   msg_tunnel?: AgentMsgTunnelInput
-  runtimes?: Record<string, { enabled?: boolean; computer?: ComputerAccess } | null>
+  runtimes?: AgentRuntimeChanges
   default_runtime_id?: string | null
 }
 
@@ -421,10 +527,13 @@ export const fetchUserDetail = async (
   return callControlPanel<UserDetail>('user.get', params)
 }
 
-/** Create a new user (User or Limited). Admin-only. */
+/** Create a new user (User or Limited). Admin-only. With `boundDid` the account is bound to a DID of another
+ * Zone (that Zone signs in as it, e.g. its AICC): the password is optional and the call needs the admin's
+ * Control Panel session rather than a sudo grant. */
 export const createUser = async (input: {
   userId: string
-  passwordHash: string
+  passwordHash?: string
+  boundDid?: string
   showName?: string
   userType?: Exclude<AssignableUserType, 'admin'>
   groups?: string[]
@@ -434,10 +543,9 @@ export const createUser = async (input: {
   data: UserCreateResponse | null
   error: unknown
 }> => {
-  const params: Record<string, unknown> = {
-    user_id: input.userId,
-    password_hash: input.passwordHash,
-  }
+  const params: Record<string, unknown> = { user_id: input.userId }
+  if (input.passwordHash !== undefined) params.password_hash = input.passwordHash
+  if (input.boundDid !== undefined) params.bound_did = input.boundDid
   if (input.showName !== undefined) params.show_name = input.showName
   if (input.userType !== undefined) params.user_type = input.userType
   if (input.groups !== undefined) params.groups = input.groups
@@ -449,6 +557,20 @@ export const createUser = async (input: {
   }
   return callControlPanel<UserCreateResponse>('user.create', params, options)
 }
+
+/** A DID of another Zone bound to an account of this Zone (`user.did_binding.*`, admin Control Panel session):
+ * that Zone proves the DID and signs in as the account. `created_at` is Unix seconds. */
+export interface DidBinding { did: string; user_id: string; created_by: string; created_at: number }
+
+export const listDidBindings = async (userId?: string) =>
+  callControlPanel<{ bindings: DidBinding[] }>('user.did_binding.list', userId ? { user_id: userId } : {})
+
+/** A bare host name is accepted and stored as `did:web:<host>`. */
+export const addDidBinding = async (userId: string, did: string) =>
+  callControlPanel<{ ok: boolean; binding: DidBinding }>('user.did_binding.add', { user_id: userId, did })
+
+export const removeDidBinding = async (did: string) =>
+  callControlPanel<{ ok: boolean; binding: DidBinding }>('user.did_binding.remove', { did })
 
 /** Update basic user profile fields (currently `display_name`, via `show_name` RPC param). */
 export const updateUser = async (input: {
@@ -604,6 +726,8 @@ export const removeUserMsgTunnel = async (input: {
 export const createUserInvite = async (input: {
   inviteId?: string
   userId?: string
+  googleEmail?: string
+  bindExisting?: boolean
   targetDid?: string
   showName?: string
   userType?: AssignableUserType
@@ -615,13 +739,15 @@ export const createUserInvite = async (input: {
   const params: Record<string, unknown> = {}
   if (input.inviteId !== undefined) params.invite_id = input.inviteId
   if (input.userId !== undefined) params.user_id = input.userId
+  if (input.googleEmail !== undefined) params.google_email = input.googleEmail
+  if (input.bindExisting) params.bind_existing = true
   if (input.targetDid !== undefined) params.target_did = input.targetDid
   if (input.showName !== undefined) params.show_name = input.showName
   if (input.userType !== undefined) params.user_type = input.userType
   if (input.expiresAt !== undefined) params.expires_at = input.expiresAt
   if (input.ttlSecs !== undefined) params.ttl_secs = input.ttlSecs
   if (input.groups !== undefined) params.groups = input.groups
-  return callRpc<UserInviteResponse>('user.invite.create', params)
+  return callControlPanel<UserInviteResponse>('user.invite.create', params)
 }
 
 export const fetchUserInvite = async (
@@ -631,12 +757,10 @@ export const fetchUserInvite = async (
 
 export const acceptUserInvite = async (input: {
   inviteId: string
-  ownerConfig: Record<string, unknown> | string
   passwordHash?: string
 }): Promise<{ data: UserInviteResponse | null; error: unknown }> => {
   const params: Record<string, unknown> = {
     invite_id: input.inviteId,
-    owner_config: input.ownerConfig,
   }
   if (input.passwordHash !== undefined) params.password_hash = input.passwordHash
   return callControlPanel<UserInviteResponse>('user.invite.accept', params)
@@ -649,16 +773,16 @@ export const deleteUser = async (
 ): Promise<{ data: UserStateChangeResponse | null; error: unknown }> =>
   callControlPanel<UserStateChangeResponse>('user.delete', { user_id: userId }, options)
 
-/** Change a user's password hash. Allowed for self or admin. */
+/** Change a user's password hash. Allowed for self or admin (never the Zone owner's); User and Admin accounts need a sudo session. */
 export const changeUserPassword = async (input: {
   userId?: string
   newPasswordHash: string
-}): Promise<{ data: SimpleOkResponse | null; error: unknown }> => {
+}, options: RpcCallOptions = {}): Promise<{ data: SimpleOkResponse | null; error: unknown }> => {
   const params: Record<string, unknown> = {
     new_password_hash: input.newPasswordHash,
   }
   if (input.userId) params.user_id = input.userId
-  return callRpc<SimpleOkResponse>('user.change_password', params)
+  return callControlPanel<SimpleOkResponse>('user.change_password', params, options)
 }
 
 /** Change a user's state. Admin-only. `state` uses the raw encoding (e.g. `"suspended:abuse"`). */
@@ -801,6 +925,35 @@ export const fetchAgentTemplates = async (): Promise<{
   error: unknown
 }> => callControlPanel<AgentTemplatesResponse>('agent.list_templates', {})
 
+/** XA3: an installed template leaves the library; refused (`template_in_use`) while an Agent is built from it. Admin + sudo. */
+export const deleteAgentTemplate = async (
+  templateId: string,
+  options: RpcCallOptions = {},
+): Promise<{ data: { ok: boolean; template_id: string; version: string } | null; error: unknown }> =>
+  callControlPanel<{ ok: boolean; template_id: string; version: string }>('agent.template.delete', { template_id: templateId }, options)
+
+/** XA6: what moving an Agent to its template's current version (or to `templateId`) changes in its files. */
+export const fetchAgentTemplateUpdatePlan = async (
+  agentId: string,
+  templateId?: string,
+): Promise<{ data: AgentTemplateUpdatePlan | null; error: unknown }> =>
+  callControlPanel<AgentTemplateUpdatePlan>('agent.template.update_plan', {
+    agent_id: agentId,
+    ...(templateId ? { template_id: templateId } : {}),
+  })
+
+/** XA6 / M10: the update the plan showed (`planDigest`); the Agent restarts with the new template. */
+export const updateAgentTemplate = async (input: {
+  agentId: string
+  planDigest: string
+  templateId?: string
+}): Promise<{ data: AgentTemplateUpdateResult | null; error: unknown }> =>
+  callControlPanel<AgentTemplateUpdateResult>('agent.template.update', {
+    agent_id: input.agentId,
+    plan_digest: input.planDigest,
+    ...(input.templateId ? { template_id: input.templateId } : {}),
+  })
+
 export const createAgent = async (
   request: AgentCreateRequest,
 ): Promise<{ data: AgentCreateResponse | null; error: unknown }> =>
@@ -842,8 +995,11 @@ export const updateAgent = async (input: {
   allowGroup?: boolean
   homestation?: boolean
   autoShareResults?: boolean
-  /** `{ "<id>": { enabled?, computer?, baseline? } | null }`; targets come from the directory, never from here. */
-  runtimes?: Record<string, { enabled?: boolean; computer?: ComputerAccess; baseline?: RuntimeBaseline | null } | null>
+  /** Rebuilds the Agent's App; refused (`template_update_required`) for a pinned Agent whose template moved on. */
+  permissionMode?: AgentPermissionMode
+  templateAutoUpdate?: boolean
+  roleSupplement?: string
+  runtimes?: AgentRuntimeChanges
   /** `null` or `'container'`: the Agent's own environment. */
   defaultRuntimeId?: string | null
 }): Promise<{ data: AgentEntry | null; error: unknown }> => {
@@ -851,6 +1007,9 @@ export const updateAgent = async (input: {
   if (input.allowGroup !== undefined) params.allow_group = input.allowGroup
   if (input.homestation !== undefined) params.homestation = input.homestation
   if (input.autoShareResults !== undefined) params.auto_share_results = input.autoShareResults
+  if (input.permissionMode !== undefined) params.permission_mode = input.permissionMode
+  if (input.templateAutoUpdate !== undefined) params.template_auto_update = input.templateAutoUpdate
+  if (input.roleSupplement !== undefined) params.role_supplement = input.roleSupplement
   if (input.runtimes !== undefined) params.runtimes = input.runtimes
   if (input.defaultRuntimeId !== undefined) params.default_runtime_id = input.defaultRuntimeId
   return callControlPanel<AgentEntry>('agent.update', params)
@@ -878,6 +1037,71 @@ export const fetchAgentRuntimeDirectory = async (
   agentId?: string,
 ): Promise<{ data: AgentRuntimeDirectory | null; error: unknown }> =>
   callControlPanel<AgentRuntimeDirectory>('agent.runtime_directory', agentId ? { agent_id: agentId } : {})
+
+export const fetchAgentRuntimeCatalog = async (): Promise<{ data: AgentRuntimeCatalog | null; error: unknown }> =>
+  callControlPanel<AgentRuntimeCatalog>('agent.runtime_catalog', {})
+
+/** Zone owner only: what a node allows the owner's Agents. */
+export const setNodeOwnerAgents = async (input: {
+  nodeId: string
+  enabled?: boolean
+  workdirRoots?: string[]
+  computer?: ComputerAccess
+}): Promise<{ data: { runtime: AgentRuntimeInfo | null } | null; error: unknown }> => {
+  const params: Record<string, unknown> = { node_id: input.nodeId }
+  if (input.enabled !== undefined) params.enabled = input.enabled
+  if (input.workdirRoots !== undefined) params.workdir_roots = input.workdirRoots
+  if (input.computer !== undefined) params.computer = input.computer
+  return callControlPanel<{ runtime: AgentRuntimeInfo | null }>('node.owner_agents_set', params)
+}
+
+export interface ExecutorDevice {
+  executor_id: string
+  name: string
+  enabled: boolean
+  expires_at_ms: number | null
+}
+
+export interface ExecutorDeviceRow {
+  device: ExecutorDevice
+  online: { capabilities?: { platform?: string; ui?: { supported?: boolean; ready?: boolean } } } | null
+}
+
+export interface ExecutorDeviceIssued {
+  device: ExecutorDevice
+  access_url: string
+  start_command: string
+  windows_start_command: string
+}
+
+export const fetchExecutorDevices = async (): Promise<{ data: { devices: ExecutorDeviceRow[] } | null; error: unknown }> =>
+  callControlPanel<{ devices: ExecutorDeviceRow[] }>('executor.device.list', {})
+
+/** A device's configuration is fixed when it is issued; who uses it is an assignment (`agent.update`). */
+export const createExecutorDevice = async (input: {
+  name: string
+  workdirRoots: string[]
+  ops: string[]
+  expiresAtMs: number | null
+}): Promise<{ data: ExecutorDeviceIssued | null; error: unknown }> =>
+  callControlPanel<ExecutorDeviceIssued>('executor.device.create', {
+    name: input.name,
+    profiles: { default: { workdir_roots: input.workdirRoots, ops: input.ops, env: {} } },
+    expires_at_ms: input.expiresAtMs,
+  })
+
+export const issueExecutorDevice = async (
+  executorId: string,
+  expiresAtMs: number | null,
+): Promise<{ data: ExecutorDeviceIssued | null; error: unknown }> =>
+  callControlPanel<ExecutorDeviceIssued>('executor.device.issue', { executor_id: executorId, expires_at_ms: expiresAtMs })
+
+/** Revoking or deleting a device also takes it away from its Agents (`unassigned`: their ids). */
+export const removeExecutorDevice = async (
+  action: 'revoke' | 'delete',
+  executorId: string,
+): Promise<{ data: { unassigned: string[] } | null; error: unknown }> =>
+  callControlPanel<{ unassigned: string[] }>(`executor.device.${action}`, { executor_id: executorId })
 
 export const fetchAgentProfile = async (
   agentId: string,

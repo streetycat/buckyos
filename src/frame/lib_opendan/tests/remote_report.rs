@@ -44,7 +44,7 @@ impl NodeExecutorConnector for Node {
                         assert_eq!(request["token"], "test-session");
                         assert_eq!(request["profile"], "media");
                         json!({"type":"login_ok", "request_id":id, "posture":"normal",
-                            "principal":AGENT, "app_instance_id":"app2@alice", "caps":["read","stat","exec"],
+                            "principal":AGENT, "app_instance_id":"app2@alice", "caps":["read","stat","exec","mkdir"],
                             "limits":ExecutorLimits::default(), "revision":"one", "generation":1,
                             "auth_valid_until_ms":u64::MAX, "token_expires_at_ms":u64::MAX,
                             "store_id":"test-ledger", "server_epoch":"one"})
@@ -92,7 +92,10 @@ impl NodeExecutorConnector for Node {
                         };
                         json!({"type":"query_ok", "request_id":id, "op":op, "chunk":chunk})
                     }
-                    other => panic!("unexpected executor operation: {other}"),
+                    // The check after `register` probes the standard tools: this
+                    // node runs nothing, and says so.
+                    other => json!({"type":"error", "request_id":id,
+                        "error":{"code":"capability", "message":format!("mock node: no {other}")}}),
                 };
                 server.write_all(&encode_executor_control(&response).unwrap()).await.unwrap();
             }
@@ -149,11 +152,12 @@ async fn a_remote_report_uploads_the_file_and_the_ui_forwards_its_object_id() {
     let node = Arc::new(Node { payload: payload.clone(), reads: Arc::new(Mutex::new(vec![])) });
     let config: RuntimeConfig = serde_json::from_value(json!({"kind":"remote_node", "id":"remote-media",
         "workdir":ROOT, "remote_node":{"node_did":NODE, "profile_id":"media"}})).unwrap();
+    libopendan::runtime::set_node_connector(node.clone());
     agent.runtimes().register(&RuntimeRegister {
-        runtime_id: "remote-media".into(), kind: RuntimeKind::RemoteNode, name: "Remote media".into(),
-        description: String::new(), exec: Some(serde_json::to_value(&config).unwrap()), roots: vec![],
-        capabilities: json!({}), default: false, computer: Default::default(),
-        baseline: buckyos_api::RuntimeBaseline::Standard,
+        runtime_id: "remote-media".into(),
+        connector: RuntimeConnector::NodeExecutor { node_did: Some(NODE.into()), executor_id: None, profile_id: "media".into() },
+        name: "Remote media".into(), desc: String::new(), enabled: true, default: false,
+        grant: RuntimeGrant { roots: vec![ROOT.into()], ..Default::default() },
     }, APP).await.unwrap();
     let mut spec = SessionTemplate::load("work", None).unwrap().spec("deliver the remote video");
     spec.prompt.llm_context = json!({"tools":{"enabled":true,"tools":[{"groupname":"bash"},{"name":"report"}]}});
@@ -164,7 +168,7 @@ async fn a_remote_report_uploads_the_file_and_the_ui_forwards_its_object_id() {
     let objects = Arc::new(Objects::default());
     let mut deps = env.deps(ScriptedLlm::new(|_, n| {
         assert_eq!(n, 0);
-        tool_call("video", "report", json!({"report":"Video ready", "artifacts":["cat_halloween.mp4"], "is_end":true}))
+        tool_call("video", "report", json!({"report":"Video ready", "artifacts":["cat_halloween.mp4"], "outcome":"succeeded", "is_end":true}))
     }));
     deps.runtime = Arc::new(RemoteNodeRuntime::new(config, node.clone()));
     deps.xllm.node_executor = Some(node.clone());
@@ -172,7 +176,7 @@ async fn a_remote_report_uploads_the_file_and_the_ui_forwards_its_object_id() {
     let result = drive(&work, &deps, StopWhen::TurnClosed).await;
     assert!(matches!(result, DriveResult::TurnClosed { status: TurnStatus::Completed, .. }), "{result:?}");
     let binding = work.binding_opt().unwrap().unwrap();
-    assert_eq!(binding.kind, "remote_node");
+    assert_eq!(binding.connector, "node_executor");
     assert_eq!(binding.target["store_id"], "test-ledger");
     assert_eq!(binding.workdir, ROOT);
     let report = work.state().unwrap().final_report.unwrap();

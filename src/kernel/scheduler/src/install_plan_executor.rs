@@ -5,13 +5,11 @@ use buckyos_kit::{buckyos_get_unix_timestamp, KVAction};
 use ndn_lib::NamedObject;
 use package_lib::PackageId;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
 
 use crate::scheduler_server::SchedulerServer;
 use crate::system_config_agent::{refresh_rbac, schedule_loop};
 
 const EXECUTION_ROOT: &str = "system/scheduler/install_plan_executions";
-const GATEWAY_SETTINGS_KEY: &str = "services/gateway/settings";
 const MAX_CAS_RETRIES: usize = 8;
 
 fn install_error(
@@ -24,6 +22,43 @@ fn install_error(
 
 fn rpc_error(error: impl ToString) -> RPCErrors {
     RPCErrors::ReasonError(error.to_string())
+}
+
+fn read_install_record(key: &str, raw: &str) -> Result<InstallRecord> {
+    let unreadable = |found: String| {
+        rpc_error(completed_install::pre_release_data(
+            key,
+            found,
+            format!("schema_version {APP_INSTALL_SCHEMA_VERSION}"),
+        ))
+    };
+    let record: InstallRecord = serde_json::from_str(raw)
+        .map_err(|error| unreadable(format!("an unknown layout ({error})")))?;
+    if record.schema_version != APP_INSTALL_SCHEMA_VERSION {
+        return Err(unreadable(format!("schema_version {}", record.schema_version)));
+    }
+    Ok(record)
+}
+
+fn read_execution_record(path: &str, raw: &str) -> Result<InstallPlanExecutionRecord> {
+    let unreadable = |found: String| {
+        rpc_error(completed_install::pre_release_data(
+            path,
+            found,
+            format!("schema_version {INSTALL_PLAN_EXECUTION_SCHEMA_VERSION}"),
+        ))
+    };
+    let record: InstallPlanExecutionRecord = serde_json::from_str(raw)
+        .map_err(|error| unreadable(format!("an unknown layout ({error})")))?;
+    if record.schema_version != INSTALL_PLAN_EXECUTION_SCHEMA_VERSION {
+        return Err(unreadable(format!("schema_version {}", record.schema_version)));
+    }
+    if record.key.storage_key() != path {
+        return Err(rpc_error(format!(
+            "corrupt scheduler InstallPlan execution record at {path}"
+        )));
+    }
+    Ok(record)
 }
 
 fn validate_install_target(
@@ -44,6 +79,40 @@ fn validate_install_target(
         )),
         _ => Ok(()),
     }
+}
+
+fn carried_model_section(
+    current_spec: Option<&AppServiceSpec>,
+    app_doc: &AppDoc,
+) -> Option<ModelSpecSection> {
+    if app_doc.get_app_type() != AppType::Model {
+        return None;
+    }
+    current_spec.and_then(|spec| spec.model.clone())
+}
+
+/// An installed model App's spec written field by field, all but `model`: local-models writes
+/// that section at any time, and the commit's only CAS is on the registry (the cancel fence).
+fn spec_fields_but_model(
+    current: &AppServiceSpec,
+    spec: &AppServiceSpec,
+) -> Result<HashMap<String, Option<serde_json::Value>>> {
+    let fields = |spec: &AppServiceSpec| {
+        serde_json::to_value(spec)
+            .and_then(serde_json::from_value::<serde_json::Map<String, serde_json::Value>>)
+            .map_err(rpc_error)
+    };
+    let mut paths: HashMap<_, _> = fields(current)?
+        .into_iter()
+        .map(|(field, _)| (field, None))
+        .collect();
+    paths.extend(
+        fields(spec)?
+            .into_iter()
+            .map(|(field, value)| (field, Some(value))),
+    );
+    paths.remove("model");
+    Ok(paths)
 }
 
 fn execution_owns_installation(
@@ -180,6 +249,7 @@ fn default_reserved_hostnames(settings: &ZoneGatewaySettings) -> BTreeSet<String
         "_".to_string(),
         "www".to_string(),
         "sys".to_string(),
+        "jump".to_string(),
         "homestation".to_string(),
         "share".to_string(),
         "s3".to_string(),
@@ -224,22 +294,38 @@ fn initial_guest_availability_policy(
         })
 }
 
-impl SchedulerServer {
-    async fn load_product(&self) -> Result<ProductProfile> {
-        match self.system_config_client.get(PRODUCT_PROFILE_KEY).await {
-            Ok(value) => ProductProfile::parse(&value.value).map_err(rpc_error),
-            Err(SystemConfigError::KeyNotFound(_)) => Ok(ProductProfile::full()),
-            Err(error) => Err(rpc_error(error)),
+/// The availability policy an install writes from the App's declaration (`allow_guest` on an
+/// exposed service), with the revision it replaces (0: none). A first install creates it; a
+/// reinstall after an uninstall (which reset the policy to deny-all, M4) initializes it again
+/// from the declaration. An upgrade keeps whatever the owner set.
+fn initial_policy_write(
+    initial: Option<AppAvailabilityPolicy>,
+    existing: Option<&AppAvailabilityPolicy>,
+    reinstall: bool,
+) -> Option<(AppAvailabilityPolicy, u64)> {
+    let mut policy = initial?;
+    match existing {
+        None => Some((policy, 0)),
+        Some(existing) if reinstall => {
+            policy.revision = existing.revision + 1;
+            Some((policy, existing.revision))
         }
+        Some(_) => None,
     }
+}
 
-    async fn load_gateway_settings(&self) -> Result<(ZoneGatewaySettings, Option<u64>)> {
-        match self.system_config_client.get(GATEWAY_SETTINGS_KEY).await {
+impl SchedulerServer {
+    async fn load_gateway_settings(&self) -> Result<(ZoneGatewaySettings, u64)> {
+        match self.system_config_client.get(ZONE_GATEWAY_SETTINGS_KEY).await {
             Ok(value) => Ok((
-                serde_json::from_str(&value.value).map_err(rpc_error)?,
-                Some(value.version),
+                ZoneGatewaySettings::parse(&value.value).map_err(rpc_error)?,
+                value.version,
             )),
-            Err(SystemConfigError::KeyNotFound(_)) => Ok((ZoneGatewaySettings::default(), None)),
+            Err(SystemConfigError::KeyNotFound(_)) => Err(rpc_error(completed_install::pre_release_data(
+                ZONE_GATEWAY_SETTINGS_KEY,
+                "no settings",
+                "the settings the scheduler writes at boot",
+            ))),
             Err(error) => Err(rpc_error(error)),
         }
     }
@@ -254,9 +340,8 @@ impl SchedulerServer {
             .get(&path)
             .await
             .map_err(rpc_error)?;
-        let record =
-            serde_json::from_str::<InstallPlanExecutionRecord>(&value.value).map_err(rpc_error)?;
-        if record.schema_version != INSTALL_PLAN_EXECUTION_SCHEMA_VERSION || record.key != *key {
+        let record = read_execution_record(&path, &value.value)?;
+        if record.key != *key {
             return Err(rpc_error("corrupt scheduler InstallPlan execution record"));
         }
         Ok((record, value.version))
@@ -300,7 +385,7 @@ impl SchedulerServer {
             Err(SystemConfigError::KeyNotFound(_)) => return Ok(None),
             Err(error) => return Err(rpc_error(error)),
         };
-        let installed: InstallRecord = serde_json::from_str(&value.value).map_err(rpc_error)?;
+        let installed = read_install_record(&installed_path, &value.value)?;
         Ok(
             execution_owns_installation(record, &spec, &installed).then_some((
                 spec_path,
@@ -345,9 +430,14 @@ impl SchedulerServer {
         record.error = Some(error);
         record.updated_at = buckyos_get_unix_timestamp();
         if record.commit_point.is_committed() {
-            if let Some((spec_path, spec_revision, mut installed)) =
-                self.load_current_deployment(&record).await?
-            {
+            let mut conflict = None;
+            for _ in 0..MAX_CAS_RETRIES {
+                let Some((spec_path, spec_revision, mut installed)) =
+                    self.load_current_deployment(&record).await?
+                else {
+                    conflict = None;
+                    break;
+                };
                 let (current, current_revision) = self.load_execution(&record.key).await?;
                 if current_revision != revision {
                     return Ok(current);
@@ -365,11 +455,17 @@ impl SchedulerServer {
                         KVAction::Update(serialize(&installed)?),
                     ),
                 ]);
-                self.system_config_client
+                match self
+                    .system_config_client
                     .exec_tx(actions, Some((spec_path, spec_revision)))
                     .await
-                    .map_err(rpc_error)?;
-                return Ok(record);
+                {
+                    Ok(_) => return Ok(record),
+                    Err(error) => conflict = Some(error),
+                }
+            }
+            if let Some(error) = conflict {
+                return Err(rpc_error(error));
             }
         }
         self.update_execution(path, &record, revision).await?;
@@ -405,45 +501,52 @@ impl SchedulerServer {
         key: &InstallPlanExecutionKey,
     ) -> Result<InstallPlanExecutionRecord> {
         let path = key.storage_key();
-        let (mut record, record_revision) = self.load_execution(key).await?;
-        let install_record_path = install_record_key(
-            &record.plan.owner_user_id,
-            record.plan.app_instance_id.app_id(),
-        );
-        let Some((spec_path, spec_revision, mut install_record)) =
-            self.load_current_deployment(&record).await?
-        else {
-            return self
-                .fail_superseded_execution(record, record_revision)
-                .await;
-        };
-        let (current, current_revision) = self.load_execution(key).await?;
-        if current_revision != record_revision
-            || matches!(
-                current.state,
-                InstallPlanExecutionState::Completed | InstallPlanExecutionState::Canceled
-            )
-        {
-            return Ok(current);
+        let mut conflict = None;
+        for _ in 0..MAX_CAS_RETRIES {
+            let (mut record, record_revision) = self.load_execution(key).await?;
+            let install_record_path = install_record_key(
+                &record.plan.owner_user_id,
+                record.plan.app_instance_id.app_id(),
+            );
+            let Some((spec_path, spec_revision, mut install_record)) =
+                self.load_current_deployment(&record).await?
+            else {
+                return self
+                    .fail_superseded_execution(record, record_revision)
+                    .await;
+            };
+            let (current, current_revision) = self.load_execution(key).await?;
+            if current_revision != record_revision
+                || matches!(
+                    current.state,
+                    InstallPlanExecutionState::Completed | InstallPlanExecutionState::Canceled
+                )
+            {
+                return Ok(current);
+            }
+            install_record.state = InstallRecordState::Installed;
+            install_record.updated_at = buckyos_get_unix_timestamp();
+            install_record.last_error = None;
+            record.state = InstallPlanExecutionState::Completed;
+            record.error = None;
+            record.commit_point = InstallPlanCommitPoint::NodeConfigPublished;
+            record.updated_at = install_record.updated_at;
+            let mut actions = HashMap::new();
+            actions.insert(path.clone(), KVAction::Update(serialize(&record)?));
+            actions.insert(
+                install_record_path,
+                KVAction::Update(serialize(&install_record)?),
+            );
+            match self
+                .system_config_client
+                .exec_tx(actions, Some((spec_path, spec_revision)))
+                .await
+            {
+                Ok(_) => return Ok(record),
+                Err(error) => conflict = Some(error),
+            }
         }
-        install_record.state = InstallRecordState::Installed;
-        install_record.updated_at = buckyos_get_unix_timestamp();
-        install_record.last_error = None;
-        record.state = InstallPlanExecutionState::Completed;
-        record.error = None;
-        record.commit_point = InstallPlanCommitPoint::NodeConfigPublished;
-        record.updated_at = install_record.updated_at;
-        let mut actions = HashMap::new();
-        actions.insert(path.clone(), KVAction::Update(serialize(&record)?));
-        actions.insert(
-            install_record_path,
-            KVAction::Update(serialize(&install_record)?),
-        );
-        self.system_config_client
-            .exec_tx(actions, Some((spec_path, spec_revision)))
-            .await
-            .map_err(rpc_error)?;
-        Ok(record)
+        Err(rpc_error(conflict.unwrap()))
     }
 
     async fn execute_install_plan(
@@ -483,26 +586,6 @@ impl SchedulerServer {
                     .await
             }
         };
-        // The product edition decides whether this App runs at all; the
-        // Agent run slot is checked when its instance is scheduled.
-        if let Err(denied) = self
-            .load_product()
-            .await?
-            .admit_app(&record.plan.app_doc, AdmissionOrigin::Deployed)
-        {
-            return self
-                .fail_execution(
-                    &path,
-                    record,
-                    record_revision,
-                    install_error(
-                        InstallErrorCode::UnsupportedTarget,
-                        false,
-                        format!("{denied} ({})", denied.code()),
-                    ),
-                )
-                .await;
-        }
 
         for _ in 0..MAX_CAS_RETRIES {
             let registry_value = self
@@ -613,16 +696,21 @@ impl SchedulerServer {
                     ServiceState::Stopped
                 },
                 spec_config: spec_config.clone(),
+                model: carried_model_section(
+                    current_spec.as_ref().map(|(spec, _)| spec),
+                    &record.plan.app_doc,
+                ),
             };
             let install_record_key = install_record_key(
                 &record.plan.owner_user_id,
                 record.plan.app_instance_id.app_id(),
             );
-            let current_install_record = self
-                .system_config_client
-                .get(&install_record_key)
-                .await
-                .ok();
+            let current_install_record =
+                match self.system_config_client.get(&install_record_key).await {
+                    Ok(value) => Some(read_install_record(&install_record_key, &value.value)?),
+                    Err(SystemConfigError::KeyNotFound(_)) => None,
+                    Err(error) => return Err(rpc_error(error)),
+                };
             let now = buckyos_get_unix_timestamp();
             let initial_guest_policy = initial_guest_availability_policy(
                 &record.plan.app_instance_id,
@@ -631,15 +719,32 @@ impl SchedulerServer {
                 now,
             );
             let policy_key = app_availability_policy_key(&record.plan.app_instance_id);
-            let create_initial_guest_policy = if initial_guest_policy.is_some() {
-                match self.system_config_client.get(&policy_key).await {
-                    Ok(_) => false,
-                    Err(SystemConfigError::KeyNotFound(_)) => true,
+            let reinstall = current_spec
+                .as_ref()
+                .is_some_and(|(spec, _)| spec.state == ServiceState::Deleted);
+            let policy_write = if initial_guest_policy.is_some() {
+                let existing = match self.system_config_client.get(&policy_key).await {
+                    Ok(value) => Some(
+                        serde_json::from_str::<AppAvailabilityPolicy>(&value.value)
+                            .map_err(rpc_error)?,
+                    ),
+                    Err(SystemConfigError::KeyNotFound(_)) => None,
                     Err(error) => return Err(rpc_error(error)),
-                }
+                };
+                initial_policy_write(initial_guest_policy.clone(), existing.as_ref(), reinstall)
             } else {
-                false
+                None
             };
+            let removal_key = app_removal_request_key(
+                &record.plan.owner_user_id,
+                record.plan.app_instance_id.app_id(),
+            );
+            let stale_removal = reinstall
+                && match self.system_config_client.get(&removal_key).await {
+                    Ok(_) => true,
+                    Err(SystemConfigError::KeyNotFound(_)) => false,
+                    Err(error) => return Err(rpc_error(error)),
+                };
             let install_record = InstallRecord {
                 schema_version: APP_INSTALL_SCHEMA_VERSION,
                 app: record.plan.app.clone(),
@@ -664,11 +769,22 @@ impl SchedulerServer {
                 plan_fingerprint: record.plan.plan_fingerprint.clone(),
                 created_at: current_install_record
                     .as_ref()
-                    .and_then(|value| serde_json::from_str::<InstallRecord>(&value.value).ok())
-                    .map(|value| value.created_at)
+                    .map(|current| current.created_at)
                     .unwrap_or(now),
                 updated_at: now,
                 last_error: None,
+                pikg_obj_id: None,
+                pikg: None,
+                previous: current_install_record
+                    .as_ref()
+                    .filter(|_| !reinstall)
+                    .and_then(|current| {
+                        if current.app.object_id != record.plan.app.object_id {
+                            Some(buckyos_api::InstallRecordPrevious::of(current))
+                        } else {
+                            current.previous.clone()
+                        }
+                    }),
             };
 
             record.state = InstallPlanExecutionState::Committed;
@@ -690,10 +806,12 @@ impl SchedulerServer {
             );
             actions.insert(
                 spec_key,
-                if current_spec.is_some() {
-                    KVAction::Update(serialize(&spec)?)
-                } else {
-                    KVAction::Create(serialize(&spec)?)
+                match &current_spec {
+                    Some((current, _)) if spec.app_doc.get_app_type() == AppType::Model => {
+                        KVAction::SetByJsonPath(spec_fields_but_model(current, &spec)?)
+                    }
+                    Some(_) => KVAction::Update(serialize(&spec)?),
+                    None => KVAction::Create(serialize(&spec)?),
                 },
             );
             actions.insert(
@@ -704,11 +822,18 @@ impl SchedulerServer {
                     KVAction::Create(serialize(&install_record)?)
                 },
             );
-            if create_initial_guest_policy {
-                let policy = initial_guest_policy
-                    .as_ref()
-                    .expect("guest policy creation requires a policy");
-                actions.insert(policy_key, KVAction::Create(serialize(policy)?));
+            if stale_removal {
+                actions.insert(removal_key, KVAction::Remove);
+            }
+            if let Some((policy, old_revision)) = &policy_write {
+                actions.insert(
+                    policy_key,
+                    if *old_revision == 0 {
+                        KVAction::Create(serialize(policy)?)
+                    } else {
+                        KVAction::Update(serialize(policy)?)
+                    },
+                );
                 actions.insert(
                     app_availability_audit_key(&record.plan.app_instance_id, policy.revision),
                     KVAction::Create(
@@ -717,7 +842,7 @@ impl SchedulerServer {
                             "app_instance_id": record.plan.app_instance_id,
                             "updated_by": policy.updated_by,
                             "updated_at": policy.updated_at,
-                            "old_revision": 0,
+                            "old_revision": old_revision,
                             "new_revision": policy.revision,
                             "change": "install_default",
                             "group_rule_count": policy.group_rules.len(),
@@ -773,13 +898,12 @@ impl SchedulerServer {
         };
         for entry in entries {
             let path = format!("{EXECUTION_ROOT}/{entry}");
-            let Ok(value) = self.system_config_client.get(&path).await else {
-                continue;
+            let value = match self.system_config_client.get(&path).await {
+                Ok(value) => value,
+                Err(SystemConfigError::KeyNotFound(_)) => continue,
+                Err(error) => return Err(rpc_error(error)),
             };
-            let Ok(record) = serde_json::from_str::<InstallPlanExecutionRecord>(&value.value)
-            else {
-                continue;
-            };
+            let record = read_execution_record(&path, &value.value)?;
             if matches!(
                 record.state,
                 InstallPlanExecutionState::Pending | InstallPlanExecutionState::Claimed
@@ -802,6 +926,15 @@ impl SchedulerServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jump_and_nfs_hosts_are_reserved() {
+        let reserved = default_reserved_hostnames(&ZoneGatewaySettings::default());
+        assert!(reserved.contains("jump"));
+        for host in crate::system_config_agent::NFS_SERVER_HOSTS {
+            assert!(reserved.contains(host), "{host}");
+        }
+    }
 
     #[test]
     fn deleted_installations_allow_fresh_install_but_not_upgrade() {
@@ -861,6 +994,31 @@ mod tests {
     }
 
     #[test]
+    fn a_reinstall_initializes_availability_from_the_declaration_again() {
+        let app_instance_id = app_instance_id();
+        let mut config = ServiceSpecConfig::default();
+        config.expose_config.insert(
+            "www".to_string(),
+            ServiceExposeConfig::web(Vec::new(), String::new(), true),
+        );
+        let initial = initial_guest_availability_policy(&app_instance_id, &config, "alice", 42);
+        let (created, old) = initial_policy_write(initial.clone(), None, false).unwrap();
+        assert_eq!((created.revision, old), (1, 0));
+
+        let mut reset = created.clone();
+        reset.revision = 3;
+        reset.group_rules.clear();
+        assert!(
+            initial_policy_write(initial.clone(), Some(&reset), false).is_none(),
+            "an upgrade keeps the owner's policy"
+        );
+        let (restored, old) = initial_policy_write(initial, Some(&reset), true).unwrap();
+        assert_eq!((restored.revision, old), (4, 3));
+        assert_eq!(restored.group_rules, created.group_rules);
+        assert!(initial_policy_write(None, Some(&reset), true).is_none());
+    }
+
+    #[test]
     fn private_expose_does_not_seed_guest_policy() {
         let app_instance_id = app_instance_id();
         let mut config = ServiceSpecConfig::default();
@@ -890,7 +1048,7 @@ impl SchedulerHandler for SchedulerServer {
         _ctx: RPCContext,
     ) -> Result<SchedulerRunThunkResponse> {
         self.thunk_runner
-            .run_thunk(request.task_id, request.thunk, request.function_object)
+            .run_thunk(request.task_id, request.thunk, request.function_object, request.registration)
             .await
             .map_err(rpc_error)
     }
@@ -1076,7 +1234,6 @@ impl SchedulerHandler for SchedulerServer {
             if existing.state != SchedulerShortcutMutationState::Claimed {
                 return Ok(existing);
             }
-            record = existing;
         }
 
         for _ in 0..MAX_CAS_RETRIES {
@@ -1101,6 +1258,7 @@ impl SchedulerHandler for SchedulerServer {
                 "_".to_string(),
                 "www".to_string(),
                 "sys".to_string(),
+                "jump".to_string(),
                 "homestation".to_string(),
                 "share".to_string(),
                 "s3".to_string(),
@@ -1153,7 +1311,7 @@ impl SchedulerHandler for SchedulerServer {
                 settings.shortcuts.remove(&plan.shortcut_hostname);
             }
             record.state = SchedulerShortcutMutationState::Committed;
-            record.settings_revision = Some(settings_revision.unwrap_or(0) + 1);
+            record.settings_revision = Some(settings_revision + 1);
             record.updated_at = buckyos_get_unix_timestamp();
             let mut actions = HashMap::new();
             actions.insert(
@@ -1161,12 +1319,8 @@ impl SchedulerHandler for SchedulerServer {
                 KVAction::Update(serialize(&registry)?),
             );
             actions.insert(
-                GATEWAY_SETTINGS_KEY.to_string(),
-                if settings_revision.is_some() {
-                    KVAction::Update(serialize(&settings)?)
-                } else {
-                    KVAction::Create(serialize(&settings)?)
-                },
+                ZONE_GATEWAY_SETTINGS_KEY.to_string(),
+                KVAction::Update(serialize(&settings)?),
             );
             actions.insert(path.clone(), KVAction::Update(serialize(&record)?));
             if self

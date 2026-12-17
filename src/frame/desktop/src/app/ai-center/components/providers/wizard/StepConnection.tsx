@@ -1,12 +1,18 @@
-import { useId, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { Check, ChevronDown, Eye, EyeOff, MapPin } from 'lucide-react'
 import { useI18n } from '../../../../../i18n/provider'
-import type { ProviderSetupCatalog, WizardDraft } from '../../../../../api/aicc_mgr'
+import type { ProviderSetupCatalog, ProviderType, WizardDraft } from '../../../../../api/aicc_mgr'
+import { Segmented } from '../../policy/PolicyWidgets'
+import { CustomEndpointClients } from './CustomEndpointClients'
+import { ZONE_AICC_PROFILE, baseUrlHost, zoneAiccBaseUrl, zoneAiccHost } from './zoneAicc'
+import { CopyValue } from '../../shared/CopyValue'
+import { fetchZoneDevices } from '../../../../../api/settings'
 
 interface StepConnectionProps {
   draft: WizardDraft
   catalog: ProviderSetupCatalog | null
   onUpdate: (partial: Partial<WizardDraft>) => void
+  onSwitchProfile: (type: ProviderType) => void
 }
 
 function InputField({
@@ -31,7 +37,7 @@ function InputField({
     <div className="flex flex-col gap-1.5">
       <label className="text-xs font-medium" style={{ color: 'var(--cp-muted)' }}>
         {label}
-        {required && <span style={{ color: 'var(--cp-danger)' }}> *</span>}
+        {required && <span style={{ color: 'var(--aic-ink-error)' }}> *</span>}
       </label>
       <div className="relative">
         <input
@@ -43,7 +49,7 @@ function InputField({
           className={`w-full rounded-lg px-3 py-2.5 text-sm outline-none${isPassword ? ' aicc-password-input' : ''}`}
           style={{
             background: 'var(--cp-bg)',
-            border: '1px solid var(--cp-border)',
+            border: '1px solid var(--aic-line)',
             color: 'var(--cp-text)',
             height: 44,
             paddingRight: isPassword ? 44 : 12,
@@ -100,7 +106,7 @@ function EditableUrlCombobox({
     >
       <label htmlFor={fieldId} className="text-xs font-medium" style={{ color: 'var(--cp-muted)' }}>
         {label}
-        {required && <span style={{ color: 'var(--cp-danger)' }}> *</span>}
+        {required && <span style={{ color: 'var(--aic-ink-error)' }}> *</span>}
       </label>
       <div className="relative">
         <input
@@ -119,7 +125,7 @@ function EditableUrlCombobox({
           className="w-full rounded-lg py-2.5 pl-3 text-sm outline-none"
           style={{
             background: 'var(--cp-bg)',
-            border: '1px solid var(--cp-border)',
+            border: '1px solid var(--aic-line)',
             color: 'var(--cp-text)',
             height: 44,
             paddingRight: options.length > 0 ? 44 : 12,
@@ -142,8 +148,8 @@ function EditableUrlCombobox({
           <div
             id={listId}
             role="listbox"
-            className="absolute left-0 right-0 top-full z-20 mt-1 max-h-56 overflow-y-auto rounded-lg py-1 shadow-lg"
-            style={{ background: 'var(--cp-surface-opaque)', border: '1px solid var(--cp-border)' }}
+            className="absolute left-0 right-0 top-full z-20 mt-1 max-h-56 overflow-y-auto rounded-lg p-1"
+            style={{ background: 'var(--cp-surface-opaque)', border: '1px solid var(--aic-line)', boxShadow: '0 8px 24px rgba(0,0,0,0.12)' }}
           >
             {options.map((option) => {
               const selected = option.url === value
@@ -179,16 +185,111 @@ function EditableUrlCombobox({
   )
 }
 
-export function StepConnection({ draft, catalog, onUpdate }: StepConnectionProps) {
+/** Another Zone's AICC: sign in to it as this Zone (no key), or its endpoint and an API Token it issued. */
+function ZoneAiccConnection({ draft, onUpdate }: Pick<StepConnectionProps, 'draft' | 'onUpdate'>) {
+  const { t } = useI18n()
+  const login = draft.auth_mode === 'dynamic_login'
+  const [zone, setZone] = useState(() => (login ? baseUrlHost(draft.base_url) : ''))
+  const [ownerDid, setOwnerDid] = useState<string | null>(null)
+  const host = login ? zoneAiccHost(zone) : baseUrlHost(draft.base_url)
+  useEffect(() => {
+    let live = true
+    void fetchZoneDevices().then(({ data }) => { if (live) setOwnerDid(data?.owner_did ?? null) }).catch(() => undefined)
+    return () => { live = false }
+  }, [])
+  return (
+    <div className="flex flex-col gap-4" data-testid="zone-aicc-connection" data-mode={login ? 'zone' : 'token'}>
+      <Segmented
+        testId="zone-aicc-mode"
+        label={t('aiCenter.wizard.zoneAicc.mode', 'How to connect')}
+        value={login ? 'zone' : 'token'}
+        onChange={(next) => {
+          if (next === 'zone') {
+            const typed = zoneAiccHost(zone)
+            onUpdate({ auth_mode: 'dynamic_login', api_key: '', base_url: typed ? zoneAiccBaseUrl(typed) : '' })
+          } else {
+            onUpdate({ auth_mode: 'api_key', base_url: draft.base_url })
+          }
+        }}
+        options={[
+          { value: 'zone', label: t('aiCenter.wizard.zoneAicc.modeZone', 'Other Zone (no key needed)') },
+          { value: 'token', label: t('aiCenter.wizard.zoneAicc.modeToken', 'Endpoint + token') },
+        ]}
+      />
+      {login ? (
+        <>
+          <InputField
+            label={t('aiCenter.wizard.zoneAicc.zone', 'The other Zone')}
+            value={zone}
+            onChange={(value) => {
+              setZone(value)
+              const typed = zoneAiccHost(value)
+              onUpdate({ base_url: typed ? zoneAiccBaseUrl(typed) : '' })
+            }}
+            placeholder="zone-b.example.com · did:web:zone-b.example.com"
+            required
+          />
+          {zone.trim() && !host && <p className="-mt-2 text-xs" style={{ color: 'var(--aic-ink-error)' }}>{t('aiCenter.wizard.zoneAicc.zoneInvalid', 'Enter a host name such as zone-b.example.com, or did:web: followed by it.')}</p>}
+          <p className="-mt-2 text-xs leading-5" style={{ color: 'var(--cp-muted)' }}>
+            {t('aiCenter.wizard.zoneAicc.zoneHint', 'No key is exchanged: this Zone signs in with its owner’s DID. The other Zone’s administrator first binds exactly this DID to an account (Users & Agents) and turns on “Allow use from outside” for it.')}
+          </p>
+          {ownerDid && <CopyValue testId="zone-aicc-owner-did" label={t('aiCenter.wizard.zoneAicc.ownerDid', 'This Zone’s owner DID')} value={ownerDid} />}
+        </>
+      ) : (
+        <>
+          <InputField
+            label={t('aiCenter.wizard.zoneAicc.endpoint', 'Endpoint')}
+            value={draft.base_url}
+            onChange={(value) => onUpdate({ base_url: value.trim() })}
+            placeholder="https://zone-b.example.com/kapi/aicc"
+            required
+          />
+          <InputField
+            label={t('aiCenter.wizard.zoneAicc.token', 'API Token')}
+            value={draft.api_key}
+            onChange={(value) => onUpdate({ api_key: value })}
+            type="password"
+            placeholder="bkai_…"
+            required
+          />
+          <p className="-mt-2 text-xs leading-5" style={{ color: 'var(--cp-muted)' }}>
+            {t('aiCenter.wizard.zoneAicc.tokenHint', 'The other Zone’s administrator issues the endpoint and token in AI Center › API Tokens.')}
+          </p>
+        </>
+      )}
+      <p className="rounded-lg px-3 py-2 text-xs leading-5" data-testid="zone-aicc-privacy" style={{ background: 'color-mix(in srgb, var(--cp-warning) 12%, var(--cp-surface))', color: 'var(--cp-text)' }}>
+        {t('aiCenter.wizard.zoneAicc.privacy', 'The other Zone’s administrator can see what goes through this Provider: the prompts, images and files that people here send to its models.')}
+      </p>
+      {host && (
+        <p className="text-xs leading-5" data-testid="zone-aicc-currency" style={{ color: 'var(--cp-muted)' }}>
+          {t('aiCenter.wizard.zoneAicc.currency', 'Its cost is reported in the other Zone’s AI Credit ({{currency}}). Set a rate for that currency on the Price list, or its models stay unpriced for users who pay.', { currency: `credit:${host}` })}
+        </p>
+      )}
+    </div>
+  )
+}
+
+/** `url` is the configured endpoint `template` (a `{workspace}` host label matches any one label). */
+function isEndpointOf(template: string, url: string): boolean {
+  const pattern = template.replace(/\/+$/, '').replace(/[.*+?^$()|[\]\\]/g, '\\$&').replace(/\{workspace\}/g, '[^./]+')
+  return new RegExp(`^${pattern}$`, 'i').test(url.trim().replace(/\/+$/, ''))
+}
+
+export function StepConnection({ draft, catalog, onUpdate: update, onSwitchProfile }: StepConnectionProps) {
   const { t } = useI18n()
   const [showPolicyRegion, setShowPolicyRegion] = useState(
     Boolean(draft.policy_region && draft.policy_region !== 'unknown'),
   )
   const providerType = draft.provider_profile_id
+  const onUpdate = (partial: Partial<WizardDraft>) => update(
+    providerType === 'custom' && draft.custom_mode !== 'advanced' && ('base_url' in partial || 'api_key' in partial)
+      ? { ...partial, probe: undefined, probe_confirmed: false, protocol_adapters: [] }
+      : partial,
+  )
   const profile = catalog?.providers.find((item) => item.provider_profile_id === providerType)
   const isDynamicSn = providerType === 'sn' && draft.auth_mode === 'dynamic_login'
   const usesCustomBase = profile && draft.base_url && ![profile.base_url, ...Object.values(profile.region_base_urls)]
-    .some((url) => url.replace(/\/+$/, '') === draft.base_url.replace(/\/+$/, ''))
+    .some((url) => isEndpointOf(url, draft.base_url))
   const inheritedOperationUrls = Object.fromEntries(Object.entries(profile?.operation_base_urls ?? {})
     .map(([operation, url]) => [operation, usesCustomBase ? draft.base_url : url]))
   const operationBaseUrls = Object.entries({ ...inheritedOperationUrls, ...draft.operation_base_urls })
@@ -212,6 +313,20 @@ export function StepConnection({ draft, catalog, onUpdate }: StepConnectionProps
     : []
   const selectedEndpointHint = profile?.endpoint_hints[draft.region ?? 'unknown']
 
+  if (providerType === ZONE_AICC_PROFILE) {
+    return (
+      <div className="flex flex-col gap-4 max-w-lg">
+        <InputField
+          label={t('aiCenter.wizard.instanceName', 'Instance name')}
+          value={draft.provider_instance_name ?? ''}
+          onChange={(v) => onUpdate({ provider_instance_name: v })}
+          placeholder="zone-b"
+        />
+        <ZoneAiccConnection draft={draft} onUpdate={onUpdate} />
+      </div>
+    )
+  }
+
   const updateBaseUrl = (baseUrl: string, selectedRegion?: string) => {
     const endpoint = selectedRegion
       ? endpointOptions.find((option) => option.key === selectedRegion)
@@ -226,7 +341,7 @@ export function StepConnection({ draft, catalog, onUpdate }: StepConnectionProps
     <div className="flex flex-col gap-4 max-w-lg">
       {/* Provider Name */}
       <InputField
-        label={t('aiCenter.wizard.instanceName', 'Instance Name')}
+        label={t('aiCenter.wizard.instanceName', 'Instance name')}
         value={draft.provider_instance_name ?? ''}
         onChange={(v) => onUpdate({ provider_instance_name: v })}
         placeholder={`${providerType ?? 'provider'}-main`}
@@ -237,7 +352,7 @@ export function StepConnection({ draft, catalog, onUpdate }: StepConnectionProps
           className="rounded-lg px-4 py-3 text-sm"
           style={{
             background: 'color-mix(in oklch, var(--cp-success), transparent 90%)',
-            color: 'var(--cp-success)',
+            color: 'var(--aic-ink-ok)',
           }}
         >
           {t('aiCenter.wizard.snRouterHint', 'Account is activated')}
@@ -251,7 +366,7 @@ export function StepConnection({ draft, catalog, onUpdate }: StepConnectionProps
           onChange={(v) => onUpdate({ api_key: v })}
           type="password"
           placeholder="sk-..."
-          required
+          required={!draft.credential_optional}
         />
       )}
 
@@ -271,14 +386,19 @@ export function StepConnection({ draft, catalog, onUpdate }: StepConnectionProps
             </p>
           )}
           {selectedEndpointHint?.description && (
-            <p className="-mt-2 text-xs leading-5" style={{ color: 'var(--cp-warning)' }}>
+            <p className="-mt-2 text-xs leading-5" style={{ color: 'var(--aic-ink-warn)' }}>
               {selectedEndpointHint.description}
+            </p>
+          )}
+          {usesCustomBase && (
+            <p className="-mt-2 text-xs leading-5" style={{ color: 'var(--aic-ink-warn)' }}>
+              {t('aiCenter.wizard.customBaseNoPrice', 'This is not an official address of the provider, so its official prices do not apply here: models get a price only if this endpoint reports one.')}
             </p>
           )}
           {operationBaseUrls.map(([operation, url]) => (
             <EditableUrlCombobox
               key={operation}
-              label={`${t('aiCenter.wizard.operationBaseUrl', 'Operation Base URL')} · ${operation}`}
+              label={`${t('aiCenter.wizard.operationBaseUrl', 'Operation base URL')} · ${operation}`}
               value={url}
               onChange={(next) => {
                 const overrides = { ...draft.operation_base_urls }
@@ -313,13 +433,13 @@ export function StepConnection({ draft, catalog, onUpdate }: StepConnectionProps
           return (
             <div key={name} className="flex flex-col gap-1.5">
               <label className="text-xs font-medium" style={{ color: 'var(--cp-muted)' }}>
-                {label}{field.mode === 'required' && <span style={{ color: 'var(--cp-danger)' }}> *</span>}
+                {label}{field.mode === 'required' && <span style={{ color: 'var(--aic-ink-error)' }}> *</span>}
               </label>
               <select
                 value={value}
                 onChange={(event) => onUpdate({ [name]: event.target.value } as Partial<WizardDraft>)}
                 className="w-full appearance-none rounded-lg px-3 py-2.5 text-sm outline-none"
-                style={{ background: 'var(--cp-bg)', border: '1px solid var(--cp-border)', color: 'var(--cp-text)', height: 44 }}
+                style={{ background: 'var(--cp-bg)', border: '1px solid var(--aic-line)', color: 'var(--cp-text)', height: 44 }}
               >
                 {field.mode === 'optional' && !field.default_value && <option value="">{t('common.default', 'Default')}</option>}
                 {field.allowed_values.map((option) => <option key={option} value={option}>{option}</option>)}
@@ -336,7 +456,7 @@ export function StepConnection({ draft, catalog, onUpdate }: StepConnectionProps
           onClick={() => setShowPolicyRegion(true)}
           aria-expanded="false"
           className="flex min-h-11 items-center justify-center gap-2 rounded-lg px-3 py-2 text-sm font-medium"
-          style={{ border: '1px dashed var(--cp-border)', color: 'var(--cp-muted)' }}
+          style={{ border: '1px dashed var(--aic-line)', color: 'var(--cp-muted)' }}
         >
           <MapPin size={15} />
           {t('aiCenter.wizard.setPolicyRegion', 'Set residence / account region')}
@@ -367,7 +487,7 @@ export function StepConnection({ draft, catalog, onUpdate }: StepConnectionProps
               value={draft.policy_region ?? 'unknown'}
               onChange={(event) => onUpdate({ policy_region: event.target.value })}
               className="w-full appearance-none rounded-lg px-3 py-2.5 text-sm outline-none"
-              style={{ background: 'var(--cp-bg)', border: '1px solid var(--cp-border)', color: 'var(--cp-text)', height: 44 }}
+              style={{ background: 'var(--cp-bg)', border: '1px solid var(--aic-line)', color: 'var(--cp-text)', height: 44 }}
             >
               {policyRegionField.allowed_values.map((option) => (
                 <option key={option} value={option}>
@@ -388,36 +508,12 @@ export function StepConnection({ draft, catalog, onUpdate }: StepConnectionProps
         </div>
       )}
 
-      {/* Protocol Type (custom only) */}
       {providerType === 'custom' && (
-        <div className="flex flex-col gap-1.5">
-          <label className="text-xs font-medium" style={{ color: 'var(--cp-muted)' }}>
-            {t('aiCenter.wizard.protocolFamily', 'Protocol Family')}
-            <span style={{ color: 'var(--cp-danger)' }}> *</span>
-          </label>
-          <select
-            aria-label={t('aiCenter.wizard.protocolFamily', 'Protocol Family')}
-            value={draft.protocol_adapter_id ?? ''}
-            onChange={(event) => {
-              const option = catalog?.protocol_families.find((family) => family.protocol_adapter_id === event.target.value)
-              onUpdate({ protocol_family_id: option?.protocol_family_id ?? null, protocol_adapter_id: option?.protocol_adapter_id })
-            }}
-            className="w-full rounded-lg px-3 py-2.5 text-sm outline-none appearance-none"
-            style={{
-              background: 'var(--cp-bg)',
-              border: '1px solid var(--cp-border)',
-              color: 'var(--cp-text)',
-              height: 44,
-            }}
-          >
-            <option value="">{t('aiCenter.wizard.selectProtocolFamily', 'Select a protocol family')}</option>
-            {(catalog?.protocol_families ?? []).map((family) => <option key={family.protocol_adapter_id} value={family.protocol_adapter_id}>{family.display_name}</option>)}
-          </select>
-        </div>
+        <CustomEndpointClients draft={draft} catalog={catalog} onUpdate={update} onSwitchProfile={onSwitchProfile} />
       )}
 
       {providerType === 'custom' && (
-        <details className="rounded-lg border p-3" style={{ borderColor: 'var(--cp-border)' }}>
+        <details className="rounded-lg border p-3" style={{ borderColor: 'var(--aic-line)' }}>
           <summary className="cursor-pointer text-sm">{t('aiCenter.wizard.advancedRules', 'Advanced model and routing settings')}</summary>
           <div className="mt-3 flex flex-col gap-3">
             <label className="text-xs">

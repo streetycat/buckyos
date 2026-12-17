@@ -30,7 +30,7 @@ fn json_of<T: serde::de::DeserializeOwned>(what: &str, text: &str) -> WsResult<T
 }
 
 const ENTITY_COLS: &str = "entity_id, type_id, schema_version, scope, name, write_policy, payload_json, key_revs_json, \
-                           created_seq, meta_rev, content_rev, life_rev, deleted_seq, derived_json, schema_id";
+                           created_seq, meta_rev, content_rev, life_rev, deleted_seq, derived_json, schema_id, created_by";
 
 type RawEntity = (EntityRow, String, String, Option<String>);
 
@@ -47,6 +47,7 @@ fn entity_row(r: &Row) -> rusqlite::Result<RawEntity> {
             payload: JsonMap::new(),
             key_revs: BTreeMap::new(),
             derived: None,
+            created_by: r.get(15)?,
             created_seq: r.get(8)?,
             meta_rev: r.get(9)?,
             content_rev: r.get(10)?,
@@ -207,6 +208,19 @@ impl SqlCtx<'_> {
 }
 
 impl ReadCtx for SqlCtx<'_> {
+    fn table_page(&self, access: &aiworkspace_core::access::Access, table: &EntityRow, view: &aiworkspace_core::sqlview::ViewDef, page: &aiworkspace_core::model::TablePage) -> WsResult<Value> {
+        let rows = crate::sql::view_page(self.conn, self, access, table, view, Some(page.limit), page.offset, page.tz.as_deref())?;
+        Ok(serde_json::json!({ "rows": rows.records, "total": rows.total, "as_tree": rows.as_tree, "groups": rows.groups, "diagnostics": rows.diagnostics }))
+    }
+    fn record_creator(&self, seq: u64) -> WsResult<Option<String>> {
+        let mut st = self.conn.prepare_cached("SELECT coalesce(json_extract(attribution_json, '$.judged_as'), principal) FROM commits WHERE seq = ?1").map_err(db_err)?;
+        st.query_row([seq], |r| r.get(0)).optional().map_err(db_err)
+    }
+    fn commit_info(&self, seq: u64) -> WsResult<Option<(String, i64)>> {
+        let mut st = self.conn.prepare_cached("SELECT principal, accepted_at FROM commits WHERE seq = ?1").map_err(db_err)?;
+        let row: Option<(String, String)> = st.query_row([seq], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(db_err)?;
+        Ok(row.and_then(|(who, time)| aiworkspace_core::value::parse_datetime_ms(&time).map(|ms| (who, ms))))
+    }
     fn entity(&self, id: &str) -> WsResult<Option<EntityRow>> {
         let mut st = self.conn.prepare_cached(&format!("SELECT {ENTITY_COLS} FROM entities WHERE entity_id = ?1")).map_err(db_err)?;
         st.query_row([id], entity_row).optional().map_err(db_err)?.map(finish_entity).transpose()
@@ -252,11 +266,18 @@ impl ReadCtx for SqlCtx<'_> {
         st.query_row([source, record], record_row).optional().map_err(db_err)?.map(finish_record).transpose()
     }
     fn scan_records(&self, source: &str, visit: &mut dyn FnMut(&RecordRow) -> WsResult<bool>) -> WsResult<()> {
+        self.scan_records_from(source, "", visit)
+    }
+    fn record_count(&self, source: &str) -> WsResult<u64> {
+        let mut st = self.conn.prepare_cached("SELECT count(*) FROM table_records WHERE source_id = ?1 AND deleted_seq IS NULL").map_err(db_err)?;
+        st.query_row([source], |r| r.get::<_, i64>(0)).map(|n| n as u64).map_err(db_err)
+    }
+    fn scan_records_from(&self, source: &str, from: &str, visit: &mut dyn FnMut(&RecordRow) -> WsResult<bool>) -> WsResult<()> {
         let mut st = self
             .conn
-            .prepare_cached(&format!("SELECT {RECORD_COLS} FROM table_records WHERE source_id = ?1 ORDER BY record_id"))
+            .prepare_cached(&format!("SELECT {RECORD_COLS} FROM table_records WHERE source_id = ?1 AND record_id >= ?2 ORDER BY record_id"))
             .map_err(db_err)?;
-        let mut rows = st.query([source]).map_err(db_err)?;
+        let mut rows = st.query([source, from]).map_err(db_err)?;
         while let Some(r) = rows.next().map_err(db_err)? {
             let rec = finish_record(record_row(r).map_err(db_err)?)?;
             if !visit(&rec)? {
@@ -295,6 +316,14 @@ impl ReadCtx for SqlCtx<'_> {
         let rows = st.query_map([src_entity], ref_row).map_err(db_err)?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
     }
+    fn verify_footprint_jwt(&self, actor: &str, id: &str, jwt: &str) -> WsResult<bool> {
+        let oid = ndn_lib::ObjId::new(id).map_err(|e| WsError::invalid_schema(e.to_string()))?;
+        let (key, _) = name_lib::DID::from_str(actor).ok().and_then(|d| d.get_auth_key())
+            .ok_or_else(|| WsError::invalid_schema("no trusted signing key for this footprint DID"))?;
+        ndn_lib::verify_footprint_jwt(&oid, jwt, actor, &key).map_err(|e| WsError::invalid_schema(e.to_string()))?;
+        Ok(true)
+    }
+
     fn asset(&self, object_id: &str) -> WsResult<Option<AssetInfo>> {
         let known = self
             .conn
@@ -340,13 +369,13 @@ pub fn apply_changes(tx: &Connection, c: &Changes, seq: u64) -> WsResult<WriteSt
     {
         let mut st = tx
             .prepare_cached(&format!(
-                "INSERT OR REPLACE INTO entities ({ENTITY_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)"
+                "INSERT OR REPLACE INTO entities ({ENTITY_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)"
             ))
             .map_err(db_err)?;
         for e in c.entities.values() {
             st.execute(params![
                 e.entity_id, e.type_id, e.schema_version, e.scope, e.name, e.write_policy, text(&e.payload), text(&e.key_revs),
-                e.created_seq, e.meta_rev, e.content_rev, e.life_rev, e.deleted_seq, e.derived.as_ref().map(text), e.schema_id
+                e.created_seq, e.meta_rev, e.content_rev, e.life_rev, e.deleted_seq, e.derived.as_ref().map(text), e.schema_id, e.created_by
             ])
             .map_err(db_err)?;
             stats.entities += 1;

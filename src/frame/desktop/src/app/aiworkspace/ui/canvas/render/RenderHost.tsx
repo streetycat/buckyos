@@ -33,7 +33,8 @@
  *
  * Writing (手写笔 TODO D1, D2): with the pen or the eraser as the tool the canvas is a writing area. It takes every
  * press before Blocks, editors and handles do; a pen or the mouse writes or erases (ink/input.ts), touches follow the
- * writing rules of touch.ts, the camera stays put while a stroke runs, and the stroke is drawn on two screen-space
+ * writing rules of touch.ts — except on a phone that has seen no pen, where one finger writes and a second one turns the
+ * stroke into a pan and zoom (UI 框架 PRD §6.3, Q17) —, the camera stays put while a stroke runs, and the stroke is drawn on two screen-space
  * canvases above the content until its Block has drawn it (ink/paint.ts). Ink Blocks are drawn wherever they cross
  * the view (no mount budget, no placeholder) and hit where their line is, not anywhere in their box.
  *
@@ -43,9 +44,10 @@
  * after it near an edge; on the map's blank space: pinned there (a free topic, R16); outside the map: refused (R9). The
  * other nodes show the proposed layout while the pointer moves. Resizing a node writes its size only; nodes do not turn. */
 
+import { inFront, useWorkspaceWindow } from '../../window'
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { Lock, RotateCw } from 'lucide-react'
-import { isTextView } from '@controls/contract'
+import { COMPOSITE, isTextView } from '@controls/contract'
 import { placeControl, type ControlSource } from '@controls/solve'
 import type { EntityEnvelope, StoredPlacement } from '../../../api/types'
 import { ConnectorFrame } from '../connectors/ConnectorFrame'
@@ -61,9 +63,10 @@ import { aiwsT } from '../../../i18n'
 import { useAiwsText } from '../../../useAiwsText'
 import { testHooks } from '../../../api/testHooks'
 import { useStore } from '../../../state/hooks'
+import { Attached } from '../../notes/Targets'
 import { BlockHost, type Lod } from '../../blocks/BlockHost'
 import { BudgetContext } from '../../blocks/budget'
-import { BlockMetaContext, BlockMetaSink, requestIntent, type BlockMeta } from '../../blocks/editorToolbar'
+import { BlockMetaContext, BlockMetaSink, requestIntent, type BlockMeta, type CanvasCaret } from '../../blocks/editorToolbar'
 import { blockRegistry, modePolicy, type CanvasMode, type HoverAffordance } from '../../blocks/registry'
 import { usePointerType } from '../../blocks/useBlockContext'
 import { FreshnessBadge } from '../../sources/FreshnessBadge'
@@ -72,12 +75,15 @@ import { angleFrom, centerOf, containsPoint, corners, normalizeRotation, resizeR
 import { groupAt, movedPlacement, relativeTo, topLevel, type Laid } from '../layout'
 import { foldBook } from '../../controls/folds'
 import { nodeMeasurer } from '../../controls/measure'
-import { controlRegistry, type ControlChromeProps } from '../../controls/registry'
+import { isFixedComposite } from '../../controls/composite/model'
+import { controlRegistry, isBoxControl, type ControlChromeProps } from '../../controls/registry'
+import { ShellContext } from '../../shell/shellContext'
 import { Camera, intersects, type Rect } from './camera'
 import { SpatialIndex } from './spatialIndex'
 import { TouchGestures, type OneFingerDrag, type Point, type TouchActions } from './touch'
 import { inkBook } from '../../../ink/book'
 import { ERASER_PX, InkInput, type InkControl, type InkHost } from '../../../ink/input'
+import { penSeen } from '../../../ink/device'
 import { INK_VIEW, touches, widePoints, type InkStyle } from '../../../ink/model'
 import { InkCanvas } from '../../../ink/paint'
 
@@ -133,9 +139,10 @@ export interface RenderHostProps {
   selection: ReadonlySet<string>
   onSelectionChange: (next: Set<string>) => void
   editing: string | null
-  onEditingChange: (id: string | null) => void
+  onEditingChange: (id: string | null, caretAt?: CanvasCaret) => void
   /** Can this user move, resize and rotate the Block (the canvas's editors: all; a commenter: its own notes)? */
   canLayout: (id: string) => boolean
+  canMoveNote?: (id: string) => boolean
   onCommitLayout: (changes: LayoutChange[]) => void
   /** Nodes re-hung inside their control, or Blocks dragged onto a node, by one drag (one commit). */
   onMoveNodes?: (moves: NodeMove[]) => void
@@ -148,8 +155,9 @@ export interface RenderHostProps {
   /** The pointer tool (UI improvement §7.2): `hand` pans with the primary button and never selects; `connector` draws a line;
    * `pen` writes and `eraser` erases whole strokes (手写笔 TODO). */
   tool?: 'select' | 'hand' | 'connector' | 'pen' | 'eraser'
-  /** The pen's style and the touch lock while writing; `control` lets the view ask whether a stroke runs, and drop it. */
-  ink?: { style: InkStyle; touchLock: boolean; control: InkControl } | null
+  /** The pen's style and the touch lock while writing; `control` lets the view ask whether a stroke runs, and drop it;
+   * `fingers`: one finger writes (a phone until it has seen a pen). */
+  ink?: { style: InkStyle; touchLock: boolean; control: InkControl; fingers?: boolean } | null
   /** A one-shot placement: the pointer carries a preview of this size; a primary click places it. */
   placing?: { w: number; h: number; label: string } | null
   onPlace?: (world: { x: number; y: number }) => void
@@ -259,8 +267,10 @@ function scrollerWithin(target: Element | null, frame: HTMLElement | undefined):
   return null
 }
 
-/** Three culling levels with hysteresis (§9.3 rule 3): mounted near the viewport, hidden in the DOM further out, unmounted beyond. */
-function computeMounts(prev: Map<string, MountState>, camera: Camera, laid: Map<string, Laid>, index: SpatialIndex, pinned: Set<string>): Map<string, MountState> {
+/** Three culling levels with hysteresis (§9.3 rule 3): mounted near the viewport, hidden in the DOM further out, unmounted beyond.
+ * A printed page (`print`) mounts exactly what its page shows (`prefetch`), all of it at full detail. */
+function computeMounts(prev: Map<string, MountState>, camera: Camera, laid: Map<string, Laid>, index: SpatialIndex, pinned: Set<string>, print = false): Map<string, MountState> {
+  if (print) return new Map([...pinned].filter((id) => laid.has(id)).map((id) => [id, 'mounted' as const]))
   const free = (item: { id: string; line?: unknown }) => Boolean(item.line) || laid.get(item.id)?.entity.view_type === INK_VIEW
   const near = camera.visibleWorld(MOUNT_MARGIN)
   const far = camera.visibleWorld(HIDE_MARGIN)
@@ -295,6 +305,7 @@ export function RenderHost(props: RenderHostProps) {
   const { camera, laid, index, selection, mode, editing, canLayout } = props
   const store = useStore()
   const { t } = useAiwsText()
+  const windowId = useWorkspaceWindow()
   const budget = useContext(BudgetContext)
   const rootRef = useRef<HTMLDivElement>(null)
   const worldRef = useRef<HTMLDivElement>(null)
@@ -319,7 +330,10 @@ export function RenderHost(props: RenderHostProps) {
   const [, forceOverlay] = useState(0)
   const [settled, setSettled] = useState(0)
   const pointerTypeRef = useRef('mouse')
+  const tableTouch = useRef(false)
+  const ignoreTouchClick = useRef(false)
   const pointer = usePointerType()
+  const shellPhone = useContext(ShellContext)?.phone ?? false
   const sizes = HANDLES[pointer]
   const [touch] = useState(() => new TouchGestures(camera))
   // ---- writing: the input, the live layer, the strokes being erased
@@ -331,6 +345,8 @@ export function RenderHost(props: RenderHostProps) {
     begin: () => undefined, draw: () => undefined, stroke: () => undefined, dropped: () => undefined, erase: () => undefined, eraseEnd: () => undefined,
   }))
   const [input] = useState(() => new InkInput(inkHost))
+  /** A finger writes (a phone that has seen no pen; the host object follows the props after every render). */
+  const fingerInk = () => Boolean(inkHost.fingers?.())
   const inkBaseRef = useRef<HTMLCanvasElement>(null)
   const inkTailRef = useRef<HTMLCanvasElement>(null)
   /** Strokes hidden by the eraser: until their deletion is back, or put back when it is refused or cancelled. */
@@ -398,7 +414,7 @@ export function RenderHost(props: RenderHostProps) {
     const observer = root ? new ResizeObserver(() => { camera.setViewportSize(root.clientWidth, root.clientHeight); setSettled((n) => n + 1); inkCanvas.redraw() }) : null
     if (root && observer) observer.observe(root)
     // a show's stage draws no overlay: a flight moves the transform only, React renders nothing per frame (第三期规划 §9.3)
-    const offChange = mode === 'show' ? () => undefined : camera.onChange(() => forceOverlay((n) => n + 1))
+    const offChange = mode === 'show' || mode === 'print' ? () => undefined : camera.onChange(() => forceOverlay((n) => n + 1))
     return () => { offChange(); observer?.disconnect(); camera.attach(null) }
   }, [camera, mode, inkCanvas])
 
@@ -411,14 +427,15 @@ export function RenderHost(props: RenderHostProps) {
     for (const id of prefetch ?? []) set.add(id)
     return set
   }, [selection, editing, hover, prefetch])
-  const [mounts, setMounts] = useState<Map<string, MountState>>(() => computeMounts(new Map(), camera, laid, index, pinned))
+  const print = mode === 'print'
+  const [mounts, setMounts] = useState<Map<string, MountState>>(() => computeMounts(new Map(), camera, laid, index, pinned, print))
   // the camera settling is an event: recompute from the listener (never inside an effect)
-  useEffect(() => camera.onSettle(() => { setSettled((n) => n + 1); setMounts((prev) => computeMounts(prev, camera, laid, index, pinned)) }), [camera, laid, index, pinned])
+  useEffect(() => camera.onSettle(() => { setSettled((n) => n + 1); setMounts((prev) => computeMounts(prev, camera, laid, index, pinned, print)) }), [camera, laid, index, pinned, print])
   // a new layout or a new pinned set recomputes during render (derived state)
   const [inputsSeen, setInputsSeen] = useState({ laid, index, pinned })
   if (inputsSeen.laid !== laid || inputsSeen.index !== index || inputsSeen.pinned !== pinned) {
     setInputsSeen({ laid, index, pinned })
-    setMounts((prev) => computeMounts(prev, camera, laid, index, pinned))
+    setMounts((prev) => computeMounts(prev, camera, laid, index, pinned, print))
     // erased strokes leave the hidden set once they left the layout
     if ([...erasing].some((id) => !laid.has(id))) setErasing(new Set([...erasing].filter((id) => laid.has(id))))
   }
@@ -455,7 +472,7 @@ export function RenderHost(props: RenderHostProps) {
     return out
   }, [laid])
   /** What a press on a Block moves: a control's root stands for the control (dragging the root moves the map). */
-  const pressTarget = (id: string): string => { const n = laid.get(id)?.node; return n && n.parent === null ? n.control : id }
+  const pressTarget = (id: string): string => { const n = laid.get(id)?.node; return n && n.parent === null && laid.get(n.control)?.control?.kind !== COMPOSITE ? n.control : id }
   /** Where nodes dragged to world point `w` would go (脑图方案 §7.2): on a node — its child, or beside it near an edge
    * across the growth; a group or a nested control as a node takes no children (beside only); on the map's blank
    * space — pinned; further out — nowhere (R9). */
@@ -477,15 +494,34 @@ export function RenderHost(props: RenderHostProps) {
     if (!node) return null
     const id = over.entity.entity_id
     const t = node.grow === 'down' ? (w.x - over.rect.x) / Math.max(1, over.rect.w) : (w.y - over.rect.y) / Math.max(1, over.rect.h)
+    // a composite's children are leaves in slots (扩展控件 P1): beside one, never under it
+    if (laid.get(node.control)?.control?.kind === COMPOSITE) return { kind: t < 0.5 ? 'before' : 'after', sibling: id, parent: over.parentId }
     const root = node.parent === null
     if (over.isGroup) return root ? null : { kind: t < 0.5 ? 'before' : 'after', sibling: id, parent: over.parentId }
     if (!root && t < 0.25) return { kind: 'before', sibling: id, parent: over.parentId }
     if (!root && t > 0.75) return { kind: 'after', sibling: id, parent: over.parentId }
     return { kind: 'child', parent: id }
   }
+  /** The top-most composite whose box holds world point `w` (not one of `moving`): Blocks dropped there join it. */
+  const compositeUnder = (w: Point, moving: ReadonlySet<string>): Laid | null => {
+    let over: Laid | null = null
+    for (const l of laid.values()) {
+      if (l.control?.kind !== COMPOSITE || moving.has(l.entity.entity_id) || l.locked) continue
+      const r = l.rect
+      if (w.x < r.x || w.x > r.x + r.w || w.y < r.y || w.y > r.y + r.h) continue
+      if (!over || l.paint > over.paint) over = l
+    }
+    return over
+  }
   const nodeDropAt = (drag: Extract<Drag, { kind: 'node' }>, w: Point): NodeDrop => {
     const over = nodeUnder(w, new Set(drag.affected), drag.control)
     if (over) return dropOnNode(over, w) ?? { kind: 'pin' }
+    // inside a stacking composite, blank space appends to it; a fixed one keeps the Block where it is dropped
+    const host = laid.get(drag.control)
+    if (host?.control?.kind === COMPOSITE && !isFixedComposite(store, drag.control)) {
+      const r = host.rect
+      if (w.x >= r.x && w.x <= r.x + r.w && w.y >= r.y && w.y <= r.y + r.h) return { kind: 'child', parent: drag.control }
+    }
     const box = laid.get(drag.control)?.rect
     const m = 40 / camera.zoom
     if (box && w.x >= box.x - m && w.x <= box.x + box.w + m && w.y >= box.y - m && w.y <= box.y + box.h + m) return { kind: 'pin' }
@@ -553,8 +589,9 @@ export function RenderHost(props: RenderHostProps) {
     const p = screenPoint(point)
     const w = camera.toWorld(p.x, p.y)
     const over = nodeUnder(w, drag.shifted)
-    const drop = over ? dropOnNode(over, w) : null
-    const control = over?.node?.control
+    const box = over ? null : compositeUnder(w, drag.shifted)
+    const drop: HangDrop | null = over ? dropOnNode(over, w) : box ? { kind: 'child', parent: box.entity.entity_id } : null
+    const control = over?.node?.control ?? box?.entity.entity_id
     if (drag.hang && (!drop || drag.hang.control !== control)) {
       setTransform(drag.hang.shown, 0, 0)
       setNodePreview(null)
@@ -670,6 +707,12 @@ export function RenderHost(props: RenderHostProps) {
   const selectionLayerRef = useRef<SVGGElement>(null)
   // per-Block props that must keep their identity so a memoised BlockHost skips pans (§9.3)
   const { onEditingChange } = props
+  const selectionHandler = useRef(props.onSelectionChange)
+  useLayoutEffect(() => { selectionHandler.current = props.onSelectionChange }, [props.onSelectionChange])
+  const selectTable = useCallback((id: string) => {
+    selectionHandler.current(new Set([id]))
+    frames.current.get(id)?.focus({ preventScroll: true })
+  }, [])
   const [blockHandlers] = useState(() => new Map<string, { key: typeof onEditingChange; onActivate: () => void; onDeactivate: () => void }>())
   const handlersFor = (id: string) => {
     let h = blockHandlers.get(id)
@@ -738,7 +781,7 @@ export function RenderHost(props: RenderHostProps) {
           const l = laid.get(id)
           if (!l) continue
           // dropped into a group (a lane, a container) it joins it; dragged out of its group it leaves it (draw.io 导入 TODO §2.2)
-          const parent = l.connector ? l.parentId : dropParent(l, drag.dx, drag.dy, moving)
+          const parent = l.connector || !policy.layout ? l.parentId : dropParent(l, drag.dx, drag.dy, moving)
           changes.push(parent !== l.parentId ? { id, parentId: parent, placement: movedPlacement(laid, l, drag.dx, drag.dy, parent) } : { id, placement: movedPlacement(laid, l, drag.dx, drag.dy) })
         }
         if (changes.length > 0) props.onCommitLayout(changes)
@@ -820,14 +863,27 @@ export function RenderHost(props: RenderHostProps) {
       if (!cancel && drag.moved && drag.label) props.onConnectorChange?.(drag.id, { kind: 'label', label: drag.label })
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the helpers it calls are rebuilt with `laid` / `props`, which are listed
-  }, [laid, selection, props, camera, index, strokeCells])
+  }, [laid, selection, props, camera, index, strokeCells, policy.layout])
 
   // ---- writing: the writing area takes every press first — Blocks, editors and handles get none
   const onPointerDownCapture = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (!inkOn) return
+    if (!inkOn) {
+      if (!touch.fingers()) {
+        ignoreTouchClick.current = false
+        tableTouch.current = event.pointerType === 'touch' && Boolean((event.target as Element).closest('[data-table-interactive] .aiws-table-scroll'))
+      }
+      return
+    }
     event.stopPropagation()
     pointerTypeRef.current = event.pointerType
-    if (event.pointerType === 'touch') { event.preventDefault(); touch.down(event.nativeEvent); return }
+    if (event.pointerType === 'touch') {
+      event.preventDefault()
+      const first = touch.fingers() === 0
+      touch.down(event.nativeEvent)
+      // a phone without a pen: the first finger writes (a second one comes as navigation, `moving` drops the stroke)
+      if (first && fingerInk() && !props.gesturesPaused) input.down(event.nativeEvent)
+      return
+    }
     if (props.gesturesPaused) return
     // the middle button, or Space with the primary one, still pans
     if (event.pointerType === 'mouse' && (event.button === 1 || (event.button === 0 && spaceHeld.current))) { if (!dragRef.current && !input.busy()) beginPointer(event); return }
@@ -838,14 +894,19 @@ export function RenderHost(props: RenderHostProps) {
   // ---- pointer gestures
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     pointerTypeRef.current = event.pointerType
+    const target = event.target as Element
+    const tableControl = target.closest('[data-interactive-cards] .aiws-table-card, [data-table-interactive] :is([role="gridcell"], [role="columnheader"], button, select, input, [data-row-title])')
+    if (tableControl && event.button === 0 && !spaceHeld.current && (!props.tool || props.tool === 'select') && !props.placing &&
+      (event.pointerType !== 'touch' || !tableControl.closest('.aiws-table-scroll'))) return
     if (event.pointerType === 'touch') { touch.down(event.nativeEvent); return }
     if (props.gesturesPaused || dragRef.current) return
     if (insideEditor(event.target)) return
+    if (event.button === 0 && !spaceHeld.current && (!props.tool || props.tool === 'select') && !props.placing && target.closest('.aiws-frame-block a[href]')) return
     beginPointer(event)
   }
 
   /** The mouse path: place, draw a line, pan, move, or marquee. */
-  const beginPointer = (event: PointerStart) => {
+  const beginPointer = (event: PointerStart, heldNote?: string) => {
     const p = screenPoint(event)
     const w = camera.toWorld(p.x, p.y)
     if (props.placing && event.button === 0 && !spaceHeld.current) {
@@ -900,12 +961,12 @@ export function RenderHost(props: RenderHostProps) {
       // control's root moves its control
       const stroke = laid.get(id)?.entity.ink_stroke
       const unit = (stroke ? strokeCells.get(stroke) : undefined) ?? [id]
-      const ids = policy.layout ? topLevel(laid, new Set((wasSelected && !additive ? [...selection] : unit).map(pressTarget))).filter((moved) => !laid.get(moved)?.locked && canLayout(moved)) : []
+      const ids = heldNote === id ? [id] : policy.layout ? topLevel(laid, new Set((wasSelected && !additive ? [...selection] : unit).map(pressTarget))).filter((moved) => !laid.get(moved)?.locked && canLayout(moved)) : []
       const affected = ids.flatMap((moved) => [moved, ...descendantsOf(moved)])
       const touching = linesTouching(affected)
-      if (!wasSelected && !additive) props.onSelectionChange(new Set([id]))
+      if (heldNote || (!wasSelected && !additive)) props.onSelectionChange(new Set([id]))
       // Blocks of the canvas (not lines, pen strokes or nodes) may be dropped onto a node to hang under it (脑图方案 §7.2)
-      const hangable = ids.length > 0 && ids.every((moved) => { const l = laid.get(moved); return Boolean(l && !l.node && !l.connector && l.entity.view_type !== 'ink') })
+      const hangable = !heldNote && ids.length > 0 && ids.every((moved) => { const l = laid.get(moved); return Boolean(l && !l.node && !l.connector && l.entity.view_type !== 'ink') })
       // re-routed lines are repainted, not translated
       dragRef.current = { kind: 'move', ids, affected: affected.filter((a) => !touching.includes(a)), lines: touching, shifted: new Set(affected), startX: event.clientX, startY: event.clientY, dx: 0, dy: 0, moved: false, clicked: id, additive, wasSelected, hangable, hang: null }
       return
@@ -1236,7 +1297,7 @@ export function RenderHost(props: RenderHostProps) {
       // the camera stays put while a stroke runs (its points are where the pen was on the page)
       if (input.busy()) { event.preventDefault(); return }
       const target = event.target instanceof Element ? event.target : null
-      const scrollable = target?.closest<HTMLElement>('.aiws-table-scroll, .aiws-prose-host, textarea, .aiws-html-host')
+      const scrollable = target?.closest<HTMLElement>('.aiws-table-scroll, .aiws-prose-host, .aiws-wc-body, textarea, .aiws-html-host')
       const dx = event.shiftKey ? event.deltaY : event.deltaX
       const dy = event.shiftKey ? 0 : event.deltaY
       if (scrollable && !event.ctrlKey && !event.metaKey &&
@@ -1253,6 +1314,8 @@ export function RenderHost(props: RenderHostProps) {
 
   useEffect(() => {
     const down = (event: KeyboardEvent) => {
+      if (!inFront(windowId)) return
+      if (event.defaultPrevented || (event.target instanceof Element && event.target.closest('.aiws-floating-frame, .aiws-floating-list'))) return
       shiftHeld.current = event.shiftKey
       if (event.code === 'Space' && !insideEditor(event.target)) { spaceHeld.current = true }
       if (event.key === 'Escape' && dragRef.current) { event.preventDefault(); finishDrag(true) }
@@ -1261,7 +1324,7 @@ export function RenderHost(props: RenderHostProps) {
     window.addEventListener('keydown', down)
     window.addEventListener('keyup', up)
     return () => { window.removeEventListener('keydown', down); window.removeEventListener('keyup', up) }
-  }, [finishDrag])
+  }, [finishDrag, windowId])
 
 
   /** The context menu of the Block at `p` (selecting it first) or of the blank spot. */
@@ -1284,7 +1347,12 @@ export function RenderHost(props: RenderHostProps) {
   // ---- touch (UI improvement §16): what a touch gesture means here; touch.ts recognises the gestures
   const beginTouch = (event: PointerEvent, p: Point): OneFingerDrag | null => {
     const target = event.target instanceof Element ? event.target : null
-    if (props.gesturesPaused || dragRef.current || target?.closest(TOUCH_EXEMPT)) return null
+    if (props.gesturesPaused || dragRef.current) return null
+    const tableScroll = target?.closest<HTMLElement>('[data-table-interactive] .aiws-table-scroll')
+    if (!props.placing && (!props.tool || props.tool === 'select') && tableScroll && !target?.closest('textarea, select, input:not([type=checkbox]), [contenteditable=true]')) {
+      return { kind: 'scroll', element: tableScroll, nativeTap: true, scale: camera.zoom }
+    }
+    if (target?.closest(TOUCH_EXEMPT)) return null
     const w = camera.toWorld(p.x, p.y)
     if (props.placing && !spaceHeld.current) { event.preventDefault(); props.onPlace?.(w); return null }
     const tappable = Boolean(target?.closest(TAPPABLE))
@@ -1304,11 +1372,23 @@ export function RenderHost(props: RenderHostProps) {
     if (hit) props.onSelectionChange(new Set([hit.id]))
     else if (selection.size > 0) props.onSelectionChange(new Set())
   }
+  const editBlockAt = (block: Laid, p: Point) => {
+    const id = block.entity.entity_id
+    const canvas = rootRef.current?.getBoundingClientRect()
+    let caretAt: CanvasCaret | undefined
+    if (block.entity.view_type === 'richtext' && canvas) {
+      const body = frames.current.get(id)?.querySelector<HTMLElement>(':scope > .aiws-block-body')
+      caretAt = { left: canvas.left + p.x, top: canvas.top + p.y, scrollLeft: body?.scrollLeft ?? 0, scrollTop: body?.scrollTop ?? 0 }
+    }
+    props.onEditingChange(id, caretAt)
+    // Editing a group's backing keeps the group selected.
+    props.onSelectionChange(new Set([block.backing ? block.parentId : id]))
+  }
   const doubleTapAt = (p: Point) => {
     const w = camera.toWorld(p.x, p.y)
     const hit = policy.select && props.tool !== 'hand' ? hitAt(w.x, w.y) : null
     const l = hit ? laid.get(hit.id) : undefined
-    if (hit && l && !l.isGroup && !l.connector && policy.editContent) { props.onEditingChange(hit.id); props.onSelectionChange(new Set([l.backing ? l.parentId : hit.id])); return }
+    if (l && !l.isGroup && !l.connector && policy.editContent) { editBlockAt(l, p); return }
     camera.animateTo(l ? camera.fitted(l.bounds, 24) : camera.zoomedAt(p.x, p.y, 2))
   }
   useLayoutEffect(() => {
@@ -1317,11 +1397,27 @@ export function RenderHost(props: RenderHostProps) {
       begin: beginTouch,
       delegateMove: (event) => trackPointer(event.clientX, event.clientY),
       delegateEnd: finishDrag,
-      moving: (on) => { setDragging(on); worldRef.current?.classList.toggle('is-moving', on) },
+      moving: (on) => {
+        // a second finger on a phone's writing: the stroke of the first is dropped, the two pan and zoom
+        if (on && tableTouch.current) ignoreTouchClick.current = true
+        if (on && input.busy() && input.byTouch()) input.cancel()
+        setDragging(on); worldRef.current?.classList.toggle('is-moving', on)
+      },
       tap: tapAt,
       doubleTap: doubleTapAt,
       twoFingerTap: (p) => camera.animateTo(camera.zoomedAt(p.x, p.y, 0.5)),
-      longPress: openMenuAt,
+      longPress: (p, event) => {
+        if (props.gesturesPaused || dragRef.current) return false
+        const world = camera.toWorld(p.x, p.y)
+        const hit = asTarget(hitAt(world.x, world.y))
+        ignoreTouchClick.current = true
+        if (hit && props.canMoveNote?.(hit.id) && props.tool === 'select' && !props.placing && !spaceHeld.current) {
+          beginPointer(event, hit.id)
+          return true
+        }
+        openMenuAt(p)
+        return false
+      },
     }
     touch.setActions(actions)
   })
@@ -1378,7 +1474,8 @@ export function RenderHost(props: RenderHostProps) {
       capture: (pointerId: number) => { try { rootRef.current?.setPointerCapture(pointerId) } catch { /* the pointer is gone already */ } },
       release: (pointerId: number) => { try { if (rootRef.current?.hasPointerCapture(pointerId)) rootRef.current.releasePointerCapture(pointerId) } catch { /* released */ } },
       interrupt: () => {
-        touch.penDown()
+        // a finger's stroke leaves the touches to the gestures (a second finger navigates)
+        if (pointerTypeRef.current !== 'touch') touch.penDown()
         if (dragRef.current) finishDrag(true)
         stopEdgePan()
         camera.stopAnimation()
@@ -1401,9 +1498,10 @@ export function RenderHost(props: RenderHostProps) {
       dropped: () => inkCanvas.end(),
       erase: eraseAlong,
       eraseEnd: endErase,
+      fingers: () => Boolean(props.ink?.fingers) && !penSeen(),
     } satisfies InkHost)
     props.ink?.control.attach(input)
-    touch.setInk({ on: inkOn, locked: Boolean(props.ink?.touchLock), busy: () => input.busy() })
+    touch.setInk({ on: inkOn, locked: Boolean(props.ink?.touchLock) && !fingerInk(), busy: () => input.busy() && !input.byTouch() })
   })
   // another tool, another canvas or unmounting drops the stroke under way (saved strokes stay)
   useEffect(() => () => input.cancel(), [input, props.tool, props.surfaceId])
@@ -1457,7 +1555,7 @@ export function RenderHost(props: RenderHostProps) {
     rootRef.current?.setPointerCapture(event.pointerId)
     setDragging(true)
     shiftHeld.current = event.shiftKey
-    dragRef.current = { kind: 'resize', id, handle, startX: event.clientX, startY: event.clientY, start: { ...l.rect }, rotation: l.rotation, aspect: metaSink.get(id)?.aspect ?? 'free', current: { ...l.rect }, lines: [...(adjacency.get(id) ?? []), ...(l.backingId ? adjacency.get(l.backingId) ?? [] : [])], backing: l.backingId }
+    dragRef.current = { kind: 'resize', id, handle, startX: event.clientX, startY: event.clientY, start: { ...l.rect }, rotation: l.rotation, aspect: metaSink.get(id)?.aspect ?? controlRegistry.get(l.control?.kind)?.resize?.aspect ?? 'free', current: { ...l.rect }, lines: [...(adjacency.get(id) ?? []), ...(l.backingId ? adjacency.get(l.backingId) ?? [] : [])], backing: l.backingId }
     worldRef.current?.classList.add('is-moving')
   }
   const beginRotate = (event: ReactPointerEvent<Element>, id: string) => {
@@ -1495,9 +1593,21 @@ export function RenderHost(props: RenderHostProps) {
   const zoom = camera.settledZoom
   // lines depend on the zoom only through screen-sized details (1 px minimum width, markers): steps of 25 % re-render them
   const lineZoom = Math.pow(1.25, Math.round(Math.log(zoom) / Math.log(1.25)))
-  /** What a control draws under its Blocks (its edges, fold handles, pins). */
+  /** What a control draws under its Blocks (its edges); a data control's body (its projected records), which takes
+   * the pointer in view mode, or once the control is selected in edit mode (until then its frame moves it). */
   const chromeOf = (l: Laid): ReactNode => {
-    const Chrome = controlRegistry.get(l.control?.kind)?.Chrome
+    const def = controlRegistry.get(l.control?.kind)
+    if (def?.Body) {
+      const Body = def.Body
+      const id = l.entity.entity_id
+      const active = mode === 'view' || mode === 'show' || (selection.size === 1 && selection.has(id) && !dragging && !l.locked)
+      return (
+        <div className="aiws-data-body" data-active={active ? 'true' : undefined} data-testid={`aiws-data-body-${id}`}>
+          <Body containerId={id} mode={mode} active={active} size={{ w: l.rect.w, h: l.rect.h }} zoom={zoom} host="canvas" pointerType={pointer} phone={shellPhone} />
+        </div>
+      )
+    }
+    const Chrome = def?.Chrome
     if (!Chrome) return null
     return <Chrome container={l} laid={laid} mode={mode} zoom={zoom} preview={nodePreview?.control === l.entity.entity_id ? nodePreview.preview : null} />
   }
@@ -1521,6 +1631,7 @@ export function RenderHost(props: RenderHostProps) {
         key={id}
         ref={(el) => { if (el) frames.current.set(id, el); else frames.current.delete(id) }}
         className={`aiws-frame-block${l.isGroup ? ' is-group' : ''}${l.control ? ' is-control' : ''}${l.node ? ' is-node' : ''}${selection.has(id) ? ' is-selected' : ''}${hover === id ? ' is-hovered' : ''}${editing === id ? ' is-editing' : ''}`}
+        tabIndex={l.entity.view_type === 'table' ? -1 : undefined}
         data-block-id={id}
         data-testid={`aiws-canvas-block-${id}`}
         data-lod={lod}
@@ -1541,8 +1652,12 @@ export function RenderHost(props: RenderHostProps) {
           <div className="aiws-block-placeholder" data-testid={`aiws-placeholder-${id}`}>{l.entity.title ?? l.entity.view_type ?? ''}</div>
         ) : (
           <BlockHost cellId={id} mode={mode} view="canvas" selected={selection.has(id)} hovered={hover === id} editorActive={editing === id}
+            onSelect={l.entity.view_type === 'table' ? selectTable : undefined}
             onActivate={handlersFor(id).onActivate} onDeactivate={handlersFor(id).onDeactivate} size={sizeFor(id, l.rect.w, l.rect.h)} zoom={zoom} lod={lod} />
         )}
+        {/* a free topic (placed by hand) is marked in its corner, over the node */}
+        {mode !== 'print' && lod !== 'placeholder' && <Attached block={l.entity} />}
+        {l.node?.pinned && <span className="aiws-pin-mark" title={t('aiworkspace.mindmap.pinned')} data-testid={`aiws-pin-${id}`} />}
       </div>,
     )
   }
@@ -1553,7 +1668,9 @@ export function RenderHost(props: RenderHostProps) {
     if (!l) return null
     // a line is shown by its path; its box is the path's bounds
     if (l.connector) return { rect: camera.rectToScreen(linePreview?.id === id ? linePreview.geom.bounds : l.bounds), rotation: 0 }
-    const rect = camera.rectToScreen(resizePreview?.id === id ? resizePreview.rect : l.rect)
+    const size = metaSink.editorSize
+    const bounds = id === editing && size?.id === id ? { ...l.rect, w: size.w, h: size.h } : l.rect
+    const rect = camera.rectToScreen(resizePreview?.id === id ? resizePreview.rect : bounds)
     return { rect, rotation: rotatePreview?.id === id ? rotatePreview.rotation : l.rotation }
   }
   const turned = (rect: Rect, rotation: number) => (rotation ? `rotate(${rotation} ${rect.x + rect.w / 2} ${rect.y + rect.h / 2})` : undefined)
@@ -1568,8 +1685,9 @@ export function RenderHost(props: RenderHostProps) {
   const hoverLaid = hover && !selection.has(hover) ? laid.get(hover) : undefined
   const hoverShape = hoverLaid ? shapeFor(hoverLaid.entity.entity_id) : null
   const hoverMeta = hover ? metaSink.get(hover) : undefined
-  // a control is sized by its layout: no handles of its own
-  const single = selected.length === 1 && policy.layout && canLayout(selected[0].id) && !selected[0].locked && !selected[0].line && !laid.get(selected[0].id)?.control && editing !== selected[0].id && !dragging ? selected[0] : null
+  // a control is sized by its layout: no handles of its own (a data control is sized like a Block)
+  const singleControl = selected.length === 1 ? laid.get(selected[0].id)?.control : undefined
+  const single = selected.length === 1 && policy.layout && canLayout(selected[0].id) && !selected[0].locked && !selected[0].line && (!singleControl || isBoxControl(singleControl.kind)) && editing !== selected[0].id && !dragging ? selected[0] : null
   const singleLaid = single ? laid.get(single.id) : undefined
   const handles = single ? (['nw', 'ne', 'se', 'sw'] as const).map((h, i) => ({ h, ...corners(single.rect, single.rotation)[i] })) : []
   const edges = single ? (['n', 'e', 's', 'w'] as const).map((h, i) => {
@@ -1657,11 +1775,11 @@ export function RenderHost(props: RenderHostProps) {
   // fold handles of mind map nodes (脑图方案 §7.3): screen-sized, just past the side the branch grows from, outside the
   // resize zones; shown on the hovered and selected nodes and always on folded ones. Folding is the reader's own state:
   // every mode may fold (not a show's stage, not while writing or dragging).
-  const folds = mode === 'show' || inkOn || dragging || props.placing ? [] : [...laid.values()].flatMap((l) => {
+  const folds = mode === 'show' || mode === 'print' || inkOn || dragging || props.placing ? [] : [...laid.values()].flatMap((l) => {
     const n = l.node
     const id = l.entity.entity_id
     if (!n?.hasChildren || !(n.collapsed || hover === id || selection.has(id))) return []
-    const r = camera.rectToScreen(l.rect)
+    const r = shapeFor(id)!.rect
     const gap = sizes.edge / 2 + 3
     const at = n.grow === 'down' ? { left: r.x + r.w / 2 - 9, top: r.y + r.h + gap } : n.grow === 'left' && n.parent !== null ? { left: r.x - gap - 18, top: r.y + r.h / 2 - 9 } : { left: r.x + r.w + gap, top: r.y + r.h / 2 - 9 }
     return [{ id, control: n.control, collapsed: n.collapsed, color: n.color, at }]
@@ -1689,7 +1807,7 @@ export function RenderHost(props: RenderHostProps) {
         if (event.pointerType !== 'touch') finishDrag(true)
       }}
       onLostPointerCapture={(event) => input.lost(event.pointerId)}
-      onClickCapture={(event) => { if (inkOn) { event.stopPropagation(); event.preventDefault() } }}
+      onClickCapture={(event) => { if (inkOn || (event.detail && ignoreTouchClick.current)) { event.stopPropagation(); event.preventDefault() } }}
       onDragStart={(event) => { if (inkOn || !insideEditor(event.target)) event.preventDefault() }}
       onContextMenu={onContextMenu}
       onPointerLeave={() => {
@@ -1707,14 +1825,10 @@ export function RenderHost(props: RenderHostProps) {
         const l = hit ? laid.get(hit.id) : undefined
         if (!hit || !l || l.isGroup) return
         // reading: a media Block opens — plays in place, or shows its preview (多媒体对象 §4.1)
-        if (!policy.editContent) { if (l.entity.view_type === 'asset') requestIntent(hit.id, 'open'); return }
+        if (!policy.editContent) { if (l.entity.view_type === 'asset') requestIntent(store, hit.id, 'open'); return }
         // a line's label is typed in place (标准对象的交互改进 §4.4)
         if (l.connector && !lineEditable(hit.id)) return
-        // rich text opens with the caret where the double-click was (§4.4)
-        if (l.entity.view_type === 'richtext') requestIntent(hit.id, `caret:${event.clientX},${event.clientY}`)
-        props.onEditingChange(hit.id)
-        // a group's backing is edited (its title) with the group still selected
-        props.onSelectionChange(new Set([l.backing ? l.parentId : hit.id]))
+        editBlockAt(l, p)
       }}
     >
       <BlockMetaContext.Provider value={metaSink}>
@@ -1729,8 +1843,9 @@ export function RenderHost(props: RenderHostProps) {
         {hoverShape && hoverLaid?.connector && policy.select && !dragging && <path className="aiws-line-hover" data-testid="aiws-hover-outline" d={linePath(hoverLaid.entity.entity_id)} strokeWidth={haloWidth(hoverLaid.entity.entity_id, 4)} />}
         {showHalos && selected.filter((x) => x.line).map(({ id, locked }) => <path key={`halo:${id}`} className={`aiws-line-halo${locked ? ' is-locked' : ''}`} data-testid={`aiws-selection-${id}`} d={linePath(id)} strokeWidth={haloWidth(id, 6)} />)}
         {hoverShape && hoverLaid && !hoverLaid.connector && policy.select && !dragging && (
-          <Outline shape={hoverMeta?.shape ?? 'rect'} rect={hoverShape.rect} transform={turned(hoverShape.rect, hoverShape.rotation)} className={`aiws-hover-outline${hoverLaid.isGroup ? ' is-group' : ''}`} testId="aiws-hover-outline" />)}
-        <g ref={selectionLayerRef}>
+          <Outline shape={hoverMeta?.shape ?? 'rect'} rect={hoverShape.rect} transform={turned(hoverShape.rect, hoverShape.rotation)}
+            className={`aiws-hover-outline${hoverLaid.isGroup ? ' is-group' : ''}${hoverLaid.entity.view_type === 'table' ? ' is-table' : ''}`} testId="aiws-hover-outline" />)}
+        <g ref={selectionLayerRef} data-selected-view={selected.length === 1 ? laid.get(selected[0].id)?.entity.view_type : undefined}>
           {selected.filter((x) => !x.line).map(({ id, rect, rotation, locked }) => (
             <rect key={id} className={`aiws-selection-box${selected.length > 1 ? ' is-member' : ''}${locked ? ' is-locked' : ''}${laid.get(id)?.isGroup ? ' is-group' : ''}`} data-testid={`aiws-selection-${id}`} x={rect.x} y={rect.y} width={rect.w} height={rect.h} transform={turned(rect, rotation)} />
           ))}

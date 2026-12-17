@@ -16,7 +16,6 @@ export type FileEntryId = string
 export type ListItemKey = string
 export type CollectionId = string
 export type TopicId = string
-export type DeviceId = string
 /** Canonical location URL (dfs:// | view:// | collection://). */
 export type LocationUrl = string
 /** A DFS display/locator path — not persistent identity. */
@@ -79,6 +78,15 @@ export interface FileLink {
   broken?: boolean
 }
 
+export interface FileMount {
+  id: string
+  /** Where the folder leads, without credentials. */
+  target: string
+  /** `offline`: the share is not connected or the folder is gone; the mount cannot be entered. */
+  state: 'online' | 'offline'
+  error?: string
+}
+
 export interface StoryEntry {
   id: string
   kind: 'chat' | 'share' | 'session' | 'note'
@@ -97,17 +105,19 @@ export interface StoryEntry {
 export interface FileEntry {
   copyRef?: string
   id: FileEntryId
+  /** Object ID of the content, only when the entry itself is an object (the listing carried one). */
+  objId?: string
   operations?: import('./data/schemas').EntryOperations
   /** The signed-in user's effective permission, when the backend reports it. */
   accessLevel?: import('./data/permissions').AccessLevel
   thumbnailUrl?: string
+  /** The backend's read address for the content, when the listing carried one (the computer's are capability URLs). */
+  readUrl?: string
   name: string
   kind: FileKind
   /** Current original DFS/display location, not persistent identity. */
   path: DfsPath | LocationUrl
-  /** Prototype-only device anchor until device:// or referral integration exists. */
-  devicePath?: string
-  /** Externally usable URL supplied by access metadata. */
+    /** Externally usable URL supplied by access metadata. */
   publicUrl?: string
   /** Omitted for folders and when the source did not request base attributes. */
   sizeBytes?: number
@@ -124,6 +134,8 @@ export interface FileEntry {
   story?: StoryEntry[]
   /** Item-level soft link; independent of Collection membership. */
   link?: FileLink
+  /** Set on a folder that is a mount: a link to another address (`smb://`, `file://`). */
+  mount?: FileMount
 }
 
 // ─── Sidebar projections (§2.4) ───
@@ -136,20 +148,23 @@ export interface DfsNode {
   path: DfsPath | LocationUrl
   icon?: string
   kind: 'home' | 'public' | 'shared' | 'privacy' | 'generic'
-  children?: DfsNode[]
 }
 
-export interface DeviceRoot {
-  path: string
-  label: string
-}
-
-export interface DeviceNode {
-  id: DeviceId
+/** One folder in a lazily loaded sidebar tree (DFS or the computer). */
+export interface TreeFolder {
   name: string
-  host: string
-  status: 'online' | 'offline' | 'syncing'
-  roots: DeviceRoot[]
+  /** Canonical location URL (dfs:// or device://). */
+  url: LocationUrl
+  /** The backend says this account cannot open it. */
+  locked?: boolean
+  /** A mount: the folder is a link to another address. */
+  mount?: boolean
+}
+
+/** The computer a Desktop Lite node runs on (NFSP `host` realm). */
+export interface HostInfo {
+  /** The computer's name, also the root crumb of its tree. */
+  label: string
 }
 
 export interface TopicGroup {
@@ -235,11 +250,4 @@ export interface PaneLocation {
 export interface HistoryState {
   back: PaneLocation[]
   forward: PaneLocation[]
-}
-
-export interface ClipboardState {
-  token: string
-  entries: FileEntry[]
-  mode: 'cut' | 'copy' | 'references' | 'text'
-  text?: string
 }

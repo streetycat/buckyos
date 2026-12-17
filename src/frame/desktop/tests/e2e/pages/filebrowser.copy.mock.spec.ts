@@ -1,18 +1,21 @@
 import { test, expect, type Page } from '@playwright/test'
+import { selectDialog, selectGoto } from '../fixtures/selectDialog'
 
 async function setup(page: Page) {
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.goto('/?scenario=normal&fbData=mock')
   await page.getByTestId('desktop-app-files').click()
   const win = page.getByTestId('window-files')
-  await win.locator('aside').first().getByRole('button', { name: 'Documents', exact: true }).click()
+  await win.getByRole('cell', { name: 'Documents', exact: true }).dblclick()
   return win
 }
 
-test('copy clipboard survives success and same-directory conflicts in mock mode', async ({ page }) => {
+test('copy clipboard survives success and same-directory conflicts in mock mode', async ({ page, context }) => {
+  // The toolbar's Copy and Paste go through the system clipboard.
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
   const win = await setup(page)
   await win.getByRole('cell', { name: 'Kyoto Trip Plan.md', exact: true }).click()
-  await win.getByRole('button', { name: 'Copy files', exact: true }).click()
+  await win.getByRole('button', { name: 'Copy', exact: true }).click()
   await win.getByRole('button', { name: 'Paste', exact: true }).click()
   await page.getByTestId('conflict-dialog').getByRole('button', { name: 'Keep both', exact: true }).click()
   await expect(win.getByTestId('batch-results')).toContainText('1 succeeded')
@@ -37,9 +40,8 @@ test('mock recursive failure discloses children and retry reuses completed copie
   })
   await win.getByRole('cell', { name: 'copy-tree', exact: true }).click({ button: 'right' })
   await page.getByRole('menuitem', { name: 'Copy to…', exact: true }).click()
-  const target = page.getByTestId('target-dialog')
-  await target.getByRole('textbox', { name: 'Destination' }).fill('/home/Pictures')
-  await target.getByRole('button', { name: 'Go', exact: true }).click()
+  const target = selectDialog(page)
+  await selectGoto(target, '/home/Pictures')
   await target.getByRole('button', { name: 'Copy here', exact: true }).click()
   await expect(win.getByTestId('batch-results')).toContainText('2 failed')
   const before = await page.evaluate(async () => (await import('/src/app/filebrowser/mock/' + 'data.ts')).mockEntryByPath('/home/Pictures/copy-tree/A.txt').id)

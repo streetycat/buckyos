@@ -1,6 +1,6 @@
-#![allow(unused_mut, unused, dead_code)]
 mod app;
 mod executor_auth;
+mod ext_tools_projection;
 mod install_plan_executor;
 mod scheduler;
 mod scheduler_server;
@@ -12,26 +12,24 @@ mod zone_route_builder;
 
 #[cfg(test)]
 mod scheduler_test;
+#[cfg(test)]
+mod model_pass_test;
 
 use jsonwebtoken::jwk::Jwk;
 use log::*;
 use serde_json::json;
-use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::exit;
 //use upon::Engine;
 
 use anyhow::Result;
-use app::*;
-use buckyos_api::*;
 use buckyos_api::*;
 use buckyos_http_server::*;
 use buckyos_kit::*;
 use name_client::*;
 use name_lib::*;
 use scheduler_server::*;
-use service::*;
 use std::sync::Arc;
 use system_config_agent::schedule_loop;
 use system_config_builder::{StartConfigSummary, SystemConfigBuilder};
@@ -64,13 +62,13 @@ async fn create_init_list_by_template(
     );
     let start_params_str = tokio::fs::read_to_string(start_params_file_path).await?;
     let mut start_params: serde_json::Value = serde_json::from_str(&start_params_str)?;
+    let start_config = StartConfigSummary::from_value(&start_params)?;
     // 将Windows路径中的反斜杠转换为正斜杠，避免TOML转义问题
     let buckyos_root = buckyos_root_dir
         .to_string_lossy()
         .to_string()
         .replace('\\', "/");
     start_params["BUCKYOS_ROOT"] = json!(buckyos_root);
-    let start_config = StartConfigSummary::from_value(&start_params)?;
 
     //generate dynamic params
     let (private_key_pem, public_key_jwk) = generate_ed25519_key_pair();
@@ -108,7 +106,7 @@ async fn create_init_list_by_template(
             "template contains unescaped double curly braces"
         ));
     }
-    let mut boot_config: HashMap<String, String> = toml::from_str(&result)?;
+    let boot_config: HashMap<String, String> = toml::from_str(&result)?;
 
     let ood_names = boot_ood_names(zone_document);
     if ood_names.is_empty() {
@@ -120,6 +118,7 @@ async fn create_init_list_by_template(
         .add_boot_config(&start_config, &verify_hub_public_key, zone_document_str)?
         .add_user_doc(&start_config)?
         .add_default_accounts(&start_config)?
+        .add_domain_hosting(&start_config)?
         .add_system_defaults()?
         .add_verify_hub(&private_key_pem)
         .await?
@@ -141,6 +140,8 @@ async fn create_init_list_by_template(
         .await?
         .add_homestation()
         .await?
+        .add_local_models()
+        .await?
         .add_workflow()
         .await?
         .add_control_panel()
@@ -148,23 +149,18 @@ async fn create_init_list_by_template(
 
     info!("add_kernel_services success, add default apps and gateway settings...");
     builder
-        //.add_smb_service().await?
         .add_default_apps(&start_config)
         .await?
-        .add_gateway_settings(&start_config)?;
+        .add_gateway_settings()?;
     for ood_name in ood_names.iter() {
         builder.add_node(ood_name.as_str())?;
     }
-    let mut config = builder.build();
-    // The product edition this installation was shipped as (etc/product.json).
-    let product = ProductProfile::load_installed(buckyos_root_dir).map_err(anyhow::Error::msg)?;
-    config.insert(PRODUCT_PROFILE_KEY.to_string(), serde_json::to_string(&product)?);
+    let config = builder.build();
 
     Ok(config)
 }
 
 async fn do_boot_scheduler() -> Result<()> {
-    let mut init_list: HashMap<String, String> = HashMap::new();
     let zone_document_str = std::env::var(BUCKYOS_ZONE_DOC_ENV);
 
     if zone_document_str.is_err() {
@@ -198,7 +194,7 @@ async fn do_boot_scheduler() -> Result<()> {
     }
 
     let roots = identity_roots().map_err(anyhow::Error::msg)?;
-    let mut init_list = create_init_list_by_template(
+    let init_list = create_init_list_by_template(
         &zone_document,
         &zone_document_str,
         get_buckyos_root_dir().as_path(),
@@ -240,24 +236,6 @@ async fn do_boot_scheduler() -> Result<()> {
 
     info!("do boot scheduler success!");
     return Ok(());
-}
-
-/// Keeps `system/product` equal to the installed product profile: a product
-/// update ships a new `etc/product.json` (e.g. a new preinstalled script app
-/// version) and restarts the scheduler.
-async fn sync_product_profile(client: &SystemConfigClient) -> Result<()> {
-    let product = ProductProfile::load_installed(&get_buckyos_root_dir()).map_err(anyhow::Error::msg)?;
-    let raw = serde_json::to_string(&product)?;
-    let current = match client.get(PRODUCT_PROFILE_KEY).await {
-        Ok(value) => Some(value.value),
-        Err(SystemConfigError::KeyNotFound(_)) => None,
-        Err(error) => return Err(error.into()),
-    };
-    if current.as_deref() != Some(raw.as_str()) {
-        info!("product profile: {} edition ({PRODUCT_PROFILE_KEY} updated)", product.edition);
-        client.set(PRODUCT_PROFILE_KEY, &raw).await?;
-    }
-    Ok(())
 }
 
 async fn service_main(is_boot: bool) -> Result<i32> {
@@ -327,14 +305,15 @@ async fn service_main(is_boot: bool) -> Result<i32> {
         let system_config_client = get_buckyos_api_runtime()?
             .get_system_config_client()
             .await?;
-        sync_product_profile(&system_config_client).await?;
         let scheduler_server = SchedulerServer::new(system_config_client);
         scheduler_server.recover_install_plan_executions().await?;
 
         //start!
         info!("Start Scheduler Server...");
         let runner = Runner::new(SCHEDULER_SERVICE_MAIN_PORT);
-        runner.add_http_server("/kapi/scheduler".to_string(), Arc::new(scheduler_server));
+        runner
+            .add_http_server("/kapi/scheduler".to_string(), Arc::new(scheduler_server))
+            .map_err(|err| anyhow::anyhow!("add scheduler http server failed: {:?}", err))?;
         info!("Start scheduler loop task...");
         tokio::spawn(async move {
             if let Err(err) = schedule_loop(false, false).await {
@@ -359,10 +338,6 @@ async fn main() {
         }
     }
 
-    unsafe {
-        //std::env::set_var("BUCKY_LOG", "debug");
-    }
-
     let ret = service_main(is_boot).await;
     if ret.is_err() {
         println!("service_main failed: {:?}", ret);
@@ -381,29 +356,24 @@ mod test {
         Carrier, DidDocType, NameClient, NameClientConfig, ResolveOpts, Revision, Source,
         SourceAnswer, SourceRef, SourceTier, GLOBAL_NAME_CLIENT,
     };
-    use name_lib::{
-        DeviceDocument, DeviceInfo, EncodedDocument, NSError, OODDescriptionString,
-        DEFAULT_EXPIRE_TIME,
-    };
+    use name_lib::{DeviceDocument, DeviceInfo, EncodedDocument, OODDescriptionString};
     use package_lib::PackageId;
     use serde_json::json;
     use std::collections::HashMap;
     use std::fs;
-    use std::net::IpAddr;
     use std::path::Path;
     use std::sync::Arc;
     use system_config_agent::*;
     use tempfile::TempDir;
 
     const TEST_USERNAME: &str = "devtest";
-    const TEST_ZONE_NAME: &str = "devtest";
     const TEST_HOSTNAME: &str = "devtest.buckyos.io";
     const TEST_DEVICE_NAME: &str = "ood1";
     const TEST_NET_ID: &str = "lan1";
 
     #[tokio::test]
     async fn test_gen_service_doc() -> Result<()> {
-        let mut docs = test_config::gen_kernel_service_docs();
+        let docs = test_config::gen_kernel_service_docs();
         for (did, doc) in docs.iter() {
             let doc_path = format!("/tmp/{}.doc.json", did.to_raw_host_name());
             fs::write(doc_path.clone(), doc.to_string()).unwrap();
@@ -443,13 +413,12 @@ mod test {
                 .expect("failed to read start_config"),
         )
         .expect("start_config should be valid json");
-        let start_config = StartConfigSummary::from_value(&start_config_value)
+        StartConfigSummary::from_value(&start_config_value)
             .expect("start_config summary should parse");
         ensure_device_info_entry(
             &mut init_map,
-            start_config
-                .ood_jwt
-                .as_deref()
+            start_config_value["ood_jwt"]
+                .as_str()
                 .expect("start_config ood_jwt missing"),
             zone_document
                 .get_default_key()
@@ -459,6 +428,7 @@ mod test {
         .expect("device info generation failed");
 
         assert!(init_map.contains_key("boot/config"));
+        assert!(!init_map.contains_key(DOMAIN_HOSTING_KEY));
         let buckyos_info: BuckyOSInfo = serde_json::from_str(
             init_map
                 .get(BUCKYOS_INFO_KEY)
@@ -491,8 +461,14 @@ mod test {
         assert!(init_map.contains_key("services/task-manager/spec"));
         assert!(init_map.contains_key("services/kmsg/spec"));
         assert!(init_map.contains_key("services/repo-service/spec"));
-        assert!(init_map.contains_key("services/repo-service/settings"));
-        assert!(init_map.contains_key("services/repo-service/pkg_list"));
+        for unread in [
+            "services/repo-service/settings",
+            "services/repo-service/pkg_list",
+            "services/verify-hub/settings",
+            "system/system_pkgs",
+        ] {
+            assert!(!init_map.contains_key(unread), "{unread}");
+        }
         let aicc_spec: buckyos_api::KernelServiceSpec = serde_json::from_str(
             init_map
                 .get("services/aicc/spec")
@@ -513,7 +489,7 @@ mod test {
                 .expect("AICC settings should be initialized"),
         )
         .expect("AICC settings should be valid JSON");
-        assert_eq!(aicc_settings, serde_json::json!({"providers": []}));
+        assert_eq!(aicc_settings, serde_json::json!({"schema": "buckyos.aicc.settings.v1", "providers": []}));
         assert!(init_map.contains_key("services/msg-center/spec"));
         assert!(init_map.contains_key("services/nfs-server/spec"));
         assert!(init_map.contains_key("services/nfs-server/settings"));
@@ -521,6 +497,11 @@ mod test {
         assert!(init_map.contains_key("services/aiworkspace/settings"));
         assert!(init_map.contains_key("services/homestation/spec"));
         assert!(init_map.contains_key("services/homestation/settings"));
+        buckyos_api::NfsServerSettings::parse(&init_map["services/nfs-server/settings"]).unwrap();
+        buckyos_api::AiWorkspaceSettings::parse(&init_map["services/aiworkspace/settings"]).unwrap();
+        buckyos_api::HomeStationSettings::parse(&init_map["services/homestation/settings"]).unwrap();
+        buckyos_api::MsgCenterSettings::parse(&init_map[buckyos_api::MSG_CENTER_SETTINGS_KEY]).unwrap();
+        buckyos_api::ZoneGatewaySettings::parse(&init_map[buckyos_api::ZONE_GATEWAY_SETTINGS_KEY]).unwrap();
         //assert!(init_map.contains_key("services/smb-service/spec"));
         assert!(init_map.contains_key(&format!("users/{}/profile", TEST_USERNAME)));
         let install_settings: buckyos_api::SystemInstallSettings = serde_json::from_str(
@@ -623,6 +604,50 @@ mod test {
         .await
         .expect("private init template should load");
         assert_eq!(private_init_map["test/private_template"], "selected");
+
+        let start_config_path = temp_root.path().join("security/start_config.json");
+        let domain_hosting = json!({
+            "schema_version": 1, "mode": "sn", "certificate": "acme", "domain": TEST_HOSTNAME
+        });
+        let mut hosted_start_config = start_config_value.clone();
+        hosted_start_config["access_hostname"] = json!(TEST_HOSTNAME);
+        hosted_start_config["domain_hosting"] = domain_hosting.clone();
+        hosted_start_config["enabled_features"] = json!({"llm_router": true});
+        fs::write(&start_config_path, hosted_start_config.to_string()).unwrap();
+        let mut wan_zone_document = zone_document.clone();
+        wan_zone_document.sn = Some("sn.devtests.org".to_string());
+        wan_zone_document.oods = vec![OODDescriptionString::new(
+            TEST_DEVICE_NAME.to_string(),
+            DeviceNodeType::OOD,
+            Some("wan".to_string()),
+            None,
+        )];
+        let mut hosted_init_map = create_init_list_by_template(
+            &wan_zone_document,
+            &serde_json::to_string(&wan_zone_document).unwrap(),
+            temp_root.path(),
+            &temp_root.path().join("security"),
+        )
+        .await
+        .expect("a wan Zone with an SN account should boot with the SN AI provider");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&hosted_init_map[DOMAIN_HOSTING_KEY]).unwrap(),
+            domain_hosting
+        );
+        let aicc_settings: serde_json::Value =
+            serde_json::from_str(&hosted_init_map["services/aicc/settings"]).unwrap();
+        assert_eq!(aicc_settings["providers"][0]["provider_profile_id"], "sn");
+        assert_eq!(aicc_settings["providers"].as_array().unwrap().len(), 1);
+        ensure_device_info_entry(
+            &mut hosted_init_map,
+            start_config_value["ood_jwt"].as_str().unwrap(),
+            zone_document.get_default_key().as_ref().unwrap(),
+        )
+        .expect("device info generation failed");
+        build_schedule_plan(&hosted_init_map, true)
+            .await
+            .expect("boot schedule of a wan Zone with an SN account should succeed");
+        fs::write(&start_config_path, start_config_value.to_string()).unwrap();
 
         let mut multi_ood_zone_document = zone_document.clone();
         multi_ood_zone_document.oods = vec![

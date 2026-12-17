@@ -7,7 +7,9 @@
  * mounts (e.g. the table's filter panel). */
 
 import { createContext, useContext, useEffect, useSyncExternalStore } from 'react'
-import { Emitter } from '../../state/emitter'
+import type { WorkspaceStore } from '../../state/store'
+import { useStore } from '../../state/hooks'
+import { Emitter, perWorkspace } from '../../state/emitter'
 import type { Shape } from '../canvas/connectors/anchors'
 import type { HoverAffordance, RenderContext, ToolbarItem } from './registry'
 
@@ -51,26 +53,43 @@ export function useEditorToolbar(owner: string, items: ToolbarItem[] | null): bo
   return sink !== null
 }
 
-/** An intent waiting for an Editor; `seq` tells a new request from one already handled. */
-export interface Intent { value: string; seq: number }
+export interface CanvasCaret { left: number; top: number; scrollLeft: number; scrollTop: number }
 
-const intents = new Map<string, Intent>()
-const intentEmitter = new Emitter()
-let intentSeq = 0
+/** An intent waiting for an Editor; `seq` tells a new request from one already handled. */
+export interface TableIntent {
+  action: 'edit' | 'rename' | 'insertRow' | 'insertColumn' | 'openRecord' | 'deleteRows' | 'deleteColumns'
+  recordId?: string
+  rowIndex?: number
+  fieldId?: string
+  side?: 'before' | 'after'
+  /** The records or fields a delete confirmed on the resting table removes. */
+  ids?: string[]
+}
+export interface Intent { table?: TableIntent; value: string; seq: number; caretAt?: CanvasCaret }
+
+const intentState = perWorkspace(() => ({ intents: new Map<string, Intent>(), emitter: new Emitter(), seq: 0 }))
 
 /** Ask the Editor of `key` (a Block id) to do `value` when it mounts, or now if it is mounted. */
-export function requestIntent(key: string, value: string) {
-  intentSeq += 1
-  intents.set(key, { value, seq: intentSeq })
-  intentEmitter.emit()
+export function requestIntent(store: WorkspaceStore, key: string, value: string | CanvasCaret | TableIntent) {
+  const state = intentState(store)
+  const { intents } = state
+  const intentSeq = ++state.seq
+  intents.set(key, typeof value === 'string' ? { value, seq: intentSeq } : 'action' in value ? { value: 'table', table: value, seq: intentSeq } : { value: 'caret', caretAt: value, seq: intentSeq })
+  state.emitter.emit()
+}
+
+export function getIntent(store: WorkspaceStore, key: string): Intent | undefined {
+  return intentState(store).intents.get(key)
 }
 
 /** The intent waiting for `key`; the receiver handles it once (by `seq`) and consumes it. */
 export function useIntent(key: string): Intent | undefined {
-  return useSyncExternalStore(intentEmitter.subscribe, () => (key ? intents.get(key) : undefined))
+  const state = intentState(useStore())
+  return useSyncExternalStore(state.emitter.subscribe, () => (key ? state.intents.get(key) : undefined))
 }
 
-export function consumeIntent(key: string, intent: Intent) {
+export function consumeIntent(store: WorkspaceStore, key: string, intent: Intent) {
+  const { intents } = intentState(store)
   if (intents.get(key) === intent) intents.delete(key)
 }
 
@@ -82,6 +101,7 @@ export class BlockMetaSink {
   private readonly metas = new Map<string, BlockMeta>()
   private readonly emitter = new Emitter()
   private version = 0
+  editorSize: { id: string; w: number; h: number } | null = null
   readonly subscribe = this.emitter.subscribe
   snapshot = () => this.version
   get(id: string): BlockMeta | undefined { return this.metas.get(id) }
@@ -89,6 +109,24 @@ export class BlockMetaSink {
     if (!meta && !this.metas.has(id)) return
     if (meta) this.metas.set(id, meta)
     else this.metas.delete(id)
+    this.changed()
+  }
+  observeEditorSize(id: string, element: HTMLElement) {
+    const observer = new ResizeObserver(([entry]) => {
+      const { inlineSize, blockSize } = entry.borderBoxSize[0]
+      this.editorSize = { id, w: inlineSize, h: blockSize }
+      this.changed()
+    })
+    observer.observe(element, { box: 'border-box' })
+    return () => {
+      observer.disconnect()
+      if (this.editorSize?.id === id) {
+        this.editorSize = null
+        this.changed()
+      }
+    }
+  }
+  private changed() {
     this.version += 1
     this.emitter.emit()
   }

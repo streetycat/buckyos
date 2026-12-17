@@ -562,7 +562,7 @@ pub fn event_frame_payload(
 }
 
 /// kevent key of a subscribed object event, by the shared object-event rule
-/// (`/obj/<host>/<path...>/<event>`, doc/key url.md §7); keys over the kevent
+/// (`/obj/<host>/<path...>/<event>`, design/key url.md §7); keys over the kevent
 /// limits fall back to a hash of the object.
 pub fn encode_object_event_id(object: &str, event: &str) -> String {
     let event = buckyos_api::kevent_segment(event);
@@ -691,6 +691,7 @@ mod tests {
             self.subscribe_count.fetch_add(1, Ordering::SeqCst);
             Ok(AdapterEventSubscription {
                 subscription: EventBridgeSubscription {
+                    alias_revision: None,
                     subscription_id: "remote-sub".to_string(),
                     object: req.object_ref.normalized.clone(),
                     object_did: None,
@@ -928,6 +929,7 @@ mod tests {
         ) -> Result<AdapterEventSubscription, AgentDIDObjectError> {
             Ok(AdapterEventSubscription {
                 subscription: EventBridgeSubscription {
+                    alias_revision: None,
                     subscription_id: "pending-remote".to_string(),
                     object: req.object_ref.normalized.clone(),
                     object_did: None,

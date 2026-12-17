@@ -17,6 +17,7 @@ use crate::protocol::CredentialKind;
 use crate::protocol::ResponsesDialectKind;
 use crate::protocol::{HttpRequest, HttpResponse, HttpTransport};
 use async_trait::async_trait;
+#[cfg(test)]
 use buckyos_api::ApiType;
 use reqwest::header::ETAG;
 use reqwest::Method;
@@ -26,11 +27,16 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
 pub(crate) const DEEPSEEK_PROFILE_ID: &str = "deepseek";
+#[cfg(test)]
 pub(crate) const DOUBAO_PROFILE_ID: &str = "doubao";
+#[cfg(test)]
 pub(crate) const DOUBAO_AGENT_PLAN_PROFILE_ID: &str = "doubao-agent-plan";
+#[cfg(test)]
 pub(crate) const DOUBAO_SPEECH_PROFILE_ID: &str = "doubao-speech";
-pub(crate) const QWEN_PROFILE_ID: &str = "qwen";
+#[cfg(test)]
+pub(crate) const BAILIAN_PROFILE_ID: &str = "bailian";
 
 #[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -45,7 +51,7 @@ pub(crate) struct BuiltinProviderDescriptor {
     pub profile: ProviderProfile,
     pub connection: ProviderConnectionContract,
     pub discovery: BuiltinDiscoveryKind,
-    pub dialect: ResponsesDialectKind,
+    pub dialect: Option<ResponsesDialectKind>,
     known_provider: KnownProvider,
     provider_rules: ProviderRulesCatalog,
 }
@@ -116,28 +122,28 @@ pub(crate) fn openai_responses_compatible_builtin_providers() -> Vec<BuiltinProv
         super::builtin_catalog_document(CatalogKind::ProviderRules, DEEPSEEK_PROFILE_ID),
         super::builtin_catalog_document(CatalogKind::ProviderRules, DOUBAO_PROFILE_ID),
         super::builtin_catalog_document(CatalogKind::ProviderRules, DOUBAO_AGENT_PLAN_PROFILE_ID),
-        super::builtin_catalog_document(CatalogKind::ProviderRules, QWEN_PROFILE_ID),
+        super::builtin_catalog_document(CatalogKind::ProviderRules, BAILIAN_PROFILE_ID),
     ];
     [
         (
             DEEPSEEK_PROFILE_ID,
             BuiltinDiscoveryKind::OpenAiModelsApi,
-            ResponsesDialectKind::DeepSeek,
+            None,
         ),
         (
             DOUBAO_PROFILE_ID,
             BuiltinDiscoveryKind::OpenAiModelsApi,
-            ResponsesDialectKind::Doubao,
+            None,
         ),
         (
             DOUBAO_AGENT_PLAN_PROFILE_ID,
             BuiltinDiscoveryKind::CatalogOnly,
-            ResponsesDialectKind::Doubao,
+            None,
         ),
         (
-            QWEN_PROFILE_ID,
+            BAILIAN_PROFILE_ID,
             BuiltinDiscoveryKind::CatalogOnly,
-            ResponsesDialectKind::Qwen,
+            Some(ResponsesDialectKind::Bailian),
         ),
     ]
     .into_iter()
@@ -165,19 +171,12 @@ pub(crate) fn openai_responses_compatible_catalog_files() -> Vec<CurrentCatalogF
         DOUBAO_PROFILE_ID,
         DOUBAO_AGENT_PLAN_PROFILE_ID,
         DOUBAO_SPEECH_PROFILE_ID,
-        QWEN_PROFILE_ID,
+        BAILIAN_PROFILE_ID,
+        "qwen",
         "glm",
         "kimi",
         "minimax",
     ])
-}
-
-pub(crate) fn openai_compatible_models_discovery(
-    provider_profile_id: impl Into<String>,
-    protocol_adapter_id: impl Into<String>,
-    transport: HttpTransport,
-) -> OpenAiCompatibleModelsDiscovery {
-    OpenAiCompatibleModelsDiscovery::new(provider_profile_id, protocol_adapter_id, transport)
 }
 
 #[cfg(test)]
@@ -197,7 +196,7 @@ fn doubao_agent_plan() -> BuiltinProviderDescriptor {
 
 #[cfg(test)]
 fn qwen() -> BuiltinProviderDescriptor {
-    configured_provider(QWEN_PROFILE_ID)
+    configured_provider(BAILIAN_PROFILE_ID)
 }
 
 #[cfg(test)]
@@ -205,7 +204,7 @@ fn descriptor(
     known_provider: KnownProvider,
     provider_rules: ProviderRulesCatalog,
     discovery: BuiltinDiscoveryKind,
-    dialect: ResponsesDialectKind,
+    dialect: Option<ResponsesDialectKind>,
 ) -> BuiltinProviderDescriptor {
     let connection = known_provider
         .ui_hints
@@ -236,10 +235,12 @@ fn descriptor(
         known_provider.provider_rules_id.as_deref(),
         Some(provider_rules.provider_profile_id.as_str())
     );
-    assert_eq!(
-        known_provider.protocol_adapter_id,
-        dialect.contract().protocol_adapter_id
-    );
+    if let Some(dialect) = dialect {
+        assert_eq!(
+            known_provider.protocol_adapter_id,
+            dialect.contract().protocol_adapter_id
+        );
+    }
     BuiltinProviderDescriptor {
         profile: ProviderProfile {
             provider_profile_id: known_provider.provider_profile_id.clone(),
@@ -254,6 +255,21 @@ fn descriptor(
             refresh: RefreshPolicy::default(),
             default_inventory: None,
             accepts_any_adapter: false,
+            default_protocol_adapter_base_url: known_provider.protocol_adapter_base_url.clone(),
+            extra_protocol_adapters: known_provider
+                .extra_protocol_adapters
+                .iter()
+                .map(|client| crate::provider::ProtocolClientProfile {
+                    protocol_adapter_id: client.id.clone(),
+                    credential: client
+                        .credential
+                        .as_ref()
+                        .map(super::registry::credential_from_catalog),
+                    base_url: client.base_url.clone(),
+                })
+                .collect(),
+            state_namespace: known_provider.state_namespace.clone(),
+            credential_required: known_provider.credential.required,
         },
         connection,
         discovery,
@@ -273,15 +289,19 @@ fn configured_provider(profile_id: &str) -> BuiltinProviderDescriptor {
 
 fn catalog_model(provider_model_id: String) -> DiscoveredModel {
     DiscoveredModel {
+        match_id: None,
         provider_model_id,
         api_types: None,
         supported_features: None,
         unsupported_features: BTreeSet::new(),
+        identity: None,
+        variants: None,
         remote_methods: None,
         availability: ModelAvailability::Available,
         deprecated: false,
         pricing: None,
         video: None,
+        max_context_tokens: None,
     }
 }
 
@@ -320,39 +340,29 @@ impl OpenAiCompatibleModelsTransport for HttpTransport {
 }
 
 #[derive(Clone)]
+/// The OpenAI family's `{base}/models` list. `with_status` also reads the
+/// channel's per-model `status`, which Volcengine Ark reports.
 pub(crate) struct OpenAiCompatibleModelsDiscovery {
-    provider_profile_id: String,
-    protocol_adapter_id: String,
+    with_status: bool,
     transport: Arc<dyn OpenAiCompatibleModelsTransport>,
 }
 
-#[derive(Clone)]
-pub(crate) struct VolcengineArkModelsDiscovery(OpenAiCompatibleModelsDiscovery);
-
-impl VolcengineArkModelsDiscovery {
-    pub(crate) fn new(
-        provider_profile_id: impl Into<String>,
-        protocol_adapter_id: impl Into<String>,
-        transport: HttpTransport,
-    ) -> Self {
-        Self(OpenAiCompatibleModelsDiscovery::new(
-            provider_profile_id,
-            protocol_adapter_id,
-            transport,
-        ))
-    }
-}
-
 impl OpenAiCompatibleModelsDiscovery {
-    pub(crate) fn new(
-        provider_profile_id: impl Into<String>,
-        protocol_adapter_id: impl Into<String>,
-        transport: HttpTransport,
+    pub(crate) fn new(with_status: bool, transport: HttpTransport) -> Self {
+        Self {
+            with_status,
+            transport: Arc::new(transport),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_transport(
+        with_status: bool,
+        transport: Arc<dyn OpenAiCompatibleModelsTransport>,
     ) -> Self {
         Self {
-            provider_profile_id: provider_profile_id.into(),
-            protocol_adapter_id: protocol_adapter_id.into(),
-            transport: Arc::new(transport),
+            with_status,
+            transport,
         }
     }
 }
@@ -383,19 +393,11 @@ impl ProviderDiscovery for OpenAiCompatibleModelsDiscovery {
         &self,
         context: &DiscoveryContext<'_>,
     ) -> ProviderResult<ProviderDiscoverySnapshot> {
-        validate_openai_compatible_models_context(
-            context,
-            &self.provider_profile_id,
-            &self.protocol_adapter_id,
-        )?;
-        let request = openai_compatible_models_request(context, &self.provider_profile_id)?;
-        let (models, revision) = discover_model_ids(
-            self.transport.as_ref(),
-            request,
-            &self.provider_profile_id,
-            false,
-        )
-        .await?;
+        let provider = context.profile.provider_profile_id.as_str();
+        let request = openai_compatible_models_request(context, provider)?;
+        let (models, revision) =
+            discover_model_ids(self.transport.as_ref(), request, provider, self.with_status)
+                .await?;
         let snapshot = ProviderDiscoverySnapshot {
             revision,
             discovered_at_ms: super::super::now_ms()?,
@@ -405,155 +407,13 @@ impl ProviderDiscovery for OpenAiCompatibleModelsDiscovery {
         validate_discovery(&snapshot)?;
         Ok(snapshot)
     }
-}
-
-#[async_trait]
-impl ProviderDiscovery for VolcengineArkModelsDiscovery {
-    async fn discover(
-        &self,
-        context: &DiscoveryContext<'_>,
-    ) -> ProviderResult<ProviderDiscoverySnapshot> {
-        validate_openai_compatible_models_context(
-            context,
-            &self.0.provider_profile_id,
-            &self.0.protocol_adapter_id,
-        )?;
-        let request = openai_compatible_models_request(context, &self.0.provider_profile_id)?;
-        let (models, revision) = discover_volcengine_ark_models(
-            self.0.transport.as_ref(),
-            request,
-            &self.0.provider_profile_id,
-        )
-        .await?;
-        let snapshot = ProviderDiscoverySnapshot {
-            revision,
-            discovered_at_ms: super::super::now_ms()?,
-            health: ProviderHealthState::Healthy,
-            models,
-        };
-        validate_discovery(&snapshot)?;
-        Ok(snapshot)
-    }
-}
-
-pub(super) async fn discover_volcengine_ark_models(
-    transport: &dyn OpenAiCompatibleModelsTransport,
-    request: HttpRequest,
-    provider: &str,
-) -> ProviderResult<(Vec<DiscoveredModel>, Option<String>)> {
-    let limit = request.max_response_bytes.unwrap_or(1024 * 1024);
-    let response = transport
-        .send(request)
-        .await
-        .map_err(|error| ProviderError::Discovery(error.to_string()))?;
-    ensure_openai_compatible_models_success(&response, provider)?;
-    let revision = response
-        .headers
-        .get(ETAG)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    let value: serde_json::Value = response
-        .json(limit)
-        .map_err(|error| ProviderError::DiscoveryResponse(error.to_string()))?;
-    if value
-        .get("object")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|kind| kind != "list")
-    {
-        return Err(ProviderError::DiscoveryResponse(format!(
-            "{provider} models response must be a list"
-        )));
-    }
-    let data = value
-        .get("data")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| {
-            ProviderError::DiscoveryResponse(format!("{provider} models response requires data"))
-        })?;
-    let mut models = std::collections::BTreeMap::new();
-    for item in data {
-        let id = item
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .filter(|id| !id.trim().is_empty() && !id.contains('@'))
-            .ok_or_else(|| {
-                ProviderError::DiscoveryResponse(format!("{provider} invalid model id"))
-            })?;
-        if item
-            .get("object")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|kind| kind != "model")
-        {
-            return Err(ProviderError::DiscoveryResponse(format!(
-                "{provider} invalid model object"
-            )));
-        }
-        let mut model = catalog_model(id.into());
-        if matches!(
-            item.get("status").and_then(serde_json::Value::as_str),
-            Some("Retiring" | "Shutdown")
-        ) {
-            model.availability = ModelAvailability::Unavailable;
-            model.deprecated = true;
-        }
-        if let Some(task_types) = item.get("task_type").and_then(serde_json::Value::as_array) {
-            let mut api_types = Vec::new();
-            let mut add_api_type = |api_type| {
-                if !api_types.contains(&api_type) {
-                    api_types.push(api_type);
-                }
-            };
-            for task_type in task_types.iter().filter_map(serde_json::Value::as_str) {
-                match task_type {
-                    "TextGeneration" => {
-                        add_api_type(ApiType::Llm);
-                    }
-                    "VisualQuestionAnswering" => {
-                        add_api_type(ApiType::VisionOcr);
-                        add_api_type(ApiType::VisionCaption);
-                    }
-                    "TextEmbedding" => {
-                        add_api_type(ApiType::EmbeddingText);
-                    }
-                    "ImageEmbedding" => {
-                        add_api_type(ApiType::EmbeddingMultimodal);
-                    }
-                    "TextToImage" => {
-                        add_api_type(ApiType::ImageTextToImage);
-                    }
-                    "ImageToImage" => {
-                        add_api_type(ApiType::ImageImageToImage);
-                    }
-                    "TextToVideo" | "ImageToVideo" | "MultimodalToVideo" => {
-                        add_api_type(ApiType::VideoGenerate);
-                    }
-                    "VideoEditing" => {
-                        add_api_type(ApiType::VideoEdit);
-                    }
-                    "VideoExtension" => {
-                        add_api_type(ApiType::VideoExtend);
-                    }
-                    _ => {}
-                }
-            }
-            if !task_types.is_empty() {
-                model.api_types = Some(api_types);
-            }
-        }
-        if models.insert(id.to_owned(), model).is_some() {
-            return Err(ProviderError::DiscoveryResponse(format!(
-                "{provider} duplicate model id {id}"
-            )));
-        }
-    }
-    Ok((models.into_values().collect(), revision))
 }
 
 pub(super) async fn discover_model_ids(
     transport: &dyn OpenAiCompatibleModelsTransport,
     request: HttpRequest,
     provider: &str,
-    strict: bool,
+    with_status: bool,
 ) -> ProviderResult<(Vec<DiscoveredModel>, Option<String>)> {
     let limit = request.max_response_bytes.unwrap_or(1024 * 1024);
     let response = transport
@@ -573,7 +433,6 @@ pub(super) async fn discover_model_ids(
         .get("object")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|kind| kind != "list")
-        || (strict && value.get("object").and_then(serde_json::Value::as_str) != Some("list"))
     {
         return Err(ProviderError::DiscoveryResponse(format!(
             "{provider} models response must be a list"
@@ -598,31 +457,39 @@ pub(super) async fn discover_model_ids(
             .get("object")
             .and_then(serde_json::Value::as_str)
             .is_some_and(|kind| kind != "model")
-            || (strict && item.get("object").and_then(serde_json::Value::as_str) != Some("model"))
         {
             return Err(ProviderError::DiscoveryResponse(format!(
                 "{provider} invalid model object"
             )));
         }
         let mut model = catalog_model(id.into());
-        if provider == "kimi" {
-            for (field, feature) in [("supports_reasoning", "reasoning")] {
-                if item.get(field).and_then(serde_json::Value::as_bool) == Some(false) {
-                    model.unsupported_features.insert(feature.into());
-                }
-            }
-            if item
-                .get("supports_image_in")
-                .and_then(serde_json::Value::as_bool)
-                == Some(false)
-                && item
-                    .get("supports_video_in")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(false)
-            {
-                model.unsupported_features.insert("vision".into());
-                model.api_types = Some(vec![ApiType::Llm]);
-            }
+        // What a BuckyOS local model cannot do on the engine it runs on
+        // (`/kapi/local-models/v1/models`: `buckyos.unsupported_features`).
+        if let Some(features) = item
+            .pointer("/buckyos/unsupported_features")
+            .and_then(serde_json::Value::as_array)
+        {
+            model.unsupported_features = features
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+        // Where OpenAI-compatible servers state the window they serve:
+        // `context_length` (OpenRouter style), `max_model_len` (vLLM),
+        // `max_context_length` (LM Studio).
+        model.max_context_tokens = ["context_length", "max_model_len", "max_context_length"]
+            .into_iter()
+            .filter_map(|field| item.get(field).and_then(serde_json::Value::as_u64))
+            .find(|window| *window > 0);
+        if with_status
+            && matches!(
+                item.get("status").and_then(serde_json::Value::as_str),
+                Some("Retiring" | "Shutdown")
+            )
+        {
+            model.availability = ModelAvailability::Unavailable;
+            model.deprecated = true;
         }
         if models.insert(id.to_owned(), model).is_some() {
             return Err(ProviderError::DiscoveryResponse(format!(
@@ -633,33 +500,11 @@ pub(super) async fn discover_model_ids(
     Ok((models.into_values().collect(), revision))
 }
 
-fn validate_openai_compatible_models_context(
-    context: &DiscoveryContext<'_>,
-    provider_profile_id: &str,
-    protocol_adapter_id: &str,
-) -> ProviderResult<()> {
-    if context.profile.provider_profile_id != provider_profile_id
-        || context.profile.default_protocol_adapter_id != protocol_adapter_id
-        || context.instance.provider_profile_id != provider_profile_id
-        || context.instance.protocol_adapter_id != protocol_adapter_id
-    {
-        return Err(ProviderError::InvalidConfiguration(format!(
-            "{provider_profile_id} discovery requires its Responses dialect"
-        )));
-    }
-    if context.instance.account.is_some() {
-        return Err(ProviderError::InvalidConfiguration(format!(
-            "{provider_profile_id} profile does not accept account fields"
-        )));
-    }
-    Ok(())
-}
-
 fn openai_compatible_models_request(
     context: &DiscoveryContext<'_>,
     provider_profile_id: &str,
 ) -> ProviderResult<HttpRequest> {
-    let mut base = reqwest::Url::parse(&context.instance.base_url).map_err(|_| {
+    let mut base = reqwest::Url::parse(&context.base_url()?).map_err(|_| {
         ProviderError::InvalidConfiguration(format!("{provider_profile_id} base_url is invalid"))
     })?;
     if !base.path().ends_with('/') {
@@ -675,11 +520,11 @@ fn openai_compatible_models_request(
         .apply(&mut request.headers)
         .map_err(|error| ProviderError::Credential(error.to_string()))?;
     request.timeout = Some(Duration::from_secs(30));
-    request.max_response_bytes = Some(1024 * 1024);
+    request.max_response_bytes = Some(8 * 1024 * 1024);
     Ok(request)
 }
 
-fn ensure_openai_compatible_models_success(
+pub(super) fn ensure_openai_compatible_models_success(
     response: &HttpResponse,
     provider_profile_id: &str,
 ) -> ProviderResult<()> {
@@ -751,15 +596,6 @@ fn parse_openai_compatible_models(
 }
 
 #[cfg(test)]
-fn validate_deepseek_context(context: &DiscoveryContext<'_>) -> ProviderResult<()> {
-    validate_openai_compatible_models_context(
-        context,
-        DEEPSEEK_PROFILE_ID,
-        DEEPSEEK_RESPONSES_ADAPTER_ID,
-    )
-}
-
-#[cfg(test)]
 fn deepseek_models_request(context: &DiscoveryContext<'_>) -> ProviderResult<HttpRequest> {
     openai_compatible_models_request(context, DEEPSEEK_PROFILE_ID)
 }
@@ -798,17 +634,17 @@ mod tests {
             DEEPSEEK_PROFILE_ID,
             DOUBAO_PROFILE_ID,
             DOUBAO_AGENT_PLAN_PROFILE_ID,
-            QWEN_PROFILE_ID,
+            BAILIAN_PROFILE_ID,
         ] {
             assert!(catalog.known_provider(profile_id).is_some());
             let rules = catalog.provider_rules(profile_id).unwrap();
             assert!(rules.patterns.iter().any(|rule| {
                 rule.operations.get("llm") == Some(&OPENAI_RESPONSES_OPERATION_ID.to_owned())
             }));
-            let model_driver_id = if profile_id == DOUBAO_AGENT_PLAN_PROFILE_ID {
-                DOUBAO_PROFILE_ID
-            } else {
-                profile_id
+            let model_driver_id = match profile_id {
+                DOUBAO_AGENT_PLAN_PROFILE_ID => DOUBAO_PROFILE_ID,
+                BAILIAN_PROFILE_ID => "qwen",
+                _ => profile_id,
             };
             assert!(catalog.model_driver(model_driver_id).is_some());
         }
@@ -835,7 +671,7 @@ mod tests {
             .any(|model| model.id == "doubao-seed-2-0-lite-260215"));
         assert!(doubao.specs.iter().any(|spec| spec.id == "doubao-pro"));
 
-        let qwen = catalog.model_driver(QWEN_PROFILE_ID).unwrap();
+        let qwen = catalog.model_driver("qwen").unwrap();
         assert!(qwen.models.iter().any(|model| {
             model.parameter_scale.as_deref() == Some("max")
                 && model.capabilities.as_ref().unwrap()["max_context_tokens"] == 1_000_000
@@ -854,19 +690,23 @@ mod tests {
                 DEEPSEEK_PROFILE_ID,
                 DOUBAO_PROFILE_ID,
                 DOUBAO_AGENT_PLAN_PROFILE_ID,
-                QWEN_PROFILE_ID
+                BAILIAN_PROFILE_ID
             ]
         );
         for provider in &providers {
             assert_eq!(provider.profile.credential.kind, CredentialKind::Bearer);
-            assert_eq!(
-                provider.profile.default_protocol_adapter_id,
-                provider.dialect.contract().protocol_adapter_id
-            );
-            assert_eq!(
-                provider.dialect.contract().base_adapter_id,
-                "openai-responses"
-            );
+            if let Some(dialect) = provider.dialect {
+                assert_eq!(
+                    provider.profile.default_protocol_adapter_id,
+                    dialect.contract().protocol_adapter_id
+                );
+                assert_eq!(dialect.contract().base_adapter_id, "openai-responses");
+            } else {
+                assert_eq!(
+                    provider.profile.default_protocol_adapter_id,
+                    "openai-responses"
+                );
+            }
         }
         assert_eq!(
             providers[3].connection.workspace.mode,
@@ -895,7 +735,7 @@ mod tests {
 
     #[test]
     fn qwen_uses_public_endpoints_and_requires_workspace_only_for_dedicated_regions() {
-        let connection = super::super::builtin_connection_contract(QWEN_PROFILE_ID);
+        let connection = super::super::builtin_connection_contract(BAILIAN_PROFILE_ID);
         let beijing = connection
             .resolve(ProviderConnectionInput {
                 region: Some("cn-beijing"),
@@ -958,26 +798,15 @@ mod tests {
     }
 
     #[test]
-    fn provider_rules_are_loaded_without_rust_generated_revisions() {
+    fn provider_rules_are_loaded_from_the_builtin_metadata() {
         for provider in openai_responses_compatible_builtin_providers() {
             let rules = provider.provider_rules(7);
-            assert_eq!(
-                rules.revision_seq,
-                match provider.profile.provider_profile_id.as_str() {
-                    DOUBAO_PROFILE_ID => 13,
-                    DOUBAO_AGENT_PLAN_PROFILE_ID => 11,
-                    DEEPSEEK_PROFILE_ID => 5,
-                    QWEN_PROFILE_ID => 12,
-                    "openai" => 4,
-                    _ => 3,
-                }
-            );
             if matches!(
                 provider.profile.provider_profile_id.as_str(),
                 DOUBAO_PROFILE_ID
                     | DOUBAO_AGENT_PLAN_PROFILE_ID
                     | DEEPSEEK_PROFILE_ID
-                    | QWEN_PROFILE_ID
+                    | BAILIAN_PROFILE_ID
                     | "minimax"
             ) {
                 assert!(
@@ -993,9 +822,9 @@ mod tests {
                 );
             }
             let expected_patterns = match provider.profile.provider_profile_id.as_str() {
-                DOUBAO_PROFILE_ID => 7,
-                DOUBAO_AGENT_PLAN_PROFILE_ID => 12,
-                QWEN_PROFILE_ID => 10,
+                DOUBAO_PROFILE_ID => 8,
+                DOUBAO_AGENT_PLAN_PROFILE_ID => 13,
+                BAILIAN_PROFILE_ID => 10,
                 _ => 1,
             };
             assert_eq!(rules.patterns.len(), expected_patterns);
@@ -1006,7 +835,9 @@ mod tests {
                 let vision_rule = rules
                     .patterns
                     .iter()
-                    .find(|rule| !rule.request_rules.is_empty())
+                    .find(|rule| {
+                        rule.operations.contains_key("vision.ocr") && !rule.request_rules.is_empty()
+                    })
                     .unwrap();
                 assert_eq!(
                     vision_rule.request_rules[0].defaults["max_output_tokens"],
@@ -1094,7 +925,8 @@ mod tests {
         let instance = ProviderInstanceConfig {
             provider_instance_name: "deepseek-main".to_owned(),
             provider_profile_id: DEEPSEEK_PROFILE_ID.to_owned(),
-            protocol_adapter_id: DEEPSEEK_RESPONSES_ADAPTER_ID.to_owned(),
+            protocol_adapter_id: OPENAI_RESPONSES_ADAPTER_ID.to_owned(),
+            protocol_clients: Vec::new(),
             base_url: deepseek().known_provider().base_url,
             operation_base_urls: BTreeMap::new(),
             credential: CredentialReference {
@@ -1116,7 +948,6 @@ mod tests {
             instance: &instance,
             credential: &credential,
         };
-        validate_deepseek_context(&context).unwrap();
         let request = deepseek_models_request(&context).unwrap();
         assert_eq!(request.method, Method::GET);
         assert_eq!(request.url, "https://api.deepseek.com/models");
@@ -1150,14 +981,14 @@ mod tests {
             for (descriptor, registration) in [
                 crate::protocol::doubao_media_adapter(),
                 crate::protocol::doubao_speech_adapter(),
-                crate::protocol::qwen_media_adapter(),
+                crate::protocol::bailian_media_adapter(),
             ] {
                 codecs.register_codecs(descriptor, registration).unwrap();
             }
             for (descriptor, registration) in openai_responses_compatible_adapters().unwrap() {
                 codecs.register_derived(descriptor, registration).unwrap();
             }
-            let base_url = if profile_id == QWEN_PROFILE_ID {
+            let base_url = if profile_id == BAILIAN_PROFILE_ID {
                 provider.resolve_base_url(None, Some("workspace1")).unwrap()
             } else {
                 provider.resolve_base_url(None, None).unwrap()
@@ -1166,6 +997,7 @@ mod tests {
                 provider_instance_name: format!("{profile_id}-main"),
                 provider_profile_id: profile_id.clone(),
                 protocol_adapter_id: provider.profile.default_protocol_adapter_id.clone(),
+                protocol_clients: Vec::new(),
                 base_url,
                 operation_base_urls: BTreeMap::new(),
                 credential: CredentialReference {
@@ -1174,7 +1006,7 @@ mod tests {
                 credential_kind: None,
                 provider_rules_id: Some(profile_id.clone()),
                 region: None,
-                workspace: (profile_id == QWEN_PROFILE_ID).then(|| "workspace1".to_owned()),
+                workspace: (profile_id == BAILIAN_PROFILE_ID).then(|| "workspace1".to_owned()),
                 account: None,
                 request_timeout: Duration::from_secs(120),
                 auto_sync_models: true,
@@ -1204,7 +1036,7 @@ mod tests {
                 .find(|model| model.provider_model_id == model_id)
                 .unwrap();
             assert!(model.api_types.contains(&ApiType::Llm));
-            assert_eq!(model.operations["llm"], OPENAI_RESPONSES_OPERATION_ID);
+            assert_eq!(model.operation_ids()["llm"], OPENAI_RESPONSES_OPERATION_ID);
             if profile_id == DEEPSEEK_PROFILE_ID {
                 assert_eq!(
                     model
@@ -1220,7 +1052,7 @@ mod tests {
                     ]
                 );
             }
-            if profile_id == QWEN_PROFILE_ID {
+            if profile_id == BAILIAN_PROFILE_ID {
                 assert!(model.api_types.contains(&ApiType::VisionOcr));
                 assert!(model.api_types.contains(&ApiType::VisionCaption));
                 assert_eq!(
@@ -1272,7 +1104,8 @@ mod tests {
                 "doubao-seed-tts-2.0",
                 "doubao-seed-icl-2.0",
                 "doubao-seed-asr-2.0",
-                "doubao-seed-asr-2.0-fast"
+                "doubao-seed-asr-2.0-fast",
+                "doubao-seed-asr-2.0-idle"
             ]
         );
         assert_eq!(
@@ -1284,38 +1117,24 @@ mod tests {
             vec!["audio.asr", "audio.tts"]
         );
 
-        let provider = descriptor(
-            known,
-            rules,
-            BuiltinDiscoveryKind::CatalogOnly,
-            ResponsesDialectKind::Doubao,
-        );
+        let provider = descriptor(known, rules, BuiltinDiscoveryKind::CatalogOnly, None);
         assert_eq!(
             provider.profile.provider_profile_id,
             DOUBAO_SPEECH_PROFILE_ID
         );
         assert_eq!(provider.profile.discovery_mode, DiscoveryMode::CatalogOnly);
+        assert_eq!(
+            provider.profile.default_protocol_adapter_id,
+            "doubao-speech"
+        );
 
-        let mut codecs = CodecRegistry::default();
-        let (base_descriptor, base_registration) = openai_responses_adapter();
-        codecs
-            .register_codecs(base_descriptor, base_registration)
-            .unwrap();
-        for (descriptor, registration) in [
-            crate::protocol::doubao_media_adapter(),
-            crate::protocol::doubao_speech_adapter(),
-            crate::protocol::qwen_media_adapter(),
-        ] {
-            codecs.register_codecs(descriptor, registration).unwrap();
-        }
-        for (descriptor, registration) in openai_responses_compatible_adapters().unwrap() {
-            codecs.register_derived(descriptor, registration).unwrap();
-        }
+        let codecs = crate::protocol::builtin_codecs_for_test();
 
         let instance = |enabled: Option<BTreeSet<String>>| ProviderInstanceConfig {
             provider_instance_name: "doubao-speech-main".to_owned(),
             provider_profile_id: DOUBAO_SPEECH_PROFILE_ID.to_owned(),
             protocol_adapter_id: provider.profile.default_protocol_adapter_id.clone(),
+            protocol_clients: Vec::new(),
             base_url: "https://openspeech.bytedance.com/api/v3/tts".to_owned(),
             operation_base_urls: BTreeMap::new(),
             credential: CredentialReference {
@@ -1361,6 +1180,7 @@ mod tests {
             vec![
                 "doubao-seed-asr-2.0",
                 "doubao-seed-asr-2.0-fast",
+                "doubao-seed-asr-2.0-idle",
                 "doubao-seed-tts-2.0"
             ]
         );
@@ -1368,7 +1188,7 @@ mod tests {
             match model.provider_model_id.as_str() {
                 "doubao-seed-tts-2.0" => {
                     assert!(model.api_types.contains(&ApiType::AudioTextToSpeech));
-                    assert_eq!(model.operations["audio.tts"], "tts.unidirectional");
+                    assert_eq!(model.operation_ids()["audio.tts"], "tts.unidirectional");
                     assert!(model
                         .logical_mounts
                         .iter()
@@ -1376,7 +1196,7 @@ mod tests {
                 }
                 "doubao-seed-asr-2.0" => {
                     assert!(model.api_types.contains(&ApiType::AudioSpeechRecognition));
-                    assert_eq!(model.operations["audio.asr"], "asr.recognize.submit");
+                    assert_eq!(model.operation_ids()["audio.asr"], "asr.recognize.submit");
                     assert!(model
                         .logical_mounts
                         .iter()
@@ -1384,11 +1204,18 @@ mod tests {
                 }
                 "doubao-seed-asr-2.0-fast" => {
                     assert!(model.api_types.contains(&ApiType::AudioSpeechRecognition));
-                    assert_eq!(model.operations["audio.asr"], "asr.recognize.flash");
+                    assert_eq!(model.operation_ids()["audio.asr"], "asr.recognize.flash");
                     assert!(model
                         .logical_mounts
                         .iter()
                         .any(|mount| mount == "audio.asr.doubao"));
+                }
+                "doubao-seed-asr-2.0-idle" => {
+                    assert!(model.api_types.contains(&ApiType::AudioSpeechRecognition));
+                    assert_eq!(
+                        model.operation_ids()["audio.asr"],
+                        "asr.recognize.idle.submit"
+                    );
                 }
                 other => panic!("unexpected doubao-speech static model `{other}`"),
             }
@@ -1411,4 +1238,4 @@ mod tests {
 }
 
 #[cfg(test)]
-use crate::protocol::{DEEPSEEK_RESPONSES_ADAPTER_ID, OPENAI_RESPONSES_OPERATION_ID};
+use crate::protocol::{OPENAI_RESPONSES_ADAPTER_ID, OPENAI_RESPONSES_OPERATION_ID};

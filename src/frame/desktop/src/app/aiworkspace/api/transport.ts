@@ -23,14 +23,15 @@
  * as a kRPC failure with `code: access_denied`; TransportError carries its denial. `{"restricted":true}` in the dev
  * override stands for such a session against the standalone backend. */
 
-import { accessDenialOf, bucket, buckyos, parseAccessDenial, ACCESS_DENIED_ERROR_CODE, type AccessDenial } from 'buckyos'
+import { accessDenialOf, bucket, buckyos, parseAccessDenial, ACCESS_DENIED_ERROR_CODE, RPCError, type AccessDenial } from 'buckyos'
 import { bucketObjectUrl } from '../../../components/preview/bucketSource'
 import { isMockRuntime } from '../../../runtime'
 import { aiwsT } from '../i18n'
 import type { BucketDownload } from './types'
+import { DEV_OVERRIDE_KEY } from './events'
 
 export const SERVICE_NAME = 'aiworkspace'
-export const DEV_OVERRIDE_KEY = 'aiworkspace.dev'
+export { DEV_OVERRIDE_KEY }
 export const GUEST_TOKEN_KEY = 'aiworkspace.guest'
 export const GUEST_PREFIX = 'guest:'
 
@@ -90,11 +91,15 @@ export interface Transport {
   /** kRPC call; resolves with `result` (business results live there), rejects with TransportError. */
   call<T>(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<T>
   /** Authenticated `GET <base>/<path>` (the asset route). */
-  download(path: string): Promise<Blob>
+  download(path: string, range?: AssetPrefix): Promise<Blob>
   /** The caller's own bucket `name` of this service (`user/aiworkspace/<user>/<name>`); null for a guest. */
   ownBucket(name: string): Promise<string | null>
   /** A file the service left in a bucket (an export, a replica), read with its token. */
   fetchDownload(download: BucketDownload): Promise<Blob>
+  /** What the session channel's `hello` carries (第四期规划 Q04): the session token, or this browser's guest token. */
+  channelToken(): Promise<string>
+  /** The service's base path on this origin (`/kapi/aiworkspace`): the session channel and stream routes are below it. */
+  basePath(): string
 }
 
 function userBucket(principal: string | null, name: string): string | null {
@@ -148,6 +153,30 @@ async function httpError(response: Response): Promise<TransportError> {
   return new TransportError('protocol', `HTTP ${response.status}${text ? `: ${text.slice(0, 300)}` : ''}`, denial, response.status)
 }
 
+type AssetPrefix = { size: number; length: number; signal?: AbortSignal }
+
+async function downloadAsset(base: string, path: string, token: string, range?: AssetPrefix): Promise<Blob> {
+  const headers = new Headers({ Authorization: `Bearer ${token}` })
+  if (range?.length) headers.set('Range', `bytes=0-${range.length - 1}`)
+  let response: Response
+  try {
+    response = await fetch(`${base}/${path}`, { headers, ...(range && { signal: range.signal, cache: 'no-store' }) })
+  } catch (error) {
+    range?.signal?.throwIfAborted()
+    throw new TransportError('network', error instanceof Error ? error.message : String(error))
+  }
+  if (!response.ok) throw await httpError(response)
+  if (range) {
+    const prefix = response.status === 206 && response.headers.get('Content-Range') === `bytes 0-${range.length - 1}/${range.size}`
+    const full = response.status === 200 && range.size === range.length
+    if (!prefix && !full) {
+      await response.body?.cancel()
+      throw new TransportError('protocol', 'Unexpected original file range')
+    }
+  } else if (response.status === 202) return Object.assign(new Blob(), { retryAfter: Math.max(1, Number(response.headers.get('Retry-After')) || 2) * 1000 })
+  return response.blob()
+}
+
 class DevOverrideTransport implements Transport {
   readonly mode = 'dev-override' as const
   principalHint: string | null
@@ -176,15 +205,8 @@ class DevOverrideTransport implements Transport {
     return guestCall<T>(this.base, method, params, this.token, this.seq++, signal)
   }
 
-  async download(path: string): Promise<Blob> {
-    let response: Response
-    try {
-      response = await fetch(`${this.base}/${path}`, { headers: { Authorization: `Bearer ${this.token}` } })
-    } catch (error) {
-      throw new TransportError('network', error instanceof Error ? error.message : String(error))
-    }
-    if (!response.ok) throw await httpError(response)
-    return response.blob()
+  async download(path: string, range?: AssetPrefix): Promise<Blob> {
+    return downloadAsset(this.base, path, this.token, range)
   }
 
   async ownBucket(name: string): Promise<string | null> { return this.guest ? null : userBucket(this.principalHint, name) }
@@ -193,6 +215,9 @@ class DevOverrideTransport implements Transport {
   fetchDownload(download: BucketDownload): Promise<Blob> {
     return fetchBlob(`${bucket.bucketObjectPath(download.bucket_id, download.key)}?token=${encodeURIComponent(download.token)}`)
   }
+
+  async channelToken(): Promise<string> { return this.token }
+  basePath(): string { return this.base }
 }
 
 class ZoneTransport implements Transport {
@@ -223,21 +248,21 @@ class ZoneTransport implements Transport {
     return this.restrictedLookup
   }
 
-  learnPrincipal(principal: string) { if (isGuestPrincipal(principal)) this.principalHint = principal }
+  learnPrincipal(principal: string) { this.principalHint = principal }
   async importOptions() { return { endpoint: new URL(this.base(), window.location.origin).origin, sessionToken: await this.token() } }
 
   private client() {
     return buckyos.getServiceRpcClient(SERVICE_NAME)
   }
 
-  /** The session token, or null without a signed-in account. */
+  /** The session token of an account or an external DID. */
   private async token(): Promise<string | null> {
-    let fromClient: string | null | undefined = null
-    try { fromClient = this.client().getSessionToken() } catch { /* no session at all: a guest */ }
-    if (fromClient) return fromClient
-    const account = await buckyos.getAccountInfo().catch(() => null)
-    if (account?.user_id) this.principalHint = account.user_id
-    return account?.session_token || null
+    try {
+      const current = this.client().getSessionToken()
+      if (current) return current
+      const identity = await buckyos.getCurrentIdentity()
+      return identity.kind === 'anonymous' ? null : this.client().getSessionToken()
+    } catch { return null }
   }
 
   private async bearer(): Promise<string> {
@@ -249,11 +274,7 @@ class ZoneTransport implements Transport {
     try {
       return await this.client().call<T, Record<string, unknown>>(method, params)
     } catch (error) {
-      // The SDK reports kRPC-level errors and network failures through the same channel; for a
-      // commit both mean "no business result", which is all the callers need to know.
-      const message = error instanceof Error ? error.message : String(error)
-      const denial = accessDenialOf(error)
-      throw new TransportError(denial || !/fetch|network|timeout|abort/i.test(message) ? 'protocol' : 'network', message, denial)
+      throw sdkFailure(error)
     }
   }
 
@@ -261,16 +282,8 @@ class ZoneTransport implements Transport {
     return buckyos.getZoneServiceURL(SERVICE_NAME).replace(/\/+$/, '')
   }
 
-  async download(path: string): Promise<Blob> {
-    const token = await this.bearer()
-    let response: Response
-    try {
-      response = await fetch(`${this.base()}/${path}`, { headers: { Authorization: `Bearer ${token}` } })
-    } catch (error) {
-      throw new TransportError('network', error instanceof Error ? error.message : String(error))
-    }
-    if (!response.ok) throw await httpError(response)
-    return response.blob()
+  async download(path: string, range?: AssetPrefix): Promise<Blob> {
+    return downloadAsset(this.base(), path, await this.bearer(), range)
   }
 
   async ownBucket(name: string): Promise<string | null> {
@@ -281,6 +294,43 @@ class ZoneTransport implements Transport {
   fetchDownload(download: BucketDownload): Promise<Blob> {
     return fetchBlob(bucketObjectUrl({ bucketId: download.bucket_id, key: download.key }, { token: download.token }))
   }
+
+  channelToken(): Promise<string> { return this.bearer() }
+  basePath(): string { return new URL(this.base(), window.location.origin).pathname.replace(/\/+$/, '') }
+}
+
+/** A session's display or prompter link (第四期规划 Q14): the link token is the credential — no account, no guest
+ * identity; the service reads the run Workspace for it under the link's own subject. */
+export class LinkTransport implements Transport {
+  readonly mode = 'zone' as const
+  readonly principalHint: string | null = null
+  private seq = 1
+  private readonly base: string
+  private readonly token: string
+
+  constructor(token: string) {
+    this.token = token
+    this.base = (readDevOverride()?.baseUrl ?? `/kapi/${SERVICE_NAME}`).replace(/\/+$/, '')
+  }
+
+  get target(): string { return `${window.location.host}${this.base}` }
+  async principal(): Promise<string | null> { return null }
+  async isGuest(): Promise<boolean> { return true }
+  async restricted(): Promise<boolean> { return true }
+  learnPrincipal() { /* a link has no identity to learn */ }
+  async importOptions() { return { endpoint: new URL(this.base, window.location.origin).origin, sessionToken: this.token } }
+  call<T>(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+    return guestCall<T>(this.base, method, params, this.token, this.seq++, signal)
+  }
+  async download(path: string, range?: AssetPrefix): Promise<Blob> {
+    return downloadAsset(this.base, path, this.token, range)
+  }
+  async ownBucket(): Promise<string | null> { return null }
+  fetchDownload(download: BucketDownload): Promise<Blob> {
+    return fetchBlob(bucketObjectUrl({ bucketId: download.bucket_id, key: download.key }, { token: download.token }))
+  }
+  async channelToken(): Promise<string> { return this.token }
+  basePath(): string { return this.base }
 }
 
 /** Plain kRPC with a guest token in the envelope (no SDK session). */
@@ -304,8 +354,9 @@ async function guestCall<T>(base: string, method: string, params: Record<string,
 
 async function zonePrincipal(transport: ZoneTransport): Promise<void> {
   try {
-    const account = await buckyos.getAccountInfo()
-    if (account?.user_id) transport.principalHint = account.user_id
+    const identity = await buckyos.getCurrentIdentity()
+    if (identity.kind === 'account') transport.principalHint = identity.user_id
+    else if (identity.kind === 'external') transport.principalHint = identity.did
   } catch { /* the hint is cosmetic */ }
 }
 
@@ -324,6 +375,28 @@ export function resolveTransport(): TransportAvailability {
   const transport = new ZoneTransport()
   void transport.principal()
   return { ok: true, transport }
+}
+
+/** The SDK reports kRPC-level errors and network failures through the same channel; for a commit both mean "no business
+ * result", which is all the callers need to know. */
+function sdkFailure(error: unknown): TransportError {
+  const message = error instanceof Error ? error.message : String(error)
+  const denial = accessDenialOf(error)
+  const network = error instanceof RPCError ? error.code === 'transport' : /fetch|network|timeout|abort/i.test(message)
+  return new TransportError(network && !denial ? 'network' : 'protocol', message, denial)
+}
+
+/** kRPC to an Agent's own service (`/kapi/<agent_id>`) with the page's session: the owner's sync tasks (AI Native 余下任务
+ * §8.2). With the dev override the token goes to `<agent_id>` beside the backend's base (e2e routes it). */
+export async function agentCall<T>(agentId: string, method: string, params: Record<string, unknown>): Promise<T> {
+  if (!/^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/.test(agentId)) throw new TransportError('unconfigured', `not an Agent id: ${agentId}`)
+  const override = readDevOverride()
+  if (override) return guestCall<T>((override.baseUrl ?? `/kapi/${SERVICE_NAME}`).replace(/\/+$/, '').replace(/[^/]+$/, agentId), method, params, override.token, Date.now())
+  try {
+    return await buckyos.getServiceRpcClient(agentId).call<T, Record<string, unknown>>(method, params)
+  } catch (error) {
+    throw sdkFailure(error)
+  }
 }
 
 /** A prompter link's call (第三期规划 §11.1): plain kRPC to the service with the show's token instead of a session —

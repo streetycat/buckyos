@@ -2,14 +2,28 @@
   "schema_version": 1,
   "did": "did:bns:buckyos-systest.buckyos",
   "name": "buckyos-systest",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "owner": "did:bns:buckyos",
   "author": "did:bns:buckyos",
   "show_name": "BuckyOS System Test",
   "categories": [
     "dapp"
   ],
-  "permissions": [],
+  "permissions": [
+    {
+      "scope_path": "sso/share/directed",
+      "required": false,
+      "exp": null
+    },
+    {
+      "scope_path": "sso/share/open",
+      "required": false,
+      "exp": null
+    }
+  ],
+  "window": {
+    "mobile_header": "standard"
+  },
   "selector_type": "single",
   "service_config_tips": {
     "service_endpoints": {
@@ -35,5 +49,24 @@
       }
     },
     "storage_quota_mib": 64
+  },
+  "presentation": {
+    "title": {
+      "fr": "Tests système BuckyOS",
+      "de": "BuckyOS-Systemtest",
+      "es": "Pruebas de sistema de BuckyOS",
+      "ru": "Проверка системы BuckyOS",
+      "ja": "BuckyOS システムテスト",
+      "ko": "BuckyOS 시스템 테스트",
+      "ar": "اختبار نظام BuckyOS",
+      "zh-TW": "BuckyOS 系統測試",
+      "zh-CN": "BuckyOS 系统功能检测",
+      "en": "BuckyOS System Test"
+    },
+    "summary": {},
+    "description": {},
+    "icons": {},
+    "links": {},
+    "license": "AGPL-3.0-only"
   }
 }

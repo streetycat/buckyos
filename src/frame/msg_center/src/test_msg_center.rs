@@ -2,7 +2,8 @@ use crate::msg_box_db::MsgBoxDbMgr;
 use crate::msg_center::MessageCenter;
 use buckyos_api::{
     DeliveryReportResult, DeliveryState, IngressContext, MailboxKind, MsgCenterHandler,
-    ReadReceiptState, RecipientState, SessionDeliveryOverall, SessionMessageDirection,
+    ReadReceiptState, RecipientState, SessionDeliveryOverall, SessionMemoryMode,
+    SessionMessageDirection,
     TransportKind,
 };
 use kRPC::RPCContext;
@@ -193,7 +194,6 @@ async fn cyfs_dispatch_http_rejects_forged_identity_before_receiving() {
         .method("PUT")
         .uri("/inbox")
         .header("host", "alice.example")
-        .header("cyfs-original-user", "did:bns:sender")
         .header("content-type", ndn_lib::CYFS_CONTENT_TYPE_NAMED_OBJECT_JSON)
         .body(
             Full::new(bytes::Bytes::from_static(b"{}"))
@@ -493,16 +493,30 @@ async fn cyfs_dispatch_verifies_and_keeps_the_jwt_original_of_a_signed_message()
         .to_jwt(&key, &format!("{}#main_key", sender.to_string()))
         .unwrap();
 
-    let signed = crate::cyfs_dispatch::verify_signed_message(&jwt)
+    // Documents come from nowhere: only key-class DIDs resolve.
+    center
+        .custody
+        .set(std::sync::Arc::new(buckyos_api::StaticCustodyResolver::default()));
+    let signed = crate::cyfs_dispatch::verify_signed_message_with(&jwt, &center)
         .await
         .unwrap();
     assert_eq!(signed.obj_id, id);
     assert_eq!(signed.msg, msg);
 
-    // The kid must name a key of `from`.
+    // The kid must name a key that exists, and one that may sign for `from`.
     let forged = msg.to_jwt(&key, "did:bns:someone-else#main_key").unwrap();
     assert_eq!(
-        crate::cyfs_dispatch::verify_signed_message(&forged)
+        crate::cyfs_dispatch::verify_signed_message_with(&forged, &center)
+            .await
+            .unwrap_err()
+            .1,
+        "unknown-signing-key"
+    );
+    let other_dev = msg
+        .to_jwt(&key, "did:dev:11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo#main_key")
+        .unwrap();
+    assert_eq!(
+        crate::cyfs_dispatch::verify_signed_message_with(&other_dev, &center)
             .await
             .unwrap_err()
             .1,
@@ -516,7 +530,7 @@ async fn cyfs_dispatch_verifies_and_keeps_the_jwt_original_of_a_signed_message()
         .to_jwt(&key, &format!("{}#main_key", other.from.to_string()))
         .unwrap();
     assert_eq!(
-        crate::cyfs_dispatch::verify_signed_message(&wrong_key)
+        crate::cyfs_dispatch::verify_signed_message_with(&wrong_key, &center)
             .await
             .unwrap_err()
             .1,
@@ -639,6 +653,24 @@ async fn post_send_to_shareable_did_uses_message_hub_plan() {
         .unwrap();
     assert_eq!(taken.record.envelope.target_did, target);
     assert!(taken.record.envelope.address.is_none());
+}
+
+#[tokio::test]
+async fn post_send_wakes_the_delivery_pump() {
+    let (center, _tmp) = new_center("post_send_wake").await;
+    center.set_message_hub_did(DID::new("bns", "msg-hub"));
+    let wake = MessageCenter::delivery_queue_wake();
+    let wait = std::time::Duration::from_millis(50);
+    let _ = tokio::time::timeout(std::time::Duration::ZERO, wake.notified()).await;
+    assert!(tokio::time::timeout(wait, wake.notified()).await.is_err());
+
+    let msg = make_msg(
+        DID::new("bns", "author-wake"),
+        vec![DID::new("bns", "bob")],
+        MsgObjKind::Chat,
+    );
+    assert!(center.handle_post_send(msg, None, ctx()).await.unwrap().ok);
+    assert!(tokio::time::timeout(wait, wake.notified()).await.is_ok());
 }
 
 #[tokio::test]
@@ -2103,6 +2135,8 @@ mod owner_session_tests {
             title: Some(title.to_string()),
             binding: Some(json!({ "kind": "native", "targetDid": agent.to_string() })),
             origin: None,
+            set_default: false,
+            memory_mode: SessionMemoryMode::Normal,
         };
         let first = center
             .handle_create_session(create("Plan"), ctx())
@@ -2270,6 +2304,197 @@ mod owner_session_tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_keeps_the_memory_mode_it_was_created_with() {
+        let (center, _tmp) = new_center("memory-mode").await;
+        let owner = DID::new("bns", "alice");
+        let agent = DID::new("web", "jarvis.test.buckyos.io");
+        let created = center
+            .handle_create_session(
+                MsgCenterCreateSessionReq {
+                    owner: owner.clone(),
+                    peer_did: agent.clone(),
+                    session_id: None,
+                    title: None,
+                    binding: None,
+                    origin: None,
+                    set_default: false,
+                    memory_mode: SessionMemoryMode::NoReadWrite,
+                },
+                ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.memory_mode, SessionMemoryMode::NoReadWrite);
+        let sid = created.session_id.clone();
+        center.handle_archive_session(owner.clone(), sid.clone(), ctx()).await.unwrap();
+        center.handle_restore_session(owner.clone(), sid.clone(), ctx()).await.unwrap();
+        let state = center
+            .handle_get_session_state(owner.clone(), sid.clone(), ctx())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.memory_mode, SessionMemoryMode::NoReadWrite);
+        let listed = center
+            .handle_list_sessions(owner.clone(), None, None, None, None, None, None, ctx())
+            .await
+            .unwrap();
+        assert_eq!(
+            listed.items[0].state.as_ref().unwrap().memory_mode,
+            SessionMemoryMode::NoReadWrite
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_session_hides_history_and_keeps_the_session() {
+        let (center, _tmp) = new_center("clear").await;
+        let owner = DID::new("bns", "clear-owner");
+        let peer = DID::new("bns", "clear-peer");
+        grant(&center, &peer, &owner, "clear").await;
+
+        // A registered session: cleared, it stays listed with its title and UI state.
+        let created = center
+            .handle_create_session(
+                MsgCenterCreateSessionReq {
+                    owner: owner.clone(),
+                    peer_did: peer.clone(),
+                    session_id: None,
+                    title: Some("Plans".to_string()),
+                    binding: None,
+                    origin: None,
+                    set_default: false,
+                    memory_mode: SessionMemoryMode::Normal,
+                },
+                ctx(),
+            )
+            .await
+            .unwrap();
+        let named = created.session_id.clone();
+        for (text, at, key) in [("one", 6_000_000, "clear-1"), ("two", 6_001_000, "clear-2")] {
+            let mut msg = chat_at(&peer, vec![owner.clone()], text, at);
+            msg.to_session = Some(named.clone());
+            inbound(&center, msg, "clear", key).await;
+        }
+        center
+            .handle_update_owner_ui_session_state(
+                owner.clone(),
+                named.clone(),
+                "ui.muted".into(),
+                json!(true),
+                ctx(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(timeline_len(&center, &owner, &named).await, 2);
+
+        let cleared = center
+            .handle_clear_session(owner.clone(), named.clone(), ctx())
+            .await
+            .unwrap();
+        assert!(cleared.registered);
+        assert_eq!(cleared.title.as_deref(), Some("Plans"));
+        assert_eq!(cleared.delete_watermark_sort_key, Some(6_001_000));
+        assert!(cleared.deleted_at_ms.is_none());
+        assert_eq!(timeline_len(&center, &owner, &named).await, 0);
+        let page = list(
+            &center,
+            &owner,
+            SessionListLifecycleFilter::Active,
+            SessionListOrder::Activity,
+            None,
+            None,
+        )
+        .await;
+        let summary = page
+            .items
+            .iter()
+            .find(|item| item.session_id == named)
+            .unwrap();
+        assert_eq!(summary.unread_count, 0);
+        assert!(summary.last_record.is_none());
+        assert_eq!(
+            center
+                .handle_list_owner_ui_session_state(owner.clone(), named.clone(), ctx())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // A replay of a cleared message stays hidden; the next message shows
+        // even when its sender's clock is behind this node's.
+        let mut replay = chat_at(&peer, vec![owner.clone()], "one", 6_000_000);
+        replay.to_session = Some(named.clone());
+        inbound(&center, replay, "clear", "clear-replay").await;
+        assert_eq!(timeline_len(&center, &owner, &named).await, 0);
+        let mut next = chat_at(&peer, vec![owner.clone()], "three", 6_002_000);
+        next.to_session = Some(named.clone());
+        inbound(&center, next, "clear", "clear-3").await;
+        assert_eq!(timeline_len(&center, &owner, &named).await, 1);
+
+        // Clearing again moves the watermark forward only.
+        let again = center
+            .handle_clear_session(owner.clone(), named.clone(), ctx())
+            .await
+            .unwrap();
+        assert_eq!(again.delete_watermark_sort_key, Some(6_002_000));
+        assert_eq!(timeline_len(&center, &owner, &named).await, 0);
+
+        // A session known only from its records leaves the list until its next message.
+        let direct = format!("dm:{}", peer.to_string());
+        inbound(
+            &center,
+            chat_at(&peer, vec![owner.clone()], "hi", 6_003_000),
+            "clear",
+            "clear-dm-1",
+        )
+        .await;
+        let cleared = center
+            .handle_clear_session(owner.clone(), direct.clone(), ctx())
+            .await
+            .unwrap();
+        assert!(!cleared.registered);
+        let listed = |page: &buckyos_api::SessionSummaryPage| {
+            page.items.iter().any(|item| item.session_id == direct)
+        };
+        assert!(!listed(
+            &list(
+                &center,
+                &owner,
+                SessionListLifecycleFilter::All,
+                SessionListOrder::Activity,
+                None,
+                None
+            )
+            .await
+        ));
+        inbound(
+            &center,
+            chat_at(&peer, vec![owner.clone()], "back", 6_004_000),
+            "clear",
+            "clear-dm-2",
+        )
+        .await;
+        assert!(listed(
+            &list(
+                &center,
+                &owner,
+                SessionListLifecycleFilter::All,
+                SessionListOrder::Activity,
+                None,
+                None
+            )
+            .await
+        ));
+        assert_eq!(timeline_len(&center, &owner, &direct).await, 1);
+
+        // An unknown session is not created by a clear.
+        assert!(center
+            .handle_clear_session(owner.clone(), "missing".to_string(), ctx())
+            .await
+            .is_err());
     }
 
     // ---- authorization -------------------------------------------------

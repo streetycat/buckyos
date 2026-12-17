@@ -305,9 +305,155 @@ fn replica_keeps_anchors_it_does_not_know() {
         "operations": [{ "op": "entity.create", "entity_id": "note-future", "type_id": "buckyos.annotation", "parent_id": "data",
             "order_key": "zz", "payload": { "target": { "entity_id": "notes", "selector": { "kind": "richtext_line", "line": 2 } },
                 "range": { "kind": "richtext_columns", "from": 1 }, "kind": "note", "body": "来自新版本" } }] });
-    let r = ws.commit(&req, &alice(), &CommitOpts { internal: true, import: true, undoes: None, as_principal: None, maintenance: false, as_source: false });
+    let r = ws.commit(&req, &alice(), &CommitOpts { internal: true, import: true, undoes: None, as_principal: None, maintenance: false, as_source: false, as_build: false, as_session: false, authorize_as: None, attribution: None, commit_id: None, import_trust_needs_manage: false });
     assert_eq!(r["status"], "accepted", "{r}");
     catch_up(&ws, &alice(), &mut rep);
     let read = aiworkspace_core::read::read(&rep.working, &aiworkspace_core::access::Access::full("alice"), "note-future", None).unwrap();
     assert_eq!(read["content"]["anchor"], json!({ "state": "unsupported", "level": "entity" }));
+}
+
+#[test]
+fn an_asset_uploaded_after_the_replica_was_made_is_noted_and_then_plans_locally() {
+    let env = env();
+    let id = project(&env);
+    let h = env.svc.workspace(&id).unwrap();
+    let mut ws = h.lock().unwrap();
+    let mut rep = bootstrap(&mut ws, &alice(), 4444);
+    let made = rep.submit_local(&local(&rep, "dir/1", json!([{ "op": "entity.create", "entity_id": "files", "type_id": "buckyos.dir", "parent_id": "data", "order_key": "zz", "payload": { "members": {} } }])));
+    assert_eq!(made["status"], "saved_locally", "{made}");
+    // uploaded from the replica's window: the service has it, the replica does not yet
+    let staged = ws.stage_asset(&alice(), b"uploaded later").unwrap();
+    let object_id = staged["object_id"].as_str().unwrap().to_string();
+    let add = || json!([{ "op": "dir.set_member", "entity_id": "files", "name": "later.txt", "member": { "kind": "file", "object_id": object_id }, "expect": { "rev": 0 } }]);
+    let refused = rep.submit_local(&local(&rep, "dir/2", add()));
+    assert_eq!(refused["code"], "DEPENDENCY_UNAVAILABLE", "{refused}");
+    rep.note_asset(aiworkspace_core::model::AssetInfo { object_id: object_id.clone(), media_type: staged["media_type"].as_str().unwrap().to_string(), size: staged["size"].as_u64().unwrap() });
+    let saved = rep.submit_local(&local(&rep, "dir/3", add()));
+    assert_eq!(saved["status"], "saved_locally", "{saved}");
+    assert_eq!(rep.working.entities["files"].payload["members"]["later.txt"]["size"], json!(14));
+    assert_eq!(send_all(&mut ws, &alice(), &mut rep), vec![("dir/1".to_string(), "accepted".to_string()), ("dir/3".to_string(), "accepted".to_string())]);
+    assert_eq!(root_of(&rep.confirmed), ws.checkpoint_ro());
+}
+
+#[test]
+fn sparse_order_pages_over_a_thousand_records_match_the_replica() {
+    use common::memquery::{run_query, QuerySpec};
+    use aiworkspace_core::model::ReadCtx;
+    use aiworkspace_core::sqlview::{compile_view, Projection, ViewDef};
+
+    let env = env();
+    let id = env.svc.create_workspace(&alice(), "Row order", None).unwrap()["workspace_id"].as_str().unwrap().to_string();
+    let handle = env.svc.workspace(&id).unwrap();
+    let mut ws = handle.lock().unwrap();
+    let rows: Vec<_> = (0..1000).rev().map(|i| json!({ "record_id": format!("r{i:04}"), "values": {} })).collect();
+    ok(&mut ws, &alice(), json!([
+        { "op": "entity.create", "entity_id": "rows", "parent_id": "data", "type_id": "buckyos.table-source", "order_key": "a",
+          "payload": { "fields": [{ "field_id": "title", "name": "Title", "type": "text" }] } },
+        { "op": "table.insert_records", "source_id": "rows", "records": rows }
+    ]));
+    ok(&mut ws, &alice(), json!([{ "op": "table.insert_records", "source_id": "rows", "records": [{ "record_id": "a_new", "values": {} }] }]));
+    let rep = bootstrap(&mut ws, &alice(), 51);
+    let table = rep.working.entity("rows").unwrap().unwrap();
+    let fields = rep.working.fields("rows").unwrap();
+    let mut expected: Vec<String> = (0..1000).map(|i| format!("r{i:04}")).chain(std::iter::once("a_new".to_string())).collect();
+    for view in [
+        json!({}),
+        json!({ "row_order": { "r0999": "0000000000000001!r0499!p" } }),
+        json!({ "row_order": { "r0999": "00000000000000ff!r0499!p" } }),
+        json!({ "row_order": (0..1000).map(|i| (format!("r{i:04}"), json!(format!("0000000000000000!wish!{:04x}x", 999-i)))).collect::<Map<_, _>>() }),
+    ] {
+        let def = ViewDef::of_params(&view);
+        match def.row_order.as_ref().map(Map::len) {
+            Some(1) if expected[499] == "r0499" && expected[500] != "r0999" => { let moved = expected.remove(999); expected.insert(500, moved); }
+            Some(1000) => { expected = (0..1000).rev().map(|i| format!("r{i:04}")).chain(std::iter::once("a_new".to_string())).collect(); }
+            _ => {}
+        }
+        let c = compile_view("t", &fields, &def, Projection::Display).unwrap();
+        assert!(c.sql.len() < 1024, "{}", c.sql);
+        let mut spec = QuerySpec { limit: 137, row_order: def.row_order, ..Default::default() };
+        for (page, chunk) in expected.chunks(spec.limit).enumerate() {
+            let mut params = c.params.clone();
+            params.extend([json!(spec.limit), json!(page * spec.limit)]);
+            let q = ws.query(&alice(), &json!({ "sql": format!("{} LIMIT ? OFFSET ?", c.sql), "tables": { "t": "rows" }, "params": params })).unwrap();
+            let online: Vec<_> = q["rows"].as_array().unwrap().iter().map(|r| r[0].as_str().unwrap()).collect();
+            let q = run_query(&rep.working, &table, &spec).unwrap();
+            let offline: Vec<_> = q["rows"].as_array().unwrap().iter().map(|r| r["record_id"].as_str().unwrap()).collect();
+            assert_eq!(online, chunk);
+            assert_eq!(offline, chunk);
+            spec.cursor = q["next_cursor"].as_str().map(str::to_owned);
+        }
+        assert!(spec.cursor.is_none());
+    }
+}
+
+#[test]
+fn viewport_offline_roundtrip_preserves_the_full_edge() {
+    let env = env();
+    let id = project(&env);
+    let h = env.svc.workspace(&id).unwrap();
+    let mut ws = h.lock().unwrap();
+    let mut rep = bootstrap(&mut ws, &alice(), 412);
+    let v = json!({"anchor":"bottom-left","dx":16,"dy":12,"w":336,"h":56,"role":"toolbar",
+        "phone":{"anchor":"top-right","dy":10,"w":280}});
+    let mut op = local(&rep, "viewport/1", json!([{
+        "op":"entity.create", "entity_id":"bar", "type_id":"buckyos.cell", "parent_id":"surface-main",
+        "order_key":"z", "payload":{"view":{"type":"label"},"title":"Pinned"},"placement":{"viewport":v}
+    }]));
+    op["protocol_version"] = json!("1.3");
+    let saved = rep.submit_local(&op);
+    assert_eq!(saved["status"], "saved_locally", "{saved}");
+    let rev = rep.working.edges["bar"].struct_rev;
+    op["idempotency_key"] = json!("viewport/2");
+    op["operations"] = json!([{"op":"tree.place","entity_id":"bar","expect":{"rev":rev},"placement":{"viewport":v}}]);
+    op["operations"][0]["placement"]["viewport"]["dx"] = json!(30);
+    assert_eq!(rep.submit_local(&op)["status"], "saved_locally");
+    assert_eq!(send_all(&mut ws, &alice(), &mut rep), vec![("viewport/1".into(),"accepted".into()),("viewport/2".into(),"accepted".into())]);
+    let r = ws.read(&alice(), "bar", None).unwrap();
+    assert_eq!(r["placement"]["viewport"]["dx"], 30);
+    assert_eq!(r["placement"]["viewport"]["phone"], v["phone"]);
+    assert_eq!(rep.confirmed.edges["bar"].placement.as_ref(), Some(&r["placement"]));
+    assert_eq!(root_of(&rep.confirmed), ws.checkpoint_ro());
+}
+
+#[path = "common/footprint.rs"]
+mod footprints;
+
+#[test]
+fn offline_footprints_preserve_the_body_its_author_and_opaque_extension_keys() {
+    let env = env();
+    let id = project(&env);
+    let h = env.svc.workspace(&id).unwrap();
+    let mut ws = h.lock().unwrap();
+    let who = footprints::author();
+    ok(&mut ws, &who, json!([footprints::create()]));
+    let mut rep = bootstrap(&mut ws, &who, 173);
+    let mut left = footprints::put("leave", 900000);
+    footprints::attach_postcard(&mut ws, &mut left);
+    for file in [&left["postcard"], &left["object"]["stamp"]] {
+        rep.note_asset(ws.asset_info(file.as_str().unwrap()).unwrap().unwrap());
+    }
+    left["object"]["origin"] = json!({"app_id":"aiworkspace","workspace_id":id,"source_id":"foot"});
+    left["object"]["x_fields"] = json!({"expect":{"rev":999999}});
+    let saved = rep.submit_local(&local(&rep, "visit/1", json!([left])));
+    assert_eq!(saved["status"], "saved_locally", "{saved}");
+    let r = ok(&mut ws, &who, json!([footprints::put("arrive", 0)]));
+    catch_up(&ws, &who, &mut rep);
+    let request = rep.next_to_send().unwrap().unwrap();
+    assert_eq!(request["operations"][0], left);
+    let accepted = ws.commit(&request, &who, &CommitOpts::default());
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+    rep.mark("visit/1", "unknown", None).unwrap();
+    catch_up(&ws, &who, &mut rep);
+    assert!(rep.pending.is_empty());
+    let rid = accepted["footprints"][0]["record_id"].as_str().unwrap();
+    let row = &rep.confirmed.records[&("foot".into(), rid.into())];
+    assert_eq!(row.meta["footprint_id"], left["object"]);
+    assert_eq!(row.meta["stamp"]["postcard"], left["postcard"]);
+    assert_eq!(row.values["added_by"], "alice");
+    assert_eq!(root_of(&rep.confirmed), ws.checkpoint_ro());
+    let epoch = ws.epoch.clone();
+    let removed = ws.undo(&who, &json!({"epoch":epoch,"commit_id":r["commit_id"],"idempotency_key":"undo/arrive"}));
+    assert_eq!(removed["status"], "accepted", "{removed}");
+    catch_up(&ws, &who, &mut rep);
+    assert_eq!(root_of(&rep.confirmed), ws.checkpoint_ro());
 }

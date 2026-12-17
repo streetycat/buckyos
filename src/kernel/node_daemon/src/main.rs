@@ -1,18 +1,21 @@
-#![allow(dead_code)]
-#![allow(unused)]
 
 mod active_server;
 mod app_loader;
 mod app_mgr; // support manager app service (run in docker,run for one user)
+mod app_sessions;
+mod background_call;
 mod boot;
 mod desktop_runtime;
+mod domain;
+mod ext_tools;
 mod finder;
-mod frame_service_mgr; // support manager frame service (run in docker,run for all users)
 mod gateway_name_provider;
 mod gateway_tunnel_probe;
+mod host_account;
 mod kernel_mgr; // support manager kernel service (run in native, run for system)
 mod kevent_server;
 mod local_app_mgr;
+mod model_runtime;
 mod node_daemon;
 mod node_executor_host;
 mod native_app;
@@ -22,6 +25,7 @@ mod region_probe;
 mod run_item;
 mod run_plist;
 mod service_pkg;
+mod sn_relay;
 mod sn_zone_info;
 #[cfg(test)]
 mod test_app_loader;
@@ -34,7 +38,6 @@ mod win_srv;
 use buckyos_kit::{get_version, init_logging};
 use clap::{Arg, Command};
 use log::*;
-use std::panic;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -46,6 +49,7 @@ fn main() {
     }
     #[cfg(target_os = "macos")]
     if desktop_runtime::is_app_entry(&args) {
+        computer_driver::initialize_desktop();
         std::process::exit(desktop_runtime::app_entry_main(&args));
     }
     let matches = Command::new("BuckyOS Node Daemon")
@@ -78,6 +82,10 @@ fn main() {
                 .required(false),
         )
         .get_matches();
+    #[cfg(target_os = "macos")]
+    if matches.get_flag("desktop_daemon") {
+        computer_driver::initialize_desktop();
+    }
     init_logging("node_daemon", true);
     #[cfg(target_os = "macos")]
     let _instance_guard = match desktop_runtime::acquire_instance_guard() {

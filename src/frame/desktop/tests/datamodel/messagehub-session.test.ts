@@ -1,7 +1,9 @@
-import { creationReason, defaultPreferences, isActionMessage, isMessageActivity, relativeActivity, selectDefaultSession, sessionAccess, sessionKey, sessionTitle, sortSessions, viewerSessionKey } from '../../src/app/messagehub/sessionModel.ts'
+import { creationReason, tunnelSupportsManualSessions, defaultPreferences, isChannelSession, readingContext, selectDefaultSession, sessionAccess, sessionKey, sessionTitle, sortSessions, viewerSessionKey } from '../../src/app/messagehub/sessionModel.ts'
+import { isActionMessage, isMessageActivity, relativeActivity } from '../../src/components/conversation/model/activity'
 import { ensureDefaultSession } from '../../src/app/messagehub/store/defaultSession.ts'
 import type { Entity, MessageHubContext, Session } from '../../src/app/messagehub/types.ts'
-import { isValidMsgSessionId, MSG_SESSION_ID_MAX_CHARS, randomMsgNonce, type MessageObject } from '../../src/app/messagehub/protocol/msgobj.ts'
+import { ndn } from 'buckyos'
+import type { MessageObject } from '../../src/components/conversation/model/msgobj.ts'
 
 const context: MessageHubContext = { viewerDid: 'did:user:me', ownerDid: 'did:user:me', mode: 'self' }
 const now = 1_780_000_000_000
@@ -45,15 +47,18 @@ Deno.test('owner scope, observer capabilities and tunnel creation limits cannot 
   equal(viewerSessionKey(context, session.id) === viewerSessionKey({ ...context, viewerDid: entity.id }, session.id), false)
   equal(sessionAccess(observe, { ...session, ownerDid: entity.id }, true).canManage, false)
   equal(sessionAccess(observe, { ...session, ownerDid: entity.id }, true).mode, 'read_only')
-  equal(creationReason(context, entity, 'default', session.binding), undefined)
+  equal(creationReason(context, entity, session.binding), undefined)
   for (const type of ['person', 'agent', 'group', 'service'] as const) {
-    equal(creationReason(context, { ...entity, type }, 'default', session.binding), undefined)
-    equal(creationReason(context, { ...entity, type }, 'deny', session.binding), 'creation_disabled')
-    equal(creationReason(observe, { ...entity, type }, 'allow', session.binding), 'agent_observer')
+    equal(creationReason(context, { ...entity, type }, session.binding), undefined)
+    equal(creationReason(observe, { ...entity, type }, session.binding), 'agent_observer')
   }
+  // Whether a tunnel takes manual sessions is its own capability (TODO messagehub-ux §5), not a setting.
   const tunnel = { kind: 'tunnel' as const, tunnelInstanceId: 'work', endpointDid: 'did:telegram:alice', connectionName: 'Telegram · Work', supportsMultipleSessions: false, canCreateRemoteSession: true, canSend: true, connected: true }
-  equal(creationReason(context, { ...entity, type: 'person' }, 'allow', tunnel), 'platform_read_only')
-  equal(creationReason(context, { ...entity, type: 'person' }, 'allow', { ...tunnel, supportsMultipleSessions: true }), undefined)
+  equal(tunnelSupportsManualSessions(tunnel), false)
+  equal(creationReason(context, { ...entity, type: 'person' }, tunnel), 'platform_read_only')
+  equal(tunnelSupportsManualSessions({ ...tunnel, supportsMultipleSessions: true }), true)
+  equal(creationReason(context, { ...entity, type: 'person' }, { ...tunnel, supportsMultipleSessions: true }), undefined)
+  equal(creationReason(context, { ...entity, type: 'person' }, { ...tunnel, supportsMultipleSessions: true, connected: false }), 'transport_unavailable')
   equal(sessionAccess(context, { ...session, binding: tunnel }, false).canManage, true)
   equal(sessionAccess(context, { ...session, binding: tunnel }, false).mode, 'read_only')
   equal(sessionAccess(context, { ...session, binding: tunnel }, true).mode, 'read_write')
@@ -62,7 +67,7 @@ Deno.test('owner scope, observer capabilities and tunnel creation limits cannot 
 })
 
 Deno.test('Action filtering preserves raw indices and rebuilds dates, including incremental appends', async () => {
-  const { InMemoryConversationMessageReader, buildConversationProjection, extendConversationProjection, materializeConversationWindow } = await import('../../src/app/messagehub/conversation/history/data-source.ts')
+  const { InMemoryConversationMessageReader, buildConversationProjection, extendConversationProjection, materializeConversationWindow } = await import('../../src/components/conversation/history/data-source.ts')
   const action = { ...message, kind: 'event' as const, created_at_ms: now + 86400000, ui_message_id: 'action', content: { content: 'Unknown version', machine: { intent: 'buckyos.action_log', data: { schema_version: 99 } } } }
   const ordinaryEvent = { ...message, kind: 'event' as const, ui_message_id: 'ordinary-event' }
   const reader = InMemoryConversationMessageReader.fromMessages([{ ...message, ui_message_id: 'chat' }, action, ordinaryEvent])
@@ -95,12 +100,24 @@ Deno.test('entity defaults follow recent activity, ignore pinning and keep agent
   equal(selectDefaultSession(entity, [{ ...session, entityId: 'another' }, { ...session, binding: { kind: 'unknown' } }]), null)
 })
 
+Deno.test('a conversation on a channel is read as an observer of the Agent', () => {
+  const channel: Session = { ...session, id: 'tg:bot:1', ownerDid: entity.id, binding: { kind: 'tunnel', tunnelInstanceId: 'tg', endpointDid: 'did:msgtunnel:1.user.tg', connectionName: 'Telegram', connected: true, canSend: false, supportsMultipleSessions: false, canCreateRemoteSession: false } }
+  equal(isChannelSession(context, channel), true)
+  equal(readingContext(context, channel), { viewerDid: context.viewerDid, ownerDid: entity.id, mode: 'observe' })
+  equal(isChannelSession(context, session), false)
+  equal(readingContext(context, session), context)
+  equal(isChannelSession(readingContext(context, channel), channel), false)
+})
+
 function defaultSessionFixture() {
-  const state = { sessions: [] as Session[], pages: [] as Session[][], creates: 0, failNext: false }
+  const state = { sessions: [] as Session[], pages: [] as Session[][], creates: 0, failNext: false, stored: null as Session | null }
   const store = {
     ensureOwner: () => Promise.resolve(),
     canView: () => true,
     ownerStatus: () => ({ phase: 'ready' as const }),
+    agentDefaultSession: () => Promise.resolve(state.stored),
+    sessions: (ctx: MessageHubContext) => state.sessions.filter(item => item.ownerDid === ctx.ownerDid),
+    manage: async (ctx: MessageHubContext, id: string) => { state.sessions = state.sessions.map(item => item.ownerDid === ctx.ownerDid && item.id === id ? { ...item, lifecycle: 'active' } : item) },
     defaultSession: (ctx: MessageHubContext) => selectDefaultSession(entity, state.sessions.filter(item => item.ownerDid === ctx.ownerDid)),
     hasMoreEntities: () => state.pages.length > 0,
     loadMoreEntities: async () => { state.sessions.push(...state.pages.shift()!) },
@@ -130,6 +147,14 @@ Deno.test('default lookup searches later pages before creating and leaves archiv
   equal(state.sessions[0].lifecycle, 'archived')
 })
 
+Deno.test('the stored default of an Agent is taken as it is and restored from the archive', async () => {
+  const { state, store } = defaultSessionFixture()
+  state.sessions.push({ ...session, id: 'recent', lastActiveAt: now + 1 }, { ...session, lifecycle: 'archived' })
+  state.stored = state.sessions[1]
+  const restored = await ensureDefaultSession(store, context, entity.id)
+  equal([restored?.id, restored?.lifecycle, state.creates], [session.id, 'active', 0])
+})
+
 Deno.test('concurrent default creation is deduplicated, failed requests can retry and owners stay isolated', async () => {
   const { state, store } = defaultSessionFixture()
   state.failNext = true
@@ -147,9 +172,9 @@ Deno.test('concurrent default creation is deduplicated, failed requests can retr
 })
 
 Deno.test('to_session values follow the MsgObject v2 rule and nonces stay safe integers', () => {
-  for (const ok of ['release', 'dm:did:bns:alice', '3f2b6c1e-9a4d-4b7e-8c21-0d5e6f7a8b9c', '会'.repeat(MSG_SESSION_ID_MAX_CHARS)]) equal([ok.slice(0, 16), isValidMsgSessionId(ok)], [ok.slice(0, 16), true])
-  for (const bad of ['', '.', '..', ' release', 'release ', 'a\u0000b', 'a\u0085b', '会'.repeat(MSG_SESSION_ID_MAX_CHARS + 1)]) equal([bad.slice(0, 16), isValidMsgSessionId(bad)], [bad.slice(0, 16), false])
-  const nonces = Array.from({ length: 64 }, () => randomMsgNonce())
+  for (const ok of ['release', 'dm:did:bns:alice', '3f2b6c1e-9a4d-4b7e-8c21-0d5e6f7a8b9c', '会'.repeat(ndn.MSG_SESSION_ID_MAX_CHARS)]) equal([ok.slice(0, 16), ndn.isValidMsgSessionId(ok)], [ok.slice(0, 16), true])
+  for (const bad of ['', '.', '..', ' release', 'release ', 'a\u0000b', 'a\u0085b', '会'.repeat(ndn.MSG_SESSION_ID_MAX_CHARS + 1)]) equal([bad.slice(0, 16), ndn.isValidMsgSessionId(bad)], [bad.slice(0, 16), false])
+  const nonces = Array.from({ length: 64 }, () => ndn.randomMsgNonce())
   equal(nonces.every(nonce => Number.isSafeInteger(nonce) && nonce >= 0), true)
   equal(new Set(nonces).size > 1, true)
 })

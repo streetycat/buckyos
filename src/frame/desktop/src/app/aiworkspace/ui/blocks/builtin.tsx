@@ -6,27 +6,38 @@
  * what hovering it offers and the type section of the near toolbar. They are registered like any
  * extension would be. */
 
-import { useCallback, type CSSProperties, type ReactNode } from 'react'
-import { ALargeSmall, Columns3, Eye, File as FileIcon, FileText, Film, Image as ImageIcon, LayoutGrid, ListFilter, ListTree, Music, Play, Plus, Replace, Reply, Scan, Table, Type } from 'lucide-react'
+import { useCallback, useContext, type CSSProperties, type ReactNode } from 'react'
+import { ALargeSmall, ClipboardCopy, Columns3, Eye, File as FileIcon, FileText, Film, Image as ImageIcon, LayoutGrid, LetterText, ListFilter, ListTree, Music, Play, Plus, Replace, Reply, Scan, StickyNote, Table } from 'lucide-react'
+import { ordinaryTableOps } from '../fieldOps'
 import { randomId } from '../../api/ids'
 import type { ReadOk } from '../../api/session'
-import type { AnnotationContent, Json, KeyedContent, Reference, RichTextContent } from '../../api/types'
+import type { AnnotationContent, Json, KeyedContent, Operation, Reference, RichTextContent } from '../../api/types'
 import { StaticRichText } from '../../richtext/RichTextEditor'
 import { isGuestPrincipal } from '../../api/transport'
-import { aiwsT } from '../../i18n'
+import { standardTableOp } from 'buckyos'
+import { aiwsT, sdkLocale } from '../../i18n'
 import { useAiwsText } from '../../useAiwsText'
-import { authorLabel, readGuestName } from '../../state/guest'
+import { NoteCard } from '../notes/Card'
+import { NoteLookInspector } from '../notes/Looks'
+import { markOf } from '../notes/model'
+import { readGuestName } from '../../state/guest'
 import { useEdit, useLoad, useStore, useVersion, useWorkspaceUi } from '../../state/hooks'
 import type { WorkspaceStore } from '../../state/store'
-import { pdfImports } from '../canvas/pdfImportRequest'
-import { TableViewCell } from '../TableViewCell'
+import { pdfImportsOf } from '../canvas/pdfImportRequest'
+import { officeImportsOf } from '../import/officeImportRequest'
+import { officeKind } from '@office/package'
+import { TableBlockContext } from '../table/TableBlockContext'
+import { StandardTableEditor } from '../table/StandardTableEditor'
 import { sourceLabel } from './affordances'
 import { requestIntent, useOnFreeCanvas } from './editorToolbar'
-import { AssetCell, LockScope, NoteEditor, NoteReplies, RecordCell, RichTextCell, TableEditor } from './editors'
-import { cellOp, createOp, MAX_EMBED_DEPTH, replaceAccept, replaceAsset, setCellConfig } from './ops'
+import { AssetCell, LockScope, NoteEditor, RecordCell, RichTextCell } from './editors'
+import { cellOp, createOp, MAX_EMBED_DEPTH, replaceAccept, replaceAsset } from './ops'
 import { assetMediaType, mediaKindOf, playsInPlace } from '../media/kinds'
 import type { StagedPayload } from '../media/stage'
-import { blockRegistry, type BlockDefinition, type RenderContext, type ToolbarItem } from './registry'
+import { freeTableName, standardTableOf } from '../controls/data/source'
+import { blockRegistry, type BlockDefinition, type CreateArgs, type RenderContext } from './registry'
+import { PrintFragmentContext } from '../../print/renderer/context'
+import { PrintTable } from '../../print/renderer/PrintTable'
 import { frameDefinition } from './frameBlock'
 import { shapeDefinition } from './shapeBlock'
 
@@ -36,8 +47,8 @@ const textSizes = () => [
 ]
 
 /** Open the Block's editor with `intent` waiting for it (a panel to open, text typed into it). */
-function openWith(context: RenderContext, intent: string) {
-  requestIntent(context.cell.entity_id, intent)
+function openWith(context: RenderContext, store: WorkspaceStore, intent: string) {
+  requestIntent(store, context.cell.entity_id, intent)
   context.activateEditor()
 }
 
@@ -53,50 +64,70 @@ function useEmbedRenderer(depth: number) {
 
 // ---- table
 
-function TableStatic(context: RenderContext) {
-  const ui = useWorkspaceUi()
+function TableBlock(context: RenderContext) {
+  const flow = useContext(PrintFragmentContext)
   const source = context.source
   if (!source) return null
+  // a printed page has every row, laid out whole (打印 TODO T9)
+  if (context.mode === 'print') return <div className="aiws-block-static"><PrintTable cellId={context.cell.entity_id} width={flow?.width ?? context.size.w} height={flow ? null : context.size.h} /></div>
+  const compact = !context.editorActive
   return (
-    <div className="aiws-block-static">
-      <TableViewCell cellId={context.cell.entity_id} readOnly compact annotations={ui.annotations} onActivateAnnotation={ui.setActiveAnnotation} />
+    <div className={compact ? 'aiws-block-static' : undefined} style={compact ? undefined : { display: 'contents' }}>
+      <TableBlockContext.Provider value={context}>
+        <StandardTableEditor cellId={context.cell.entity_id} sourceId={source.entity_id} source={source}
+          compact={compact} readOnly={context.readOnlyReason !== null} />
+      </TableBlockContext.Provider>
     </div>
   )
 }
 
-function TableEditorView(context: RenderContext) {
-  return <TableEditor cellId={context.cell.entity_id} sourceId={context.source?.entity_id ?? ''} source={context.source} readOnly={context.readOnlyReason !== null} />
-}
-
 function TableSimplified(context: RenderContext) {
   const { t } = useAiwsText()
-  return <div className="aiws-block-simplified">{t('aiworkspace.blocks.table.simplified', { name: context.source?.name ?? context.source?.title ?? context.payload.title ?? '' })}</div>
+  const name = context.cell.title ?? context.payload.title ?? context.source?.title ?? context.source?.name ?? ''
+  return <div className="aiws-block-simplified">{t('aiworkspace.blocks.table.simplified', { name })}</div>
 }
 
 const canAppend = (context: RenderContext) => context.readOnlyReason === null && Boolean(context.source?.capabilities.some((c) => c === 'append' || c === 'update'))
 
 const table: BlockDefinition = {
+  noteSpot: { right: -12, top: -143 },
   type: 'table', version: 1, get title() { return aiwsT('aiworkspace.blocks.table.title') }, accepts: ['buckyos.table-source'], allowNoSource: false,
-  defaultSize: { w: 640, h: 320 }, cost: { editor: true, html: false },
-  Static: TableStatic, Simplified: TableSimplified, Editor: TableEditorView,
-  catalog: { group: 'data', get description() { return aiwsT('aiworkspace.blocks.table.description') }, needs: 'none', standard: true },
-  actions: [{ id: 'edit', get label() { return aiwsT('aiworkspace.blocks.action.editContent') }, modes: ['edit'], needs: ['update'], onSource: true, run: (context) => context.activateEditor(), key: 'Enter' }],
-  hover: (context) => [
-    ...sourceLabel(context, Table),
-    ...(canAppend(context) ? [{ id: 'add-row', kind: 'button' as const, at: 'bottom-out' as const, icon: Plus, label: aiwsT('aiworkspace.blocks.table.addRow'), run: (c: RenderContext) => openWith(c, 'add') }] : []),
+  defaultSize: { w: 640, h: 320 }, cost: { editor: true, html: false }, icon: Table,
+  Static: TableBlock, Simplified: TableSimplified, Editor: TableBlock,
+  catalog: {
+    group: 'data', get description() { return aiwsT('aiworkspace.blocks.table.description') }, needs: 'none', standard: true, toolPicker: 4,
+    variants: [
+      { id: 'todo', get title() { return aiwsT('aiworkspace.blocks.table.standardTodo') }, group: 'data', get description() { return aiwsT('aiworkspace.blocks.table.standardTodoDescription') }, config: { standard: 'todo' } },
+      { id: 'calendar', get title() { return aiwsT('aiworkspace.blocks.table.standardCalendar') }, group: 'data', get description() { return aiwsT('aiworkspace.blocks.table.standardCalendarDescription') }, config: { standard: 'calendar' } },
+    ],
+  },
+  // while editing, the table's own tools come from its editor (they also show which panel is open): its primary actions
+  // are offered while it is only selected
+  actions: [
+    { id: 'edit', get label() { return aiwsT('aiworkspace.blocks.action.editContent') }, modes: ['edit'], needs: ['update'], onSource: true, run: (context) => context.activateEditor(), key: 'Enter' },
+    { id: 'table-filter', icon: ListFilter, primary: true, get label() { return aiwsT('aiworkspace.blocks.table.filter') }, modes: ['edit'], when: (context) => !context.editorActive, run: (context, store) => openWith(context, store, 'filter') },
+    { id: 'table-fields', icon: Columns3, primary: true, get label() { return aiwsT('aiworkspace.blocks.table.fields') }, modes: ['edit'], needs: ['structure'], onSource: true, when: (context) => !context.editorActive, run: (context, store) => openWith(context, store, 'fields') },
+    { id: 'table-add', icon: Plus, primary: true, get label() { return aiwsT('aiworkspace.blocks.table.addRecord') }, modes: ['edit'], when: (context) => !context.editorActive && canAppend(context), run: (context, store) => openWith(context, store, 'add') },
+    // "copy as table" (表格数据导入 TODO §4.1): run by the table's editor, which knows the view's rows
+    { id: 'table-copy', icon: ClipboardCopy, primary: true, get label() { return aiwsT('aiworkspace.data.table.copyAsTable') }, modes: ['edit'], when: (context) => !context.editorActive, run: (context, store) => openWith(context, store, 'copy') },
   ],
-  // while editing, the table's own tools come from its editor (they also show which panel is open)
-  toolbar: (context) => context.editorActive ? [] : [
-    { kind: 'button', id: 'table-filter', icon: ListFilter, label: aiwsT('aiworkspace.blocks.table.filter'), run: () => openWith(context, 'filter') },
-    ...(context.readOnlyReason === null && context.source?.capabilities.includes('structure') ? [{ kind: 'button' as const, id: 'table-fields', icon: Columns3, label: aiwsT('aiworkspace.blocks.table.fields'), run: () => openWith(context, 'fields') }] : []),
-    ...(canAppend(context) ? [{ kind: 'button' as const, id: 'table-add', icon: Plus, label: aiwsT('aiworkspace.blocks.table.addRecord'), run: () => openWith(context, 'add') }] : []),
-  ],
-  create: (args) => (args.existingSourceId ? [cellOp(args, 'table', args.existingSourceId)] : [
-    createOp(args.dataId, 'buckyos.table-source', args.contentFolderId, args.dataOrderKey, {
-      title_field_id: 'title', fields: [{ field_id: 'title', name: aiwsT('aiworkspace.blocks.table.fieldTitle'), type: 'text', required: true }, { field_id: 'done', name: aiwsT('aiworkspace.blocks.table.fieldDone'), type: 'boolean' }],
-    }, args.title || undefined),
-    cellOp(args, 'table', args.dataId),
-  ]),
+  hover: () => [],
+  create: (rawArgs) => {
+    const config = Object.entries(rawArgs.config ?? {}).filter(([key]) => key !== 'standard')
+    const args: CreateArgs = { ...rawArgs, config: config.length > 0 ? Object.fromEntries(config) : undefined }
+    if (args.existingSourceId) return [cellOp(args, 'table', args.existingSourceId)]
+    const standard = standardTableOf(rawArgs.config)
+    if (standard) {
+      const name = freeTableName(args.store, args.contentFolderId, args.title || aiwsT(standard.table === 'todo' ? 'aiworkspace.blocks.table.standardTodo' : 'aiworkspace.blocks.table.standardCalendar'))
+      const locale = sdkLocale()
+      return [standardTableOp(standard.table, { entity_id: args.dataId, parent_id: args.contentFolderId, order_key: args.dataOrderKey, name, locale }) as unknown as Operation, cellOp(args, 'table', args.dataId)]
+    }
+    return newTableOps(args)
+  },
+}
+
+function newTableOps(args: CreateArgs): Operation[] {
+  return [...ordinaryTableOps(args.dataId, args.contentFolderId, args.dataOrderKey, args.title || undefined), cellOp(args, 'table', args.dataId)]
 }
 
 // ---- rich text
@@ -107,11 +138,23 @@ function textStyle(context: RenderContext): { size: string; style: CSSProperties
   return { size: typeof config.text_size === 'string' ? config.text_size : 'm', style: typeof config.text_color === 'string' ? { color: config.text_color } : {} }
 }
 
+const sharedTextKeys = new Set(['look', 'tokens', 'tooltip', 'link', 'anchors', 'snapshot', 'doc', 'placeholder'])
+
+function textNotice({ payload, definition, mode }: RenderContext) {
+  if (mode === 'print' || !payload.config) return null
+  const unsupported = Object.keys(payload.config).some(key =>
+    !sharedTextKeys.has(key) && !definition.configFields?.some(field => field.key === key))
+  return unsupported ? <small className="aiws-warning" role="note">{aiwsT('aiworkspace.blocks.richtext.unknownSettings')}</small> : null
+}
+
 function RichTextStatic(context: RenderContext) {
   const renderEmbed = useEmbedRenderer(context.depth)
   if (!context.source) return null
   const { size, style } = textStyle(context)
-  return <div className="aiws-block-static" data-text-size={size} style={style}><StaticRichText entityId={context.source.entity_id} renderEmbed={renderEmbed} /></div>
+  return <div className="aiws-block-static" data-text-size={size} style={style}>
+    {textNotice(context)}
+    <StaticRichText entityId={context.source.entity_id} renderEmbed={renderEmbed} />
+  </div>
 }
 
 function RichTextEditorView(context: RenderContext) {
@@ -120,7 +163,9 @@ function RichTextEditorView(context: RenderContext) {
   const { size, style } = textStyle(context)
   return (
     <div className="aiws-block-static" data-text-size={size} style={style}>
-      <RichTextCell key={context.source.entity_id} entity={context.source} entityId={context.source.entity_id} renderEmbed={renderEmbed} intentKey={context.cell.entity_id} />
+      {textNotice(context)}
+      <RichTextCell key={context.source.entity_id} entity={context.source} entityId={context.source.entity_id} renderEmbed={renderEmbed} intentKey={context.cell.entity_id}
+        placeholder={typeof context.payload.config?.placeholder === 'string' ? context.payload.config.placeholder : undefined} />
     </div>
   )
 }
@@ -133,7 +178,7 @@ function RichTextSimplified(context: RenderContext) {
   const load = useCallback(() => store.readBatched<RichTextContent>(id), [store, id])
   const read = useLoad<ReadOk<RichTextContent>>(load, version)
   const text = read.data ? firstText(read.data.content.content) : ''
-  return <div className="aiws-block-simplified">{text || t('aiworkspace.blocks.richtext.title')}</div>
+  return <div className="aiws-block-simplified">{textNotice(context)}{text || t('aiworkspace.blocks.richtext.title')}</div>
 }
 
 function firstText(node: { text?: string; content?: unknown[] } | undefined, limit = 80): string {
@@ -146,34 +191,30 @@ function firstText(node: { text?: string; content?: unknown[] } | undefined, lim
   return ''
 }
 
-/** Text size and colour of the whole Block: Cell configuration (§5.2), in the toolbar while selected or editing. */
-function textTools(context: RenderContext, store: WorkspaceStore): ToolbarItem[] {
-  const { size } = textStyle(context)
-  const color = context.payload.config?.text_color
-  // a Block's own configuration: the Cell, not the data, is written
-  const reason = context.capabilities.includes('update') && context.mode === 'edit' ? false : aiwsT('aiworkspace.blocks.noPermission')
-  const sizes = textSizes()
-  return [
-    { kind: 'menu', id: 'text-size', icon: ALargeSmall, label: aiwsT('aiworkspace.blocks.fontSize'), value: size, items: sizes, disabled: reason,
-      onPick: (value) => setCellConfig(context, store, { text_size: value === 'm' ? null : value }, aiwsT('aiworkspace.blocks.edit.change', { label: aiwsT('aiworkspace.blocks.fontSize'), value: sizes.find((t) => t.value === value)?.label ?? value })) },
-    { kind: 'color', id: 'text-color', label: aiwsT('aiworkspace.blocks.textColor'), palette: 'ink', value: typeof color === 'string' ? color : '', disabled: reason, onPick: (value) => setCellConfig(context, store, { text_color: value || null }, aiwsT('aiworkspace.blocks.textColor')) },
-  ]
-}
-
 const richtext: BlockDefinition = {
   type: 'richtext', version: 1, get title() { return aiwsT('aiworkspace.blocks.richtext.title') }, accepts: ['buckyos.richtext'], allowNoSource: false,
-  defaultSize: { w: 420, h: 220 }, cost: { editor: true, html: false },
+  defaultSize: { w: 420, h: 220 }, cost: { editor: true, html: false }, icon: LetterText,
+  traits: { typeToEdit: true, flowUntitled: true },
   Static: RichTextStatic, Simplified: RichTextSimplified, Editor: RichTextEditorView,
-  catalog: { group: 'text', get description() { return aiwsT('aiworkspace.blocks.richtext.description') }, needs: 'none', editAfterInsert: true, standard: true },
+  catalog: { group: 'text', get description() { return aiwsT('aiworkspace.blocks.richtext.description') }, needs: 'none', editAfterInsert: true, standard: true, toolPicker: 2 },
   actions: [{ id: 'edit', get label() { return aiwsT('aiworkspace.blocks.action.editContent') }, modes: ['edit'], needs: ['update'], onSource: true, run: (context) => context.activateEditor(), key: 'Enter' }],
-  hover: (context) => sourceLabel(context, Type),
-  toolbar: textTools,
-  create: (args) => (args.existingSourceId ? [cellOp(args, 'richtext', args.existingSourceId)] : [
-    createOp(args.dataId, 'buckyos.richtext', args.contentFolderId, args.dataOrderKey, {
-      content: { type: 'doc', content: [{ type: 'paragraph', attrs: { block_id: randomId('b') }, content: args.title ? [{ type: 'text', text: args.title }] : [] }] },
-    }, args.title || undefined),
-    cellOp(args, 'richtext', args.dataId),
-  ]),
+  hover: (context) => sourceLabel(context, LetterText),
+  // text size and colour of the whole Block: the Cell's configuration (§5.2), not its data
+  configFields: [
+    { key: 'text_size', id: 'text-size', get label() { return aiwsT('aiworkspace.blocks.fontSize') }, kind: 'select', quick: true, icon: ALargeSmall, default: 'm', get options() { return textSizes() } },
+    { key: 'text_color', id: 'text-color', get label() { return aiwsT('aiworkspace.blocks.textColor') }, kind: 'color', quick: true, palette: 'ink', default: '' },
+  ],
+  // `config.doc`: the document a new text starts with (pasted text, 剪贴板规范 §7 case 6); it is the data's, not the Cell's
+  create: (args) => {
+    if (args.existingSourceId) return [cellOp(args, 'richtext', args.existingSourceId)]
+    const { doc, ...rest } = args.config ?? {}
+    return [
+      createOp(args.dataId, 'buckyos.richtext', args.contentFolderId, args.dataOrderKey, {
+        content: doc ?? { type: 'doc', content: [{ type: 'paragraph', attrs: { block_id: randomId('b') }, content: args.title ? [{ type: 'text', text: args.title }] : [] }] },
+      }, args.title || undefined),
+      cellOp({ ...args, config: Object.keys(rest).length > 0 ? rest : undefined }, 'richtext', args.dataId),
+    ]
+  },
 }
 
 // ---- record
@@ -194,7 +235,7 @@ function RecordEditorView(context: RenderContext) {
 
 const record: BlockDefinition = {
   type: 'record', version: 1, get title() { return aiwsT('aiworkspace.blocks.record.title') }, accepts: ['buckyos.record'], allowNoSource: false,
-  defaultSize: { w: 360, h: 180 }, cost: { editor: false, html: false },
+  defaultSize: { w: 360, h: 180 }, cost: { editor: false, html: false }, icon: ListTree,
   Static: RecordStatic, Editor: RecordEditorView,
   catalog: { group: 'data', get description() { return aiwsT('aiworkspace.blocks.record.description') }, needs: 'none', editAfterInsert: true },
   actions: [{ id: 'edit', get label() { return aiwsT('aiworkspace.blocks.action.editContent') }, modes: ['edit'], needs: ['update'], onSource: true, run: (context) => context.activateEditor(), key: 'Enter' }],
@@ -223,13 +264,14 @@ function kindOfSource(context: RenderContext) {
 
 /** On a free canvas in edit mode "play" activates the Block: its Editor plays, and the canvas leaves it the pointer. */
 function AssetStatic(context: RenderContext) {
-  // a flow page has no near toolbar: the file facts and "replace" stay under the picture there
-  const bare = useOnFreeCanvas()
+  // a flow page has no near toolbar: the file facts and "replace" stay under the picture there (not on a printed page)
+  const print = context.mode === 'print'
+  const bare = useOnFreeCanvas() || print
   if (!context.source) return null
   return (
     <div className="aiws-block-static aiws-block-asset">
       <AssetCell entityId={context.source.entity_id} fit={fitOf(context)} readOnly={bare || context.readOnlyReason !== null || context.mode !== 'edit'} bare={bare}
-        media={{ cellId: context.cell.entity_id, onActivate: bare && context.mode === 'edit' ? context.activateEditor : undefined }} />
+        media={{ cellId: context.cell.entity_id, onActivate: bare && context.mode === 'edit' ? context.activateEditor : undefined, print, stage: context.mode === 'show' }} />
     </div>
   )
 }
@@ -239,7 +281,7 @@ function AssetView(context: RenderContext) {
   if (!context.source) return null
   return (
     <div className="aiws-block-static aiws-block-asset" data-testid="aiws-asset-view">
-      <AssetCell entityId={context.source.entity_id} fit={fitOf(context)} readOnly bare={bare} media={{ cellId: context.cell.entity_id }} />
+      <AssetCell entityId={context.source.entity_id} fit={fitOf(context)} readOnly bare={bare} media={{ cellId: context.cell.entity_id, stage: context.mode === 'show' }} />
     </div>
   )
 }
@@ -251,7 +293,7 @@ function AssetEditor(context: RenderContext) {
   return (
     <div className="aiws-block-static aiws-block-asset">
       <AssetCell entityId={context.source.entity_id} fit={fitOf(context)} readOnly={bare || context.readOnlyReason !== null} bare={bare}
-        media={{ cellId: context.cell.entity_id, activated: bare, onDone: bare ? context.deactivateEditor : undefined }} />
+        media={{ cellId: context.cell.entity_id, activated: bare, onDone: bare ? context.deactivateEditor : undefined, stage: context.mode === 'show' }} />
     </div>
   )
 }
@@ -260,28 +302,49 @@ function AssetEditor(context: RenderContext) {
 function pickReplacement(context: RenderContext, store: WorkspaceStore) {
   const sourceId = context.source?.entity_id
   if (!sourceId) return
-  const input = document.createElement('input')
-  input.type = 'file'
   const accept = replaceAccept({ object_id: '', media_type: context.source?.media_type ?? undefined, file_name: context.source?.name ?? undefined })
-  if (accept) input.accept = accept
-  input.onchange = () => {
-    const file = input.files?.[0]
+  void context.pickFile(accept).then((file) => {
     if (file) void replaceAsset(store, sourceId, file).then((problem) => { if (problem) store.notify('error', problem) })
+  })
+}
+
+/** Which Office document a file Block holds, by its name (Office 导入 TODO §6). */
+function officeKindOf(context: RenderContext) {
+  const name = context.source?.name ?? ''
+  const ext = /\.([a-z]+)$/i.exec(name)?.[1]?.toLowerCase() ?? ''
+  return ['docx', 'docm', 'pptx', 'pptm', 'ppsx', 'doc', 'ppt', 'odt', 'odp', 'rtf'].includes(ext) ? ext : null
+}
+
+/** An Office file Block as an editable document or pages (Office 导入 TODO §6): the stored file is the original. */
+async function expandOffice(context: RenderContext, store: WorkspaceStore) {
+  const sourceId = context.source?.entity_id
+  if (!sourceId) return
+  if (officeImportsOf(store).busy || pdfImportsOf(store).busy) { store.notify('info', aiwsT('aiworkspace.canvas.import.busy')); return }
+  try {
+    const read = await store.session.read<KeyedContent<{ object_id?: string; file_name?: string }>>(sourceId)
+    const objectId = read.content.payload.object_id
+    if (!objectId) return
+    const name = read.content.payload.file_name ?? context.source?.name ?? 'document'
+    const bytes = new Uint8Array(await (await store.session.fetchAsset(objectId)).arrayBuffer())
+    const kind = officeKind(name, bytes)
+    if (!kind) { store.notify('info', aiwsT('aiworkspace.office.error.unreadable', { reason: name })); return }
+    officeImportsOf(store).open({ source: { name, bytes, kind, asset: { object_id: objectId } }, step: 'options' })
+  } catch (error) {
+    store.notify('error', aiwsT('aiworkspace.office.error.unreadable', { reason: error instanceof Error ? error.message : String(error) }))
   }
-  input.click()
 }
 
 /** A PDF file Block's pages as editable objects on a new canvas (PDF 导入方案 §5 入口): the stored file is the original. */
 async function expandPdf(context: RenderContext, store: WorkspaceStore) {
   const sourceId = context.source?.entity_id
   if (!sourceId) return
-  if (pdfImports.busy) { store.notify('info', aiwsT('aiworkspace.canvas.import.busy')); return }
+  if (pdfImportsOf(store).busy) { store.notify('info', aiwsT('aiworkspace.canvas.import.busy')); return }
   try {
     const read = await store.session.read<KeyedContent<{ object_id?: string; file_name?: string }>>(sourceId)
     const objectId = read.content.payload.object_id
     if (!objectId) return
     const bytes = new Uint8Array(await (await store.session.fetchAsset(objectId)).arrayBuffer())
-    pdfImports.open({ source: { name: read.content.payload.file_name ?? context.source?.name ?? 'PDF', bytes, asset: { object_id: objectId } }, step: 'options' })
+    pdfImportsOf(store).open({ source: { name: read.content.payload.file_name ?? context.source?.name ?? 'PDF', bytes, asset: { object_id: objectId } }, step: 'options' })
   } catch (error) {
     store.notify('error', aiwsT('aiworkspace.pdf.error.unreadable', { reason: error instanceof Error ? error.message : String(error) }))
   }
@@ -293,30 +356,37 @@ const FIT_OPTIONS = [
 ]
 const KIND_ICON = { image: ImageIcon, video: Film, audio: Music, pdf: FileText, file: FileIcon }
 
+/** Why a PDF or Office file cannot become pages now (a new canvas needs `structure`, the import needs the service). */
+const expandReason = (store: WorkspaceStore): string | false => (!store.session.info().capabilities.includes('structure') ? aiwsT('aiworkspace.pdf.reason.noStructure') : store.session.status().kind !== 'live' ? aiwsT('aiworkspace.pdf.reason.offline') : false)
+const isOfficeDoc = (ext: string | null) => Boolean(ext && /^(docx?|docm|odt|rtf)$/.test(ext))
+const fittable = (context: RenderContext) => { const { kind } = kindOfSource(context); return kind === 'image' || kind === 'video' || kind === 'pdf' }
+
 const asset: BlockDefinition = {
   type: 'asset', version: 1, get title() { return aiwsT('aiworkspace.blocks.asset.title') }, accepts: ['buckyos.asset-ref'], allowNoSource: false,
-  defaultSize: { w: 320, h: 240 }, cost: { editor: false, html: false },
+  defaultSize: { w: 320, h: 240 }, cost: { editor: false, html: false }, icon: ImageIcon,
+  traits: { flowUntitled: true },
   Static: AssetStatic, View: AssetView, Editor: AssetEditor,
   resize: { aspect: 'locked' },
-  catalog: { group: 'data', get description() { return aiwsT('aiworkspace.blocks.asset.description') }, needs: 'file', standard: true },
-  actions: [{ id: 'replace', get label() { return aiwsT('aiworkspace.blocks.asset.replaceFile') }, modes: ['edit'], needs: ['update'], onSource: true, run: pickReplacement }],
+  catalog: { group: 'data', get description() { return aiwsT('aiworkspace.blocks.asset.description') }, needs: 'file', standard: true, toolPicker: 3 },
+  // replace, fit and preview (§4.4): play and preview also while reading
+  actions: [
+    { id: 'asset-play', icon: Play, primary: true, get label() { return aiwsT('aiworkspace.blocks.media.playShort') }, modes: ['edit', 'view'], when: (context) => kindOfSource(context).playable,
+      run: (context, store) => { if (context.mode === 'edit') context.activateEditor(); else requestIntent(store, context.cell.entity_id, 'open') } },
+    { id: 'asset-preview', icon: Eye, primary: true, get label() { return aiwsT('aiworkspace.blocks.asset.preview') }, modes: ['edit', 'view'], run: (context, store) => requestIntent(store, context.cell.entity_id, 'preview') },
+    { id: 'asset-replace', icon: Replace, primary: true, get label() { return aiwsT('aiworkspace.blocks.asset.replace') }, modes: ['edit'], needs: ['update'], onSource: true, run: pickReplacement },
+    { id: 'asset-expand-pdf', icon: LayoutGrid, primary: true, get label() { return aiwsT('aiworkspace.blocks.asset.expandPdf') }, modes: ['edit'], when: (context) => kindOfSource(context).kind === 'pdf',
+      disabled: (_context, store) => expandReason(store), run: (context, store) => { void expandPdf(context, store) } },
+    // a document becomes a flow page, slides become pages on a canvas (one id: the action is the same)
+    { id: 'asset-expand-office', icon: LayoutGrid, primary: true, get label() { return aiwsT('aiworkspace.office.expandDoc') }, modes: ['edit'], when: (context) => isOfficeDoc(officeKindOf(context)),
+      disabled: (_context, store) => expandReason(store), run: (context, store) => { void expandOffice(context, store) } },
+    { id: 'asset-expand-office', icon: LayoutGrid, primary: true, get label() { return aiwsT('aiworkspace.office.expandSlides') }, modes: ['edit'], when: (context) => Boolean(officeKindOf(context)) && !isOfficeDoc(officeKindOf(context)),
+      disabled: (_context, store) => expandReason(store), run: (context, store) => { void expandOffice(context, store) } },
+  ],
   hover: (context) => sourceLabel(context, KIND_ICON[kindOfSource(context).kind]),
-  toolbar: (context, store): ToolbarItem[] => {
-    const { kind, playable } = kindOfSource(context)
-    return [
-      ...(playable ? [{ kind: 'button' as const, id: 'asset-play', icon: Play, label: aiwsT('aiworkspace.blocks.media.playShort'),
-        run: () => { if (context.mode === 'edit') context.activateEditor(); else requestIntent(context.cell.entity_id, 'open') } }] : []),
-      ...(context.mode === 'edit' && context.source?.capabilities.includes('update') && context.readOnlyReason === null ? [{ kind: 'button' as const, id: 'asset-replace', icon: Replace, label: aiwsT('aiworkspace.blocks.asset.replace'), run: () => pickReplacement(context, store) }] : []),
-      ...(kind === 'image' || kind === 'video' || kind === 'pdf' ? [{ kind: 'menu' as const, id: 'asset-fit', icon: Scan, label: aiwsT('aiworkspace.blocks.asset.fit'), value: fitOf(context), items: FIT_OPTIONS,
-        disabled: context.capabilities.includes('update') && context.mode === 'edit' ? false as const : aiwsT('aiworkspace.blocks.noPermission'),
-        onPick: (value: string) => setCellConfig(context, store, { fit: value === 'contain' ? null : value }, aiwsT('aiworkspace.blocks.edit.change', { label: aiwsT('aiworkspace.blocks.asset.fit'), value: aiwsT(value === 'cover' ? 'aiworkspace.blocks.asset.fitCover' : 'aiworkspace.blocks.asset.fitContain') })) }] : []),
-      { kind: 'button', id: 'asset-preview', icon: Eye, label: aiwsT('aiworkspace.blocks.asset.preview'), run: () => requestIntent(context.cell.entity_id, 'preview') },
-      ...(kind === 'pdf' && context.mode === 'edit' ? [{ kind: 'button' as const, id: 'asset-expand-pdf', icon: LayoutGrid, label: aiwsT('aiworkspace.blocks.asset.expandPdf'),
-        disabled: !store.session.info().capabilities.includes('structure') ? aiwsT('aiworkspace.pdf.reason.noStructure') : store.session.status().kind !== 'live' ? aiwsT('aiworkspace.pdf.reason.offline') : false as const,
-        run: () => { void expandPdf(context, store) } }] : []),
-    ]
-  },
-  configFields: [{ key: 'fit', get label() { return aiwsT('aiworkspace.blocks.asset.fitField') }, kind: 'select', options: FIT_OPTIONS }],
+  configFields: [
+    { key: 'fit', id: 'asset-fit', get label() { return aiwsT('aiworkspace.blocks.asset.fit') }, kind: 'select', quick: true, icon: Scan, default: 'contain', options: FIT_OPTIONS, when: fittable,
+      get: (context) => fitOf(context) },
+  ],
   create: (args) => {
     if (args.existingSourceId) return [cellOp(args, 'asset', args.existingSourceId)]
     const file = args.config?.file as StagedPayload | undefined
@@ -340,21 +410,16 @@ function NoteStatic(context: RenderContext) {
   const load = useCallback(() => store.readBatched<AnnotationContent>(id), [store, id])
   const read = useLoad<ReadOk<AnnotationContent>>(load, version)
   const entry = useEdit(`key:${id}:body`)
-  const payload = read.data?.content.payload
-  const style: CSSProperties = { background: typeof payload?.style?.color === 'string' ? payload.style.color : undefined }
-  return (
-    <div className="aiws-note aiws-block-static" style={style} data-size={typeof payload?.style?.size === 'string' ? payload.style.size : 'm'} data-testid={`aiws-note-${id}`}>
-      <div className="aiws-note-body">{payload?.body ?? '…'}</div>
-      <NoteReplies noteId={id} />
-      {payload && authorLabel(payload) && <span className="aiws-note-author">{authorLabel(payload)}</span>}
-      {entry && entry.state !== 'committed' && <span className="aiws-note-dot" data-testid="aiws-edit-state" data-state={entry.state} title={entry.detail ?? entry.state} />}
-    </div>
-  )
+  const free = useOnFreeCanvas()
+  if (!read.data) return null
+  return <NoteCard note={markOf(read.data)} free={free || !!context.cell.placement} rotated={!!context.cell.placement?.rotation} print={context.mode === 'print'}>
+    {entry && entry.state !== 'committed' && <span className="aiws-note-dot" data-testid="aiws-edit-state" data-state={entry.state} title={entry.detail ?? entry.state} />}
+  </NoteCard>
 }
 function NoteEditorView(context: RenderContext) {
   const onCanvas = useOnFreeCanvas()
   if (!context.source) return null
-  return <NoteEditor entityId={context.source.entity_id} entity={context.source} readOnly={context.readOnlyReason !== null} startEditing={context.view === 'canvas'} intentKey={onCanvas ? context.cell.entity_id : undefined} />
+  return <NoteEditor entityId={context.source.entity_id} entity={context.source} readOnly={context.readOnlyReason !== null} startEditing={onCanvas} free={onCanvas} rotated={!!context.cell.placement?.rotation} intentKey={context.view === 'canvas' ? context.cell.entity_id : undefined} />
 }
 
 /** A guest signs its notes with the name it chose, as its annotations (the principal stays `author`). */
@@ -363,43 +428,49 @@ function guestAuthorName(store: WorkspaceStore): { author_name?: string } {
   return name ? { author_name: name } : {}
 }
 
-/** Change the note's look (`style` of the annotation: the author's, or anyone's with `manage`). */
-async function setNoteStyle(store: WorkspaceStore, noteId: string, patch: Record<string, Json>, label: string) {
+/** The note's style with `patch` (its data, not the Block's configuration). */
+async function noteStyleOps(store: WorkspaceStore, context: RenderContext, patch: Record<string, Json>): Promise<Operation[]> {
+  const noteId = context.source?.entity_id
+  if (!noteId) return []
   const read = await store.session.read<AnnotationContent>(noteId)
   const style = { ...(read.content.payload.style ?? {}), ...patch }
-  const outcome = await store.submit({ editId: `key:${noteId}:style`, label, operations: [{ op: 'entity.set_keys', entity_id: noteId, keys: [{ key: 'style', value: style, expect: { rev: read.content.key_revs.style ?? 0 } }] }] })
-  if (outcome.status === 'rejected') store.notify('error', aiwsT('aiworkspace.blocks.note.notChanged', { code: outcome.code }))
+  return [{ op: 'entity.set_keys', entity_id: noteId, keys: [{ key: 'style', value: style, expect: { rev: read.content.key_revs.style ?? 0 } }] }]
 }
 
 /** Reply to a note: a new annotation whose target is the note (§7.3). */
 function replyTo(context: RenderContext) {
   const id = context.source?.entity_id
   if (!id || !context.annotate) return
-  context.annotate({ target: { entity_id: id }, label: aiwsT('aiworkspace.blocks.note.replyAnchor') })
-  context.showAnnotations(id)
+  context.showAnnotations(id, undefined, 'reply')
 }
 
+/** A note's look is its annotation's `style` (the author's, or anyone's with `manage`), not the Cell's configuration. */
+const noteStyleReason = (context: RenderContext): string | false => (context.mode === 'edit' && context.source?.capabilities.some((c) => c === 'comment' || c === 'manage') ? false : aiwsT('aiworkspace.blocks.note.noPermission'))
+
 const note: BlockDefinition = {
-  type: 'note', version: 1, get title() { return aiwsT('aiworkspace.blocks.note.title') }, accepts: ['buckyos.annotation'], allowNoSource: false,
-  defaultSize: { w: 220, h: 160 }, cost: { editor: false, html: false },
-  Static: NoteStatic, Editor: NoteEditorView,
+  type: 'note', version: 2, get title() { return aiwsT('aiworkspace.blocks.note.title') }, accepts: ['buckyos.annotation'], allowNoSource: false,
+  defaultSize: { w: 220, h: 160 }, cost: { editor: false, html: false }, icon: StickyNote,
+  traits: { typeToEdit: true, flowUntitled: true },
+  Static: NoteStatic, Editor: NoteEditorView, Inspector: NoteLookInspector,
+  get inspectorTitle() { return aiwsT('aiworkspace.blocks.note.look') },
   chrome: 'none', resize: { aspect: 'locked' },
-  catalog: { group: 'text', get description() { return aiwsT('aiworkspace.blocks.note.description') }, needs: 'none', editAfterInsert: true, standard: true },
-  actions: [{ id: 'edit', get label() { return aiwsT('aiworkspace.blocks.note.edit') }, modes: ['edit'], needs: ['comment'], onSource: true, run: (context) => context.activateEditor(), key: 'Enter' }],
-  hover: (context) => (context.annotate ? [{ id: 'reply', kind: 'button', at: 'bottom-right-in', icon: Reply, label: aiwsT('aiworkspace.blocks.note.reply'), modes: ['edit', 'view'], run: replyTo }] : []),
-  toolbar: (context, store) => {
-    const noteId = context.source?.entity_id
-    if (!noteId) return []
-    const reason = context.mode === 'edit' && context.source?.capabilities.some((c) => c === 'comment' || c === 'manage') ? false : aiwsT('aiworkspace.blocks.note.noPermission')
-    return [
-      { kind: 'color', id: 'note-color', label: aiwsT('aiworkspace.blocks.note.color'), palette: 'fill', value: undefined, disabled: reason, onPick: (value) => { if (value) void setNoteStyle(store, noteId, { color: value }, aiwsT('aiworkspace.blocks.note.color')) } },
-      { kind: 'menu', id: 'note-size', icon: ALargeSmall, label: aiwsT('aiworkspace.blocks.fontSize'), items: textSizes(), disabled: reason, onPick: (value) => { void setNoteStyle(store, noteId, { size: value }, aiwsT('aiworkspace.blocks.note.fontSize')) } },
-      ...(context.annotate ? [{ kind: 'button' as const, id: 'note-reply', icon: Reply, label: aiwsT('aiworkspace.blocks.note.reply'), run: () => replyTo(context) }] : []),
-    ]
-  },
+  catalog: { group: 'text', get description() { return aiwsT('aiworkspace.blocks.note.description') }, needs: 'none', editAfterInsert: true, standard: true, toolPicker: 10 },
+  actions: [
+    { id: 'edit', get label() { return aiwsT('aiworkspace.blocks.note.edit') }, modes: ['edit'], needs: ['comment'], onSource: true, run: (context) => context.activateEditor(), key: 'Enter' },
+    { id: 'note-poll', primary: true, get label() { return aiwsT('aiworkspace.blocks.note.poll') }, modes: ['edit', 'view'], when: (c) => !!c.source?.capabilities.includes('update'), run: (c) => c.showAnnotations(c.source!.entity_id, undefined, 'poll') },
+    { id: 'note-reply', icon: Reply, primary: true, get label() { return aiwsT('aiworkspace.blocks.note.reply') }, modes: ['edit', 'view'], when: (context) => Boolean(context.annotate), run: replyTo },
+  ],
+  // the hover button is the "reply" action
+  hover: (context) => (context.annotate ? [{ id: 'reply', kind: 'button', at: 'bottom-right-in', icon: Reply, label: aiwsT('aiworkspace.blocks.note.reply'), modes: ['edit', 'view'], action: 'note-reply' }] : []),
+  configFields: [
+    { key: 'color', id: 'note-color', get label() { return aiwsT('aiworkspace.blocks.note.color') }, kind: 'color', quick: true, palette: 'fill', readOnly: noteStyleReason, get: () => undefined,
+      ops: (context, store, value) => (typeof value === 'string' && value ? noteStyleOps(store, context, { color: value }) : Promise.resolve([])), editLabel: () => aiwsT('aiworkspace.blocks.note.color') },
+    { key: 'size', id: 'note-size', get label() { return aiwsT('aiworkspace.blocks.fontSize') }, kind: 'select', quick: true, icon: ALargeSmall, get options() { return textSizes() }, readOnly: noteStyleReason, get: () => undefined,
+      ops: (context, store, value) => (typeof value === 'string' ? noteStyleOps(store, context, { size: value }) : Promise.resolve([])), editLabel: () => aiwsT('aiworkspace.blocks.note.fontSize') },
+  ],
   create: (args) => (args.existingSourceId ? [cellOp(args, 'note', args.existingSourceId)] : [
     // a title given at insertion is the note's text (a note written first, then placed): the Block itself has none
-    createOp(args.dataId, 'buckyos.annotation', args.contentFolderId, args.dataOrderKey, { kind: 'note', body: args.title ?? '', style: { color: '#fff2cc' }, ...guestAuthorName(args.store) }),
+    createOp(args.dataId, 'buckyos.annotation', args.contentFolderId, args.dataOrderKey, { kind: 'note', body: args.title ?? '', style: { look: args.store.userState.get<string>('ui:note-look') ?? (args.store.session.info().settings?.theme as { note_look?: string })?.note_look ?? 'sticky' }, ...guestAuthorName(args.store) }),
     cellOp({ ...args, title: undefined }, 'note', args.dataId),
   ]),
 }

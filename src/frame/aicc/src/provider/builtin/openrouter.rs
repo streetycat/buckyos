@@ -94,7 +94,7 @@ impl OpenRouterDiscovery {
 
 #[async_trait]
 impl ProviderDiscovery for OpenRouterDiscovery {
-    fn match_model_driver(&self, id: &str, catalog: &CatalogSnapshot) -> ProviderModelMatch {
+    fn match_model_driver(&self, id: &str, _catalog: &CatalogSnapshot) -> ProviderModelMatch {
         if id == JEV_CHANNEL_ID {
             return ProviderModelMatch::Matched(ModelIdentity {
                 model_driver_id: "typesafe".into(),
@@ -104,40 +104,7 @@ impl ProviderDiscovery for OpenRouterDiscovery {
         if id.starts_with("typesafe/") || id.starts_with("~typesafe/") {
             return ProviderModelMatch::Failed(ModelMatchFailure::UnresolvedAlias);
         }
-        let Some((vendor, model)) = id.split_once('/') else {
-            return ProviderModelMatch::NotHandled;
-        };
-        let vendor = vendor.to_ascii_lowercase();
-        let driver = match vendor.as_str() {
-            "anthropic" => "claude",
-            "google" => "gemini",
-            "moonshotai" => "kimi",
-            "z-ai" => "glm",
-            other => other,
-        };
-        if catalog.resolve_model(driver, model).is_ok() {
-            return ProviderModelMatch::Matched(ModelIdentity {
-                model_driver_id: driver.into(),
-                model_id: model.into(),
-            });
-        }
-        let matches = catalog
-            .model_driver(driver)
-            .into_iter()
-            .flat_map(|driver| &driver.models)
-            .filter(|entry| entry.id.eq_ignore_ascii_case(model))
-            .map(|entry| ModelIdentity {
-                model_driver_id: driver.into(),
-                model_id: entry.id.clone(),
-            })
-            .collect::<Vec<_>>();
-        match matches.as_slice() {
-            [identity] => ProviderModelMatch::Matched(identity.clone()),
-            [] => ProviderModelMatch::Failed(ModelMatchFailure::UnresolvedAlias),
-            _ => ProviderModelMatch::Failed(ModelMatchFailure::Ambiguous {
-                candidates: matches,
-            }),
-        }
+        ProviderModelMatch::NotHandled
     }
 
     async fn discover(
@@ -241,11 +208,14 @@ impl ProviderDiscovery for OpenRouterDiscovery {
             models.insert(
                 model.id.clone(),
                 DiscoveredModel {
+                    match_id: None,
                     provider_model_id: model.id,
 
                     api_types: Some(api_types),
                     supported_features: Some(supported_features),
                     unsupported_features: BTreeSet::new(),
+                    identity: None,
+                    variants: None,
                     remote_methods: Some(remote_methods),
                     availability,
                     deprecated: model.expiration_date.is_some(),
@@ -256,6 +226,7 @@ impl ProviderDiscovery for OpenRouterDiscovery {
                         parse_pricing(model.pricing)?
                     },
                     video: None,
+                    max_context_tokens: None,
                 },
             );
         }
@@ -323,16 +294,7 @@ impl OpenRouterDiscovery {
             )
             .await
         {
-            Ok(response) => serde_json::from_slice::<VideoModelsResponse>(&response.body)
-                .map_err(|error| {
-                    ProviderError::DiscoveryResponse(format!(
-                        "OpenRouter video models response is invalid: {error}"
-                    ))
-                })?
-                .data
-                .into_iter()
-                .map(|model| (model.id.clone(), model))
-                .collect::<BTreeMap<_, _>>(),
+            Ok(response) => video_catalog(&response.body),
             Err(error) => {
                 log::warn!("OpenRouter video catalog is unavailable: {error}");
                 BTreeMap::new()
@@ -362,6 +324,7 @@ impl OpenRouterDiscovery {
                     .supported_durations
                     .iter()
                     .flatten()
+                    .filter(|seconds| **seconds > 0)
                     .map(|seconds| *seconds as f64)
                     .collect(),
                 resolutions: entry.supported_resolutions.clone().unwrap_or_default(),
@@ -380,15 +343,43 @@ impl OpenRouterDiscovery {
                 generate_audio: entry.generate_audio,
                 seed: entry.seed,
             });
-            model.pricing = entry
+            match entry
                 .pricing_skus
                 .as_ref()
                 .map(|skus| parse_video_pricing(id, skus))
-                .transpose()?
-                .flatten();
+                .transpose()
+            {
+                Ok(pricing) => model.pricing = pricing.flatten(),
+                Err(error) => {
+                    log::warn!("OpenRouter video model {id} is unavailable: {error}");
+                    model.availability = ModelAvailability::Unavailable;
+                }
+            }
         }
         Ok(())
     }
+}
+
+fn video_catalog(body: &[u8]) -> BTreeMap<String, VideoModelObject> {
+    let entries = match serde_json::from_slice::<VideoModelsResponse>(body) {
+        Ok(response) => response.data,
+        Err(error) => {
+            log::warn!("OpenRouter video models response is invalid: {error}");
+            return BTreeMap::new();
+        }
+    };
+    entries
+        .into_iter()
+        .filter_map(
+            |entry| match serde_json::from_value::<VideoModelObject>(entry) {
+                Ok(model) => Some((model.id.clone(), model)),
+                Err(error) => {
+                    log::warn!("OpenRouter video model entry is invalid: {error}");
+                    None
+                }
+            },
+        )
+        .collect()
 }
 
 /// `duration_seconds` is a per-second price, `duration_seconds_<resolution>`
@@ -426,6 +417,8 @@ fn parse_video_pricing(
                 image_input_token: None,
                 audio_output_token: None,
                 image_output_token: None,
+                video_input_token: None,
+                video_output_token: None,
             });
         } else if sku == "reference_images" {
             addons.push(crate::catalog::PricingAddon {
@@ -461,6 +454,8 @@ fn parse_video_pricing(
         tiers: None,
         time_windows: Vec::new(),
         addons,
+        video_input_token: None,
+        video_output_token: None,
     }))
 }
 
@@ -496,14 +491,6 @@ fn parse_pricing(pricing: Option<ModelPricing>) -> ProviderResult<Option<Pricing
     {
         return Ok(None);
     }
-    // Token price ratios stay unexcused: `catalog::validate_pricing` owns the accepted band and
-    // rejects anything above it with the reported values, so a discovery snapshot can never
-    // whitewash an absurd rate. Only the per-request fee needs an explanation.
-    let mut ratio_exception: Option<String> = None;
-    // `Pricing` cannot express a per-request fee together with token rates: catalog validation
-    // rejects that combination and `discover()` validates the whole snapshot, so keeping both
-    // would let one model block the entire provider catalog. Token rates stay authoritative and
-    // the omitted fee is recorded so the catalog snapshot still explains the discrepancy.
     let has_token_rates = input_token.is_some()
         || output_token.is_some()
         || cache_input_token.is_some()
@@ -511,27 +498,28 @@ fn parse_pricing(pricing: Option<ModelPricing>) -> ProviderResult<Option<Pricing
         || cache_write_1h_input_token.is_some()
         || audio_input_token.is_some()
         || audio_output_token.is_some();
-    if has_token_rates {
-        if let Some(fee) = amount {
-            let note = format!(
-                "OpenRouter also charges {fee} USD per request; AICC bills the declared token rates"
-            );
-            ratio_exception = Some(match ratio_exception {
-                Some(existing) => format!("{existing}; {note}"),
-                None => note,
-            });
-        }
-    }
-    let (unit, amount) = if has_token_rates {
-        (None, None)
+    // A per-request fee next to token rates is a `Request` add-on on top of them.
+    let (unit, amount, addons) = if has_token_rates {
+        let addons = amount
+            .map(|amount| crate::catalog::PricingAddon {
+                unit: crate::catalog::PricingUnit::Request,
+                amount,
+            })
+            .into_iter()
+            .collect();
+        (None, None, addons)
     } else {
-        (amount.map(|_| crate::catalog::PricingUnit::Request), amount)
+        (
+            amount.map(|_| crate::catalog::PricingUnit::Request),
+            amount,
+            Vec::new(),
+        )
     };
     Ok(Some(Pricing {
         currency: "USD".to_owned(),
         source_url: Some("https://openrouter.ai/api/v1/models?output_modalities=all".into()),
         verified_at: Some(super::super::now_ms()?.to_string()),
-        ratio_exception,
+        ratio_exception: None,
         cache_write_input_token,
         audio_input_token,
         image_input_token: None,
@@ -548,7 +536,9 @@ fn parse_pricing(pricing: Option<ModelPricing>) -> ProviderResult<Option<Pricing
         tiers: None,
 
         time_windows: Vec::new(),
-        addons: Vec::new(),
+        addons,
+        video_input_token: None,
+        video_output_token: None,
     }))
 }
 
@@ -747,7 +737,7 @@ struct ModelArchitecture {
 
 #[derive(Deserialize)]
 struct VideoModelsResponse {
-    data: Vec<VideoModelObject>,
+    data: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -757,7 +747,7 @@ struct VideoModelObject {
     supported_resolutions: Option<Vec<String>>,
     supported_aspect_ratios: Option<Vec<String>>,
     supported_sizes: Option<Vec<String>>,
-    supported_durations: Option<Vec<u64>>,
+    supported_durations: Option<Vec<i64>>,
     supported_frame_images: Option<Vec<String>>,
     generate_audio: Option<bool>,
     seed: Option<bool>,
@@ -804,17 +794,16 @@ mod tests {
     }
 
     #[test]
-    fn official_extreme_token_price_ratio_within_the_accepted_band_is_preserved() {
+    fn official_high_output_token_price_ratio_is_preserved() {
         let pricing = parse_pricing(Some(ModelPricing {
-            prompt: Some("0.000000037".into()),
-            completion: Some("0.000007".into()),
+            prompt: Some("0.000000035".into()),
+            completion: Some("0.000034".into()),
             ..Default::default()
         }))
         .unwrap()
         .unwrap();
-        assert_eq!(pricing.input_token, Some(0.000000037));
-        assert_eq!(pricing.output_token, Some(0.000007));
-        // 189x is extreme but still inside the accepted band, so no exception is granted.
+        assert_eq!(pricing.input_token, Some(0.000000035));
+        assert_eq!(pricing.output_token, Some(0.000034));
         assert!(pricing.ratio_exception.is_none());
         crate::catalog::validate_pricing("z-ai/glm-5.2", &pricing).unwrap();
     }
@@ -840,7 +829,7 @@ mod tests {
     }
 
     #[test]
-    fn non_zero_request_fee_with_token_rates_never_breaks_the_snapshot() {
+    fn request_fee_with_token_rates_is_a_request_add_on() {
         let pricing = parse_pricing(Some(ModelPricing {
             prompt: Some("0.00003".into()),
             completion: Some("0.00006".into()),
@@ -851,11 +840,31 @@ mod tests {
         .unwrap();
         assert_eq!(pricing.unit, None);
         assert_eq!(pricing.amount, None);
-        assert!(pricing
-            .ratio_exception
-            .as_deref()
-            .is_some_and(|note| note.contains("0.002 USD per request")));
+        assert_eq!(pricing.input_token, Some(0.00003));
+        assert_eq!(
+            pricing.addons,
+            vec![crate::catalog::PricingAddon {
+                unit: crate::catalog::PricingUnit::Request,
+                amount: 0.002
+            }]
+        );
         crate::catalog::validate_pricing("openrouter/example", &pricing).unwrap();
+        let pinned = crate::execution::PinnedPricingSnapshot::from_pricing(
+            &pricing,
+            None,
+            std::time::SystemTime::now(),
+        )
+        .unwrap()
+        .unwrap();
+        let cost = pinned
+            .completion_cost(&buckyos_api::AiUsage {
+                input_tokens: Some(1000),
+                output_tokens: Some(100),
+                request_units: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!((cost.amount - (1000.0 * 0.00003 + 100.0 * 0.00006 + 0.002)).abs() < 1e-12);
     }
 
     #[test]
@@ -949,7 +958,7 @@ mod tests {
         assert_eq!(narrowed.capabilities["max_output_tokens"], 8_192);
         assert_eq!(
             rule.action.operations["image.txt2img"],
-            OPENROUTER_IMAGES_OPERATION_ID
+            format!("openrouter-native/{OPENROUTER_IMAGES_OPERATION_ID}")
         );
 
         let vendor = catalog
@@ -973,7 +982,7 @@ mod tests {
         assert_eq!(narrowed.capabilities["max_output_tokens"], 32_768);
         assert_eq!(
             rule.action.operations["image.img2img"],
-            OPENROUTER_IMAGES_OPERATION_ID
+            format!("openrouter-native/{OPENROUTER_IMAGES_OPERATION_ID}")
         );
     }
 
@@ -995,6 +1004,7 @@ mod tests {
             provider_instance_name: "openrouter-main".to_owned(),
             provider_profile_id: OPENROUTER_PROVIDER_PROFILE_ID.to_owned(),
             protocol_adapter_id: OPENROUTER_RESPONSES_ADAPTER_ID.to_owned(),
+            protocol_clients: Vec::new(),
             base_url: openrouter_known_provider().base_url,
             operation_base_urls: BTreeMap::new(),
             credential: CredentialReference {
@@ -1179,7 +1189,7 @@ mod tests {
             "id": "bytedance/seedance-2.0", "canonical_slug": "bytedance/seedance-2.0-20260414",
             "name": "ByteDance: Seedance 2.0", "created": 1776211362,
             "supported_resolutions": ["480p", "720p"], "supported_aspect_ratios": ratios,
-            "supported_sizes": null, "supported_durations": [4, 5],
+            "supported_sizes": null, "supported_durations": [-1, 4, 5],
             "supported_frame_images": ["first_frame"], "upscale_factor": null, "creativity": null,
             "generate_audio": true, "seed": true,
             "pricing_skus": {"video_tokens": "0.000007"},
@@ -1196,6 +1206,17 @@ mod tests {
         Vec<String>,
     ) {
         let (models, videos) = openrouter_video_catalogs(include_max);
+        video_inventory_from(models, videos).await
+    }
+
+    async fn video_inventory_from(
+        models: serde_json::Value,
+        videos: serde_json::Value,
+    ) -> (
+        crate::provider::ProviderDiscoverySnapshot,
+        crate::provider::ProviderInventorySnapshot,
+        Vec<String>,
+    ) {
         let transport = Arc::new(SequenceTransport {
             urls: Mutex::new(Vec::new()),
             responses: Mutex::new([models, videos].into()),
@@ -1206,6 +1227,7 @@ mod tests {
             provider_instance_name: "openrouter-main".into(),
             provider_profile_id: "openrouter".into(),
             protocol_adapter_id: "openrouter-responses".into(),
+            protocol_clients: Vec::new(),
             base_url: "https://openrouter.ai/api/v1".into(),
             operation_base_urls: BTreeMap::new(),
             credential: CredentialReference {
@@ -1288,6 +1310,14 @@ mod tests {
         assert_eq!(max_price.rules.len(), 2);
         // A token-metered SKU is not mistaken for a free or per-second price.
         assert!(discovered("bytedance/seedance-2.0").pricing.is_none());
+        assert_eq!(
+            discovered("bytedance/seedance-2.0")
+                .video
+                .as_ref()
+                .unwrap()
+                .durations,
+            [4.0, 5.0]
+        );
 
         let model = |id: &str| {
             inventory
@@ -1304,7 +1334,7 @@ mod tests {
             assert_eq!(model.model_driver_id, "minimax");
             assert_eq!(model.origin_model_id, origin);
             assert_eq!(model.api_types, vec![ApiType::VideoGenerate]);
-            assert_eq!(model.operations["video.generate"], "videos.create");
+            assert_eq!(model.operation_ids()["video.generate"], "videos.create");
             assert!(model
                 .logical_mounts
                 .contains(&"video.generate.minimax_h3".to_owned()));
@@ -1349,6 +1379,56 @@ mod tests {
             .is_none_or(|model| model.api_types.is_empty()));
     }
 
+    #[tokio::test]
+    async fn a_malformed_video_catalog_only_disables_video_models() {
+        let (mut models, mut videos) = openrouter_video_catalogs(true);
+        models["data"].as_array_mut().unwrap().push(json!({
+            "id": "openai/gpt-5.5", "canonical_slug": "openai/gpt-5.5-20260423",
+            "context_length": 1050000,
+            "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]},
+            "pricing": {"prompt": "0.000005", "completion": "0.00003"},
+            "supported_parameters": ["tools", "structured_outputs", "reasoning"],
+            "expiration_date": null
+        }));
+        let availability = |snapshot: &crate::provider::ProviderDiscoverySnapshot, id: &str| {
+            snapshot
+                .models
+                .iter()
+                .find(|model| model.provider_model_id == id)
+                .unwrap()
+                .availability
+                .clone()
+        };
+        let entries = videos["data"].as_array_mut().unwrap();
+        entries[1]["supported_durations"] = json!(["five"]);
+        entries[2]["pricing_skus"] = json!({"duration_seconds": "free"});
+        let (snapshot, _, _) = video_inventory_from(models.clone(), videos).await;
+        assert_eq!(
+            availability(&snapshot, "minimax/hailuo-3"),
+            ModelAvailability::Available
+        );
+        for id in ["minimax/hailuo-3-max", "bytedance/seedance-2.0"] {
+            assert_eq!(availability(&snapshot, id), ModelAvailability::Unavailable);
+        }
+        assert_eq!(
+            availability(&snapshot, "openai/gpt-5.5"),
+            ModelAvailability::Available
+        );
+
+        let (snapshot, _, _) = video_inventory_from(models, json!({"data": "oops"})).await;
+        for id in [
+            "minimax/hailuo-3",
+            "minimax/hailuo-3-max",
+            "bytedance/seedance-2.0",
+        ] {
+            assert_eq!(availability(&snapshot, id), ModelAvailability::Unavailable);
+        }
+        assert_eq!(
+            availability(&snapshot, "openai/gpt-5.5"),
+            ModelAvailability::Available
+        );
+    }
+
     async fn jev_inventory(
         body: serde_json::Value,
     ) -> ProviderResult<crate::provider::ProviderInventorySnapshot> {
@@ -1368,6 +1448,7 @@ mod tests {
             provider_instance_name: "openrouter-test".into(),
             provider_profile_id: "openrouter".into(),
             protocol_adapter_id: "openrouter-responses".into(),
+            protocol_clients: Vec::new(),
             base_url: "https://proxy.test/api/v1".into(),
             operation_base_urls: BTreeMap::new(),
             credential: CredentialReference {
@@ -1418,7 +1499,7 @@ mod tests {
             assert_eq!(model.origin_model_id, JEV_ORIGIN_ID);
             assert_eq!(model.api_types, vec![ApiType::Decision]);
             assert_eq!(
-                model.operations,
+                model.operation_ids(),
                 BTreeMap::from([("decision".into(), OPENROUTER_DECISIONS_OPERATION_ID.into())])
             );
             assert_eq!(model.capabilities["max_context_tokens"], 32000);
@@ -1596,7 +1677,11 @@ mod tests {
         }
         assert!(matches!(
             discovery.match_model_driver("openai/gpt-5.4-mini", &catalog),
-            ProviderModelMatch::Matched(_)
+            ProviderModelMatch::NotHandled
+        ));
+        assert!(matches!(
+            catalog.provider_vendor_prefixed_identity("openrouter", "openai/gpt-5.4-mini"),
+            Some(Ok(_))
         ));
         for (base, expected) in [
             (

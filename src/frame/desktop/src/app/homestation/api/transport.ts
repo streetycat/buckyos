@@ -1,6 +1,7 @@
-import { buckyos, ndm } from 'buckyos'
+import { buckyos, ndm, type ndn } from 'buckyos'
 import { isMockRuntime } from '../../../runtime'
 import type { ObjId } from '../protocol/feed'
+import type { ViewPerspective } from '../types'
 
 export const SERVICE_NAME = 'homestation'
 export const DEV_OVERRIDE_KEY = 'homestation.dev'
@@ -16,10 +17,10 @@ export class TransportError extends Error {
 
 export interface UploadMeta {
   name: string
-  mime: string
-  width?: number
-  height?: number
-  duration_ms?: number
+  /** `application/x-directory` for a folder. */
+  mime?: string
+  /** The probe of a single file, so the import does not repeat it. */
+  fileMeta?: ndn.FileMediaMeta
 }
 
 export interface UploadOptions {
@@ -45,11 +46,13 @@ export interface Transport {
   objectUrl(objId: ObjId): string
   /** The file's bucket binding, or null when it is not bound (read `contentUrl` then). */
   contentRef(objId: ObjId, signal?: AbortSignal): Promise<ContentRefInfo | null>
+  /** Hands a posted file or folder to the viewer's own session, to commit into their files (`…/objects/<id>/save`). */
+  prepareSave(objId: ObjId, home?: string): Promise<{ objId: ObjId; kind: 'file' | 'dir' }>
 }
 
 async function fetchContentRef(url: string, signal?: AbortSignal): Promise<ContentRefInfo | null> {
   const response = await fetch(url, { signal, credentials: 'include' })
-  if (response.status === 404) return null
+  if (response.status === 204 || response.status === 404) return null
   if (!response.ok) throw await httpError(response)
   return await response.json() as ContentRefInfo
 }
@@ -58,9 +61,25 @@ async function fetchContentRef(url: string, signal?: AbortSignal): Promise<Conte
 // HomeStation app (it holds everything shown there), the portal's feed (`<user>` or `~zone`)
 // on a portal page. One HomeStation view is mounted at a time, so a module value is enough.
 let contentHome = ''
+export let personalContentHome: string | undefined
+// Who reads: a signed-in account of this Zone can save what it reads into its files (`prepareSave`); an anonymous
+// visitor of the portal cannot. The HomeStation app is always signed in; the portal says after `portal.home`.
+let signedInReader = false
 
-export function setContentHome(home: string) {
+export function setContentHome(home: string, perspective: ViewPerspective = 'visitor') {
   contentHome = home
+  personalContentHome = perspective === 'owner' ? home : undefined
+  if (perspective === 'owner') signedInReader = true
+}
+
+/** The portal's viewer, once `portal.home` named one (or none). */
+export function setSignedInReader(signedIn: boolean) {
+  signedInReader = signedIn
+}
+
+/** Whether "Save to My Files…" can work for the reader of this page. */
+export function readerCanSave(): boolean {
+  return signedInReader
 }
 
 interface DevOverride { token: string; baseUrl?: string }
@@ -90,12 +109,11 @@ const imports = new WeakMap<File, { sessionId: string; objId: string; bucketId: 
 async function importAttachment(transport: Transport, endpoint: string, token: string, body: File | readonly File[], meta: UploadMeta, options: UploadOptions = {}): Promise<{ objId: ObjId }> {
   const files = Array.isArray(body) ? body : [body as File]
   if (!files.length) throw new Error('This browser cannot select an empty folder; use a directory drag-and-drop capable browser.')
-  if (files.some(file => file.size > 64 * 1024 * 1024)) throw new Error('Each file must be at most 64 MiB.')
   const first = files[0]
   let imported = imports.get(first)
   if (!imported) {
     const target = await transport.call<{ bucketId: string; key: string }>('object.upload_target', { name: meta.name })
-    const snapshot = await ndm.importFiles(files, { mode: meta.mime === 'application/x-directory' ? 'single_dir' : 'single_file', endpoint, sessionToken: token, signal: options.signal, autoStartUpload: false })
+    const snapshot = await ndm.importFiles(files, { mode: meta.mime === 'application/x-directory' ? 'single_dir' : 'single_file', endpoint, sessionToken: token, signal: options.signal, autoStartUpload: false, fileMeta: () => meta.fileMeta })
     const object = snapshot.items[0]
     if (!object) throw new Error('No file or folder was selected.')
     imported = { sessionId: snapshot.sessionId, objId: object.objectId, ...target }
@@ -111,11 +129,24 @@ async function importAttachment(transport: Transport, endpoint: string, token: s
   })
   if (status.objectStatus !== 'ready' || !status.binding) throw new Error('Attachment object is not ready.')
   options.signal?.throwIfAborted()
-  const result = await transport.call<{ objId: ObjId }>('object.register', { objId: imported.objId, metadata: meta, key: imported.key })
+  const result = await transport.call<{ objId: ObjId }>('object.register', { objId: imported.objId, key: imported.key })
   options.onProgress?.(total, total)
   ndm.releaseImportSession(imported.sessionId)
   imports.delete(first)
   return result
+}
+
+async function postSave(origin: string, home: string, objId: ObjId, token: string): Promise<{ objId: ObjId; kind: 'file' | 'dir' }> {
+  const url = `${origin}/home/${encodeURIComponent(home)}/objects/${encodeURIComponent(objId)}/save`
+  let response: Response
+  try {
+    response = await fetch(url, { method: 'POST', headers: token ? { authorization: `Bearer ${token}` } : {}, credentials: 'omit' })
+  } catch (error) {
+    throw new TransportError('network', error instanceof Error ? error.message : String(error))
+  }
+  if (!response.ok) throw await httpError(response)
+  const body = await response.json() as { obj_id: ObjId; kind: 'file' | 'dir' }
+  return { objId: body.obj_id, kind: body.kind }
 }
 
 function contentPath(origin: string, objId: ObjId, token: string) {
@@ -173,6 +204,10 @@ class DevOverrideTransport implements Transport {
   contentRef(objId: ObjId, signal?: AbortSignal) {
     return fetchContentRef(this.contentUrl(objId).replace('/content', '/ref'), signal)
   }
+
+  prepareSave(objId: ObjId, home = contentHome) {
+    return postSave(this.origin, home, objId, this.token)
+  }
 }
 
 class ZoneTransport implements Transport {
@@ -214,6 +249,10 @@ class ZoneTransport implements Transport {
 
   contentRef(objId: ObjId, signal?: AbortSignal) {
     return fetchContentRef(this.contentUrl(objId).replace('/content', '/ref'), signal)
+  }
+
+  async prepareSave(objId: ObjId, home = contentHome) {
+    return postSave('', home, objId, await this.token())
   }
 }
 

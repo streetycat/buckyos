@@ -2,7 +2,7 @@ use crate::call::ResolvedProviderCall;
 use crate::catalog::{
     Pricing, PricingTierStep, PricingTiers, PricingTimeWindow, PricingUnit, TierDimension, TierMode,
 };
-use crate::error::NativeTaskResumeError;
+use crate::error::{NativeTaskResumeError, MAX_SAME_MODEL_RETRY_DELAY};
 use crate::protocol::{
     cancellation_pair, CancelHandle, Cancellation, NativeTaskHandle, NativeTaskState,
     ProtocolError, ProtocolErrorKind, ProtocolEvent, ProtocolOutput, ProtocolStream,
@@ -24,10 +24,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const DEFAULT_IDEMPOTENCY_WINDOW_MS: u64 = 24 * 60 * 60 * 1_000;
 const MAX_SAME_MODEL_ATTEMPTS: usize = 2;
 const DEFAULT_SAME_MODEL_RETRY_DELAY: Duration = Duration::from_millis(100);
-const MAX_SAME_MODEL_RETRY_DELAY: Duration = Duration::from_secs(2);
 const TASK_RESULT_PAYLOAD_MARGIN_BYTES: usize = 64 * 1024;
+/// Ceiling for a result reported through `runner_complete`. It is derived
+/// from the shared kRPC default because that is **TaskMgr's** body limit; the
+/// AICC service accepts far larger requests (`service::AICC_MAX_RPC_BODY_SIZE`)
+/// and this constant must not follow that value.
 const MAX_TASK_RESULT_PAYLOAD_BYTES: usize =
     buckyos_http_server::DEFAULT_MAX_RPC_BODY_SIZE - TASK_RESULT_PAYLOAD_MARGIN_BYTES;
+/// Largest serialized request stored verbatim as the TaskMgr task input
+/// (`input.request.request`). Beyond this, `task_request_view` keeps only a
+/// summary so a long context is neither persisted once per inference nor
+/// pushed through TaskMgr's own 1 MiB body limit.
+pub(crate) const MAX_TASK_REQUEST_INLINE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct IdempotencyScope {
@@ -167,7 +175,7 @@ pub(crate) fn task_result_payload(output: &ExecutionOutput) -> Result<Value, Aic
     }))
 }
 
-fn check_result_payload(output: &ExecutionOutput) -> Result<(), AiccError> {
+fn check_result_payload(output: &ExecutionOutput, retriable: bool) -> Result<(), AiccError> {
     let payload = task_result_payload(output)?;
     let serialized_bytes = serde_json::to_vec(&payload)
         .map_err(|_| {
@@ -184,11 +192,13 @@ fn check_result_payload(output: &ExecutionOutput) -> Result<(), AiccError> {
     let mut error = aicc_error(
         AiccErrorCode::InternalError,
         "AICC result exceeds the TaskMgr payload limit",
-        false,
+        retriable,
     );
     error.details = Some(serde_json::json!({
         "serialized_bytes": serialized_bytes,
         "max_bytes": MAX_TASK_RESULT_PAYLOAD_BYTES,
+        "finish_reason": output.value.get("finish_reason"),
+        "output_tokens": output.usage.output_tokens,
     }));
     Err(error)
 }
@@ -197,15 +207,10 @@ impl TryFrom<ProtocolOutput> for ExecutionOutput {
     type Error = AiccError;
 
     fn try_from(value: ProtocolOutput) -> Result<Self, Self::Error> {
-        let usage_empty = value.usage.as_ref().is_none_or(|usage| {
-            usage.input_tokens.is_none()
-                && usage.output_tokens.is_none()
-                && usage.total_tokens.is_none()
-                && usage.image_units.is_none()
-                && usage.audio_seconds.is_none()
-                && usage.video_seconds.is_none()
-                && usage.request_units.is_none()
-        });
+        let usage_empty = value
+            .usage
+            .as_ref()
+            .is_none_or(|usage| *usage == AiUsage::default());
         let usage = if usage_empty {
             log::warn!(
                 "provider completed successfully without usage; billing for this completion is unknown"
@@ -227,6 +232,7 @@ impl TryFrom<ProtocolOutput> for ExecutionOutput {
 pub(crate) struct PinnedProviderTask {
     pub runtime_generation: u64,
     pub origin_provider: String,
+    pub origin_model: String,
     pub exact_model: String,
     pub provider_model_id: String,
     pub provider_instance_name: String,
@@ -238,30 +244,82 @@ pub(crate) struct PinnedProviderTask {
     pub cancel_supported: bool,
     pub resume: Option<NativeTaskResumeDescriptor>,
     pub pricing: Option<PinnedPricingSnapshot>,
-    pub reported_cost_currency: Option<String>,
-    /// Token quota reservation of the attempt this binding was started by.
+    /// Where the pinned Provider price came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quota_attempt_id: Option<String>,
+    pub pricing_origin: Option<crate::call::PricingOrigin>,
+    pub reported_cost_currency: Option<String>,
+    /// Credit charge plan of the attempt this binding was started by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge: Option<crate::policy::ChargePlan>,
+    /// The exact model the usecase's unavailable policy replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_from: Option<String>,
+    /// Length of a speech recognition input, read from its bytes; it stands
+    /// in for the duration when the Provider reports none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_audio_seconds: Option<f64>,
+}
+
+/// Seconds of the audio a speech recognition call sends, when its bytes are
+/// in this process (a URL handed over as is is never fetched for this).
+fn measured_input_audio_seconds(call: &ResolvedProviderCall) -> Option<f64> {
+    let buckyos_api::AiccCall::AudioSpeechRecognition(request) = &call.input.canonical_request
+    else {
+        return None;
+    };
+    let resource = call.context.materialized_resource(&request.audio).ok()?;
+    if resource.bytes.is_empty() {
+        return None;
+    }
+    crate::media::probe(&resource.bytes)
+        .ok()
+        .filter(|facts| facts.has_audio)?
+        .duration_seconds
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
 }
 
 impl PinnedProviderTask {
+    /// Usage dimensions the Provider left out but this call measured itself.
+    fn fill_measured_usage(&self, output: &mut ProtocolOutput) {
+        if let Some(seconds) = self.input_audio_seconds {
+            let usage = output.usage.get_or_insert_with(AiUsage::default);
+            usage.audio_seconds = usage.audio_seconds.or(Some(seconds));
+        }
+    }
+
     fn completion_cost(&self, usage: &AiUsage) -> Option<AiCost> {
-        if let (Some(currency), Some(amount)) = (&self.reported_cost_currency, usage.reported_cost)
-        {
-            if !invalid_price(amount) {
-                return Some(AiCost {
-                    currency: currency.clone(),
-                    amount,
-                });
-            }
+        if let Some(cost) = self.reported_cost(usage) {
+            return Some(cost);
         }
         self.pricing.as_ref()?.completion_cost(usage)
+    }
+
+    fn reported_cost(&self, usage: &AiUsage) -> Option<AiCost> {
+        let (Some(currency), Some(amount)) = (&self.reported_cost_currency, usage.reported_cost)
+        else {
+            return None;
+        };
+        (!invalid_price(amount)).then(|| AiCost {
+            currency: currency.clone(),
+            amount,
+        })
+    }
+
+    /// The origin of the pinned price, when the cost of `usage` comes from
+    /// it rather than from the Provider's own report.
+    fn cost_origin(&self, usage: &AiUsage) -> Option<crate::call::PricingOrigin> {
+        if self.reported_cost(usage).is_some() {
+            return None;
+        }
+        self.pricing.as_ref()?;
+        self.pricing_origin.clone()
     }
 
     fn from_call(runtime_generation: u64, call: &ResolvedProviderCall) -> Result<Self, AiccError> {
         Ok(Self {
             runtime_generation,
             origin_provider: call.context.state_coordinate.origin_provider.clone(),
+            origin_model: call.context.state_coordinate.origin_model.clone(),
             exact_model: call.exact_model.clone(),
             provider_model_id: call.provider_model_id.clone(),
             provider_instance_name: call.provider_instance_name.clone(),
@@ -273,8 +331,11 @@ impl PinnedProviderTask {
             cancel_supported: false,
             resume: None,
             pricing: PinnedPricingSnapshot::from_call(call)?,
+            pricing_origin: call.pricing.origin(),
             reported_cost_currency: call.reported_cost_currency.clone(),
-            quota_attempt_id: None,
+            charge: None,
+            fallback_from: call.fallback_from.clone(),
+            input_audio_seconds: measured_input_audio_seconds(call),
         })
     }
 }
@@ -295,11 +356,17 @@ pub(crate) enum PinnedPricingBasis {
         cache_write_1h_input_token: Option<f64>,
         audio_input_token: Option<f64>,
         image_input_token: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        video_input_token: Option<f64>,
         audio_output_token: Option<f64>,
         image_output_token: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        video_output_token: Option<f64>,
         output_token: Option<f64>,
-        #[serde(default)]
         tiers: Option<PricingTiers>,
+        /// Unit charges on top of the token charge, such as a per-request fee.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        addons: Vec<crate::catalog::PricingAddon>,
     },
     Units {
         unit: PricingUnit,
@@ -395,8 +462,10 @@ fn apply_time_window(base: &Pricing, window: Option<&PricingTimeWindow>) -> Pric
             .or(base.cache_write_1h_input_token),
         audio_input_token: window.audio_input_token.or(base.audio_input_token),
         image_input_token: window.image_input_token.or(base.image_input_token),
+        video_input_token: window.video_input_token.or(base.video_input_token),
         audio_output_token: window.audio_output_token.or(base.audio_output_token),
         image_output_token: window.image_output_token.or(base.image_output_token),
+        video_output_token: window.video_output_token.or(base.video_output_token),
         estimated_cost: base.estimated_cost,
         unit: window.unit.or(base.unit),
         amount: window.amount.or(base.amount),
@@ -434,7 +503,12 @@ impl PinnedPricingSnapshot {
         );
         let pricing = &effective;
         let currency = pricing.currency.trim().to_ascii_uppercase();
-        if currency.is_empty() {
+        if currency.is_empty()
+            || pricing
+                .addons
+                .iter()
+                .any(|addon| invalid_price(addon.amount))
+        {
             return Err(invalid_pinned_pricing());
         }
         let basis = if pricing.has_token_rates() {
@@ -452,23 +526,19 @@ impl PinnedPricingSnapshot {
                 cache_write_1h_input_token: pricing.cache_write_1h_input_token,
                 audio_input_token: pricing.audio_input_token,
                 image_input_token: pricing.image_input_token,
+                video_input_token: pricing.video_input_token,
                 audio_output_token: pricing.audio_output_token,
                 image_output_token: pricing.image_output_token,
+                video_output_token: pricing.video_output_token,
                 output_token: pricing.output_token,
                 tiers: pricing.tiers.clone(),
+                addons: pricing.addons.clone(),
             }
         } else if let Some(unit) = pricing.unit {
             let Some(amount) = matched_amount.or(pricing.amount) else {
                 return Ok(None);
             };
             if invalid_price(amount) {
-                return Err(invalid_pinned_pricing());
-            }
-            if pricing
-                .addons
-                .iter()
-                .any(|addon| invalid_price(addon.amount))
-            {
                 return Err(invalid_pinned_pricing());
             }
             PinnedPricingBasis::Units {
@@ -491,10 +561,13 @@ impl PinnedPricingSnapshot {
                 cache_write_1h_input_token,
                 audio_input_token,
                 image_input_token,
+                video_input_token,
                 audio_output_token,
                 image_output_token,
+                video_output_token,
                 output_token,
                 tiers,
+                addons,
             } => {
                 let base = TokenRates {
                     input_token: *input_token,
@@ -503,15 +576,21 @@ impl PinnedPricingSnapshot {
                     cache_write_1h_input_token: *cache_write_1h_input_token,
                     audio_input_token: *audio_input_token,
                     image_input_token: *image_input_token,
+                    video_input_token: *video_input_token,
                     audio_output_token: *audio_output_token,
                     image_output_token: *image_output_token,
+                    video_output_token: *video_output_token,
                     output_token: *output_token,
                 };
                 let resolved = match tiers {
                     Some(tiers) => tier_rates(tiers, &base, usage)?,
                     None => base,
                 };
-                resolved.apply(usage)?
+                let mut total = resolved.apply(usage)?;
+                for addon in addons.iter().filter(|addon| addon.amount != 0.0) {
+                    total += unit_count(addon.unit, usage)? * addon.amount;
+                }
+                total
             }
             PinnedPricingBasis::Units {
                 unit,
@@ -545,10 +624,8 @@ fn unit_count(unit: PricingUnit, usage: &AiUsage) -> Option<f64> {
         PricingUnit::VideoSecond => usage.video_seconds?,
         PricingUnit::Character => usage.characters? as f64,
         PricingUnit::ReferenceImage => usage.reference_images? as f64,
-        // Billable by compute-second or megapixel (for example fal.ai); the
-        // vocabulary is expressible but no adapter reports these counters yet,
-        // so the cost stays unresolved rather than wrong.
-        PricingUnit::Second | PricingUnit::Megapixel => return None,
+        PricingUnit::Second => usage.compute_seconds?,
+        PricingUnit::Megapixel => usage.megapixels?,
     })
 }
 
@@ -560,8 +637,10 @@ struct TokenRates {
     cache_write_1h_input_token: Option<f64>,
     audio_input_token: Option<f64>,
     image_input_token: Option<f64>,
+    video_input_token: Option<f64>,
     audio_output_token: Option<f64>,
     image_output_token: Option<f64>,
+    video_output_token: Option<f64>,
     output_token: Option<f64>,
 }
 
@@ -584,18 +663,33 @@ impl TokenRates {
         let image_in = usage.image_input_tokens.unwrap_or(0);
         let audio_out = usage.audio_output_tokens.unwrap_or(0);
         let image_out = usage.image_output_tokens.unwrap_or(0);
-        if read > 0 && (audio_in > 0 || image_in > 0) {
+        // Video tokens are billed apart only by a price that names them;
+        // otherwise they stay in the text totals, as before they were metered.
+        let video_in = self
+            .video_input_token
+            .map_or(0, |_| usage.video_input_tokens.unwrap_or(0));
+        let video_out = self
+            .video_output_token
+            .map_or(0, |_| usage.video_output_tokens.unwrap_or(0));
+        if read > 0 && (audio_in > 0 || image_in > 0 || video_in > 0) {
             return None;
         }
         let text_in = input
             .checked_sub(read)?
             .checked_sub(write)?
             .checked_sub(audio_in)?
-            .checked_sub(image_in)?;
-        let text_out = output.checked_sub(audio_out)?.checked_sub(image_out)?;
+            .checked_sub(image_in)?
+            .checked_sub(video_in)?;
+        let text_out = output
+            .checked_sub(audio_out)?
+            .checked_sub(image_out)?
+            .checked_sub(video_out)?;
         [
             (text_in, self.input_token),
-            (read, self.cache_input_token),
+            // A price without a cache rate charges cache reads as input
+            // (design/aicc/aicc_api设计.md §3.4): local engines report a prompt
+            // cache hit on nearly every call.
+            (read, self.cache_input_token.or(self.input_token)),
             (write_short, self.cache_write_input_token),
             (write_1h, self.cache_write_1h_input_token),
             (text_out, self.output_token),
@@ -603,6 +697,8 @@ impl TokenRates {
             (image_in, self.image_input_token),
             (audio_out, self.audio_output_token),
             (image_out, self.image_output_token),
+            (video_in, self.video_input_token),
+            (video_out, self.video_output_token),
         ]
         .into_iter()
         .try_fold(0.0, |total, (tokens, rate)| {
@@ -648,8 +744,10 @@ impl PricingTierStep {
                 .or(base.cache_write_1h_input_token),
             audio_input_token: self.audio_input_token.or(base.audio_input_token),
             image_input_token: self.image_input_token.or(base.image_input_token),
+            video_input_token: self.video_input_token.or(base.video_input_token),
             audio_output_token: self.audio_output_token.or(base.audio_output_token),
             image_output_token: self.image_output_token.or(base.image_output_token),
+            video_output_token: self.video_output_token.or(base.video_output_token),
             output_token: self.output_token.or(base.output_token),
         }
     }
@@ -759,7 +857,6 @@ pub(crate) struct NativeTaskResumeDescriptor {
     pub base_url: String,
     pub credential: Option<ResumeCredential>,
     pub resource_access_context: ResourceAccessContext,
-    #[serde(default)]
     pub input_leases: Vec<crate::resource::ResourceLeaseSpec>,
     pub resolved_parameters: BTreeMap<String, Value>,
     pub output_video_seconds: Option<u64>,
@@ -896,6 +993,9 @@ pub(crate) struct ExecutionRecord {
     pub caller_app_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attribution: Option<AiccAttribution>,
+    /// The charged account as policies see it; `None` for a system principal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<crate::policy::PolicyPrincipal>,
     pub request_model: String,
     pub body_fingerprint: String,
     pub task_id: String,
@@ -934,25 +1034,14 @@ fn log_llm_input(record: &ExecutionRecord, call: &ResolvedProviderCall) {
     event["provider_instance_name"] = serde_json::json!(call.provider_instance_name);
     event["exact_model"] = serde_json::json!(call.exact_model);
     event["provider"] = serde_json::json!(call.context.state_coordinate.origin_provider);
+    // The full request is logged on purpose (every token is paid for);
+    // production runs at WARN, development at INFO. `request_bytes` is the
+    // serialized size, the number the AICC body limit applies to.
+    event["request_bytes"] = serde_json::json!(serde_json::to_vec(&request)
+        .map(|v| v.len())
+        .unwrap_or(0));
     event["request"] = request;
     log::info!("aicc.llm.input {}", event);
-}
-
-/// Non-terminal executions found at startup. A record this build can no
-/// longer read (written for a removed method or API type) is retired: stored
-/// as failed without its provider binding, so it is never polled again and
-/// cannot block the recovery of other tasks.
-#[derive(Debug, Default)]
-pub(crate) struct RecoverableExecutions {
-    pub records: Vec<ExecutionRecord>,
-    pub retired: Vec<RetiredExecution>,
-}
-
-#[derive(Debug)]
-pub(crate) struct RetiredExecution {
-    pub task_id: String,
-    pub error: AiccError,
-    pub quota_attempt_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -978,7 +1067,8 @@ pub(crate) trait ExecutionStore: Send + Sync {
         -> Result<bool, AiccError>;
     async fn try_fail(&self, task_id: &str, error: AiccError) -> Result<bool, AiccError>;
     async fn try_cancel(&self, task_id: &str) -> Result<bool, AiccError>;
-    async fn recoverable(&self) -> Result<RecoverableExecutions, AiccError>;
+    /// Non-terminal executions found at startup.
+    async fn recoverable(&self) -> Result<Vec<ExecutionRecord>, AiccError>;
     async fn find(&self, scope: &IdempotencyScope) -> Result<Option<ExecutionRecord>, AiccError>;
 }
 
@@ -992,6 +1082,122 @@ pub(crate) struct TaskSpec {
     pub idempotency_key: String,
     pub parent_id: Option<String>,
     pub input: Value,
+    /// `canonical_body_fingerprint` of `input`, computed once by the engine.
+    pub body_fingerprint: String,
+}
+
+/// What of the canonical request goes into the TaskMgr task input.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum TaskRequestView {
+    /// The request itself, stored verbatim (`input.request.request`).
+    Inline(Value),
+    /// Only a summary (`input.request.request_summary`); the full context is
+    /// in the caller's run, found through the task's `trace_id`.
+    Summary(Value),
+}
+
+/// Decides between storing the request verbatim and storing a summary. Pure
+/// and deterministic for a given request so the TaskMgr idempotent replay
+/// (`input_digest`) and the engine's own `body_fingerprint` keep agreeing.
+pub(crate) fn task_request_view(input: Value, fingerprint: &str) -> TaskRequestView {
+    let bytes = serde_json::to_vec(&input).map(|v| v.len()).unwrap_or(usize::MAX);
+    // Narration for a personal voice stays out of the shared task record.
+    if input
+        .pointer("/voice/voice_ref")
+        .is_some_and(|value| !value.is_null())
+    {
+        let mut withheld = input;
+        if let Some(text) = withheld.get_mut("text") {
+            let chars = text.as_str().map(|text| text.chars().count()).unwrap_or(0);
+            *text = Value::String(format!("<{chars} characters withheld>"));
+        }
+        return TaskRequestView::Summary(task_request_summary(&withheld, bytes, fingerprint));
+    }
+    if bytes <= MAX_TASK_REQUEST_INLINE_BYTES {
+        return TaskRequestView::Inline(input);
+    }
+    TaskRequestView::Summary(task_request_summary(&input, bytes, fingerprint))
+}
+
+fn task_request_summary(input: &Value, bytes: usize, fingerprint: &str) -> Value {
+    let mut by_role: BTreeMap<String, u64> = BTreeMap::new();
+    let messages = input
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(|messages| {
+            for message in messages {
+                let role = message
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                *by_role.entry(role).or_insert(0) += 1;
+            }
+            messages.len()
+        })
+        .unwrap_or(0);
+    let tools: Vec<Value> = input
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| {
+                    tool.get("name")
+                        .or_else(|| tool.pointer("/function/name"))
+                        .and_then(Value::as_str)
+                        .map(|name| Value::String(name.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut params = Map::new();
+    if let Value::Object(object) = input {
+        for (key, value) in object {
+            if matches!(key.as_str(), "messages" | "tools") {
+                continue;
+            }
+            match value {
+                Value::Null | Value::Bool(_) | Value::Number(_) => {
+                    params.insert(key.clone(), value.clone());
+                }
+                Value::String(text) if text.len() <= 256 => {
+                    params.insert(key.clone(), value.clone());
+                }
+                Value::String(text) => {
+                    params.insert(key.clone(), Value::String(format!("<{} bytes>", text.len())));
+                }
+                Value::Array(items) => {
+                    params.insert(key.clone(), Value::String(format!("<array of {}>", items.len())));
+                }
+                Value::Object(fields) => {
+                    params.insert(
+                        key.clone(),
+                        Value::String(format!("<object with {} keys>", fields.len())),
+                    );
+                }
+            }
+        }
+    }
+    let provider_state_bytes: usize = input
+        .get("messages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message.get("content").and_then(Value::as_array))
+        .flatten()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("provider_state"))
+        .filter_map(|block| serde_json::to_vec(block).ok())
+        .map(|serialized| serialized.len())
+        .sum();
+    serde_json::json!({
+        "bytes": bytes,
+        "fingerprint": fingerprint,
+        "messages": { "count": messages, "by_role": by_role },
+        "tools": tools,
+        "params": params,
+        "provider_state_bytes": provider_state_bytes,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -1036,9 +1242,17 @@ pub(crate) struct UsageCompletion {
     pub provider_model: String,
     pub usage: AiUsage,
     pub finance_snapshot: Option<AiCost>,
+    /// Where the Provider price of `finance_snapshot` came from, when it was
+    /// computed from a pinned price rather than reported by the Provider.
+    pub pricing_origin: Option<crate::call::PricingOrigin>,
     pub operator_id: Option<String>,
     pub attribution: Option<AiccAttribution>,
+    /// Credit charged for this usage and how; `None` for a system principal.
+    pub credit: Option<(i64, buckyos_api::CreditChargeStatus)>,
+    /// The charged user's `type:*` / `group:*` at admission.
+    pub subjects: Vec<String>,
     pub completed_at_ms: i64,
+    pub fallback_from: Option<String>,
 }
 
 #[async_trait]
@@ -1046,31 +1260,41 @@ pub(crate) trait UsageCompletionPort: Send + Sync {
     async fn write_once(&self, completion: UsageCompletion) -> Result<(), AiccError>;
 }
 
-/// How an upstream attempt ended, for its token quota reservation.
+/// How an upstream attempt ended, for its Credit charge.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum AttemptSettlement {
-    /// The Provider reported this usage.
-    Usage(AiUsage, ApiType),
+    /// The Provider reported this usage; the Provider cost of it, if known.
+    Usage(AiUsage, ApiType, Option<AiCost>),
     /// The Provider never accepted the attempt.
     Released,
-    /// The attempt may have consumed tokens that were not reported.
+    /// The attempt may have consumed something that was not reported.
     Unknown,
 }
 
-/// Token quota admission of each upstream attempt (PRD §7.1–§7.2).
+/// Credit charged for one attempt.
+pub(crate) type SettledCharge = (i64, buckyos_api::CreditChargeStatus);
+
+/// User policy admission of each upstream attempt
+/// (design/aicc/aicc_user_policy.md §4).
 #[async_trait]
 pub(crate) trait AdmissionPort: Send + Sync {
-    /// Reserve the attempt's budget on every applicable rule, or refuse with
-    /// a quota error. `Ok(None)` when the call is outside token quota.
+    /// Check visibility, price, limits and balance without writing anything,
+    /// or refuse with a policy error. `Ok(None)` for a caller policies do not
+    /// apply to (a system principal).
     async fn admit(
         &self,
         record: &ExecutionRecord,
         call: &ResolvedProviderCall,
         attempt_id: &str,
-    ) -> Result<Option<String>, AiccError>;
+    ) -> Result<Option<crate::policy::ChargePlan>, AiccError>;
 
-    /// Settle a reservation; repeating it changes nothing.
-    async fn settle(&self, attempt_id: &str, settlement: AttemptSettlement);
+    /// Charge an attempt; repeating it changes nothing, except that a charge
+    /// left with an unknown usage is completed once.
+    async fn settle(
+        &self,
+        plan: &crate::policy::ChargePlan,
+        settlement: AttemptSettlement,
+    ) -> Option<SettledCharge>;
 }
 
 #[derive(Debug)]
@@ -1205,6 +1429,7 @@ pub(crate) struct ExecutionRequest {
     pub user_id: String,
     pub caller_app_id: Option<String>,
     pub attribution: Option<AiccAttribution>,
+    pub principal: Option<crate::policy::PolicyPrincipal>,
     pub trace_id: Option<String>,
     pub request_model: String,
     pub idempotency_key: String,
@@ -1212,8 +1437,8 @@ pub(crate) struct ExecutionRequest {
     pub parent_task_id: Option<String>,
     pub runtime_generation: u64,
     pub primary: ResolvedProviderCall,
-    pub failover: Vec<ResolvedProviderCall>,
-    pub runtime_failover: bool,
+    /// The usecase's "when unavailable" policy; asked at most once.
+    pub fallback: Option<Arc<dyn UnavailableFallback>>,
     pub now_ms: u64,
     pub idempotency_window_ms: Option<u64>,
 }
@@ -1249,9 +1474,99 @@ struct ActiveExecution {
 }
 
 enum AttemptFailure {
-    /// Token quota refused the attempt before any upstream call.
+    /// The user policy refused the attempt before any upstream call.
     Admission(AiccError),
     Provider(ProviderStartFailure),
+}
+
+/// The usecase's "when unavailable" policy, asked by the engine when the
+/// selected model failed in a way that lets it take over
+/// (design/aicc/aicc_router.md §9.2–§9.3).
+#[async_trait]
+pub(crate) trait UnavailableFallback: Send + Sync {
+    /// The backup call for `failed`, ready to execute; `Ok(None)` when the
+    /// policy has no model.
+    async fn backup(
+        &self,
+        failed: &ResolvedProviderCall,
+        reason: &str,
+    ) -> Result<Option<ResolvedProviderCall>, AiccError>;
+}
+
+/// Why a failure lets the usecase's policy switch models, or `None`: only
+/// a Provider that stayed unavailable after the same-model retries, a model
+/// that is gone, upstream quota that is exhausted. A bad request,
+/// authentication, a conflict, a cancellation, a failure that consumed usage
+/// and one after an asynchronous task was accepted never switch.
+pub(crate) fn unavailable_trigger(failure: &ProviderStartFailure) -> Option<&'static str> {
+    let error = &failure.error;
+    if error.usage.is_some() || error.kind == ProtocolErrorKind::Cancelled {
+        return None;
+    }
+    // A model that is gone switches even when the attempt itself is not
+    // retryable, unless the Provider accepted work it may still bill.
+    if error.is_model_unavailable() && (failure.retryable || !failure.provider_accepted) {
+        return Some("model_unavailable");
+    }
+    if !failure.retryable {
+        return None;
+    }
+    if matches!(error.http_status, Some(400 | 401 | 403 | 409)) {
+        return None;
+    }
+    if error.http_status == Some(402) || error.is_account_exhausted() {
+        Some("upstream_quota_exhausted")
+    } else if error.kind == ProtocolErrorKind::Timeout {
+        Some("timeout")
+    } else {
+        Some("provider_unavailable")
+    }
+}
+
+/// The error of a request whose backup also failed: both causes.
+/// A Provider's failure as the caller sees it: the instance that answered
+/// is named in the message and in `details.provider_instance_name`.
+fn provider_failure(error: ProtocolError, provider_instance_name: &str) -> AiccError {
+    let mut error = AiccError::from(error);
+    error.message = format!("provider {provider_instance_name}: {}", error.message);
+    let mut details = match error.details.take() {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    details.insert(
+        "provider_instance_name".into(),
+        Value::String(provider_instance_name.to_owned()),
+    );
+    error.details = Some(Value::Object(details));
+    error
+}
+
+pub(crate) fn with_original_failure(
+    original: Option<(String, AiccError)>,
+    mut error: AiccError,
+    backup_model: &str,
+) -> AiccError {
+    let Some((original_model, original)) = original else {
+        return error;
+    };
+    let details = serde_json::json!({
+        "fallback": {
+            "from": {"exact_model": original_model, "code": original.code, "message": original.message},
+            "to": {"exact_model": backup_model, "code": error.code, "message": error.message},
+        }
+    });
+    error.message = format!(
+        "{original_model} failed: {}; fallback {backup_model} failed: {}",
+        original.message, error.message
+    );
+    error.details = Some(match error.details.take() {
+        Some(Value::Object(mut map)) => {
+            map.insert("fallback".into(), details["fallback"].clone());
+            Value::Object(map)
+        }
+        _ => details,
+    });
+    error
 }
 
 #[derive(Clone)]
@@ -1267,30 +1582,73 @@ pub(crate) struct ExecutionEngine {
 struct ExecutionLease {
     engine: ExecutionEngine,
     task_id: String,
+    terminal_error: Option<AiccError>,
 }
 
 impl Drop for ExecutionLease {
     fn drop(&mut self) {
-        if self.engine.active.lock().expect("active execution lock").remove(&self.task_id).is_none() {
+        if self
+            .engine
+            .active
+            .lock()
+            .expect("active execution lock")
+            .remove(&self.task_id)
+            .is_none()
+        {
             return;
         }
         let engine = self.engine.clone();
         let task_id = self.task_id.clone();
+        let terminal_error = self.terminal_error.clone();
         tokio::spawn(async move {
-            let result = match engine.store.get_task(&task_id).await {
-                Ok(Some(record)) if record.state.is_terminal() => return,
-                Ok(Some(record)) if record.binding.as_ref().is_some_and(|binding| binding.remote_task_id.is_some()) => {
-                    engine.drive_native(&task_id).await.map(|_| ())
+            let mut delay = Duration::from_millis(100);
+            if let Some(error) = terminal_error {
+                loop {
+                    tokio::time::sleep(delay).await;
+                    match engine.finish_failure(&task_id, error.clone()).await {
+                        Err(error) if error.retriable => {
+                            delay = (delay * 2).min(Duration::from_secs(3));
+                        }
+                        result => {
+                            if let Err(error) = result {
+                                log::error!(
+                                    "interrupted execution finalization failed: task_id={} error={}",
+                                    task_id,
+                                    error
+                                );
+                            }
+                            return;
+                        }
+                    }
                 }
-                Ok(Some(record)) if record.output.is_some() => {
-                    engine.commit_staged_success(&task_id, record.output.unwrap()).await.map(|_| ())
+            }
+            let record = loop {
+                tokio::time::sleep(delay).await;
+                match engine.store.get_task(&task_id).await {
+                    Err(error) if error.retriable => {
+                        delay = (delay * 2).min(Duration::from_secs(3));
+                    }
+                    result => break result,
+                }
+            };
+            let result = match record {
+                Ok(Some(record)) if record.state.is_terminal() => return,
+                Ok(Some(record)) if record.output.is_some()
+                    || record.binding.as_ref().is_some_and(|binding| binding.remote_task_id.is_some()) => {
+                    engine.drive_native(&task_id).await.map(|_| ())
                 }
                 Ok(Some(_)) => engine.finish_failure(&task_id, aicc_error(AiccErrorCode::ProviderError,
                     "inference connection ended before Provider completion; upstream outcome is unknown", false)).await.map(|_| ()),
                 Ok(None) => return,
                 Err(error) => Err(error),
             };
-            if let Err(error) = result { log::error!("interrupted execution recovery failed: task_id={} error={}", task_id, error); }
+            if let Err(error) = result {
+                log::error!(
+                    "interrupted execution recovery failed: task_id={} error={}",
+                    task_id,
+                    error
+                );
+            }
         });
     }
 }
@@ -1322,17 +1680,22 @@ impl ExecutionEngine {
         record: &ExecutionRecord,
         call: &ResolvedProviderCall,
         attempt_id: &str,
-    ) -> Result<Option<String>, AiccError> {
+    ) -> Result<Option<crate::policy::ChargePlan>, AiccError> {
         match &self.admission {
             Some(admission) => admission.admit(record, call, attempt_id).await,
             None => Ok(None),
         }
     }
 
-    async fn settle(&self, attempt_id: Option<&str>, settlement: AttemptSettlement) {
-        if let (Some(admission), Some(attempt_id)) = (&self.admission, attempt_id) {
-            admission.settle(attempt_id, settlement).await;
-        }
+    async fn settle(
+        &self,
+        plan: Option<&crate::policy::ChargePlan>,
+        settlement: AttemptSettlement,
+    ) -> Option<SettledCharge> {
+        let (Some(admission), Some(plan)) = (&self.admission, plan) else {
+            return None;
+        };
+        admission.settle(plan, settlement).await
     }
 
     /// The task an earlier call with the same idempotency key started, with
@@ -1423,6 +1786,7 @@ impl ExecutionEngine {
                 idempotency_key: request.idempotency_key.clone(),
                 parent_id: request.parent_task_id,
                 input: request.canonical_body,
+                body_fingerprint: fingerprint.clone(),
             })
             .await?;
         let initial = ExecutionRecord {
@@ -1432,6 +1796,7 @@ impl ExecutionEngine {
             user_id: request.user_id,
             caller_app_id: request.caller_app_id,
             attribution: request.attribution,
+            principal: request.principal,
             request_model: request.request_model,
             body_fingerprint: fingerprint,
             task_id: task.task_id,
@@ -1456,7 +1821,11 @@ impl ExecutionEngine {
             .lock()
             .expect("active execution lock")
             .insert(record.task_id.clone(), ActiveExecution { cancel });
-        let _lease = ExecutionLease { engine:self.clone(), task_id:record.task_id.clone() };
+        let _lease = ExecutionLease {
+            engine: self.clone(),
+            task_id: record.task_id.clone(),
+            terminal_error: None,
+        };
         self.tasks
             .report_state(
                 &record.task_id,
@@ -1465,66 +1834,88 @@ impl ExecutionEngine {
             )
             .await?;
 
-        let mut calls = Vec::with_capacity(1 + request.failover.len());
-        calls.push(request.primary);
-        if request.runtime_failover {
-            calls.extend(request.failover);
-        }
-        let mut last_error = None;
-        for (index, call) in calls.iter().enumerate() {
+        let api_type = request.primary.api_type;
+        let mut current = request.primary;
+        let mut index = 0usize;
+        let mut original_failure: Option<(String, AiccError)> = None;
+        loop {
             if cancellation.is_cancelled() {
                 self.remove_active(&record.task_id);
                 return self.current_receipt(&record.task_id).await;
             }
-            if call.method != record.scope.method || call.api_type != calls[0].api_type {
+            if current.method != record.scope.method || current.api_type != api_type {
                 return self
                     .finish_failure(
                         &record.task_id,
                         aicc_error(
                             AiccErrorCode::InternalError,
-                            "runtime failover candidate changes method or API type",
+                            "fallback call changes method or API type",
                             false,
                         ),
                     )
                     .await;
             }
+            let call = &current;
             let mut binding = match PinnedProviderTask::from_call(request.runtime_generation, call)
             {
                 Ok(binding) => binding,
                 Err(error) => return self.finish_failure(&record.task_id, error).await,
             };
             let mut same_model_attempt = 0;
+            let mut started_charge = None;
+            let mut started_subjects = Vec::new();
             let execution = loop {
                 same_model_attempt += 1;
                 let attempt_id = format!("{}:{index}:{same_model_attempt}", record.task_id);
-                let quota_attempt = match self.admit(&record, call, &attempt_id).await {
-                    Ok(quota_attempt) => quota_attempt,
+                let charge = match self.admit(&record, call, &attempt_id).await {
+                    Ok(charge) => charge,
                     Err(error) => break Err(AttemptFailure::Admission(error)),
+                };
+                // Another AICC as Provider: the attempt is its idempotency key,
+                // so a resend of this attempt is not executed (or charged) twice.
+                let keyed;
+                let attempt_call = if call.protocol_adapter_id == crate::protocol::AICC_KRPC_ADAPTER_ID {
+                    let mut with_key = call.clone();
+                    with_key.input.resolved_parameters.insert(
+                        crate::protocol::AICC_ATTEMPT_KEY_PARAMETER.to_owned(),
+                        Value::String(attempt_id.clone()),
+                    );
+                    keyed = with_key;
+                    &keyed
+                } else {
+                    call
                 };
                 let started = self
                     .providers
-                    .start(request.runtime_generation, call, cancellation.clone())
+                    .start(request.runtime_generation, attempt_call, cancellation.clone())
                     .await
                     .map_err(|failure| failure.for_api(call.api_type));
                 if let Err(failure) = &started {
                     // A failed attempt that reported usage already consumed
                     // tokens, seconds, or money, so it is settled against what
                     // the Provider said instead of being written off.
-                    self.settle(
-                        quota_attempt.as_deref(),
-                        match (&failure.error.usage, failure.provider_accepted) {
-                            (Some(usage), _) => {
-                                AttemptSettlement::Usage(usage.clone(), call.api_type)
-                            }
-                            (None, true) => AttemptSettlement::Unknown,
-                            (None, false) => AttemptSettlement::Released,
-                        },
-                    )
-                    .await;
+                    started_charge = self
+                        .settle(
+                            charge.as_ref(),
+                            match (&failure.error.usage, failure.provider_accepted) {
+                                (Some(usage), _) => AttemptSettlement::Usage(
+                                    usage.clone(),
+                                    call.api_type,
+                                    binding.completion_cost(usage),
+                                ),
+                                (None, true) => AttemptSettlement::Unknown,
+                                (None, false) => AttemptSettlement::Released,
+                            },
+                        )
+                        .await;
+                    started_subjects = charge
+                        .as_ref()
+                        .map(|charge| charge.subjects.clone())
+                        .unwrap_or_default();
                 }
                 match started {
                     Ok(execution) => {
-                        binding.quota_attempt_id = quota_attempt;
+                        binding.charge = charge;
                         break Ok(execution);
                     }
                     Err(failure)
@@ -1561,11 +1952,13 @@ impl ExecutionEngine {
                             .await?
                         {
                             self.settle(
-                                binding.quota_attempt_id.as_deref(),
+                                binding.charge.as_ref(),
                                 match &output.usage {
-                                    Some(usage) => {
-                                        AttemptSettlement::Usage(usage.clone(), binding.api_type)
-                                    }
+                                    Some(usage) => AttemptSettlement::Usage(
+                                        usage.clone(),
+                                        binding.api_type,
+                                        self.providers.completion_cost(&binding, &output),
+                                    ),
                                     None => AttemptSettlement::Unknown,
                                 },
                             )
@@ -1584,7 +1977,7 @@ impl ExecutionEngine {
                             .await?
                         {
                             self.settle(
-                                binding.quota_attempt_id.as_deref(),
+                                binding.charge.as_ref(),
                                 AttemptSettlement::Unknown,
                             )
                             .await;
@@ -1632,7 +2025,7 @@ impl ExecutionEngine {
                             }
                             self.providers.release_native_inputs(&binding, true).await;
                             self.settle(
-                                binding.quota_attempt_id.as_deref(),
+                                binding.charge.as_ref(),
                                 AttemptSettlement::Unknown,
                             )
                             .await;
@@ -1660,46 +2053,39 @@ impl ExecutionEngine {
                     }
                 },
                 Err(AttemptFailure::Admission(error)) => {
-                    if request.runtime_failover && index + 1 < calls.len() {
-                        self.tasks
-                            .report_state(
-                                &record.task_id,
-                                ExecutionState::Submitted,
-                                json_state(
-                                    "quota_failover",
-                                    Some(Value::String(call.exact_model.clone())),
-                                    record.trace_id.as_deref(),
-                                ),
-                            )
-                            .await?;
-                        last_error = Some(error);
-                        continue;
+                    if index == 0 {
+                        if let Some(next) = self
+                            .switch_to_backup(&record, request.fallback.as_ref(), call, "quota_denied")
+                            .await?
+                        {
+                            original_failure = Some((call.exact_model.clone(), error));
+                            current = next;
+                            index = 1;
+                            continue;
+                        }
                     }
+                    let error = with_original_failure(original_failure, error, &call.exact_model);
                     return self.finish_failure(&record.task_id, error).await;
                 }
                 Err(AttemptFailure::Provider(failure)) => {
-                    let can_failover =
-                        failure.retryable && request.runtime_failover && index + 1 < calls.len();
+                    let trigger = unavailable_trigger(&failure);
                     let consumed = failure.error.usage.clone();
-                    let mut error: AiccError = failure.error.into();
+                    let mut error = provider_failure(failure.error, &call.provider_instance_name);
                     if failure.provider_accepted {
                         error.code = AiccErrorCode::ProviderError;
                     }
-                    if can_failover {
-                        self.tasks
-                            .report_state(
-                                &record.task_id,
-                                ExecutionState::Submitted,
-                                json_state(
-                                    "runtime_failover",
-                                    Some(Value::String(call.exact_model.clone())),
-                                    record.trace_id.as_deref(),
-                                ),
-                            )
-                            .await?;
-                        last_error = Some(error);
-                        continue;
+                    if let (0, Some(reason)) = (index, trigger) {
+                        if let Some(next) = self
+                            .switch_to_backup(&record, request.fallback.as_ref(), call, reason)
+                            .await?
+                        {
+                            original_failure = Some((call.exact_model.clone(), error));
+                            current = next;
+                            index = 1;
+                            continue;
+                        }
                     }
+                    let error = with_original_failure(original_failure, error, &call.exact_model);
                     if let Some(usage) = consumed {
                         return self
                             .finish_failure_with_usage(
@@ -1708,6 +2094,7 @@ impl ExecutionEngine {
                                 &binding,
                                 error,
                                 usage,
+                                (started_charge, started_subjects),
                             )
                             .await;
                     }
@@ -1715,17 +2102,50 @@ impl ExecutionEngine {
                 }
             }
         }
-        self.finish_failure(
-            &record.task_id,
-            last_error.unwrap_or_else(|| {
-                aicc_error(
-                    AiccErrorCode::ProviderStartFailed,
-                    "no Provider execution attempt was available",
-                    true,
+    }
+
+    /// Ask the usecase's policy for a backup after `failed` failed. A
+    /// policy that cannot produce one keeps the original error.
+    async fn switch_to_backup(
+        &self,
+        record: &ExecutionRecord,
+        fallback: Option<&Arc<dyn UnavailableFallback>>,
+        failed: &ResolvedProviderCall,
+        reason: &str,
+    ) -> Result<Option<ResolvedProviderCall>, AiccError> {
+        let Some(fallback) = fallback else {
+            return Ok(None);
+        };
+        let next = match fallback.backup(failed, reason).await {
+            Ok(next) => next,
+            Err(error) => {
+                log::warn!(
+                    "unavailable_fallback_failed: task_id={} exact_model={} error={}",
+                    record.task_id,
+                    failed.exact_model,
+                    error
+                );
+                None
+            }
+        };
+        if let Some(next) = &next {
+            self.tasks
+                .report_state(
+                    &record.task_id,
+                    ExecutionState::Submitted,
+                    json_state(
+                        "unavailable_fallback",
+                        Some(serde_json::json!({
+                            "from": failed.exact_model,
+                            "to": next.exact_model,
+                            "reason": reason,
+                        })),
+                        record.trace_id.as_deref(),
+                    ),
                 )
-            }),
-        )
-        .await
+                .await?;
+        }
+        Ok(next)
     }
 
     pub(crate) async fn drive_native(&self, task_id: &str) -> Result<ExecutionReceipt, AiccError> {
@@ -1737,55 +2157,6 @@ impl ExecutionEngine {
         task_id: &str,
         initial_poll_after: Option<Duration>,
     ) -> Result<ExecutionReceipt, AiccError> {
-        let record = self.store.get_task(task_id).await?.ok_or_else(|| {
-            aicc_error(
-                AiccErrorCode::InvalidRequest,
-                "task binding not found",
-                false,
-            )
-        })?;
-        if record.state.is_terminal() {
-            return Ok(record.into());
-        }
-        let Some(mut binding) = record.binding.clone() else {
-            return self
-                .finish_failure(
-                    task_id,
-                    aicc_error(
-                        AiccErrorCode::InternalError,
-                        "running task has no pinned Provider binding",
-                        false,
-                    ),
-                )
-                .await;
-        };
-        if binding.remote_task_id.is_none() {
-            return self
-                .finish_failure(
-                    task_id,
-                    aicc_error(
-                        AiccErrorCode::InternalError,
-                        "non-native execution cannot be resumed after restart",
-                        false,
-                    ),
-                )
-                .await;
-        }
-        if binding.resume.is_none() {
-            return self
-                .finish_failure(
-                    task_id,
-                    aicc_error(
-                        AiccErrorCode::InternalError,
-                        "native task has no pinned resume descriptor",
-                        false,
-                    ),
-                )
-                .await;
-        }
-        if let Err(error) = binding.resume.as_ref().unwrap().validate() {
-            return self.finish_failure(task_id, error).await;
-        }
         let (cancel, cancellation) = cancellation_pair();
         let already_active = {
             let mut active = self.active.lock().expect("active execution lock");
@@ -1799,207 +2170,291 @@ impl ExecutionEngine {
         if already_active {
             return self.current_receipt(task_id).await;
         }
-        let mut next_poll_after = initial_poll_after;
-        let mut current_state = record.state;
-        let active_poll_started = tokio::time::Instant::now();
-        let resume = binding
-            .resume
-            .as_ref()
-            .expect("validated native task resume descriptor");
-        let active_poll_elapsed_at_start_ms = resume.active_poll_elapsed_ms;
-        let remaining_poll_duration = resume.remaining_active_poll_duration();
-        let deadline = active_poll_started + remaining_poll_duration;
-        loop {
-            if tokio::time::Instant::now() >= deadline {
-                self.settle(binding.quota_attempt_id.as_deref(), AttemptSettlement::Unknown)
-                    .await;
+        let mut lease = ExecutionLease {
+            engine: self.clone(),
+            task_id: task_id.to_string(),
+            terminal_error: None,
+        };
+        let result = async {
+            let record = self.store.get_task(task_id).await?.ok_or_else(|| {
+                aicc_error(
+                    AiccErrorCode::InvalidRequest,
+                    "task binding not found",
+                    false,
+                )
+            })?;
+            if record.state.is_terminal() {
+                return Ok(record.into());
+            }
+            if let Some(output) = record.output.clone() {
+                return self.commit_staged_success(task_id, output).await;
+            }
+            let Some(mut binding) = record.binding.clone() else {
                 return self
                     .finish_failure(
                         task_id,
                         aicc_error(
-                            AiccErrorCode::Timeout,
-                            "native Provider task exceeded its polling deadline",
-                            false,
-                        ),
-                    )
-                    .await;
-            }
-            if let Some(delay) = next_poll_after.take().filter(|delay| !delay.is_zero()) {
-                tokio::select! {
-                    _ = cancellation.cancelled() => {
-                        let elapsed = active_poll_started.elapsed();
-                        binding
-                            .resume
-                            .as_mut()
-                            .expect("validated native task resume descriptor")
-                            .record_active_poll_session(active_poll_elapsed_at_start_ms, elapsed);
-                        let _ = self.store.set_running(task_id, current_state, binding.clone()).await?;
-                        self.remove_active(task_id);
-                        return self.current_receipt(task_id).await;
-                    }
-                    _ = tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(deadline)) => {}
-                }
-            }
-            if cancellation.is_cancelled() {
-                let elapsed = active_poll_started.elapsed();
-                binding
-                    .resume
-                    .as_mut()
-                    .expect("validated native task resume descriptor")
-                    .record_active_poll_session(active_poll_elapsed_at_start_ms, elapsed);
-                let _ = self
-                    .store
-                    .set_running(task_id, current_state, binding.clone())
-                    .await?;
-                self.remove_active(task_id);
-                return self.current_receipt(task_id).await;
-            }
-            let polled = tokio::time::timeout_at(
-                deadline,
-                self.providers.poll_native(&binding, cancellation.clone()),
-            )
-            .await;
-            let Ok(polled) = polled else {
-                self.settle(binding.quota_attempt_id.as_deref(), AttemptSettlement::Unknown)
-                    .await;
-                return self
-                    .finish_failure(
-                        task_id,
-                        aicc_error(
-                            AiccErrorCode::Timeout,
-                            "native Provider task exceeded its polling deadline",
+                            AiccErrorCode::InternalError,
+                            "running task has no pinned Provider binding",
                             false,
                         ),
                     )
                     .await;
             };
-            match polled {
-                Ok(NativeTaskPoll::Rebound(handle, resume)) => {
-                    if let Err(error) = resume.validate() {
-                        return self.finish_failure(task_id, error).await;
-                    }
-                    binding.remote_task_id = Some(handle.remote_task_id.clone());
-                    binding.result_artifacts = handle.result_artifacts.clone();
-                    binding.cancel_supported = handle.cancel_supported;
-                    binding.resume = Some(resume);
-                    let state = ExecutionState::from(handle.state);
-                    if !self
-                        .store
-                        .set_running(task_id, state, binding.clone())
-                        .await?
-                    {
-                        self.remove_active(task_id);
-                        return self.current_receipt(task_id).await;
-                    }
-                    if let Err(error) = self
-                        .tasks
-                        .report_state(
-                            task_id,
-                            state,
-                            json_state(
-                                "provider_task_rebound_after_url_fallback",
-                                None,
-                                record.trace_id.as_deref(),
-                            ),
-                        )
-                        .await
-                    {
-                        if !error.retriable {
-                            return self.finish_failure(task_id, error).await;
-                        }
-                        log::warn!(
-                            "native task progress delivery deferred: task_id={} error={}",
-                            task_id,
-                            error
-                        );
-                    }
-                    next_poll_after = Some(handle.poll_after.unwrap_or(Duration::from_secs(3)));
-                }
-                Ok(NativeTaskPoll::Pending(state, progress, retry_after)) => {
-                    if state.is_terminal() {
-                        self.settle(binding.quota_attempt_id.as_deref(), AttemptSettlement::Unknown)
-                            .await;
-                        let error = aicc_error(
-                            AiccErrorCode::ProviderError,
-                            "terminal Provider task state did not include a final result",
+            if binding.remote_task_id.is_none() {
+                return self
+                    .finish_failure(
+                        task_id,
+                        aicc_error(
+                            AiccErrorCode::InternalError,
+                            "non-native execution cannot be resumed after restart",
                             false,
-                        );
-                        return self.finish_failure(task_id, error).await;
+                        ),
+                    )
+                    .await;
+            }
+            if binding.resume.is_none() {
+                return self
+                    .finish_failure(
+                        task_id,
+                        aicc_error(
+                            AiccErrorCode::InternalError,
+                            "native task has no pinned resume descriptor",
+                            false,
+                        ),
+                    )
+                    .await;
+            }
+            if let Err(error) = binding.resume.as_ref().unwrap().validate() {
+                return self.finish_failure(task_id, error).await;
+            }
+
+            let mut next_poll_after = initial_poll_after;
+            let mut current_state = record.state;
+            let active_poll_started = tokio::time::Instant::now();
+            let resume = binding
+                .resume
+                .as_ref()
+                .expect("validated native task resume descriptor");
+            let active_poll_elapsed_at_start_ms = resume.active_poll_elapsed_ms;
+            let remaining_poll_duration = resume.remaining_active_poll_duration();
+            let deadline = active_poll_started + remaining_poll_duration;
+            let mut retry_delay = Duration::from_millis(100);
+            'poll: loop {
+                if tokio::time::Instant::now() >= deadline {
+                    let error = aicc_error(
+                        AiccErrorCode::Timeout,
+                        "native Provider task exceeded its polling deadline",
+                        false,
+                    );
+                    lease.terminal_error = Some(error.clone());
+                    self.settle(binding.charge.as_ref(), AttemptSettlement::Unknown)
+                        .await;
+                    return self.finish_failure(task_id, error).await;
+                }
+                if let Some(delay) = next_poll_after.take().filter(|delay| !delay.is_zero()) {
+                    tokio::select! {
+                        _ = cancellation.cancelled() => {
+                            let elapsed = active_poll_started.elapsed();
+                            binding
+                                .resume
+                                .as_mut()
+                                .expect("validated native task resume descriptor")
+                                .record_active_poll_session(active_poll_elapsed_at_start_ms, elapsed);
+                            let _ = self.store.set_running(task_id, current_state, binding.clone()).await?;
+                            return self.current_receipt(task_id).await;
+                        }
+                        _ = tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(deadline)) => {}
                     }
-                    current_state = ExecutionState::from(state);
-                    let resume = binding
+                }
+                if cancellation.is_cancelled() {
+                    let elapsed = active_poll_started.elapsed();
+                    binding
                         .resume
                         .as_mut()
-                        .expect("validated native task resume descriptor");
-                    resume.record_active_poll_session(
-                        active_poll_elapsed_at_start_ms,
-                        active_poll_started.elapsed(),
-                    );
-                    if !self
+                        .expect("validated native task resume descriptor")
+                        .record_active_poll_session(active_poll_elapsed_at_start_ms, elapsed);
+                    let _ = self
                         .store
                         .set_running(task_id, current_state, binding.clone())
-                        .await?
-                    {
-                        self.remove_active(task_id);
-                        return self.current_receipt(task_id).await;
-                    }
-                    if let Err(error) = self
-                        .tasks
-                        .report_state(
-                            task_id,
-                            ExecutionState::from(state),
-                            json_state("provider_progress", progress, record.trace_id.as_deref()),
-                        )
-                        .await
-                    {
-                        if !error.retriable {
+                        .await?;
+                    return self.current_receipt(task_id).await;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    continue;
+                }
+                let polled = tokio::time::timeout_at(
+                    deadline,
+                    self.providers.poll_native(&binding, cancellation.clone()),
+                )
+                .await;
+                let Ok(polled) = polled else {
+                    continue;
+                };
+                if polled.is_ok() {
+                    retry_delay = Duration::from_millis(100);
+                }
+                match polled {
+                    Ok(NativeTaskPoll::Rebound(handle, resume)) => {
+                        if let Err(error) = resume.validate() {
                             return self.finish_failure(task_id, error).await;
                         }
-                        log::warn!(
-                            "native task progress delivery deferred: task_id={} error={}",
-                            task_id,
-                            error
-                        );
+                        binding.remote_task_id = Some(handle.remote_task_id.clone());
+                        binding.result_artifacts = handle.result_artifacts.clone();
+                        binding.cancel_supported = handle.cancel_supported;
+                        binding.resume = Some(resume);
+                        let state = ExecutionState::from(handle.state);
+                        let persist = async {
+                            let mut delay = Duration::from_millis(100);
+                            loop {
+                                match self
+                                    .store
+                                    .set_running(task_id, state, binding.clone())
+                                    .await
+                                {
+                                    Err(error) if error.retriable => {
+                                        tokio::time::sleep(delay).await;
+                                        delay = (delay * 2).min(Duration::from_secs(3));
+                                    }
+                                    result => break result,
+                                }
+                            }
+                        };
+                        let persisted = tokio::select! {
+                            biased;
+                            _ = cancellation.cancelled() => {
+                                if binding.cancel_supported {
+                                    let _ = self.providers.cancel_native(&binding).await;
+                                }
+                                self.providers.release_native_inputs(&binding, true).await;
+                                return self.current_receipt(task_id).await;
+                            }
+                            result = tokio::time::timeout_at(deadline, persist) => {
+                                match result {
+                                    Ok(persisted) => persisted?,
+                                    Err(_) => {
+                                        self.providers.release_native_inputs(&binding, true).await;
+                                        continue 'poll;
+                                    }
+                                }
+                            }
+                        };
+                        if !persisted {
+                            return self.current_receipt(task_id).await;
+                        }
+                        current_state = state;
+                        if let Err(error) = self
+                            .tasks
+                            .report_state(
+                                task_id,
+                                state,
+                                json_state(
+                                    "provider_task_rebound_after_url_fallback",
+                                    None,
+                                    record.trace_id.as_deref(),
+                                ),
+                            )
+                            .await
+                        {
+                            if !error.retriable {
+                                return self.finish_failure(task_id, error).await;
+                            }
+                            log::warn!(
+                                "native task progress delivery deferred: task_id={} error={}",
+                                task_id,
+                                error
+                            );
+                        }
+                        next_poll_after = Some(handle.poll_after.unwrap_or(Duration::from_secs(3)));
                     }
-                    next_poll_after = Some(retry_after.unwrap_or(Duration::from_secs(3)));
-                }
-                Ok(NativeTaskPoll::Complete(output)) => {
-                    return self
-                        .finish_success(task_id, &record.scope, binding, output)
-                        .await;
-                }
-                Ok(NativeTaskPoll::Failed(error)) => {
-                    self.settle(binding.quota_attempt_id.as_deref(), AttemptSettlement::Unknown)
-                        .await;
-                    return self.finish_failure(task_id, error.into()).await;
-                }
-                Err(error) => {
-                    self.settle(binding.quota_attempt_id.as_deref(), AttemptSettlement::Unknown)
-                        .await;
-                    return self.finish_failure(task_id, error.into_aicc_error()).await;
+                    Ok(NativeTaskPoll::Pending(state, progress, retry_after)) => {
+                        if state.is_terminal() {
+                            self.settle(binding.charge.as_ref(), AttemptSettlement::Unknown)
+                                .await;
+                            let error = aicc_error(
+                                AiccErrorCode::ProviderError,
+                                "terminal Provider task state did not include a final result",
+                                false,
+                            );
+                            return self.finish_failure(task_id, error).await;
+                        }
+                        current_state = ExecutionState::from(state);
+                        let resume = binding
+                            .resume
+                            .as_mut()
+                            .expect("validated native task resume descriptor");
+                        resume.record_active_poll_session(
+                            active_poll_elapsed_at_start_ms,
+                            active_poll_started.elapsed(),
+                        );
+                        if !self
+                            .store
+                            .set_running(task_id, current_state, binding.clone())
+                            .await?
+                        {
+                            return self.current_receipt(task_id).await;
+                        }
+                        if let Err(error) = self
+                            .tasks
+                            .report_state(
+                                task_id,
+                                ExecutionState::from(state),
+                                json_state("provider_progress", progress, record.trace_id.as_deref()),
+                            )
+                            .await
+                        {
+                            if !error.retriable {
+                                return self.finish_failure(task_id, error).await;
+                            }
+                            log::warn!(
+                                "native task progress delivery deferred: task_id={} error={}",
+                                task_id,
+                                error
+                            );
+                        }
+                        next_poll_after = Some(retry_after.unwrap_or(Duration::from_secs(3)));
+                    }
+                    Ok(NativeTaskPoll::Complete(output)) => {
+                        return self
+                            .finish_success(task_id, &record.scope, binding, output)
+                            .await;
+                    }
+                    Ok(NativeTaskPoll::Failed(error)) => {
+                        self.settle(binding.charge.as_ref(), AttemptSettlement::Unknown)
+                            .await;
+                        let error = provider_failure(error, &binding.provider_instance_name);
+                        return self.finish_failure(task_id, error).await;
+                    }
+                    Err(error) => {
+                        let materialization_error =
+                            matches!(error, NativeTaskResumeError::ResultMaterialization(_));
+                        let error = error.into_aicc_error();
+                        if materialization_error && error.retriable {
+                            log::warn!(
+                                "native task result materialization deferred: task_id={} error={}",
+                                task_id,
+                                error
+                            );
+                            next_poll_after = Some(retry_delay);
+                            retry_delay = (retry_delay * 2).min(Duration::from_secs(3));
+                            continue;
+                        }
+                        self.settle(binding.charge.as_ref(), AttemptSettlement::Unknown)
+                            .await;
+                        return self.finish_failure(task_id, error).await;
+                    }
                 }
             }
         }
+        .await;
+        if result.as_ref().err().is_none_or(|error| !error.retriable) {
+            self.remove_active(task_id);
+        }
+        result
     }
 
     pub(crate) async fn recover(&self) -> Result<Vec<ExecutionReceipt>, AiccError> {
-        let RecoverableExecutions { records, retired } = self.store.recoverable().await?;
-        for retired in retired {
-            // An upstream task an earlier build submitted keeps running at
-            // the Provider; its result is not collected, so the reservation
-            // settles as unknown rather than as a charge or a refund.
-            self.settle(
-                retired.quota_attempt_id.as_deref(),
-                AttemptSettlement::Unknown,
-            )
-            .await;
-            if let Err(error) = self.tasks.fail_task(&retired.task_id, &retired.error).await {
-                log::warn!(
-                    "AICC task recovery: cannot report retired task {}: {error}",
-                    retired.task_id
-                );
-            }
-        }
+        let records = self.store.recoverable().await?;
         let task_ids: Vec<String> = records
             .iter()
             .map(|record| record.task_id.clone())
@@ -2023,6 +2478,19 @@ impl ExecutionEngine {
             }
         }
         Ok(receipts)
+    }
+
+    /// The record of a task, if it is `tenant_id`'s.
+    pub(crate) async fn task_record(
+        &self,
+        tenant_id: &str,
+        task_id: &str,
+    ) -> Result<Option<ExecutionRecord>, AiccError> {
+        Ok(self
+            .store
+            .get_task(task_id)
+            .await?
+            .filter(|record| record.scope.tenant_id == tenant_id))
     }
 
     pub(crate) async fn cancel(&self, tenant_id: &str, task_id: &str) -> Result<bool, AiccError> {
@@ -2063,7 +2531,7 @@ impl ExecutionEngine {
                 record
                     .binding
                     .as_ref()
-                    .and_then(|binding| binding.quota_attempt_id.as_deref()),
+                    .and_then(|binding| binding.charge.as_ref()),
                 AttemptSettlement::Unknown,
             )
             .await;
@@ -2103,17 +2571,20 @@ impl ExecutionEngine {
         };
         let accepted = match self.providers.cancel_native(binding).await {
             Ok(accepted) => accepted,
-            Err(NativeTaskResumeError::CredentialUnavailable) => {
-                let error = NativeTaskResumeError::CredentialUnavailable.into_aicc_error();
+            Err(
+                NativeTaskResumeError::Protocol(_)
+                | NativeTaskResumeError::ResultMaterialization(_),
+            ) => return Ok(false),
+            Err(error) => {
+                let error = error.into_aicc_error();
                 self.finish_failure(task_id, error.clone()).await?;
                 return Err(error);
             }
-            Err(NativeTaskResumeError::Protocol(_)) => return Ok(false),
         };
         if !accepted || !self.store.try_cancel(task_id).await? {
             return Ok(false);
         }
-        self.settle(binding.quota_attempt_id.as_deref(), AttemptSettlement::Unknown)
+        self.settle(binding.charge.as_ref(), AttemptSettlement::Unknown)
             .await;
         self.log_llm_terminal(task_id, false).await;
         self.tasks
@@ -2144,7 +2615,7 @@ impl ExecutionEngine {
         loop {
             let event = tokio::select! {
                 _ = cancellation.cancelled() => {
-                    self.settle(binding.quota_attempt_id.as_deref(), AttemptSettlement::Unknown)
+                    self.settle(binding.charge.as_ref(), AttemptSettlement::Unknown)
                         .await;
                     self.remove_active(task_id);
                     return self.current_receipt(task_id).await;
@@ -2177,13 +2648,14 @@ impl ExecutionEngine {
                     return self.finish_success(task_id, scope, binding, output).await;
                 }
                 Err(error) => {
-                    self.settle(binding.quota_attempt_id.as_deref(), AttemptSettlement::Unknown)
+                    self.settle(binding.charge.as_ref(), AttemptSettlement::Unknown)
                         .await;
-                    return self.finish_failure(task_id, error.into()).await;
+                    let error = provider_failure(error, &binding.provider_instance_name);
+                    return self.finish_failure(task_id, error).await;
                 }
             }
         }
-        self.settle(binding.quota_attempt_id.as_deref(), AttemptSettlement::Unknown)
+        self.settle(binding.charge.as_ref(), AttemptSettlement::Unknown)
             .await;
         self.finish_failure(
             task_id,
@@ -2201,26 +2673,32 @@ impl ExecutionEngine {
         task_id: &str,
         scope: &IdempotencyScope,
         binding: PinnedProviderTask,
-        output: ProtocolOutput,
+        mut output: ProtocolOutput,
     ) -> Result<ExecutionReceipt, AiccError> {
         self.providers.release_native_inputs(&binding, false).await;
-        self.settle(
-            binding.quota_attempt_id.as_deref(),
-            match &output.usage {
-                Some(usage) => AttemptSettlement::Usage(usage.clone(), binding.api_type),
-                None => AttemptSettlement::Unknown,
-            },
-        )
-        .await;
-        if let Err(error) = output.validate_canonical_type(binding.api_type) {
-            return self.finish_failure(task_id, error.into()).await;
-        }
-        let finance_snapshot = match self
+        binding.fill_measured_usage(&mut output);
+        let finance_snapshot = self
             .providers
             .completion_cost(&binding, &output)
             .map(validate_completion_cost)
-            .transpose()
-        {
+            .transpose();
+        let charged = self
+            .settle(
+                binding.charge.as_ref(),
+                match &output.usage {
+                    Some(usage) => AttemptSettlement::Usage(
+                        usage.clone(),
+                        binding.api_type,
+                        finance_snapshot.as_ref().ok().cloned().flatten(),
+                    ),
+                    None => AttemptSettlement::Unknown,
+                },
+            )
+            .await;
+        if let Err(error) = output.validate_canonical_type(binding.api_type) {
+            return self.finish_failure(task_id, error.into()).await;
+        }
+        let finance_snapshot = match finance_snapshot {
             Ok(cost) => cost,
             Err(error) => return self.finish_failure(task_id, error).await,
         };
@@ -2230,11 +2708,25 @@ impl ExecutionEngine {
         };
         output.usage.cost = finance_snapshot.clone();
         output.cost = finance_snapshot.clone();
-        if let Err(error) = check_result_payload(&output) {
+        if let Err(error) = check_result_payload(&output, binding.api_type == ApiType::Llm) {
             return self.finish_failure(task_id, error).await;
         }
         if let Err(error) = self
-            .record_usage_completion(task_id, scope, &binding, &output.usage, finance_snapshot)
+            .record_usage_completion(
+                task_id,
+                scope,
+                &binding,
+                &output.usage,
+                finance_snapshot,
+                (
+                    charged,
+                    binding
+                        .charge
+                        .as_ref()
+                        .map(|charge| charge.subjects.clone())
+                        .unwrap_or_default(),
+                ),
+            )
             .await
         {
             return self.finish_failure(task_id, error).await;
@@ -2259,10 +2751,11 @@ impl ExecutionEngine {
         binding: &PinnedProviderTask,
         error: AiccError,
         usage: AiUsage,
+        credit: (Option<SettledCharge>, Vec<String>),
     ) -> Result<ExecutionReceipt, AiccError> {
         let finance_snapshot = binding.completion_cost(&usage);
         if let Err(error) = self
-            .record_usage_completion(task_id, scope, binding, &usage, finance_snapshot)
+            .record_usage_completion(task_id, scope, binding, &usage, finance_snapshot, credit)
             .await
         {
             return self.finish_failure(task_id, error).await;
@@ -2278,6 +2771,7 @@ impl ExecutionEngine {
         binding: &PinnedProviderTask,
         usage: &AiUsage,
         finance_snapshot: Option<AiCost>,
+        (credit, subjects): (Option<SettledCharge>, Vec<String>),
     ) -> Result<(), AiccError> {
         let record = self.store.get_task(task_id).await?.ok_or_else(|| {
             aicc_error(
@@ -2307,10 +2801,16 @@ impl ExecutionEngine {
                 provider_instance_name: binding.provider_instance_name.clone(),
                 provider_model: binding.exact_model.clone(),
                 usage: usage.clone(),
+                pricing_origin: finance_snapshot
+                    .as_ref()
+                    .and_then(|_| binding.cost_origin(usage)),
                 finance_snapshot,
                 operator_id,
                 attribution: record.attribution,
+                credit,
+                subjects,
                 completed_at_ms,
+                fallback_from: binding.fallback_from.clone(),
             })
             .await
     }
@@ -2320,11 +2820,13 @@ impl ExecutionEngine {
         task_id: &str,
         output: ExecutionOutput,
     ) -> Result<ExecutionReceipt, AiccError> {
-        if let Err(error) = check_result_payload(&output) {
+        if let Err(error) = check_result_payload(&output, false) {
             return self.finish_failure(task_id, error).await;
         }
         if let Err(error) = self.tasks.commit_result(task_id, &output).await {
-            self.remove_active(task_id);
+            if !error.retriable {
+                self.remove_active(task_id);
+            }
             return Err(error);
         }
         if self.store.try_complete(task_id, output.clone()).await? {
@@ -2502,7 +3004,7 @@ impl From<ProtocolErrorKind> for ExecutionState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::call::{LoweringRevisions, PricingSource, ResolvedPricing};
     use crate::catalog::Pricing;
@@ -2572,6 +3074,9 @@ mod tests {
     struct MemoryStore {
         scopes: Mutex<BTreeMap<IdempotencyScope, ExecutionRecord>>,
         tasks: Mutex<BTreeMap<String, IdempotencyScope>>,
+        set_running_error: Mutex<Option<AiccError>>,
+        persistent_running_error: Mutex<Option<AiccError>>,
+        fail_error: Mutex<Option<AiccError>>,
     }
 
     #[async_trait]
@@ -2607,6 +3112,12 @@ mod tests {
             state: ExecutionState,
             binding: PinnedProviderTask,
         ) -> Result<bool, AiccError> {
+            if let Some(error) = self.persistent_running_error.lock().unwrap().clone() {
+                return Err(error);
+            }
+            if let Some(error) = self.set_running_error.lock().unwrap().take() {
+                return Err(error);
+            }
             self.mutate(task_id, |record| {
                 if record.state.is_terminal() {
                     return false;
@@ -2647,6 +3158,9 @@ mod tests {
         }
 
         async fn try_fail(&self, task_id: &str, error: AiccError) -> Result<bool, AiccError> {
+            if let Some(error) = self.fail_error.lock().unwrap().take() {
+                return Err(error);
+            }
             self.mutate(task_id, |record| {
                 if record.state.is_terminal() {
                     return false;
@@ -2676,18 +3190,15 @@ mod tests {
             })
         }
 
-        async fn recoverable(&self) -> Result<RecoverableExecutions, AiccError> {
-            Ok(RecoverableExecutions {
-                records: self
-                    .scopes
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .filter(|record| !record.state.is_terminal())
-                    .cloned()
-                    .collect(),
-                retired: Vec::new(),
-            })
+        async fn recoverable(&self) -> Result<Vec<ExecutionRecord>, AiccError> {
+            Ok(self
+                .scopes
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|record| !record.state.is_terminal())
+                .cloned()
+                .collect())
         }
 
         async fn find(
@@ -2847,6 +3358,9 @@ mod tests {
         plans: Mutex<VecDeque<StartPlan>>,
         polls: Mutex<VecDeque<NativeTaskPoll>>,
         poll_error: Mutex<Option<NativeTaskResumeError>>,
+        poll_errors: Mutex<VecDeque<NativeTaskResumeError>>,
+        polled_ids: Mutex<Vec<Option<String>>>,
+        cancelled_ids: Mutex<Vec<Option<String>>>,
         cancel_result: Mutex<bool>,
         cancel_error: Mutex<Option<NativeTaskResumeError>>,
         completion_cost: Mutex<Option<AiCost>>,
@@ -2880,9 +3394,16 @@ mod tests {
 
         async fn poll_native(
             &self,
-            _binding: &PinnedProviderTask,
+            binding: &PinnedProviderTask,
             _cancellation: Cancellation,
         ) -> Result<NativeTaskPoll, NativeTaskResumeError> {
+            self.polled_ids
+                .lock()
+                .unwrap()
+                .push(binding.remote_task_id.clone());
+            if let Some(error) = self.poll_errors.lock().unwrap().pop_front() {
+                return Err(error);
+            }
             if let Some(error) = self.poll_error.lock().unwrap().clone() {
                 return Err(error);
             }
@@ -2891,8 +3412,12 @@ mod tests {
 
         async fn cancel_native(
             &self,
-            _binding: &PinnedProviderTask,
+            binding: &PinnedProviderTask,
         ) -> Result<bool, NativeTaskResumeError> {
+            self.cancelled_ids
+                .lock()
+                .unwrap()
+                .push(binding.remote_task_id.clone());
             if let Some(error) = self.cancel_error.lock().unwrap().clone() {
                 return Err(error);
             }
@@ -2977,11 +3502,12 @@ mod tests {
         );
     }
 
-    fn call(instance: &str) -> ResolvedProviderCall {
+    pub(crate) fn call(instance: &str) -> ResolvedProviderCall {
         let request = LlmChatInvokeRequest::new(format!("model@{instance}"), Vec::new());
         ResolvedProviderCall {
+            fallback_from: None,
             reported_cost_currency: None,
-            model_max_output_tokens: None,
+            pricing_context: Default::default(),
             exact_model: format!("model@{instance}"),
             provider_model_id: "model".into(),
             provider_instance_name: instance.into(),
@@ -2999,6 +3525,7 @@ mod tests {
                 resolved_parameters: BTreeMap::new(),
             },
             context: CodecContext {
+                state_namespace: None,
                 base_url: "https://fake.invalid".into(),
                 state_coordinate: buckyos_api::ProviderStateCoordinate {
                     provider_profile_id: "fake".into(),
@@ -3025,6 +3552,8 @@ mod tests {
             credential_header_name: None,
             resource_requirements: Vec::new(),
             resource_leases: Vec::new(),
+            enabled_capabilities: Vec::new(),
+            input_limits: BTreeMap::new(),
             resource_access_context: Some(
                 ResourceAccessContext::new("tenant-1", "user-1", "request-1").unwrap(),
             ),
@@ -3033,11 +3562,12 @@ mod tests {
                 pricing: None,
                 matched_amount: None,
                 estimated_cost: None,
+                basis: None,
             },
             revisions: LoweringRevisions {
                 catalog_target_seq: 1,
-                model_driver_revision_seq: 1,
-                provider_rules_revision_seq: Some(1),
+                model_driver_iat: Some(1),
+                provider_rules_iat: Some(1),
                 inventory_revision: "inv-1".into(),
             },
         }
@@ -3066,6 +3596,8 @@ mod tests {
             cache_input_token: None,
             unit: None,
             amount: None,
+            video_input_token: None,
+            video_output_token: None,
         }
     }
 
@@ -3136,6 +3668,8 @@ mod tests {
             tiers: None,
             time_windows: Vec::new(),
             addons: Vec::new(),
+            video_input_token: None,
+            video_output_token: None,
         };
         let window = time_window("09:00", "12:00", None, Some(9e-6), None);
         let merged = apply_time_window(&base, Some(&window));
@@ -3170,6 +3704,8 @@ mod tests {
             tiers: None,
             time_windows: vec![time_window("09:00", "12:00", None, Some(9e-6), None)],
             addons: Vec::new(),
+            video_input_token: None,
+            video_output_token: None,
         };
         let unchanged = apply_time_window(&base, None);
         assert_eq!(unchanged.input_token, Some(1e-6));
@@ -3183,7 +3719,7 @@ mod tests {
     ) -> ResolvedProviderCall {
         let mut call = call(instance);
         call.pricing = ResolvedPricing {
-            source: PricingSource::ProviderRules,
+            source: PricingSource::ProviderBasis,
             pricing: Some(Pricing {
                 source_url: None,
                 verified_at: None,
@@ -3206,9 +3742,12 @@ mod tests {
 
                 time_windows: Vec::new(),
                 addons: Vec::new(),
+                video_input_token: None,
+                video_output_token: None,
             }),
             matched_amount: None,
             estimated_cost: Some(buckyos_api::Money::new(777.0, "USD")),
+            basis: None,
         };
         call
     }
@@ -3216,7 +3755,7 @@ mod tests {
     fn unit_priced_call(instance: &str, amount: f64) -> ResolvedProviderCall {
         let mut call = call(instance);
         call.pricing = ResolvedPricing {
-            source: PricingSource::ProviderRules,
+            source: PricingSource::ProviderBasis,
             pricing: Some(Pricing {
                 source_url: None,
                 verified_at: None,
@@ -3239,9 +3778,12 @@ mod tests {
 
                 time_windows: Vec::new(),
                 addons: Vec::new(),
+                video_input_token: None,
+                video_output_token: None,
             }),
             matched_amount: None,
             estimated_cost: None,
+            basis: None,
         };
         call
     }
@@ -3250,23 +3792,7 @@ mod tests {
         AiUsage {
             input_tokens: Some(input_tokens),
             output_tokens: Some(output_tokens),
-            total_tokens: None,
-            cache_read_input_tokens: None,
-            cache_write_input_tokens: None,
-            cache_write_1h_input_tokens: None,
-            reasoning_tokens: None,
-            image_units: None,
-            audio_seconds: None,
-            video_seconds: None,
-            reference_images: None,
-            request_units: None,
-            characters: None,
-            audio_input_tokens: None,
-            image_input_tokens: None,
-            audio_output_tokens: None,
-            image_output_tokens: None,
-            reported_cost: None,
-            cost: None,
+            ..Default::default()
         }
     }
 
@@ -3288,6 +3814,8 @@ mod tests {
                     cache_input_token: None,
                     amount: None,
                     unit: None,
+                    video_input_token: None,
+                    video_output_token: None,
                 },
                 PricingTierStep {
                     cache_write_input_token: None,
@@ -3302,6 +3830,8 @@ mod tests {
                     cache_input_token: None,
                     amount: None,
                     unit: None,
+                    video_input_token: None,
+                    video_output_token: None,
                 },
             ],
         }
@@ -3343,6 +3873,9 @@ mod tests {
                 cache_input_token: None,
                 output_token: Some(24e-6),
                 tiers: Some(input_tiers(TierMode::Volume)),
+                addons: Vec::new(),
+                video_input_token: None,
+                video_output_token: None,
             },
         };
         let below = pricing.completion_cost(&token_usage(1_000, 1_000)).unwrap();
@@ -3369,6 +3902,9 @@ mod tests {
                 cache_input_token: None,
                 output_token: Some(24e-6),
                 tiers: Some(input_tiers(TierMode::Graduated)),
+                addons: Vec::new(),
+                video_input_token: None,
+                video_output_token: None,
             },
         };
         let cost = pricing.completion_cost(&token_usage(40_000, 0)).unwrap();
@@ -3391,6 +3927,9 @@ mod tests {
                 cache_input_token: None,
                 output_token: Some(24e-6),
                 tiers: Some(input_tiers(TierMode::Volume)),
+                addons: Vec::new(),
+                video_input_token: None,
+                video_output_token: None,
             },
         };
         let boundary = 32 * 1024;
@@ -3425,6 +3964,7 @@ mod tests {
         assert!(!with_usage.retry_same_model);
     }
 
+    #[test]
     fn pinned_pricing_uses_cached_input_rate_and_provider_reported_cost_wins() {
         let pricing = PinnedPricingSnapshot {
             currency: "USD".into(),
@@ -3439,6 +3979,9 @@ mod tests {
                 cache_input_token: Some(0.001),
                 output_token: Some(0.02),
                 tiers: None,
+                addons: Vec::new(),
+                video_input_token: None,
+                video_output_token: None,
             },
         };
         let usage = AiUsage {
@@ -3475,6 +4018,7 @@ mod tests {
             user_id: "user-1".into(),
             caller_app_id: Some("app-1".into()),
             attribution: None,
+            principal: None,
             trace_id: Some("trace-1".into()),
             request_model: "smart-chat".into(),
             idempotency_key: "idem-1".into(),
@@ -3482,11 +4026,192 @@ mod tests {
             parent_task_id: None,
             runtime_generation: 7,
             primary,
-            failover: Vec::new(),
-            runtime_failover: false,
+            fallback: None,
             now_ms: 1_000,
             idempotency_window_ms: None,
         }
+    }
+
+    /// A usecase policy that hands out one prepared backup call.
+    struct FixedFallback {
+        call: Mutex<Option<ResolvedProviderCall>>,
+        reasons: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl UnavailableFallback for FixedFallback {
+        async fn backup(
+            &self,
+            failed: &ResolvedProviderCall,
+            reason: &str,
+        ) -> Result<Option<ResolvedProviderCall>, AiccError> {
+            self.reasons
+                .lock()
+                .unwrap()
+                .push(format!("{}:{reason}", failed.exact_model));
+            Ok(self.call.lock().unwrap().take().map(|mut call| {
+                call.fallback_from = Some(failed.exact_model.clone());
+                call
+            }))
+        }
+    }
+
+    fn fallback_to(call: ResolvedProviderCall) -> Option<Arc<dyn UnavailableFallback>> {
+        Some(Arc::new(FixedFallback {
+            call: Mutex::new(Some(call)),
+            reasons: Mutex::new(Vec::new()),
+        }))
+    }
+
+    #[test]
+    fn narration_for_a_personal_voice_is_not_stored_in_the_task() {
+        let body = json!({
+            "exact_model": "qwen3-tts@local",
+            "text": "ろうそくを吹き消すと、みんなが拍手しました。",
+            "voice": {"voice_ref": "vref_0123456789abcdef0123456789abcdef", "language": "ja-JP"}
+        });
+        let fingerprint = canonical_body_fingerprint(&body).unwrap();
+        let TaskRequestView::Summary(summary) = task_request_view(body.clone(), &fingerprint) else {
+            panic!("a personal-voice request is summarized");
+        };
+        let stored = summary.to_string();
+        assert!(!stored.contains("ろうそく"), "{stored}");
+        assert_eq!(summary["params"]["text"], json!("<22 characters withheld>"));
+        assert_eq!(summary["fingerprint"], json!(fingerprint));
+        // Deterministic, so the TaskMgr replay digest still matches.
+        assert_eq!(
+            task_request_view(body.clone(), &fingerprint),
+            TaskRequestView::Summary(summary)
+        );
+        let preset = json!({"exact_model": "tts@cloud", "text": "hello", "voice": {"language": "en"}});
+        let fingerprint = canonical_body_fingerprint(&preset).unwrap();
+        assert_eq!(
+            task_request_view(preset.clone(), &fingerprint),
+            TaskRequestView::Inline(preset)
+        );
+    }
+
+    fn large_canonical_body(exact_model: &str) -> Value {
+        json!({
+            "exact_model": exact_model,
+            "idempotency_key": "idem-large",
+            "max_output_tokens": 4096,
+            "stream": false,
+            "response_format": {"type": "json_schema", "schema": {"type": "object"}},
+            "stop": ["<<end>>"],
+            "messages": [
+                {"role": "system", "content": [{"type": "text", "text": "be brief"}]},
+                {"role": "user", "content": [{"type": "text", "text": "x".repeat(600 * 1024)}]},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "y".repeat(600 * 1024)},
+                    {
+                        "type": "provider_state",
+                        "source": {
+                            "provider_profile_id": "openai",
+                            "adapter_type": "openai-responses",
+                            "origin_provider": "openai",
+                            "origin_model": "m",
+                        },
+                        "provider": "openai",
+                        "value": {"blob": "z".repeat(64 * 1024)},
+                    },
+                ]},
+                {"role": "user", "content": [{"type": "text", "text": "done?"}]},
+            ],
+            "tools": [
+                {"name": "read_file", "description": "r", "input_schema": {"type": "object"}},
+                {"type": "function", "function": {"name": "write_file", "parameters": {}}},
+            ],
+        })
+    }
+
+    #[test]
+    fn task_request_view_keeps_small_requests_verbatim() {
+        let body = json!({"exact_model": "m@p", "messages": [{"role": "user", "content": "hi"}]});
+        let fingerprint = canonical_body_fingerprint(&body).unwrap();
+        assert_eq!(
+            task_request_view(body.clone(), &fingerprint),
+            TaskRequestView::Inline(body)
+        );
+    }
+
+    #[test]
+    fn task_request_view_summarizes_large_requests_deterministically() {
+        let body = large_canonical_body("m@p");
+        let bytes = serde_json::to_vec(&body).unwrap().len();
+        assert!(bytes > super::MAX_TASK_REQUEST_INLINE_BYTES);
+        let fingerprint = canonical_body_fingerprint(&body).unwrap();
+        let TaskRequestView::Summary(summary) = task_request_view(body.clone(), &fingerprint)
+        else {
+            panic!("large request must be summarized");
+        };
+        assert_eq!(summary["bytes"], bytes);
+        assert_eq!(summary["fingerprint"], fingerprint);
+        assert_eq!(summary["messages"]["count"], 4);
+        assert_eq!(summary["messages"]["by_role"]["user"], 2);
+        assert_eq!(summary["messages"]["by_role"]["assistant"], 1);
+        assert_eq!(summary["messages"]["by_role"]["system"], 1);
+        assert_eq!(summary["tools"], json!(["read_file", "write_file"]));
+        assert_eq!(summary["params"]["exact_model"], "m@p");
+        assert_eq!(summary["params"]["max_output_tokens"], 4096);
+        assert_eq!(summary["params"]["stream"], false);
+        assert_eq!(summary["params"]["response_format"], "<object with 2 keys>");
+        assert_eq!(summary["params"]["stop"], "<array of 1>");
+        assert!(summary["params"].get("messages").is_none());
+        let provider_state = &body["messages"][2]["content"][1];
+        assert_eq!(
+            summary["provider_state_bytes"],
+            serde_json::to_vec(provider_state).unwrap().len()
+        );
+        let serialized = serde_json::to_string(&summary).unwrap();
+        assert!(!serialized.contains("xxxxxxxx"));
+        assert!(!serialized.contains("zzzzzzzz"));
+        assert!(serialized.len() < 4 * 1024, "summary is {} bytes", serialized.len());
+        // Same request → identical summary, so TaskMgr's idempotent replay
+        // (`input_digest`) agrees with the engine's `body_fingerprint`.
+        assert_eq!(
+            task_request_view(body.clone(), &fingerprint),
+            task_request_view(body, &fingerprint)
+        );
+    }
+
+    #[test]
+    fn task_request_summary_counts_no_provider_state_as_zero() {
+        let mut body = large_canonical_body("m@p");
+        body["messages"][2]["content"].as_array_mut().unwrap().pop();
+        let fingerprint = canonical_body_fingerprint(&body).unwrap();
+        let TaskRequestView::Summary(summary) = task_request_view(body, &fingerprint) else {
+            panic!("large request must be summarized");
+        };
+        assert_eq!(summary["provider_state_bytes"], 0);
+    }
+
+    #[tokio::test]
+    async fn execute_hands_the_body_fingerprint_to_the_task_spec() {
+        let providers = Arc::new(FakeProviders::default());
+        providers
+            .plans
+            .lock()
+            .unwrap()
+            .push_back(StartPlan::Success(ProviderExecution::Immediate(output("ok"))));
+        let (engine, _, tasks, _) = make_engine(providers);
+        let mut req = request(call("primary"));
+        req.idempotency_key = "idem-large".into();
+        req.canonical_body = large_canonical_body(&req.primary.exact_model);
+        assert!(
+            serde_json::to_vec(&req.canonical_body).unwrap().len()
+                > buckyos_http_server::DEFAULT_MAX_RPC_BODY_SIZE
+        );
+        let expected = canonical_body_fingerprint(&req.canonical_body).unwrap();
+        let receipt = engine.execute(req).await.unwrap();
+        assert_eq!(receipt.state, ExecutionState::Succeeded);
+        let specs = tasks.specs.lock().unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].body_fingerprint, expected);
+        assert!(matches!(
+            task_request_view(specs[0].input.clone(), &specs[0].body_fingerprint),
+            TaskRequestView::Summary(_)
+        ));
     }
 
     fn make_engine(
@@ -3576,6 +4301,7 @@ mod tests {
             assert_eq!(input["tenant_id"], "tenant-1");
             assert_eq!(input["caller_app_id"], "app-1");
             assert_eq!(input["request_model"], "smart-chat");
+            assert!(input["request_bytes"].as_u64().unwrap() > 0);
             assert_eq!(
                 input["request"]["messages"][0]["content"][0]["text"],
                 "hello"
@@ -3629,7 +4355,10 @@ mod tests {
             );
             assert_eq!(events[1].1["task_id"], events[0].1["task_id"]);
             assert_eq!(events[1].1["error"]["code"], "provider_error");
-            assert_eq!(events[1].1["error"]["message"], "provider denied request");
+            assert_eq!(
+                events[1].1["error"]["message"],
+                "provider primary: provider denied request"
+            );
             assert_eq!(
                 events[1].1["provider_instance_name"],
                 if mode == "stream" {
@@ -3743,8 +4472,7 @@ mod tests {
         req.trace_id = Some("llm-log-test-decision".into());
         req.request_model = "decision".into();
         req.canonical_body = req.primary.input.canonical_request.to_params().unwrap();
-        req.failover.push(decision_call("backup"));
-        req.runtime_failover = true;
+        req.fallback = fallback_to(decision_call("backup"));
         let (engine, _, _, usage) = make_engine(providers.clone());
         assert_eq!(
             engine.execute(req).await.unwrap().state,
@@ -3892,7 +4620,7 @@ mod tests {
         let record = store.get_task("task-1").await.unwrap().unwrap();
         assert_eq!(record.state, ExecutionState::Running);
         assert!(record.output.is_some());
-        assert_eq!(store.recoverable().await.unwrap().records.len(), 1);
+        assert_eq!(store.recoverable().await.unwrap().len(), 1);
         assert_eq!(usage.writes.lock().unwrap().len(), 1);
         assert!(tasks.completed.lock().unwrap().is_empty());
 
@@ -3924,11 +4652,12 @@ mod tests {
             error.message,
             "AICC result exceeds the TaskMgr payload limit"
         );
-        assert!(!error.retriable);
+        assert!(error.retriable);
+        let details = error.details.unwrap();
         assert!(
-            error.details.unwrap()["serialized_bytes"].as_u64().unwrap()
-                > MAX_TASK_RESULT_PAYLOAD_BYTES as u64
+            details["serialized_bytes"].as_u64().unwrap() > MAX_TASK_RESULT_PAYLOAD_BYTES as u64
         );
+        assert_eq!(details["output_tokens"], 1);
         assert!(usage.writes.lock().unwrap().is_empty());
         assert!(store
             .get_task("task-1")
@@ -3975,9 +4704,38 @@ mod tests {
         let receipts = engine.recover().await.unwrap();
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0].state, ExecutionState::Failed);
+        assert!(!receipts[0].error.as_ref().unwrap().retriable);
         assert_eq!(tasks.failed.lock().unwrap().len(), 1);
         assert!(engine.recover().await.unwrap().is_empty());
         assert_eq!(tasks.failed.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn video_tokens_and_token_add_ons_are_billed() {
+        let pricing = |extra: serde_json::Value| {
+            let mut value = json!({"currency": "USD", "input_token": 1e-6, "output_token": 2e-6});
+            value.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let pricing: crate::catalog::Pricing = serde_json::from_value(value).unwrap();
+            crate::catalog::validate_pricing("video", &pricing).unwrap();
+            PinnedPricingSnapshot::from_pricing(&pricing, None, std::time::SystemTime::now())
+                .unwrap()
+                .unwrap()
+        };
+        let usage = AiUsage {
+            input_tokens: Some(1000),
+            output_tokens: Some(100),
+            video_input_tokens: Some(600),
+            request_units: Some(1),
+            ..Default::default()
+        };
+        let cost = |snapshot: &PinnedPricingSnapshot| snapshot.completion_cost(&usage).unwrap().amount;
+        // Without a video rate the video tokens stay in the text input.
+        assert!((cost(&pricing(json!({}))) - (1000.0 * 1e-6 + 100.0 * 2e-6)).abs() < 1e-12);
+        let priced = pricing(json!({"video_input_token": 5e-6, "addons": [{"unit": "request", "amount": 0.01}]}));
+        assert!((cost(&priced) - (400.0 * 1e-6 + 600.0 * 5e-6 + 100.0 * 2e-6 + 0.01)).abs() < 1e-12);
+        let mut no_requests = usage.clone();
+        no_requests.request_units = None;
+        assert!(priced.completion_cost(&no_requests).is_none());
     }
 
     #[tokio::test]
@@ -4232,7 +4990,11 @@ mod tests {
         assert_eq!(receipt.state, ExecutionState::Failed);
         let error = receipt.error.unwrap();
         assert_eq!(error.code, AiccErrorCode::ProviderError);
-        assert_eq!(error.message, "stream Provider rejected the request");
+        assert_eq!(
+            error.message,
+            "provider primary: stream Provider rejected the request"
+        );
+        assert_eq!(error.details.unwrap()["provider_instance_name"], "primary");
         assert!(usage.writes.lock().unwrap().is_empty());
         assert_eq!(tasks.failed.lock().unwrap().len(), 1);
     }
@@ -4325,8 +5087,7 @@ mod tests {
         let (engine, _, _, _) = make_engine(providers.clone());
         let mut req = request(call("primary"));
         req.trace_id = Some("llm-log-test-failover".into());
-        req.failover.push(call("backup"));
-        req.runtime_failover = true;
+        req.fallback = fallback_to(call("backup"));
         let receipt = engine.execute(req).await.unwrap();
         assert_eq!(receipt.state, ExecutionState::Succeeded);
         assert_eq!(
@@ -4355,8 +5116,7 @@ mod tests {
         let (engine, _, _, _) = make_engine(providers.clone());
         let mut req = request(call("primary"));
         req.idempotency_key = "idem-2".into();
-        req.failover.push(call("backup"));
-        req.runtime_failover = true;
+        req.fallback = fallback_to(call("backup"));
         assert_eq!(
             engine.execute(req).await.unwrap().state,
             ExecutionState::Succeeded
@@ -4378,25 +5138,50 @@ mod tests {
     impl AdmissionPort for FakeAdmission {
         async fn admit(
             &self,
-            _record: &ExecutionRecord,
+            record: &ExecutionRecord,
             call: &ResolvedProviderCall,
             attempt_id: &str,
-        ) -> Result<Option<String>, AiccError> {
+        ) -> Result<Option<crate::policy::ChargePlan>, AiccError> {
             if self.deny.lock().unwrap().contains(&call.exact_model) {
                 return Err(AiccError::new(
                     AiccErrorCode::QuotaExhausted,
-                    "token quota is exhausted",
+                    "a usage limit is used up",
                 ));
             }
             self.admitted.lock().unwrap().push(attempt_id.to_string());
-            Ok(Some(attempt_id.to_string()))
+            Ok(Some(crate::policy::ChargePlan {
+                attempt_id: attempt_id.to_string(),
+                task_id: record.task_id.clone(),
+                usage_event_id: record.usage_event_id.clone(),
+                user_id: record.user_id.clone(),
+                app_id: record.caller_app_id.clone(),
+                operator_id: None,
+                provider_instance_name: call.provider_instance_name.clone(),
+                exact_model: call.exact_model.clone(),
+                admitted_at_ms: 0,
+                subjects: vec!["type:user".into()],
+                price: crate::policy::PinnedCreditPrice {
+                    kind: crate::policy::pricing::PinnedCreditKind::Free,
+                    provider_coefficient: 0.0,
+                    model_coefficient: 1.0,
+                },
+                counters: Vec::new(),
+                token_metered: true,
+            }))
         }
 
-        async fn settle(&self, attempt_id: &str, settlement: AttemptSettlement) {
+        async fn settle(
+            &self,
+            plan: &crate::policy::ChargePlan,
+            settlement: AttemptSettlement,
+        ) -> Option<SettledCharge> {
+            let charged = matches!(settlement, AttemptSettlement::Usage(..))
+                .then_some((1_500_000, buckyos_api::CreditChargeStatus::Charged));
             self.settled
                 .lock()
                 .unwrap()
-                .push((attempt_id.to_string(), settlement));
+                .push((plan.attempt_id.clone(), settlement));
+            charged
         }
     }
 
@@ -4431,8 +5216,30 @@ mod tests {
         assert_eq!(settled[0], (format!("{task}:0:1"), AttemptSettlement::Released));
         assert!(matches!(
             &settled[1],
-            (id, AttemptSettlement::Usage(usage, ApiType::Llm)) if id == &format!("{task}:0:2") && usage.total_tokens == Some(3)
+            (id, AttemptSettlement::Usage(usage, ApiType::Llm, _)) if id == &format!("{task}:0:2") && usage.total_tokens == Some(3)
         ));
+    }
+
+    #[tokio::test]
+    async fn the_usage_event_carries_the_credit_and_subjects_of_its_charge() {
+        let providers = Arc::new(FakeProviders::default());
+        providers
+            .plans
+            .lock()
+            .unwrap()
+            .push_back(StartPlan::Success(ProviderExecution::Immediate(output("ok"))));
+        let admission = Arc::new(FakeAdmission::default());
+        let (engine, _, _, usage) = make_engine(providers);
+        let engine = engine.with_admission(admission);
+        let receipt = engine.execute(request(call("primary"))).await.unwrap();
+        assert_eq!(receipt.state, ExecutionState::Succeeded);
+        let writes = usage.writes.lock().unwrap();
+        let completion = writes.values().next().unwrap();
+        assert_eq!(
+            completion.credit,
+            Some((1_500_000, buckyos_api::CreditChargeStatus::Charged))
+        );
+        assert_eq!(completion.subjects, ["type:user"]);
     }
 
     #[tokio::test]
@@ -4447,8 +5254,7 @@ mod tests {
         admission.deny.lock().unwrap().push("model@primary".into());
         let engine = engine_with_admission(providers.clone(), admission.clone());
         let mut req = request(call("primary"));
-        req.failover.push(call("backup"));
-        req.runtime_failover = true;
+        req.fallback = fallback_to(call("backup"));
         assert_eq!(
             engine.execute(req).await.unwrap().state,
             ExecutionState::Succeeded
@@ -4459,7 +5265,6 @@ mod tests {
         let engine = engine_with_admission(providers.clone(), admission);
         let mut req = request(call("primary"));
         req.idempotency_key = "idem-locked".into();
-        req.failover.push(call("backup"));
         let receipt = engine.execute(req).await.unwrap();
         assert_eq!(receipt.state, ExecutionState::Failed);
         assert_eq!(receipt.error.unwrap().code, AiccErrorCode::QuotaExhausted);
@@ -4482,8 +5287,7 @@ mod tests {
         let mut backup = call("backup");
         backup.api_type = ApiType::VideoGenerate;
         let mut req = request(primary);
-        req.failover.push(backup);
-        req.runtime_failover = true;
+        req.fallback = fallback_to(backup);
         let receipt = engine.execute(req).await.unwrap();
         assert_eq!(receipt.state, ExecutionState::Failed);
         assert_eq!(receipt.error.unwrap().code, AiccErrorCode::ProviderError);
@@ -4509,8 +5313,7 @@ mod tests {
         backup.api_type = ApiType::VideoGenerate;
         let mut req = request(primary);
         req.idempotency_key = "idem-video-rejected".into();
-        req.failover.push(backup);
-        req.runtime_failover = true;
+        req.fallback = fallback_to(backup);
         assert_eq!(
             engine.execute(req).await.unwrap().state,
             ExecutionState::Succeeded
@@ -4522,7 +5325,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accepted_failures_keep_the_reservation_for_reconciliation() {
+    async fn accepted_failures_are_charged_as_unknown_usage() {
         let providers = Arc::new(FakeProviders::default());
         providers.plans.lock().unwrap().push_back(StartPlan::Failure(
             ProviderStartFailure::after_accept(ProtocolError::new(
@@ -4552,8 +5355,7 @@ mod tests {
         ]);
         let (engine, _, _, _) = make_engine(providers.clone());
         let mut req = request(call("primary"));
-        req.failover.push(call("backup"));
-        req.runtime_failover = true;
+        req.fallback = fallback_to(call("backup"));
 
         assert_eq!(
             engine.execute(req).await.unwrap().state,
@@ -4563,6 +5365,247 @@ mod tests {
             providers.starts.lock().unwrap().as_slice(),
             ["model@primary", "model@backup"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_long_retry_after_or_a_lasting_condition_skips_same_model_retry() {
+        let cases = [
+            ProtocolError::new(ProtocolErrorKind::Transport, "busy")
+                .with_provider_code(Some("resource_busy".to_owned()))
+                .with_http_status(503)
+                .with_retry_after(Some(Duration::from_secs(60))),
+            ProtocolError::new(ProtocolErrorKind::Transport, "does not fit")
+                .with_provider_code(Some("insufficient_memory".to_owned()))
+                .with_http_status(503),
+            ProtocolError::new(ProtocolErrorKind::Transport, "still loading")
+                .with_provider_code(Some("model_load_timeout".to_owned()))
+                .with_http_status(503),
+        ];
+        for (index, error) in cases.into_iter().enumerate() {
+            let providers = Arc::new(FakeProviders::default());
+            providers.plans.lock().unwrap().extend([
+                StartPlan::Failure(ProviderStartFailure::after_accept(error.clone())),
+                StartPlan::Failure(ProviderStartFailure::after_accept(error.clone())),
+                StartPlan::Success(ProviderExecution::Immediate(output("fallback"))),
+            ]);
+            let (engine, _, _, _) = make_engine(providers.clone());
+            let mut req = request(call("primary"));
+            req.idempotency_key = format!("idem-lasting-{index}");
+            let receipt = engine.execute(req).await.unwrap();
+            assert_eq!(receipt.state, ExecutionState::Failed, "{error:?}");
+            assert_eq!(
+                providers.starts.lock().unwrap().as_slice(),
+                ["model@primary"],
+                "{error:?}"
+            );
+
+            providers.starts.lock().unwrap().clear();
+            let fallback = Arc::new(FixedFallback {
+                call: Mutex::new(Some(call("backup"))),
+                reasons: Mutex::new(Vec::new()),
+            });
+            let mut req = request(call("primary"));
+            req.idempotency_key = format!("idem-lasting-fallback-{index}");
+            req.fallback = Some(fallback.clone());
+            assert_eq!(
+                engine.execute(req).await.unwrap().state,
+                ExecutionState::Succeeded,
+                "{error:?}"
+            );
+            assert_eq!(
+                providers.starts.lock().unwrap().as_slice(),
+                ["model@primary", "model@backup"],
+                "{error:?}"
+            );
+            assert_eq!(
+                fallback.reasons.lock().unwrap().as_slice(),
+                ["model@primary:provider_unavailable"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_policy_a_failing_model_is_never_replaced() {
+        // Two Providers could serve the request; with no unavailable policy
+        // the second one receives nothing however often the first fails.
+        let providers = Arc::new(FakeProviders::default());
+        for _ in 0..20 {
+            providers
+                .plans
+                .lock()
+                .unwrap()
+                .push_back(StartPlan::Failure(ProviderStartFailure::before_accept(
+                    ProtocolError::new(ProtocolErrorKind::Transport, "503 upstream")
+                        .with_http_status(503),
+                    true,
+                )));
+        }
+        let (engine, _, _, _) = make_engine(providers.clone());
+        for attempt in 0..10 {
+            let mut req = request(call("primary"));
+            req.idempotency_key = format!("idem-no-policy-{attempt}");
+            let receipt = engine.execute(req).await.unwrap();
+            assert_eq!(receipt.state, ExecutionState::Failed);
+        }
+        let starts = providers.starts.lock().unwrap();
+        assert!(starts.iter().all(|model| model == "model@primary"));
+        assert_eq!(starts.len(), 20, "each request retries the same model once");
+    }
+
+    #[tokio::test]
+    async fn a_provider_failure_names_the_instance_and_keeps_the_http_status() {
+        let providers = Arc::new(FakeProviders::default());
+        providers
+            .plans
+            .lock()
+            .unwrap()
+            .push_back(StartPlan::Failure(ProviderStartFailure::before_accept(
+                ProtocolError::new(
+                    ProtocolErrorKind::Authentication,
+                    "OpenAI HTTP 401 Unauthorized authentication_error: Invalid API Key",
+                )
+                .with_provider_code(Some("401".into()))
+                .with_http_status(401),
+                false,
+            )));
+        let (engine, _, _, _) = make_engine(providers);
+        let receipt = engine.execute(request(call("local"))).await.unwrap();
+        assert_eq!(receipt.state, ExecutionState::Failed);
+        let error = receipt.error.unwrap();
+        assert_eq!(
+            error.message,
+            "provider local: OpenAI HTTP 401 Unauthorized authentication_error: Invalid API Key"
+        );
+        let details = error.details.unwrap();
+        assert_eq!(details["provider_instance_name"], "local");
+        assert_eq!(details["http_status"], 401);
+    }
+
+    #[tokio::test]
+    async fn a_policy_switches_once_and_reports_both_failures() {
+        let providers = Arc::new(FakeProviders::default());
+        for _ in 0..4 {
+            providers
+                .plans
+                .lock()
+                .unwrap()
+                .push_back(StartPlan::Failure(ProviderStartFailure::before_accept(
+                    ProtocolError::new(ProtocolErrorKind::Timeout, "timed out"),
+                    true,
+                )));
+        }
+        let (engine, _, _, _) = make_engine(providers.clone());
+        let fallback = Arc::new(FixedFallback {
+            call: Mutex::new(Some(call("backup"))),
+            reasons: Mutex::new(Vec::new()),
+        });
+        let mut req = request(call("primary"));
+        req.fallback = Some(fallback.clone());
+        let receipt = engine.execute(req).await.unwrap();
+        assert_eq!(receipt.state, ExecutionState::Failed);
+        assert_eq!(
+            providers.starts.lock().unwrap().as_slice(),
+            ["model@primary", "model@primary", "model@backup", "model@backup"]
+        );
+        assert_eq!(
+            fallback.reasons.lock().unwrap().as_slice(),
+            ["model@primary:timeout"],
+            "the policy is asked once per request"
+        );
+        let error = receipt.error.unwrap();
+        assert!(error.message.contains("model@primary failed"), "{}", error.message);
+        assert!(error.message.contains("fallback model@backup failed"), "{}", error.message);
+        let details = error.details.unwrap();
+        assert_eq!(details["fallback"]["from"]["exact_model"], "model@primary");
+        assert_eq!(details["fallback"]["to"]["exact_model"], "model@backup");
+    }
+
+    #[tokio::test]
+    async fn usage_of_a_switched_request_belongs_to_the_backup() {
+        let providers = Arc::new(FakeProviders::default());
+        let refused = || {
+            StartPlan::Failure(ProviderStartFailure::before_accept(
+                ProtocolError::new(ProtocolErrorKind::Transport, "connection refused"),
+                true,
+            ))
+        };
+        providers.plans.lock().unwrap().extend([
+            refused(),
+            refused(),
+            StartPlan::Success(ProviderExecution::Immediate(ProtocolOutput {
+                value: json!({"ok": true}),
+                usage: Some(token_usage(3, 4)),
+                artifacts: Vec::new(),
+            })),
+        ]);
+        let (engine, _, _, usage) = make_engine(providers.clone());
+        let mut req = request(call("primary"));
+        req.fallback = fallback_to(call("backup"));
+        assert_eq!(
+            engine.execute(req).await.unwrap().state,
+            ExecutionState::Succeeded
+        );
+        let writes = usage.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        let completion = writes.values().next().unwrap();
+        assert_eq!(completion.provider_instance_name, "backup");
+        assert_eq!(completion.fallback_from.as_deref(), Some("model@primary"));
+    }
+
+    #[test]
+    fn only_unavailability_lets_a_policy_switch_models() {
+        let failure = |error: ProtocolError, retryable: bool| {
+            ProviderStartFailure::before_accept(error, retryable)
+        };
+        let status = |kind, code: u16| ProtocolError::new(kind, "upstream").with_http_status(code);
+        let cases = [
+            (failure(status(ProtocolErrorKind::Transport, 503), true), Some("provider_unavailable")),
+            (failure(status(ProtocolErrorKind::Transport, 429), true), Some("provider_unavailable")),
+            (failure(ProtocolError::new(ProtocolErrorKind::Transport, "reset"), true), Some("provider_unavailable")),
+            (failure(ProtocolError::new(ProtocolErrorKind::Timeout, "slow"), true), Some("timeout")),
+            (
+                failure(
+                    ProtocolError::new(ProtocolErrorKind::InvalidRequest, "model not found")
+                        .with_http_status(404),
+                    true,
+                ),
+                Some("model_unavailable"),
+            ),
+            (failure(status(ProtocolErrorKind::ProviderRejected, 402), true), Some("upstream_quota_exhausted")),
+            (
+                failure(ProtocolError::new(ProtocolErrorKind::Transport, "insufficient balance"), true),
+                Some("upstream_quota_exhausted"),
+            ),
+            (failure(status(ProtocolErrorKind::InvalidRequest, 400), false), None),
+            (failure(status(ProtocolErrorKind::Authentication, 401), false), None),
+            (failure(status(ProtocolErrorKind::Authentication, 403), false), None),
+            (failure(status(ProtocolErrorKind::Transport, 409), true), None),
+            (failure(ProtocolError::new(ProtocolErrorKind::Cancelled, "cancelled"), true), None),
+            (
+                failure(
+                    ProtocolError::new(ProtocolErrorKind::Transport, "cut off")
+                        .with_usage(Some(token_usage(1, 1))),
+                    true,
+                ),
+                None,
+            ),
+            (
+                ProviderStartFailure::native_submit_unknown(ProtocolError::new(
+                    ProtocolErrorKind::Transport,
+                    "no answer after submit",
+                )),
+                None,
+            ),
+        ];
+        for (failure, expected) in cases {
+            assert_eq!(unavailable_trigger(&failure), expected, "{:?}", failure.error);
+        }
+        let accepted_video = ProviderStartFailure::after_accept(ProtocolError::new(
+            ProtocolErrorKind::Transport,
+            "lost",
+        ))
+        .for_api(ApiType::VideoGenerate);
+        assert_eq!(unavailable_trigger(&accepted_video), None);
     }
 
     #[tokio::test]
@@ -4641,6 +5684,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropped_native_driver_resumes_without_resubmitting() {
+        let providers = Arc::new(FakeProviders::default());
+        let mut handle = NativeTaskHandle::new("remote-driver-drop").unwrap();
+        handle.state = NativeTaskState::Queued;
+        providers
+            .plans
+            .lock()
+            .unwrap()
+            .push_back(StartPlan::Success(ProviderExecution::NativeTask {
+                handle,
+                resume: resume_descriptor(),
+            }));
+        providers
+            .polls
+            .lock()
+            .unwrap()
+            .push_back(NativeTaskPoll::Complete(output("completed")));
+        let (engine, store, tasks, usage) = make_engine(providers.clone());
+        let started = engine.execute(request(call("primary"))).await.unwrap();
+        let task_id = started.task_id.clone();
+        let running = engine.clone();
+        let driver = tokio::spawn(async move {
+            running
+                .drive_native_after(&task_id, Some(Duration::from_secs(60)))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !engine.active.lock().unwrap().contains_key(&started.task_id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        driver.abort();
+        assert!(driver.await.unwrap_err().is_cancelled());
+        assert!(engine.active.lock().unwrap().is_empty());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while store
+                .get_task(&started.task_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+                != ExecutionState::Succeeded
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(providers.starts.lock().unwrap().len(), 1);
+        assert_eq!(tasks.completed.lock().unwrap().len(), 1);
+        assert_eq!(usage.writes.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn native_polling_can_recover_after_a_progress_storage_error() {
+        let providers = Arc::new(FakeProviders::default());
+        let mut handle = NativeTaskHandle::new("remote-storage-recovery").unwrap();
+        handle.state = NativeTaskState::Queued;
+        handle.poll_after = Some(Duration::ZERO);
+        providers
+            .plans
+            .lock()
+            .unwrap()
+            .push_back(StartPlan::Success(ProviderExecution::NativeTask {
+                handle,
+                resume: resume_descriptor(),
+            }));
+        providers.polls.lock().unwrap().extend([
+            NativeTaskPoll::Pending(NativeTaskState::Running, None, Some(Duration::ZERO)),
+            NativeTaskPoll::Pending(NativeTaskState::Running, None, Some(Duration::ZERO)),
+            NativeTaskPoll::Complete(output("completed")),
+        ]);
+        let (engine, store, tasks, usage) = make_engine(providers.clone());
+        let started = engine.execute(request(call("primary"))).await.unwrap();
+        *store.set_running_error.lock().unwrap() = Some(aicc_error(
+            AiccErrorCode::InternalError,
+            "database is locked",
+            true,
+        ));
+        let error = engine.drive_native(&started.task_id).await.unwrap_err();
+        assert_eq!(error.message, "database is locked");
+        assert!(engine.active.lock().unwrap().is_empty());
+        *store.set_running_error.lock().unwrap() = Some(aicc_error(
+            AiccErrorCode::InternalError,
+            "database is still locked",
+            true,
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if store
+                    .get_task(&started.task_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state
+                    == ExecutionState::Succeeded
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(providers.starts.lock().unwrap().len(), 1);
+        assert_eq!(usage.writes.lock().unwrap().len(), 1);
+        assert_eq!(tasks.completed.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn native_polling_survives_transient_taskmgr_progress_failure_without_resubmitting() {
         for retriable in [true, false] {
             let providers = Arc::new(FakeProviders::default());
@@ -4692,6 +5847,279 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_result_registration_error_retries_same_remote_task() {
+        let providers = Arc::new(FakeProviders::default());
+        let handle = NativeTaskHandle::new("remote-artifact-retry").unwrap();
+        providers
+            .plans
+            .lock()
+            .unwrap()
+            .push_back(StartPlan::Success(ProviderExecution::NativeTask {
+                handle,
+                resume: resume_descriptor(),
+            }));
+        for _ in 0..2 {
+            providers.poll_errors.lock().unwrap().push_back(
+                NativeTaskResumeError::ResultMaterialization(ProtocolError::new(
+                    ProtocolErrorKind::Transport,
+                    "inline artifact ownership write failed",
+                )),
+            );
+        }
+        providers
+            .polls
+            .lock()
+            .unwrap()
+            .push_back(NativeTaskPoll::Complete(output("saved")));
+        let (engine, store, tasks, usage) = make_engine(providers.clone());
+        let started = engine.execute(request(call("primary"))).await.unwrap();
+
+        let completed = tokio::time::timeout(
+            Duration::from_secs(2),
+            engine.drive_native(&started.task_id),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(completed.state, ExecutionState::Succeeded);
+        assert_eq!(providers.starts.lock().unwrap().len(), 1);
+        assert_eq!(
+            *providers.polled_ids.lock().unwrap(),
+            vec![Some("remote-artifact-retry".into()); 3]
+        );
+        assert_eq!(tasks.completed.lock().unwrap().len(), 1);
+        assert!(tasks.failed.lock().unwrap().is_empty());
+        assert_eq!(usage.writes.lock().unwrap().len(), 1);
+        assert_eq!(
+            store
+                .get_task(&started.task_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .output
+                .unwrap()
+                .value["text"],
+            "saved"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_result_materialization_retries_respect_deadline() {
+        let providers = Arc::new(FakeProviders::default());
+        let handle = NativeTaskHandle::new("remote-retry-timeout").unwrap();
+        let mut resume = resume_descriptor();
+        resume.max_poll_duration_ms = 50;
+        providers
+            .plans
+            .lock()
+            .unwrap()
+            .push_back(StartPlan::Success(ProviderExecution::NativeTask {
+                handle,
+                resume,
+            }));
+        *providers.poll_error.lock().unwrap() = Some(NativeTaskResumeError::ResultMaterialization(
+            ProtocolError::new(
+                ProtocolErrorKind::Transport,
+                "temporary result storage failure",
+            ),
+        ));
+        let (engine, _, tasks, usage) = make_engine(providers.clone());
+        let started = engine.execute(request(call("primary"))).await.unwrap();
+
+        let completed = tokio::time::timeout(
+            Duration::from_secs(1),
+            engine.drive_native(&started.task_id),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(completed.state, ExecutionState::Failed);
+        assert_eq!(completed.error.unwrap().code, AiccErrorCode::Timeout);
+        assert_eq!(providers.starts.lock().unwrap().len(), 1);
+        assert_eq!(providers.polled_ids.lock().unwrap().len(), 1);
+        assert_eq!(tasks.failed.lock().unwrap().len(), 1);
+        assert!(usage.writes.lock().unwrap().is_empty());
+        assert!(engine.active.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn native_ambiguous_fallback_transport_error_is_not_retried() {
+        let providers = Arc::new(FakeProviders::default());
+        let handle = NativeTaskHandle::new("remote-url").unwrap();
+        let mut resume = resume_descriptor();
+        resume.url_fallback = Some(NativeTaskUrlFallback {
+            method: "image.img2img".into(),
+            canonical_params: json!({"exact_model":"image@test"}),
+            target: NativeTaskUrlFallbackTarget::Bytes,
+        });
+        providers
+            .plans
+            .lock()
+            .unwrap()
+            .push_back(StartPlan::Success(ProviderExecution::NativeTask {
+                handle,
+                resume,
+            }));
+        *providers.poll_error.lock().unwrap() =
+            Some(NativeTaskResumeError::Protocol(ProtocolError::new(
+                ProtocolErrorKind::Transport,
+                "fallback submission response lost",
+            )));
+        let (engine, _, tasks, _) = make_engine(providers.clone());
+        let started = engine.execute(request(call("primary"))).await.unwrap();
+
+        let receipt = tokio::time::timeout(
+            Duration::from_secs(1),
+            engine.drive_native(&started.task_id),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(receipt.state, ExecutionState::Failed);
+        assert_eq!(
+            *providers.polled_ids.lock().unwrap(),
+            vec![Some("remote-url".into())]
+        );
+        assert_eq!(tasks.failed.lock().unwrap().len(), 1);
+        assert_eq!(providers.starts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn native_rebound_storage_retries_respect_deadline() {
+        for fail_terminal_write in [false, true] {
+            let providers = Arc::new(FakeProviders::default());
+            let first = NativeTaskHandle::new("remote-url").unwrap();
+            let mut resume = resume_descriptor();
+            resume.max_poll_duration_ms = 50;
+            providers
+                .plans
+                .lock()
+                .unwrap()
+                .push_back(StartPlan::Success(ProviderExecution::NativeTask {
+                    handle: first,
+                    resume: resume.clone(),
+                }));
+            let rebound = NativeTaskHandle::new("remote-bytes").unwrap();
+            providers
+                .polls
+                .lock()
+                .unwrap()
+                .push_back(NativeTaskPoll::Rebound(rebound, resume));
+            let (engine, store, tasks, _) = make_engine(providers.clone());
+            let started = engine.execute(request(call("primary"))).await.unwrap();
+            let storage_error =
+                aicc_error(AiccErrorCode::InternalError, "database is locked", true);
+            *store.persistent_running_error.lock().unwrap() = Some(storage_error.clone());
+            if fail_terminal_write {
+                *store.fail_error.lock().unwrap() = Some(storage_error);
+            }
+
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                engine.drive_native(&started.task_id),
+            )
+            .await
+            .expect("rebound persistence must honor the polling deadline");
+            assert_eq!(result.is_err(), fail_terminal_write);
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while store
+                    .get_task(&started.task_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state
+                    != ExecutionState::Failed
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            let record = store.get_task(&started.task_id).await.unwrap().unwrap();
+            assert_eq!(record.error.unwrap().code, AiccErrorCode::Timeout);
+            assert_eq!(providers.starts.lock().unwrap().len(), 1);
+            assert_eq!(
+                *providers.polled_ids.lock().unwrap(),
+                vec![Some("remote-url".into())]
+            );
+            assert_eq!(tasks.failed.lock().unwrap().len(), 1);
+            assert!(providers
+                .released_inputs
+                .lock()
+                .unwrap()
+                .contains(&(Some("remote-bytes".into()), true)));
+            assert!(engine.active.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_rebound_storage_retries_stop_when_cancelled() {
+        let providers = Arc::new(FakeProviders::default());
+        let mut first = NativeTaskHandle::new("remote-url").unwrap();
+        first.cancel_supported = true;
+        providers
+            .plans
+            .lock()
+            .unwrap()
+            .push_back(StartPlan::Success(ProviderExecution::NativeTask {
+                handle: first,
+                resume: resume_descriptor(),
+            }));
+        let mut rebound = NativeTaskHandle::new("remote-bytes").unwrap();
+        rebound.cancel_supported = true;
+        providers
+            .polls
+            .lock()
+            .unwrap()
+            .push_back(NativeTaskPoll::Rebound(rebound, resume_descriptor()));
+        *providers.cancel_result.lock().unwrap() = true;
+        let (engine, store, tasks, _) = make_engine(providers.clone());
+        let started = engine.execute(request(call("primary"))).await.unwrap();
+        *store.persistent_running_error.lock().unwrap() = Some(aicc_error(
+            AiccErrorCode::InternalError,
+            "database is locked",
+            true,
+        ));
+        let running = engine.clone();
+        let task_id = started.task_id.clone();
+        let driver = tokio::spawn(async move { running.drive_native(&task_id).await });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while providers.polled_ids.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(engine.cancel("tenant-1", &started.task_id).await.unwrap());
+
+        let receipt = tokio::time::timeout(Duration::from_secs(1), driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(receipt.state, ExecutionState::Cancelled);
+        assert!(providers
+            .cancelled_ids
+            .lock()
+            .unwrap()
+            .contains(&Some("remote-bytes".into())));
+        assert!(providers
+            .released_inputs
+            .lock()
+            .unwrap()
+            .contains(&(Some("remote-bytes".into()), true)));
+        assert_eq!(tasks.cancelled.lock().unwrap().len(), 1);
+        assert!(tasks.failed.lock().unwrap().is_empty());
+        assert_eq!(providers.starts.lock().unwrap().len(), 1);
+        assert!(engine.active.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn native_url_fallback_rebinds_remote_id_without_changing_local_task() {
         let providers = Arc::new(FakeProviders::default());
         let mut first = NativeTaskHandle::new("remote-url").unwrap();
@@ -4721,6 +6149,9 @@ mod tests {
         let (engine, store, tasks, _) = make_engine(providers);
         let started = engine.execute(request(call("primary"))).await.unwrap();
         let local_task_id = started.task_id.clone();
+        *store.set_running_error.lock().unwrap() = Some(aicc_error(
+            AiccErrorCode::InternalError, "database is locked after rebound", true,
+        ));
 
         let recovered = engine.recover().await.unwrap();
 
@@ -4842,7 +6273,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovery_fails_terminally_when_pinned_credential_is_unavailable() {
+    async fn recovery_fails_terminally_when_pinned_credential_cannot_be_resolved() {
         let providers = Arc::new(FakeProviders::default());
         let mut handle = NativeTaskHandle::new("remote-credential-lost").unwrap();
         handle.state = NativeTaskState::Queued;
@@ -4856,7 +6287,7 @@ mod tests {
             }));
         let (engine, store, tasks, usage) = make_engine(providers.clone());
         let started = engine.execute(request(call("primary"))).await.unwrap();
-        *providers.poll_error.lock().unwrap() = Some(NativeTaskResumeError::CredentialUnavailable);
+        *providers.poll_error.lock().unwrap() = Some(NativeTaskResumeError::CredentialUnresolved);
 
         let restarted = ExecutionEngine::new(store.clone(), tasks.clone(), providers.clone(), usage);
         let recovered = restarted.recover().await.unwrap();
@@ -4909,6 +6340,7 @@ mod tests {
             user_id: orphan_request.user_id.clone(),
             caller_app_id: orphan_request.caller_app_id.clone(),
             attribution: None,
+            principal: None,
             request_model: orphan_request.request_model.clone(),
             body_fingerprint: canonical_body_fingerprint(&orphan_request.canonical_body).unwrap(),
             task_id: "orphan-task".into(),
@@ -4924,7 +6356,7 @@ mod tests {
 
         let started = engine.execute(request(call("primary"))).await.unwrap();
         assert!(!started.state.is_terminal());
-        *providers.poll_error.lock().unwrap() = Some(NativeTaskResumeError::CredentialUnavailable);
+        *providers.poll_error.lock().unwrap() = Some(NativeTaskResumeError::ProviderInstanceMissing);
 
         let restarted = ExecutionEngine::new(store.clone(), tasks.clone(), providers, usage);
         let recovered = restarted.recover().await.unwrap();
@@ -4966,7 +6398,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancel_fails_task_when_pinned_credential_is_unavailable() {
+    async fn cancel_fails_task_when_pinned_credential_changed() {
         let providers = Arc::new(FakeProviders::default());
         let mut handle = NativeTaskHandle::new("remote-cancel-credential-lost").unwrap();
         handle.state = NativeTaskState::Running;
@@ -4982,7 +6414,7 @@ mod tests {
         let (engine, store, tasks, _) = make_engine(providers.clone());
         let started = engine.execute(request(call("primary"))).await.unwrap();
         *providers.cancel_error.lock().unwrap() =
-            Some(NativeTaskResumeError::CredentialUnavailable);
+            Some(NativeTaskResumeError::CredentialChanged);
 
         let error = engine
             .cancel("tenant-1", &started.task_id)
@@ -5169,97 +6601,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod billing_boundary_tests {
-    use super::*;
-    use serde_json::json;
-    fn pin(price: serde_json::Value) -> PinnedPricingSnapshot {
-        PinnedPricingSnapshot::from_pricing(
-            &serde_json::from_value(price).unwrap(),
-            None,
-            std::time::SystemTime::now(),
-        )
-        .unwrap()
-        .unwrap()
-    }
-    #[test]
-    fn tiers_only_prices_bill_actual_usage() {
-        let pricing = pin(
-            json!({"currency":"CNY","tiers":{"dimension":"input_tokens","steps":[
-                {"up_to":100,"input_token":1.0,"output_token":2.0},
-                {"input_token":3.0,"output_token":4.0}
-            ]}}),
-        );
-        for (input, expected) in [(99, 119.0), (100, 340.0)] {
-            let usage = AiUsage {
-                input_tokens: Some(input),
-                output_tokens: Some(10),
-                ..Default::default()
-            };
-            assert_eq!(pricing.completion_cost(&usage).unwrap().amount, expected);
-        }
-    }
-
-    #[test]
-    fn missing_prices_missing_usage_and_uncovered_tiers_never_become_free() {
-        let mut usage = AiUsage {
-            input_tokens: Some(100),
-            output_tokens: Some(10),
-            ..Default::default()
-        };
-        let input_only = pin(json!({"currency":"USD","input_token":1.0}));
-        assert!(input_only.completion_cost(&usage).is_none());
-        usage.output_tokens = None;
-        assert!(input_only.completion_cost(&usage).is_none());
-        usage.output_tokens = Some(0);
-        assert_eq!(input_only.completion_cost(&usage).unwrap().amount, 100.0);
-        usage.cache_read_input_tokens = Some(10);
-        assert!(input_only.completion_cost(&usage).is_none());
-        usage.cache_read_input_tokens = None;
-        usage.cache_write_input_tokens = Some(10);
-        assert!(input_only.completion_cost(&usage).is_none());
-        usage.cache_write_input_tokens = None;
-        let tiered = pin(
-            json!({"currency":"USD","input_token":1.0,"output_token":1.0,"tiers":{"dimension":"input_tokens","steps":[{"up_to":100,"input_token":0.5}]}}),
-        );
-        assert!(tiered.completion_cost(&usage).is_none());
-        usage.input_tokens = Some(99);
-        assert_eq!(tiered.completion_cost(&usage).unwrap().amount, 49.5);
-    }
-    #[test]
-    fn multimodal_dimensions_are_charged_separately_and_not_twice() {
-        let usage = AiUsage {
-            input_tokens: Some(100),
-            output_tokens: Some(50),
-            audio_input_tokens: Some(20),
-            image_input_tokens: Some(30),
-            audio_output_tokens: Some(10),
-            image_output_tokens: Some(20),
-            ..Default::default()
-        };
-        let price = json!({"currency":"USD","input_token":1.0,"output_token":2.0,"audio_input_token":3.0,"image_input_token":4.0,"audio_output_token":5.0,"image_output_token":6.0});
-        assert_eq!(
-            pin(price.clone()).completion_cost(&usage).unwrap().amount,
-            440.0
-        );
-        let mut missing = price;
-        missing.as_object_mut().unwrap().remove("audio_input_token");
-        assert!(pin(missing).completion_cost(&usage).is_none());
-    }
-    #[test]
-    fn self_reported_cost_requires_declared_currency() {
-        let mut binding: PinnedProviderTask=serde_json::from_value(json!({"runtime_generation":1,"origin_provider":"test","exact_model":"m@p","provider_model_id":"m","provider_instance_name":"p","protocol_adapter_id":"openai-responses","operation":"responses.create","api_type":"llm","remote_task_id":null,"result_artifacts":{},"cancel_supported":false,"resume":null,"pricing":null,"reported_cost_currency":null})).unwrap();
-        let usage = AiUsage {
-            reported_cost: Some(0.25),
-            ..Default::default()
-        };
-        assert!(binding.completion_cost(&usage).is_none());
-        binding.reported_cost_currency = Some("CNY".into());
-        assert_eq!(
-            binding.completion_cost(&usage),
-            Some(AiCost {
-                amount: 0.25,
-                currency: "CNY".into()
-            })
-        );
-    }
-}
+mod billing_boundary_tests;

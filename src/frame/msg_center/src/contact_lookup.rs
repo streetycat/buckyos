@@ -192,13 +192,10 @@ impl MessageCenter {
         }
     }
 
-    /// Where native delivery to `did` would go.
-    pub(crate) async fn reachability(&self, did: &DID) -> Reachability {
-        let cheap = self.cheap_reachability(did);
-        if cheap.state != ReachabilityState::Unknown {
-            return cheap;
-        }
-        match self.directory.get().zone_of(did).await {
+    fn directory_reachability(
+        zone: std::result::Result<Option<String>, DirectoryError>,
+    ) -> Reachability {
+        match zone {
             Ok(Some(zone)) => Reachability {
                 state: ReachabilityState::Routable,
                 zone: Some(zone),
@@ -375,6 +372,43 @@ impl MessageCenter {
         Ok(out)
     }
 
+    /// Groups of this Zone the owner is not in yet but may ask to join (any
+    /// policy but invite-only), whose name or DID contains the keyword.
+    async fn joinable_zone_groups(&self, owner: &DID, keyword: &str) -> Result<Vec<LookupCandidate>> {
+        let keyword = keyword.trim().to_lowercase();
+        if keyword.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut out = Vec::new();
+        for group in self.groups.list().await? {
+            if group.lifecycle != "active" || group.blocked(owner) {
+                continue;
+            }
+            let participating = group.members.get(&owner.to_string()).is_some_and(|m| {
+                matches!(
+                    m.state,
+                    MemberStatus::Active | MemberStatus::Invited | MemberStatus::PendingAdminApproval
+                )
+            });
+            let joinable = group
+                .config()
+                .is_ok_and(|c| c.membership.join_policy != "invite_only");
+            if participating || !joinable {
+                continue;
+            }
+            let candidate = Self::hosted_group_candidate(owner, &group, LookupSection::Zone, None);
+            if candidate.did.to_string().to_lowercase().contains(&keyword)
+                || candidate
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name.to_lowercase().contains(&keyword))
+            {
+                out.push(candidate);
+            }
+        }
+        Ok(out)
+    }
+
     /// The input itself as one object: a contact, a group hosted here, a DID
     /// of this Zone, or whatever the name service says.
     async fn resolve_input(
@@ -403,12 +437,31 @@ impl MessageCenter {
             .filter(|contact| self.contact_visible(Some(owner), contact))
         {
             let mut candidate = self.contact_candidate(owner, &contact).await?;
-            if candidate.reachability.state == ReachabilityState::Unknown {
-                candidate.reachability = self.reachability(&contact.did).await;
+            // Inferred contacts start with their DID as the address-book name.
+            let contact_id = contact.did.to_string();
+            let person = matches!(candidate.kind, LookupKind::User | LookupKind::Agent);
+            if person {
+                candidate.name = candidate.name.filter(|name| name.trim() != contact_id);
+            }
+            let needs_name = person && candidate.name.is_none();
+            let needs_route = candidate.reachability.state == ReachabilityState::Unknown;
+            if needs_name || needs_route {
+                let profile = self.directory.get().describe(&contact.did, false).await;
+                if let Some(public) = profile.as_ref().ok().filter(|p| {
+                    needs_name && matches!(p.kind, LookupKind::User | LookupKind::Agent)
+                }) {
+                    candidate.name = public.name.clone().filter(|name| name.trim() != contact_id);
+                    if candidate.avatar.is_none() {
+                        candidate.avatar = public.avatar.clone();
+                    }
+                }
+                if needs_route {
+                    candidate.reachability = Self::directory_reachability(profile.map(|p| p.zone));
+                }
             }
             return Ok(Ok(candidate));
         }
-        let profile = self.directory.get().describe(did).await;
+        let profile = self.directory.get().describe(did, false).await;
         if self.is_local_recipient(did) {
             let agent = self
                 .token_verifier
@@ -436,18 +489,14 @@ impl MessageCenter {
                 return Ok(Err(lookup_error("unreachable", error.to_string())))
             }
         };
-        let reachability = match profile.zone.clone() {
-            Some(zone) => Reachability {
-                state: ReachabilityState::Routable,
-                zone: Some(zone),
-                reason: None,
-            },
-            None => Reachability {
-                state: ReachabilityState::Unreachable,
-                zone: None,
-                reason: Some("no-zone".into()),
-            },
-        };
+        let reachability = Self::directory_reachability(Ok(profile.zone));
+        let mut relation = self.relation_of(owner, None, did).await?;
+        if profile.kind == LookupKind::Group {
+            relation.group_state = self
+                .remote_group_state(owner, did)
+                .await?
+                .map(str::to_owned);
+        }
         Ok(Ok(LookupCandidate {
             did: did.clone(),
             kind: profile.kind,
@@ -456,7 +505,7 @@ impl MessageCenter {
             avatar: profile.avatar,
             note: None,
             reachability: reachability.clone(),
-            relation: self.relation_of(owner, None, did).await?,
+            relation,
             group: (profile.kind == LookupKind::Group).then(|| LookupGroupInfo {
                 invite,
                 hosted_here: false,
@@ -504,6 +553,9 @@ impl MessageCenter {
                 candidates.push(self.contact_candidate(owner, contact).await?);
             }
             candidates.extend(self.relation_groups(owner, keyword.as_deref()).await?);
+            if let Some(keyword) = keyword.as_deref() {
+                candidates.extend(self.joinable_zone_groups(owner, keyword).await?);
+            }
         }
 
         // A bare name that already names someone the owner knows is that

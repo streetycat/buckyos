@@ -10,7 +10,7 @@
 //! | `msg` | candidate of a controlled input batch |
 //! | `event`, active subscription | candidate (accepted: its routing is kept) |
 //! | `event`, semi subscription | merged into `pending_events`, consumed |
-//! | `event` of a suspended call's task | consumed; only wakes the wait |
+//! | `event` of a task the session follows | consumed; its end is queried |
 //! | `event` without a valid subscription | consumed, `event_dropped` |
 //!
 //! Everything consumed here is committed to state.json before the input
@@ -31,6 +31,9 @@ use super::hook::watched_view;
 use super::shared::{commit_and_report, Shared};
 
 const FETCH_MAX: usize = 256;
+
+/// Pending-event slot of a retraction the next input reports.
+const RETRACT_SUBSCRIPTION: &str = "_retract";
 
 /// Pending deliveries of every source: sources in declared order, each by
 /// delivery index (never by `at_ms` / `created_at_ms`).
@@ -135,8 +138,8 @@ pub(super) fn reject(
 pub struct Routed {
     /// msg and accepted Input events, in consumption order; still queued.
     pub candidates: Vec<FetchedInput>,
-    /// A notification for a task a suspended call waits for arrived: query
-    /// the task now instead of at the next poll.
+    /// A notification for a task the session follows arrived: query the
+    /// task now instead of at the next poll.
     pub task_notified: bool,
 }
 
@@ -173,6 +176,58 @@ pub async fn stop_queued(sh: &Shared) -> bool {
     fetched.iter().any(|m| {
         matches!(m.control(), Some(ControlCommand::Stop { .. }))
             && !s.state.recent_keys.contains(&m.key)
+    })
+}
+
+/// An update of the Todo the session executes.
+fn is_todo_update(m: &FetchedInput) -> bool {
+    matches!(&m.input, Ok(SessionInput::Event(ev)) if ev.source.kind == crate::todos::TODO_EVENT_SOURCE)
+}
+
+/// The session may be given inputs it reads while it works: messages
+/// ([`SessionPolicy`] `reads_messages`), updates of the Todo it executes.
+pub(super) fn reads_while_working(cfg: &SessionConfig) -> bool {
+    cfg.session.policy.reads_messages
+        || cfg
+            .session
+            .origin
+            .as_ref()
+            .is_some_and(|o| o.parent_session.is_some())
+            && cfg.session.kind == SessionKind::Work
+            && cfg.channels.kmsg().is_some()
+}
+
+/// An input the session reads before its next inference.
+pub(super) fn read_while_working(cfg: &SessionConfig, m: &FetchedInput) -> bool {
+    is_todo_update(m)
+        || cfg.session.policy.reads_messages && m.msg().is_some_and(|x| !x.delivery.context)
+}
+
+/// What the session should read before it goes on, queued and not taken in
+/// yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unread {
+    TodoUpdate,
+    Message,
+}
+
+pub(super) async fn unread(sh: &Shared) -> Option<Unread> {
+    let cfg = sh.session.lock().await.config.clone();
+    if !reads_while_working(&cfg) {
+        return None;
+    }
+    let fetched = fetch_inputs(sh).await.ok()?;
+    let s = sh.session.lock().await;
+    let mut left = fetched.iter().filter(|m| {
+        !s.state.source(&m.src).is_consumed(m.index)
+            && !s.state.recent_keys.contains(&m.key)
+            && read_while_working(&cfg, m)
+    });
+    let first = left.next()?;
+    Some(if is_todo_update(first) || left.any(is_todo_update) {
+        Unread::TodoUpdate
+    } else {
+        Unread::Message
     })
 }
 
@@ -226,6 +281,7 @@ async fn poll_session_subscriptions(sh: &Shared, s: &mut Session) -> Result<bool
             summary: text,
             data_ref: None,
             terminal,
+            call_id: None,
         };
         let key = format!("session:{session_ref}@{}", e.status.rev);
         merge_pending_event(
@@ -245,24 +301,20 @@ async fn poll_session_subscriptions(sh: &Shared, s: &mut Session) -> Result<bool
 }
 
 /// One routing pass (drive start, every loop iteration, every checkpoint
-/// boundary). `in_run`: a run is executing. `pending_tasks`: task ids the
-/// suspended calls of the live run wait for.
-pub async fn route_inputs(sh: &Shared, in_run: bool, pending_tasks: &[String]) -> Result<Routed> {
+/// boundary). `in_run`: a run is executing.
+pub async fn route_inputs(sh: &Shared, in_run: bool) -> Result<Routed> {
     // A large future (controls, decide, perception): kept off the stack.
-    Box::pin(route_inputs_inner(sh, in_run, pending_tasks)).await
+    Box::pin(route_inputs_inner(sh, in_run)).await
 }
 
-async fn route_inputs_inner(
-    sh: &Shared,
-    in_run: bool,
-    pending_tasks: &[String],
-) -> Result<Routed> {
+async fn route_inputs_inner(sh: &Shared, in_run: bool) -> Result<Routed> {
     let fetched = fetch_inputs(sh).await?;
     let mut routed = Routed::default();
     let mut s = sh.session.lock().await;
     let mut bodies = Vec::new();
     let mut changed = false;
     let mut seen: BTreeSet<String> = BTreeSet::new();
+    let all = fetched.clone();
     for m in fetched {
         if s.state.source(&m.src).is_consumed(m.index) {
             continue;
@@ -288,6 +340,65 @@ async fn route_inputs_inner(
             continue;
         }
         match input {
+            SessionInput::Control(ControlCommand::Retract { key, reason }) => {
+                let queued = all.iter().find(|x| {
+                    x.key == key
+                        && matches!(x.input, Ok(SessionInput::Msg(_)))
+                        && !s.state.source(&x.src).is_consumed(x.index)
+                        && !s.state.recent_keys.contains(&x.key)
+                });
+                let outcome = match queued {
+                    Some(target) => {
+                        routed.candidates.retain(|c| c.key != key);
+                        bodies.push(reject(&mut s, target, RejectReason::Retracted, ""));
+                        s.state.recent_keys.push(&target.key);
+                        "dropped"
+                    }
+                    None => match open_turn_of(&s, &key).map(Ok).unwrap_or_else(|| consumed_in_turn(&s, &key))? {
+                        Some(turn) if s.state.open_turn.as_ref().is_some_and(|t| t.index == turn) => {
+                            s.state.turn_stop_requested = true;
+                            clear_interruption(&mut s);
+                            // The next input tells the model: the Turn's
+                            // steps stay in its history, the input is void.
+                            let ev = AgentEvent {
+                                subscription_id: Some(RETRACT_SUBSCRIPTION.to_string()),
+                                source: EventSource::new("system", "retract"),
+                                event: "retracted".to_string(),
+                                seq: None,
+                                summary: format!("the user retracted the message of turn {turn}: do not act on it. What that turn already did is not undone."),
+                                data_ref: None,
+                                terminal: false,
+                                call_id: None,
+                            };
+                            merge_pending_event(
+                                &mut s.state.pending_events,
+                                Some(RETRACT_SUBSCRIPTION),
+                                &ev,
+                                &m.key,
+                                None,
+                                crate::now_ms(),
+                            );
+                            "stopped"
+                        }
+                        Some(_) => "closed",
+                        None => "unknown",
+                    },
+                };
+                bodies.push(WorklogBody::ControlApplied {
+                    input: m.input_ref(),
+                    command: "retract".into(),
+                    detail: json!({
+                        "key": key,
+                        "reason": reason,
+                        "from": m.from,
+                        "outcome": outcome,
+                        "applied": matches!(outcome, "dropped" | "stopped"),
+                    }),
+                });
+                s.state.source_mut(&m.src).mark(m.index);
+                s.state.recent_keys.push(&m.key);
+                changed = true;
+            }
             SessionInput::Control(cmd) => {
                 if Box::pin(apply_control(sh, &mut s, &m, &cmd, in_run, &mut bodies)).await? {
                     s.state.source_mut(&m.src).mark(m.index);
@@ -296,7 +407,7 @@ async fn route_inputs_inner(
                 }
             }
             SessionInput::Msg(_) => {
-                if s.config.session.input_policy == InputPolicy::None {
+                if s.config.session.input_policy == InputPolicy::None && m.src != BOOTSTRAP_SRC {
                     bodies.push(reject(&mut s, &m, RejectReason::InputPolicy, ""));
                     changed = true;
                 } else {
@@ -308,16 +419,29 @@ async fn route_inputs_inner(
                     routed.candidates.push(m);
                     continue;
                 }
-                // The result dependency of a suspended call is matched by
-                // task id, separately from ordinary subscriptions: the
-                // notification only triggers a query, the result is filled
-                // as the call's tool result.
-                if ev.source.kind == "task" && pending_tasks.contains(&ev.source.id) {
+                // What the plan tells the work session of its Todo (an
+                // update) is its input: the queue exists for it.
+                if ev.source.kind == crate::todos::TODO_EVENT_SOURCE
+                    && s.config
+                        .session
+                        .origin
+                        .as_ref()
+                        .is_some_and(|o| o.parent_session.is_some())
+                {
+                    s.state.source_mut(&m.src).accepted.insert(m.index);
+                    routed.candidates.push(m);
+                    changed = true;
+                    continue;
+                }
+                // A task the session follows is matched by task id,
+                // separately from ordinary subscriptions: the notification
+                // only triggers a query; its end comes in as a task result.
+                if ev.source.kind == "task" && s.state.watched_tasks.contains(&ev.source.id) {
                     s.state.source_mut(&m.src).mark(m.index);
                     s.state.recent_keys.push(&m.key);
                     bodies.push(WorklogBody::EventDropped {
                         input: m.input_ref(),
-                        reason: "pending_call".into(),
+                        reason: "watched_task".into(),
                     });
                     routed.task_notified = true;
                     changed = true;
@@ -381,6 +505,94 @@ async fn route_inputs_inner(
     Ok(routed)
 }
 
+/// The open Turn, when the msg `key` is among its inputs.
+fn open_turn_of(s: &Session, key: &str) -> Option<Option<u64>> {
+    s.state
+        .open_turn
+        .as_ref()
+        .filter(|t| t.msg_keys.iter().any(|k| k == key))
+        .map(|t| Some(t.index))
+}
+
+/// The Turn that consumed the msg `key` (read backwards from the worklog).
+fn consumed_in_turn(s: &Session, key: &str) -> Result<Option<u64>> {
+    let mut r = s.dir.worklog().reverse(s.state.worklog.committed_bytes, 0)?;
+    while let Some((_, e)) = r.next_json::<WorklogEntry>()? {
+        if let WorklogBody::TurnStarted { turn, inputs, .. } | WorklogBody::InputBatch { turn, inputs, .. } = &e.body {
+            if inputs.iter().any(|i| i.key == key) {
+                return Ok(Some(*turn));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Stopping the Turn a restart interrupted ends the interruption too: the
+/// session waits for its next input instead of a `resume`.
+pub(super) fn clear_interruption(s: &mut Session) {
+    if s.state.paused.as_ref().is_some_and(|p| p.source == PauseSource::Interrupted) {
+        s.state.paused = None;
+        s.state.resume_run = false;
+    }
+}
+
+/// Reason of the pause a session hands down to its sub sessions.
+fn parent_pause_reason(sid: &str) -> String {
+    format!("parent session {sid} was paused")
+}
+
+/// Why a pause with `reason` reaches this session.
+fn pause_source(cfg: &SessionConfig, reason: Option<&str>) -> PauseSource {
+    let origin = cfg.session.origin.as_ref();
+    let parent = origin.and_then(|o| o.parent_session.as_deref());
+    let goal = origin.and_then(|o| o.goal.as_ref());
+    match reason {
+        Some(r) if parent.is_some_and(|p| r == parent_pause_reason(p)) => PauseSource::Parent,
+        Some(r) if goal.is_some_and(|g| r == crate::goal::dormant_reason(&g.goal_id)) => PauseSource::Goal,
+        Some(r) if goal.is_some_and(|g| r == crate::goal::budget_pause_reason(&g.goal_id)) => PauseSource::Budget,
+        Some(crate::host::queue::QUEUE_PAUSE_REASON)
+            if parent.is_some() && cfg.session.kind == SessionKind::Work =>
+        {
+            PauseSource::Queue
+        }
+        _ => PauseSource::User,
+    }
+}
+
+/// A pause reaches the sub sessions that are not finished (those with a
+/// queue). A resume reaches those this session's pause paused — and, when
+/// this session was interrupted by a restart, those the same restart
+/// interrupted.
+async fn cascade_pause(sh: &Shared, sid: &str, key: &str, pause: bool, was: Option<PauseSource>) {
+    let Ok(children) = sh.agent().sessions().children_of(&[sid.to_string()]).await else {
+        return;
+    };
+    let reason = parent_pause_reason(sid);
+    for e in children {
+        if e.status.run_state == RunState::Finished || e.input_queue.is_none() {
+            continue;
+        }
+        let command = if pause {
+            ControlCommand::Pause { reason: Some(reason.clone()) }
+        } else {
+            let state = crate::session::SessionDir::open(&e.location).and_then(|d| d.state()).ok();
+            let mine = match state.and_then(|st| st.paused) {
+                Some(p) if p.source == PauseSource::Interrupted => was == Some(PauseSource::Interrupted),
+                Some(p) => p.reason.as_deref() == Some(reason.as_str()),
+                None => false,
+            };
+            if !mine {
+                continue;
+            }
+            ControlCommand::Resume { reason: Some(format!("parent session {sid} was resumed")) }
+        };
+        let input = PostedInput::control(&sh.deps.who, format!("{}:parent:{key}", command.name()), command);
+        if let Err(err) = sh.agent().sessions().post_input(&e.session_id, &input).await {
+            log::warn!("cannot {} sub session {}: {err}", input.input.type_name(), e.session_id);
+        }
+    }
+}
+
 /// Apply one control command. `true`: consumed; `false`: it stays queued
 /// (a `decide` that cannot be applied yet).
 async fn apply_control(
@@ -394,18 +606,41 @@ async fn apply_control(
     let finished = s.state.is_finished();
     match cmd {
         ControlCommand::Stop { reason, scope } => {
-            // A Goal Session ends with its Goal: a stop only ends the
-            // Activation in progress.
-            let turn_only =
-                *scope == StopScope::Turn || s.config.session.kind == SessionKind::Goal;
-            let applied = if !turn_only {
-                s.state.stop_requested = true;
-                true
-            } else if s.state.open_turn.is_some() {
-                s.state.turn_stop_requested = true;
-                true
-            } else {
-                false
+            let kind = s.config.session.kind;
+            let mut refused = None;
+            let applied = match scope {
+                StopScope::Turn => {
+                    let open = s.state.open_turn.is_some();
+                    if open {
+                        s.state.turn_stop_requested = true;
+                        clear_interruption(s);
+                    }
+                    open
+                }
+                // A UI session is never stopped: it ends when it is archived.
+                StopScope::Session if kind == SessionKind::Ui => {
+                    refused = Some("a UI session is not stopped: stop the message in progress (scope turn), or start a new conversation to drop its context".to_string());
+                    false
+                }
+                // A Goal Session ends with its Goal: stopping it puts the
+                // Goal to sleep.
+                StopScope::Session if kind == SessionKind::Goal => {
+                    match super::goal::sleep(sh, s, &m.from, reason.as_deref()).await {
+                        Ok(()) => true,
+                        Err(e) => {
+                            refused = Some(e.to_string());
+                            false
+                        }
+                    }
+                }
+                StopScope::Archive if kind != SessionKind::Ui => {
+                    refused = Some("only a UI session is archived".to_string());
+                    false
+                }
+                StopScope::Session | StopScope::Archive => {
+                    s.state.stop_requested = true;
+                    true
+                }
             };
             bodies.push(WorklogBody::ControlApplied {
                 input: m.input_ref(),
@@ -413,9 +648,81 @@ async fn apply_control(
                 detail: json!({
                     "reason": reason,
                     "from": m.from,
-                    "scope": if turn_only { "turn" } else { "session" },
+                    "scope": scope,
                     "applied": applied,
+                    "refused": refused,
                 }),
+            });
+        }
+        ControlCommand::Pause { reason } => {
+            let applied = !finished && s.state.paused.is_none();
+            if applied {
+                s.state.paused = Some(Paused {
+                    source: pause_source(&s.config, reason.as_deref()),
+                    at_ms: crate::now_ms(),
+                    reason: reason.clone(),
+                    by: m.from.clone(),
+                    in_run: false,
+                });
+                s.state.resume_run = false;
+                super::turn_task::note_live_line(s, None, None);
+            }
+            bodies.push(WorklogBody::ControlApplied {
+                input: m.input_ref(),
+                command: "pause".into(),
+                detail: json!({ "reason": reason, "from": m.from, "applied": applied }),
+            });
+            if applied {
+                cascade_pause(sh, s.sid(), &m.key, true, None).await;
+            }
+        }
+        ControlCommand::Resume { reason } => {
+            let paused = s.state.paused.take();
+            let applied = paused.is_some();
+            let was = paused.as_ref().map(|p| p.source);
+            if paused.is_some_and(|p| p.in_run) {
+                s.state.resume_run = true;
+            }
+            bodies.push(WorklogBody::ControlApplied {
+                input: m.input_ref(),
+                command: "resume".into(),
+                detail: json!({ "reason": reason, "from": m.from, "applied": applied }),
+            });
+            if applied {
+                super::turn_task::note_live_line(s, None, None);
+                cascade_pause(sh, s.sid(), &m.key, false, was).await;
+            }
+        }
+        ControlCommand::Retract { .. } => {}
+        ControlCommand::ReplyMode { mode } => {
+            let applied = s.config.session.kind == SessionKind::Ui && !finished;
+            let before = s.state.reply_mode;
+            if applied {
+                s.state.reply_mode = *mode;
+            }
+            bodies.push(WorklogBody::ControlApplied {
+                input: m.input_ref(),
+                command: "reply_mode".into(),
+                detail: json!({
+                    "mode": mode,
+                    "before": before,
+                    "from": m.from,
+                    "applied": applied,
+                    "refused": (!applied).then_some("only a conversation has a reply mode"),
+                }),
+            });
+        }
+        ControlCommand::RouteGroup { route_group } => {
+            let before = s.config.route_group.clone();
+            let group = route_group.clone().filter(|g| !g.trim().is_empty());
+            if group != before {
+                s.config.route_group = group.clone();
+                s.write_config(&sh.lease)?;
+            }
+            bodies.push(WorklogBody::ControlApplied {
+                input: m.input_ref(),
+                command: "route_group".into(),
+                detail: json!({ "route_group": group, "before": before, "from": m.from }),
             });
         }
         ControlCommand::GoalSkills { add, remove } => {
@@ -509,11 +816,19 @@ async fn apply_control(
             };
             let input_id = m.input_ref().id();
             match super::consolidation::perceive(sh, s, &m.key, &input_id, args).await {
-                Ok(receipt) => bodies.push(WorklogBody::ControlApplied {
-                    input: m.input_ref(),
-                    command: "perceive".into(),
-                    detail: serde_json::to_value(&receipt).unwrap_or(Value::Null),
-                }),
+                Ok(receipt) => {
+                    let mut detail = serde_json::to_value(&receipt).unwrap_or(Value::Null);
+                    if receipt.reference.is_some() {
+                        // What the history names once it is compressed.
+                        detail["turn"] = json!(s.state.current_turn());
+                        detail["summary"] = json!(summary);
+                    }
+                    bodies.push(WorklogBody::ControlApplied {
+                        input: m.input_ref(),
+                        command: "perceive".into(),
+                        detail,
+                    })
+                }
                 Err(OpenDanError::InvalidArgument(reason)) => {
                     bodies.push(WorklogBody::InputRejected {
                         input: m.input_ref(),
@@ -632,32 +947,8 @@ pub(super) async fn apply_decide(
         by: if by.is_empty() { m.from.clone() } else { by.to_string() },
         report,
     };
-    if decision == "discard" {
-        // Appended after the commit by the caller's commit; perception after.
-        let seq = s.state.perception_seq + 1;
-        s.state.perception_seq = seq;
-        let rec = PerceptionRecord {
-            seq,
-            at_ms: crate::now_ms(),
-            session_id: sid.clone(),
-            kind: "task_discarded".into(),
-            source: "session".into(),
-            tags: s.state.topic.tags.clone(),
-            objects: s
-                .config
-                .artifact_id
-                .iter()
-                .map(|a| format!("artifact:{a}"))
-                .collect(),
-            summary: format!("work session {sid} was discarded"),
-            payload: json!({ "session": sid, "artifact_version": version.as_ref().map(|v| v.ver.clone()) }),
-            refs: Value::Null,
-            ..Default::default()
-        };
-        if let Err(e) = sh.agent().perception().append(&sh.lease, &sid, vec![rec]).await {
-            log::warn!("task_discarded perception of {sid}: {e}");
-        }
-    }
+    // A discarded task leaves no Runtime perception: the decision is in the
+    // worklog and the Task object.
     Ok(Some(body))
 }
 

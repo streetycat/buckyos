@@ -1,8 +1,10 @@
-import { useEffect, useState, type FocusEvent } from 'react'
+import { useCallback, useEffect, useState, type FocusEvent } from 'react'
 import { useForm, useWatch } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { ArrowLeft } from 'lucide-react'
 import { useI18n } from '../../../../../i18n/provider'
+import { useFormFactor } from '../../../../../models/DesktopUIDataModel'
+import { useMobileBackHandler, useMobileHeader } from '../../../../../desktop/windows/MobileNavContext'
 import { useAICCStore, useProviders } from '../../../hooks/use-aicc-store'
 import { type ProviderSetupCatalog, type ProviderType, type ValidationResult, type WizardDraft } from '../../../../../api/aicc_mgr'
 import { Stepper } from '../../shared/Stepper'
@@ -11,37 +13,46 @@ import { StepConnection } from './StepConnection'
 import { StepModels } from './StepModels'
 import { StepValidation } from './StepValidation'
 import { StepReview } from './StepReview'
-import { openProviderTo } from '../../../../../api/aicc_quota'
-import { useQuotaApi } from '../../../hooks/use-quota-api'
+import { StepCoverage } from './StepCoverage'
+import { usePolicyApi } from '../../../hooks/use-policy-api'
+import { useRoutingApi } from '../../../hooks/use-routing-api'
+import { summarizeCoverage } from '../../../datamodel/usecases'
+import { errorText } from '../../policy/policy-labels'
+import { useViewerIsAdmin } from '../../../../settings/hooks/use-viewer-is-admin'
+import { applyProviderAccess, type ProviderAccess } from './providerAccess'
+import { ProviderCreatedPanel } from './ProviderCreatedPanel'
 import { isConnectionValid, wizardDraftSchema } from './connectionValidation'
+import { ZONE_AICC_PROFILE } from './zoneAicc'
 
 const INITIAL_DRAFT: WizardDraft = {
   provider_profile_id: null,
   display_name: '',
   base_url: '',
   operation_base_urls: {},
-  protocol_family_id: null,
+  protocol_adapters: [],
   auth_mode: 'api_key',
   api_key: '',
   auto_sync_models: true,
 }
 
-type WizardStepKey = 'chooseType' | 'connection' | 'models' | 'validation' | 'review'
+type WizardStepKey = 'chooseType' | 'connection' | 'models' | 'validation' | 'coverage' | 'review'
 
 const STEP_LABELS: Record<WizardStepKey, string> = {
   chooseType: 'Choose Type',
   connection: 'Connection',
   models: 'Models',
   validation: 'Validation',
+  coverage: 'Usecases',
   review: 'Review',
 }
 
 interface WizardShellProps {
   onBack: () => void
   onCreated: () => void
+  onOpenPrices?: () => void
 }
 
-export function WizardShell({ onBack, onCreated }: WizardShellProps) {
+export function WizardShell({ onBack, onCreated, onOpenPrices }: WizardShellProps) {
   const { t } = useI18n()
   const store = useAICCStore()
   const providers = useProviders()
@@ -60,14 +71,21 @@ export function WizardShell({ onBack, onCreated }: WizardShellProps) {
   const [creating, setCreating] = useState(false)
   const [createError, setCreateError] = useState<string | null>(null)
   const [keyboardInset, setKeyboardInset] = useState(0)
-  const [openTo, setOpenTo] = useState<string[]>([])
-  const quotaApi = useQuotaApi()
+  // null until the administrator changes it: the defaults, worked out when the Provider is created.
+  const [access, setAccess] = useState<ProviderAccess | null>(null)
+  const [created, setCreated] = useState<{ provider: string; models: string[]; free: boolean; kept: number; keepError?: string } | null>(null)
+  const [keepOld, setKeepOld] = useState<Record<string, string>>({})
+  const policyApi = usePolicyApi()
+  const routingApi = useRoutingApi()
+  const isAdmin = useViewerIsAdmin() === true
   const selectedProfile = catalog?.providers.find((item) => item.provider_profile_id === draft.provider_profile_id)
 
   const selectsInventoryModels = (selectedProfile?.selectable_inventory_models?.length ?? 0) > 0
   const stepKeys = (selectsInventoryModels
-    ? ['chooseType', 'connection', 'models', 'validation', 'review']
-    : ['chooseType', 'connection', 'validation', 'review']) as WizardStepKey[]
+    ? ['chooseType', 'connection', 'models', 'validation', 'coverage', 'review']
+    : ['chooseType', 'connection', 'validation', 'coverage', 'review']) as WizardStepKey[]
+  const coverage = validation?.usecase_coverage ?? []
+  const coverageSummary = summarizeCoverage(coverage)
   const currentStep = stepKeys[Math.min(step, stepKeys.length - 1)]
   const steps = stepKeys.map((key) => t(`aiCenter.wizard.step.${key}`, STEP_LABELS[key]))
 
@@ -84,6 +102,7 @@ export function WizardShell({ onBack, onCreated }: WizardShellProps) {
       case 'connection': return isConnectionValid(draft) && providerConnectionFieldsValid(draft, selectedProfile)
       case 'models': return true
       case 'validation': return validation !== null && validationCanProceed(validation)
+      case 'coverage': return true
       case 'review': return true
       default: return false
     }
@@ -95,13 +114,34 @@ export function WizardShell({ onBack, onCreated }: WizardShellProps) {
       setCreateError(null)
       try {
         await new Promise((r) => setTimeout(r, 300))
-        const created = await store.addProvider(draft)
-        if (openTo.length > 0) {
-          await openProviderTo(quotaApi, created.config.provider_instance_name, openTo).catch((error: unknown) => {
-            console.error('aicc.visibility.open_provider failed', error)
+        const provider = await store.addProvider(draft)
+        const name = provider.config.provider_instance_name
+        let free = false
+        let kept = 0
+        let keepError: string | undefined
+        if (isAdmin) {
+          free = await applyProviderAccess(policyApi, name, access).then((applied) => applied.free, (error: unknown) => {
+            console.error('aicc.policy.provider_access failed', error)
+            return false
           })
+          // Usecases unchecked on the coverage step keep their old model in the Zone default.
+          const keep = Object.entries(keepOld)
+          if (keep.length > 0) {
+            try {
+              let { revision } = await routingApi.usecases({ view: 'zone' })
+              for (const [usecase, model] of keep) {
+                revision = (await routingApi.setUsecase({ target: 'zone', usecase, model, revision })).revision
+                kept += 1
+              }
+            } catch (error) {
+              console.error('aicc.routing.keep_old_model failed', error)
+              keepError = errorText(error)
+            }
+          }
         }
-        onCreated()
+        // Administrators see how much of the new Provider is priced before leaving.
+        if (isAdmin) setCreated({ provider: name, models: provider.inventory.models.map((model) => model.exact_model), free, kept, keepError })
+        else onCreated()
       } catch (error) {
         const message = error instanceof Error ? error.message : ''
         if (message.includes('provider_validation_required') || message.includes('provider_validation_mismatch')) {
@@ -119,18 +159,31 @@ export function WizardShell({ onBack, onCreated }: WizardShellProps) {
     if (currentStep === 'connection') {
       // Reset validation when leaving the connection step
       setValidation(null)
+      setKeepOld({})
       setCreateError(null)
     }
     setStep((s) => s + 1)
   }
 
-  const handlePrev = () => {
+  const handlePrev = useCallback(() => {
     if (step === 0) {
       onBack()
     } else {
       if (currentStep === 'validation') setValidation(null)
       setStep((s) => s - 1)
     }
+  }, [currentStep, onBack, step])
+
+  // On a phone the wizard's title and Back (a step back, then out) are the title row's.
+  const isMobile = useFormFactor() === 'mobile'
+  useMobileHeader(isMobile ? { title: t('aiCenter.wizard.title', 'Add Provider'), second_row: null } : null)
+  useMobileBackHandler(isMobile ? handlePrev : null)
+
+  /** The probe recognized known software: switch to its profile, keeping the endpoint and key. */
+  const switchProfile = (type: ProviderType) => {
+    const { base_url, api_key } = draft
+    handleTypeSelect(type)
+    updateDraft({ base_url, api_key })
   }
 
   const handleTypeSelect = (type: ProviderType) => {
@@ -143,7 +196,7 @@ export function WizardShell({ onBack, onCreated }: WizardShellProps) {
       provider_profile_id: type,
       provider_instance_name: nextProviderInstanceName(type, displayName, providers.map((provider) => provider.config.provider_instance_name)),
       display_name: displayName,
-      base_url: requiresExplicitRegion
+      base_url: requiresExplicitRegion || type === ZONE_AICC_PROFILE
         ? ''
         : defaultRegion
         ? profile?.region_base_urls[defaultRegion] ?? profile?.base_url ?? ''
@@ -152,16 +205,20 @@ export function WizardShell({ onBack, onCreated }: WizardShellProps) {
       provider_rules_id: undefined,
       model_driver_overrides_json: undefined,
       server_default_routes_json: undefined,
-      protocol_family_id: null,
-      protocol_adapter_id: profile?.protocol_adapter_id,
+      protocol_adapters: [],
+      custom_mode: type === 'custom' ? 'probe' : undefined,
+      probe: undefined,
+      probe_confirmed: false,
+      manual_models: undefined,
       region: defaultRegion,
       workspace: profile?.connection_fields.workspace?.default_value,
       account: profile?.connection_fields.account?.default_value,
       policy_region: profile?.connection_fields.policy_region
         ? profile.connection_fields.policy_region.default_value ?? 'unknown'
         : undefined,
-      auth_mode: 'api_key',
+      auth_mode: type === ZONE_AICC_PROFILE ? 'dynamic_login' : 'api_key',
       api_key: '',
+      credential_optional: type === 'custom' || profile?.credential_optional === true,
       discovery_behavior_id: profile?.discovery_behavior_id,
       selectable_inventory_models: profile?.selectable_inventory_models?.map((model) => model.id),
       selected_inventory_models: profile?.selectable_inventory_models?.length
@@ -234,27 +291,29 @@ export function WizardShell({ onBack, onCreated }: WizardShellProps) {
   }, [])
 
   return (
-    <div className="flex h-full min-h-0 flex-col -mx-4 md:-mx-8 -my-4 md:-my-6">
+    <div className="-mx-4 -my-4 flex h-full min-h-0 flex-1 flex-col md:-mx-8 md:-mb-12 md:-mt-6">
       {/* Header */}
-      <div
-        className="flex items-center gap-3 px-4 md:px-6 py-3 shrink-0"
-        style={{ borderBottom: '1px solid var(--cp-border)' }}
-      >
-        <button
-          type="button"
-          onClick={handlePrev}
-          className="p-1 rounded-md hover:opacity-70"
-          style={{ color: 'var(--cp-muted)' }}
+      {!isMobile && (
+        <div
+          className="flex items-center gap-3 px-4 md:px-6 py-3 shrink-0"
+          style={{ borderBottom: '1px solid var(--aic-line)' }}
         >
-          <ArrowLeft size={18} />
-        </button>
-        <span className="text-sm font-medium" style={{ color: 'var(--cp-text)' }}>
-          {t('aiCenter.wizard.title', 'Add Provider')}
-        </span>
-      </div>
+          <button
+            type="button"
+            onClick={handlePrev}
+            className="p-1 rounded-md hover:opacity-70"
+            style={{ color: 'var(--cp-muted)' }}
+          >
+            <ArrowLeft size={18} />
+          </button>
+          <span className="text-sm font-medium" style={{ color: 'var(--cp-text)' }}>
+            {t('aiCenter.wizard.title', 'Add Provider')}
+          </span>
+        </div>
+      )}
 
       {/* Stepper */}
-      <div className="px-4 md:px-6 py-3 shrink-0" style={{ borderBottom: '1px solid var(--cp-border)' }}>
+      <div className="px-4 md:px-6 py-3 shrink-0" style={{ borderBottom: '1px solid var(--aic-line)' }}>
         <Stepper steps={steps} current={step} />
       </div>
 
@@ -267,7 +326,10 @@ export function WizardShell({ onBack, onCreated }: WizardShellProps) {
         } : undefined}
         onFocusCapture={keepFocusedFieldVisible}
       >
-        {currentStep === 'chooseType' && (
+        {created && (
+          <ProviderCreatedPanel provider={created.provider} models={created.models} free={created.free} kept={created.kept} keepError={created.keepError} onOpenPrices={onOpenPrices} onDone={onCreated} />
+        )}
+        {!created && currentStep === 'chooseType' && (
           <StepChooseType
             selected={draft.provider_profile_id}
             onSelect={handleTypeSelect}
@@ -278,37 +340,53 @@ export function WizardShell({ onBack, onCreated }: WizardShellProps) {
             onRetry={() => void loadCatalog()}
           />
         )}
-        {currentStep === 'connection' && (
+        {!created && currentStep === 'connection' && (
           <StepConnection
             key={draft.provider_profile_id}
             draft={draft}
             catalog={catalog}
             onUpdate={updateDraft}
+            onSwitchProfile={switchProfile}
           />
         )}
-        {currentStep === 'models' && (
+        {!created && currentStep === 'models' && (
           <StepModels draft={draft} profile={selectedProfile ?? null} onUpdate={updateDraft} />
         )}
-        {currentStep === 'validation' && (
-          <StepValidation draft={draft} onResult={setValidation} />
+        {!created && currentStep === 'validation' && (
+          <StepValidation draft={draft} onResult={(result) => { setValidation(result); setKeepOld({}) }} />
         )}
-        {currentStep === 'review' && (
+        {!created && currentStep === 'coverage' && (
+          <StepCoverage
+            coverage={coverage}
+            keep={keepOld}
+            canKeep={isAdmin}
+            onKeepChange={(change, keep) => setKeepOld((current) => {
+              const next = { ...current }
+              if (keep && change.before) next[change.usecase] = change.before
+              else delete next[change.usecase]
+              return next
+            })}
+          />
+        )}
+        {!created && currentStep === 'review' && (
           <StepReview
             draft={draft}
             validation={validation}
             onToggleAutoSync={(v) => updateDraft({ auto_sync_models: v })}
-            openTo={openTo}
-            onOpenToChange={setOpenTo}
+            access={access}
+            onAccessChange={setAccess}
+            coverage={coverage.length > 0 ? {
+              newly: coverageSummary.newlyCovered.length,
+              changed: coverageSummary.changed.length,
+              kept: Object.keys(keepOld).length,
+              uncovered: coverageSummary.stillUncovered.length,
+            } : undefined}
           />
         )}
         {createError && (
           <div
-            className="mt-4 max-w-lg rounded-lg px-3 py-2 text-sm"
-            style={{
-              background: 'color-mix(in oklch, var(--cp-danger), transparent 90%)',
-              border: '1px solid color-mix(in oklch, var(--cp-danger), transparent 60%)',
-              color: 'var(--cp-danger)',
-            }}
+            className="aic-notice mt-4 max-w-lg"
+            data-tone="error"
           >
             {createError}
           </div>
@@ -316,20 +394,19 @@ export function WizardShell({ onBack, onCreated }: WizardShellProps) {
       </div>
 
       {/* Footer */}
-      <div
+      {!created && <div
         className="sticky bottom-0 z-10 flex shrink-0 items-center justify-between px-4 py-3 md:px-6"
         style={{
-          borderTop: '1px solid var(--cp-border)',
-          background: 'var(--cp-surface)',
+          borderTop: '1px solid var(--aic-line)',
+          background: 'var(--cp-surface-opaque)',
           bottom: keyboardInset > 0 ? `${keyboardInset}px` : 'env(keyboard-inset-height, 0px)',
-          paddingBottom: 'calc(0.75rem + env(safe-area-inset-bottom))',
+          paddingBottom: 'calc(0.75rem + var(--buckyos-inset-bottom, 0px))',
         }}
       >
         <button
           type="button"
           onClick={handlePrev}
-          className="min-h-11 rounded-lg px-4 py-2 text-sm"
-          style={{ color: 'var(--cp-muted)' }}
+          className="aic-btn aic-btn-ghost min-h-10"
         >
           {currentStep === 'chooseType' ? t('aiCenter.wizard.back', 'Back') : t('aiCenter.wizard.prev', 'Previous')}
         </button>
@@ -338,18 +415,16 @@ export function WizardShell({ onBack, onCreated }: WizardShellProps) {
           <button
             type="button"
             onClick={() => { setValidation(null); setStep(stepKeys.indexOf('connection')) }}
-            className="min-h-11 rounded-lg px-4 py-2 text-sm font-medium"
-            style={{ background: 'var(--cp-warning)', color: '#fff' }}
+            className="aic-btn aic-btn-primary min-h-10 px-5"
           >
-            {t('aiCenter.wizard.goBackToFix', 'Go Back to Fix')}
+            {t('aiCenter.wizard.goBackToFix', 'Go back to fix')}
           </button>
         ) : (
           <button
             type="button"
             onClick={handleNext}
             disabled={!canNext() || creating}
-            className="min-h-11 rounded-lg px-5 py-2 text-sm font-medium transition-opacity disabled:opacity-40"
-            style={{ background: 'var(--cp-accent)', color: '#fff' }}
+            className="aic-btn aic-btn-primary min-h-10 px-5"
           >
             {currentStep === 'review'
               ? creating
@@ -358,7 +433,7 @@ export function WizardShell({ onBack, onCreated }: WizardShellProps) {
               : t('aiCenter.wizard.next', 'Next')}
           </button>
         )}
-      </div>
+      </div>}
     </div>
   )
 }

@@ -1,6 +1,7 @@
+use crate::group_push::{GroupUpdate, MAX_UPDATE_BYTES, MAX_UPDATE_ENTRIES};
 use crate::group_types::*;
 use crate::msg_center::MessageCenter;
-use buckyos_api::{AccessDenial, MailboxAddress, SessionScope, ACCESS_DENIED_ERROR_CODE};
+use buckyos_api::{AccessDenial, AuthMethod, MailboxAddress, SessionScope, ACCESS_DENIED_ERROR_CODE};
 use buckyos_http_server::ServerError;
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
@@ -100,68 +101,76 @@ async fn body(req: &mut Request<Body>, max: usize) -> Result<Vec<u8>> {
     }
     Ok(data)
 }
-async fn principal(
-    center: &MessageCenter,
-    req: &mut Request<Body>,
-    group: &DID,
-) -> Result<(GroupActor, RPCContext)> {
-    if let Some(proof) = req.headers().get(crate::group_auth::CYFS_HEADER_GROUP_REQUEST) {
-        if req.headers().contains_key("authorization") {
-            return Err(denied("remote-group-auth-failed"));
-        }
-        let proof = proof.to_str().map_err(|_| denied("remote-group-auth-failed"))?.to_owned();
-        let original = req.headers().get(CYFS_HEADER_ORIGINAL_USER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| DID::from_str(value).ok())
-            .ok_or_else(|| denied("remote-group-auth-failed"))?;
-        let host = req.headers().get("host")
-            .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| denied("remote-group-auth-failed"))?.to_owned();
-        let max = center.cyfs_dispatch.read().unwrap().max_object_bytes;
-        let bytes = body(req, max).await?;
-        let actor = crate::group_auth::verify_group_request(
-            center, &proof, &original, group, &host, req.method().as_str(),
-            req.uri().path_and_query().map(|value| value.as_str()).unwrap_or("/"), &bytes,
-        ).await?;
-        *req.body_mut() = Full::new(Bytes::from(bytes)).map_err(|error| match error {}).boxed();
-        return Ok((actor, RPCContext::default()));
-    }
+fn bearer_context(req: &Request<Body>) -> Result<RPCContext> {
     let raw = req
         .headers()
         .get("authorization")
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
         .ok_or_else(|| denied("unauthenticated"))?;
-    let ctx = RPCContext {
+    Ok(RPCContext {
         token: Some(raw.to_owned()),
         from_ip: Some("127.0.0.1".parse().unwrap()),
         ..Default::default()
-    };
-    let caller = center
-        .caller_identity(&ctx)
-        .await?
-        .ok_or_else(|| denied("unauthenticated"))?;
-    let mut actor = center.group_actor(&ctx).await?;
-    let original = req
-        .headers()
-        .get(CYFS_HEADER_ORIGINAL_USER)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| DID::from_str(s).ok())
-        .ok_or_else(|| denied("original-user-required"))?;
-    if actor.did != original {
-        return Err(denied("original-user-mismatch"));
-    }
-    if original.method == "msgtunnel" {
-        return Err(denied("shadow-endpoint-local-only"));
-    }
-    // An account of this Zone keeps its real client: a restricted session
-    // must not pass `allowed_clients` as an unverified remote.
-    if !(caller.restricted() && !caller.external) {
-        actor.remote = true;
-        actor.client = None;
-    }
-    Ok((actor, ctx))
+    })
 }
+fn local_group_target(center: &MessageCenter, req: &Request<Body>) -> Result<String> {
+    let host = req
+        .headers()
+        .get("host")
+        .and_then(|h| h.to_str().ok())
+        .or_else(|| req.uri().host())
+        .unwrap_or("");
+    let expected = center
+        .cyfs_dispatch
+        .read()
+        .unwrap()
+        .target_zone
+        .clone()
+        .or_else(crate::cyfs_dispatch::local_zone_host);
+    let path = req.uri().path();
+    let target = group_target(host, path)?;
+    if group_target(expected.as_deref().unwrap_or("localhost"), path)? != target {
+        return Err(missing());
+    }
+    Ok(target)
+}
+
+async fn joined_update(
+    center: &MessageCenter,
+    req: &mut Request<Body>,
+    group: &DID,
+) -> Result<Value> {
+    local_group_target(center, req)?;
+    let caller = center
+        .caller_identity(&bearer_context(req)?)
+        .await?
+        .filter(|caller| caller.auth_method == Some(AuthMethod::CrossZoneAssertion))
+        .ok_or_else(|| denied("host-zone-assertion-required"))?;
+    let source = caller
+        .user_did
+        .filter(|did| matches!(did.method.as_str(), "web" | "bns") && !did.id.contains(':'))
+        .ok_or_else(|| denied("host-zone-assertion-required"))?;
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Envelope {
+        entries: Vec<Value>,
+    }
+    let Envelope { entries } = serde_json::from_slice(&body(req, MAX_UPDATE_BYTES).await?)
+        .map_err(|_| invalid("invalid-group-update"))?;
+    if entries.is_empty() || entries.len() > MAX_UPDATE_ENTRIES {
+        return Err(invalid("invalid-group-update-size"));
+    }
+    let entries = entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value(entry).ok())
+        .collect();
+    let ack = center
+        .receive_group_update(group, &zone_host_name(&source), GroupUpdate { entries })
+        .await?;
+    serde_json::to_value(ack).map_err(crate::group_store::db_error)
+}
+
 /// Group HTTP routes; opened to restricted sessions, whom the group and
 /// Session ACLs then decide on.
 pub(crate) async fn serve(
@@ -177,6 +186,18 @@ async fn serve_group(center: &MessageCenter, req: &mut Request<Body>) -> Option<
     let resource_path = prefixed.unwrap_or_else(|| path.trim_start_matches('/'));
     let parts: Vec<_> = resource_path.split('/').collect();
     let group = DID::from_str(parts.first().copied().unwrap_or("")).ok()?;
+    if prefixed.is_some() && matches!(parts.as_slice(), [_, "updates"]) {
+        if req.method() != Method::POST {
+            return Some(reply(
+                StatusCode::METHOD_NOT_ALLOWED,
+                json!({"error":"method-not-allowed"}),
+            ));
+        }
+        return Some(match joined_update(center, req, &group).await {
+            Ok(ack) => reply(StatusCode::OK, ack),
+            Err(e) => error(e),
+        });
+    }
     let state = match center.groups.load(&group).await {
         Ok(Some(g)) => g,
         Ok(None) if prefixed.is_some() => return Some(reply(
@@ -187,20 +208,10 @@ async fn serve_group(center: &MessageCenter, req: &mut Request<Body>) -> Option<
         Err(e) => return Some(error(e)),
     };
     let config = center.cyfs_dispatch.read().unwrap().clone();
-    let host = req
-        .headers()
-        .get("host")
-        .and_then(|h| h.to_str().ok())
-        .or_else(|| req.uri().host())
-        .unwrap_or("");
-    let expected = config.target_zone.as_deref().unwrap_or_else(|| "localhost");
-    let target = match group_target(host, &path) {
+    let target = match local_group_target(center, req) {
         Ok(target) => target,
         Err(e) => return Some(error(e)),
     };
-    if group_target(expected, &path).ok().as_ref() != Some(&target) {
-        return Some(reply(StatusCode::NOT_FOUND, json!({"error":"not-found"})));
-    }
     if parts.len() == 2 && matches!(parts[1], "doc" | "did.json") && req.method() == Method::GET {
         return Some(if state.lifecycle == "deleted" {
             reply(StatusCode::NOT_FOUND, json!({"error":"not-found"}))
@@ -218,7 +229,11 @@ async fn serve_group(center: &MessageCenter, req: &mut Request<Body>) -> Option<
             }
         });
     }
-    let (actor, ctx) = match principal(center, req, &group).await {
+    let ctx = match bearer_context(req) {
+        Ok(ctx) => ctx,
+        Err(e) => return Some(request_error(e, req, &target)),
+    };
+    let actor = match center.federated_group_actor(&ctx).await {
         Ok(a) => a,
         Err(e) => return Some(request_error(e, req, &target)),
     };
@@ -243,7 +258,13 @@ async fn serve_group(center: &MessageCenter, req: &mut Request<Body>) -> Option<
         let base = json!({"group_did":group,"session_id":sid});
         if matches!(
             operation.as_str(),
-            "inbox" | "sessions" | "changes" | "objects" | "read_markers"
+            "inbox"
+                | "sessions"
+                | "changes"
+                | "objects"
+                | "read_markers"
+                | "members"
+                | "participants"
         ) || operation.starts_with("objects/")
         {
             // Readers are identified by the authenticated principal alone;
@@ -263,6 +284,16 @@ async fn serve_group(center: &MessageCenter, req: &mut Request<Body>) -> Option<
             (&Method::GET, "sessions") => Ok(reply(
                 StatusCode::OK,
                 center.group_sessions(&actor, &group).await?,
+            )),
+            (&Method::GET, "members") if sid.is_none() => Ok(reply(
+                StatusCode::OK,
+                center.group_members(&actor, &group).await?,
+            )),
+            (&Method::GET, "participants") => Ok(reply(
+                StatusCode::OK,
+                center
+                    .group_session_members(&actor, &group, sid.as_deref())
+                    .await?,
             )),
             (&Method::GET, "changes") => Ok(reply(
                 StatusCode::OK,
@@ -290,7 +321,7 @@ async fn serve_group(center: &MessageCenter, req: &mut Request<Body>) -> Option<
                         .ok_or_else(missing)?;
                     let dispatch: buckyos_api::DispatchResult =
                         serde_json::from_value(saved.result.clone()).map_err(invalid)?;
-                    let target = group_target(expected, &path)?;
+                    let target = target.clone();
                     let result = if dispatch.ok {
                         CyfsDispatchResult::new(Some(id), target, CyfsDispatchStatus::Accepted)
                     } else {
@@ -353,7 +384,7 @@ async fn serve_group(center: &MessageCenter, req: &mut Request<Body>) -> Option<
                     ),
                     CyfsNamedObjectEncoding::Jwt => {
                         let jwt = String::from_utf8(bytes).map_err(invalid)?;
-                        let signed = crate::cyfs_dispatch::verify_signed_message_with(&jwt, Some(center))
+                        let signed = crate::cyfs_dispatch::verify_signed_message_with(&jwt, center)
                             .await
                             .map_err(|(_, r)| denied(r))?;
                         (signed.msg, Some(jwt))
@@ -362,12 +393,16 @@ async fn serve_group(center: &MessageCenter, req: &mut Request<Body>) -> Option<
                 if msg.to_session != sid || msg.to != [group.clone()] || msg.from != actor.did {
                     return Err(denied("sender-or-session-mismatch"));
                 }
-                MessageCenter::refuse_guest_attachments(
-                    center.caller_identity(&ctx).await?.as_ref(),
-                    &msg,
-                )?;
+                // Visitors post no media (SSO-12). A member's own Zone is no visitor: it signed in
+                // for the member and already checked what the member may send.
+                let caller = center.caller_identity(&ctx).await?;
+                let from_members_zone = state.role(&actor.did).is_some()
+                    && caller.as_ref().is_some_and(|caller| caller.auth_method == Some(AuthMethod::CrossZoneAssertion));
+                if !from_members_zone {
+                    MessageCenter::refuse_guest_attachments(caller.as_ref(), &msg)?;
+                }
                 let dispatch = center.accept_group_message(&actor, msg, jwt).await?;
-                let target = group_target(expected, &path)?;
+                let target = target.clone();
                 let mut result = if dispatch.ok {
                     CyfsDispatchResult::new(Some(id.clone()), target, CyfsDispatchStatus::Accepted)
                 } else {
@@ -431,7 +466,7 @@ async fn serve_group(center: &MessageCenter, req: &mut Request<Body>) -> Option<
                     if !v.is_object() {
                         return Err(invalid("invalid-join-body"));
                     }
-                    for key in ["member_did", "idempotency_key"] {
+                    for key in ["member_did", "idempotency_key", "passphrase"] {
                         if let Some(value) = v.get(key) {
                             p[key] = value.clone();
                         }
@@ -498,7 +533,7 @@ async fn serve_group(center: &MessageCenter, req: &mut Request<Body>) -> Option<
                         .await?;
                     let msg_id = crate::buckets::context_msg_id(context)?;
                     return Ok(crate::object_access::bound_attachment_response(
-                        center, &msg_id, &id, false, None,
+                        center, &ctx, &msg_id, &id, false, None,
                     )
                     .await);
                 }

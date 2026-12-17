@@ -88,31 +88,45 @@ const snModels = [
   }),
 ]
 
+const gpt51 = model('gpt-5.1', 'openai-main', ['llm.gpt-standard', 'llm.openai.gpt-5-1'], ['llm'], {
+  parameter_scale: 'frontier',
+  capabilities: {
+    streaming: true,
+    tool_call: true,
+    json_schema: true,
+    web_search: true,
+    vision: true,
+    max_context_tokens: 256000,
+    max_output_tokens: 32768,
+  },
+  attributes: {
+    local: false,
+    privacy: 'public_cloud',
+    quality_score: 93,
+    latency_class: 'normal',
+    cost_class: 'high',
+    tier: 'flagship',
+  },
+  pricing: {
+    input_token_usd: 0.00001,
+    output_token_usd: 0.00004,
+    cache_input_token_usd: 0.0000025,
+  },
+})
+
 const openaiModels = [
-  model('gpt-5.1', 'openai-main', ['llm.gpt-standard', 'llm.openai.gpt-5-1'], ['llm'], {
-    parameter_scale: 'frontier',
-    capabilities: {
-      streaming: true,
-      tool_call: true,
-      json_schema: true,
-      web_search: true,
-      vision: true,
-      max_context_tokens: 256000,
-      max_output_tokens: 32768,
-    },
-    attributes: {
-      local: false,
-      privacy: 'public_cloud',
-      quality_score: 93,
-      latency_class: 'normal',
-      cost_class: 'high',
-      tier: 'flagship',
-    },
-    pricing: {
-      input_token_usd: 0.00001,
-      output_token_usd: 0.00004,
-      cache_input_token_usd: 0.0000025,
-    },
+  gpt51,
+  ...['low', 'high'].map((effort): ModelMetadata => {
+    const variant = `reasoning-${effort}`
+    const providerModelId = `${gpt51.provider_model_id}:${variant}`
+    return {
+      ...gpt51,
+      provider_model_id: providerModelId,
+      provider_actual_model_id: gpt51.provider_model_id,
+      exact_model: `${providerModelId}@openai-main`,
+      variant,
+      provider_options: { reasoning: { effort } },
+    }
   }),
   model('gpt-5.1-mini', 'openai-main', ['llm.gpt-mini', 'llm.openai.gpt-5-1-mini'], ['llm'], {
     attributes: {
@@ -276,7 +290,7 @@ function provider(
       provider_instance_name: instanceName,
       provider_runtime_type: 'cloud_api',
       provider_profile_id: driver,
-      protocol_adapter_id: providerType === 'claude' ? 'claude-messages' : providerType === 'sn' ? 'sn-openai' : 'openai-responses',
+      protocol_adapter_id: providerType === 'claude' ? 'claude-messages' : 'openai-responses',
       provider_origin: providerType === 'sn' ? 'system_config' : 'user_config',
       auth_mode: providerType === 'sn' ? 'dynamic_login' : 'api_key',
       credential_configured: true,
@@ -288,7 +302,7 @@ function provider(
       provider_instance_name: instanceName,
       provider_type: 'cloud_api',
       provider_profile_id: driver,
-      protocol_adapter_id: providerType === 'claude' ? 'claude-messages' : providerType === 'sn' ? 'sn-openai' : 'openai-responses',
+      protocol_adapter_id: providerType === 'claude' ? 'claude-messages' : 'openai-responses',
       provider_origin: providerType === 'sn' ? 'system_config' : 'user_config',
       inventory_revision: `${instanceName}-rev-20260529`,
       version: '2026.05',
@@ -361,8 +375,7 @@ function mountNode(
     level: 'L2',
     api_type: apiType,
     exact_model_weights: {},
-    fallback: { mode: 'strict' },
-    policy: { profile: 'balanced', allow_fallback: false },
+    policy: { profile: 'balanced' },
     resolved_exact_model: resolvedExactModel,
     children,
   }
@@ -385,8 +398,7 @@ function buildLogicalTree(withPhysicalModels: boolean): LogicalNode[] {
       level: 'L3',
       api_type: 'llm',
       exact_model_weights: {},
-      fallback: { mode: 'strict' },
-      policy: { profile: 'balanced', allow_fallback: true, runtime_failover: true },
+        policy: { profile: 'balanced' },
       resolved_exact_model: withPhysicalModels ? 'sn-router-balanced@sn-router' : undefined,
       children: [
         {
@@ -401,8 +413,7 @@ function buildLogicalTree(withPhysicalModels: boolean): LogicalNode[] {
             local_code: { target: 'llm.qwen-coder', weight: 1.1 },
           },
           exact_model_weights: {},
-          fallback: { mode: 'parent' },
-          policy: { profile: 'quality_first', allow_fallback: true, runtime_failover: true },
+          policy: { profile: 'quality_first' },
           resolved_exact_model: withPhysicalModels ? opusExact : undefined,
           children: [
             mountNode('llm.opus', 'Provider flagship planning mount', 'llm', withPhysicalModels ? opusExact : undefined, withPhysicalModels ? [
@@ -428,8 +439,7 @@ function buildLogicalTree(withPhysicalModels: boolean): LogicalNode[] {
             local: { target: 'llm.qwen-coder', weight: 1.8 },
           },
           exact_model_weights: withPhysicalModels ? { [localCodeExact]: 1.2 } : {},
-          fallback: { mode: 'target_logical', target: 'llm.fallback' },
-          policy: { profile: 'local_first', allow_fallback: true, required_features: ['tool_call'] },
+          policy: { profile: 'local_first', required_features: ['tool_call'] },
           resolved_exact_model: withPhysicalModels ? sonnetExact : undefined,
           children: [
             mountNode('llm.sonnet', 'Balanced coding mount', 'llm', withPhysicalModels ? sonnetExact : undefined, withPhysicalModels ? [
@@ -453,8 +463,7 @@ function buildLogicalTree(withPhysicalModels: boolean): LogicalNode[] {
             sn: { target: 'llm.sn-balanced', weight: 1.7 },
           },
           exact_model_weights: {},
-          fallback: { mode: 'parent' },
-          policy: { profile: 'latency_first', allow_fallback: true },
+          policy: { profile: 'latency_first' },
           resolved_exact_model: withPhysicalModels ? miniExact : undefined,
           children: [
             mountNode('llm.gpt-mini', 'OpenAI GPT mini family mount', 'llm', withPhysicalModels ? miniExact : undefined, withPhysicalModels ? [
@@ -474,8 +483,7 @@ function buildLogicalTree(withPhysicalModels: boolean): LogicalNode[] {
             reasoner: { target: 'llm.reasoner', weight: 2.8 },
           },
           exact_model_weights: {},
-          fallback: { mode: 'disabled' },
-          policy: { profile: 'quality_first', allow_fallback: false },
+          policy: { profile: 'quality_first' },
           resolved_exact_model: undefined,
           children: [
             mountNode('llm.reasoner', 'Reasoning mount without inventory match', 'llm', undefined),
@@ -493,8 +501,7 @@ function buildLogicalTree(withPhysicalModels: boolean): LogicalNode[] {
         local: { target: 'embedding.local', weight: 1.4 },
       },
       exact_model_weights: {},
-      fallback: { mode: 'parent' },
-      policy: { profile: 'cost_first', allow_fallback: true },
+      policy: { profile: 'balanced' },
       resolved_exact_model: withPhysicalModels ? embeddingExact : undefined,
       children: [
         mountNode('embedding.large', 'Cloud embedding mount', 'embedding.text', withPhysicalModels ? embeddingExact : undefined, withPhysicalModels ? [
@@ -515,8 +522,7 @@ function buildLogicalTree(withPhysicalModels: boolean): LogicalNode[] {
         local: { target: 'image.local-txt2img', weight: 0.8 },
       },
       exact_model_weights: {},
-      fallback: { mode: 'disabled' },
-      policy: { profile: 'balanced', allow_fallback: false },
+      policy: { profile: 'balanced' },
       resolved_exact_model: withPhysicalModels ? imageExact : undefined,
       locked: true,
       children: [
@@ -535,8 +541,7 @@ function buildLogicalTree(withPhysicalModels: boolean): LogicalNode[] {
         cloud: { target: 'vision.ocr-cloud', weight: 1 },
       },
       exact_model_weights: {},
-      fallback: { mode: 'strict' },
-      policy: { profile: 'balanced', allow_fallback: false, required_features: ['vision'] },
+        policy: { profile: 'balanced', required_features: ['vision'] },
       resolved_exact_model: undefined,
       children: [
         mountNode('vision.ocr-cloud', 'OCR mount without discovered provider model', 'vision.ocr', undefined),
@@ -551,8 +556,7 @@ function buildLogicalTree(withPhysicalModels: boolean): LogicalNode[] {
         voice: { target: 'audio.voice', weight: 1 },
       },
       exact_model_weights: {},
-      fallback: { mode: 'strict' },
-      policy: { profile: 'latency_first', allow_fallback: false },
+        policy: { profile: 'latency_first' },
       resolved_exact_model: undefined,
       children: [
         mountNode('audio.voice', 'TTS mount without discovered provider model', 'audio.tts', undefined),
@@ -574,23 +578,26 @@ function buildGlobalRoutingView(withPhysicalModels: boolean): GlobalRoutingView 
     },
     policy: {
       profile: 'balanced',
-      allow_fallback: true,
-      runtime_failover: true,
     },
     logical_tree: buildLogicalTree(withPhysicalModels),
   }
+}
+
+function usageTaskId(index: number): string {
+  return `aicc-task-${String(index).padStart(3, '0')}`
 }
 
 function generateUsageEvents(): UsageEvent[] {
   const events: UsageEvent[] = []
   const now = Date.now()
   const day = 24 * 60 * 60 * 1000
+  // `credit`: AI Credit per million input / output tokens for users who pay (see mock/policy.ts); `null` is unpriced.
   const rows = [
-    { provider: 'openai-main', exact: 'gpt-5.1@openai-main', requested: 'llm.code', api: 'llm' as ApiType, cost: 0.000028 },
-    { provider: 'anthropic-work', exact: 'claude-opus-4.7@anthropic-work', requested: 'llm.plan', api: 'llm' as ApiType, cost: 0.000042 },
-    { provider: 'openai-main', exact: 'text-embedding-3-large@openai-main', requested: 'embedding', api: 'embedding.text' as ApiType, cost: 0.000001 },
-    { provider: 'sn-router', exact: 'sn-router-image@sn-router', requested: 'image.txt2img', api: 'image.txt2img' as ApiType, cost: 0.00005 },
-    { provider: 'local', exact: 'qwen2.5-coder-32b@local', requested: 'llm.code', api: 'llm' as ApiType, cost: 0 },
+    { provider: 'openai-main', exact: 'gpt-5.1@openai-main', requested: 'llm.code', api: 'llm' as ApiType, cost: 0.000028, credit: [10, 40] as const },
+    { provider: 'anthropic-work', exact: 'claude-opus-4.7@anthropic-work', requested: 'llm.plan', api: 'llm' as ApiType, cost: 0.000042, credit: [15, 75] as const },
+    { provider: 'openai-main', exact: 'text-embedding-3-large@openai-main', requested: 'embedding', api: 'embedding.text' as ApiType, cost: 0.000001, credit: null },
+    { provider: 'sn-router', exact: 'sn-router-image@sn-router', requested: 'image.txt2img', api: 'image.txt2img' as ApiType, cost: 0.00005, credit: [0, 0] as const },
+    { provider: 'local', exact: 'qwen2.5-coder-32b@local', requested: 'llm.code', api: 'llm' as ApiType, cost: 0, credit: [0, 0] as const },
   ]
   const apps = ['studio', 'codeassistant', 'messagehub', 'jarvis']
   const agents = ['agent-coder', 'agent-planner', 'agent-analyst', 'jarvis-default']
@@ -603,6 +610,11 @@ function generateUsageEvents(): UsageEvent[] {
     const tokenEquivalent = row.api === 'image.txt2img' ? 1600 + ((i * 71) % 1200) : undefined
     const billableTokens = tokenEquivalent ?? (tokensIn ?? 0) + (tokensOut ?? 0)
     const estimatedCost = Number((billableTokens * row.cost).toFixed(4))
+    const user = ['alice', 'bob', 'dave'][i % 3]
+    // Only bob (a User) pays; administrators and the historic calls of others were free.
+    const pays = user === 'bob'
+    const credit = !pays ? 0 : row.credit ? ((tokensIn ?? 0) * row.credit[0] + (tokensOut ?? 0) * row.credit[1]) / 1_000_000 : 0
+    const creditStatus = !pays ? 'free' as const : row.credit === null ? 'unpriced' as const : credit > 0 ? 'charged' as const : 'free' as const
 
     events.push({
       id: `evt-${i.toString().padStart(3, '0')}`,
@@ -611,10 +623,11 @@ function generateUsageEvents(): UsageEvent[] {
       exact_model: row.exact,
       requested_model: row.requested,
       api_type: row.api,
-      tenant_id: 'devtest',
+      tenant_id: user,
+      user_id: user,
       app_id: apps[i % apps.length],
       agent_id: agents[i % agents.length],
-      session_id: `session-${Math.floor(i / 4).toString().padStart(2, '0')}`,
+      session_id: usageTaskId(i),
       tokens_in: tokensIn,
       tokens_out: tokensOut,
       token_equivalent: tokenEquivalent,
@@ -624,11 +637,22 @@ function generateUsageEvents(): UsageEvent[] {
         currency: i % 9 === 0 ? 'CNY' : i % 7 === 0 ? 'EUR' : 'USD',
         provider_trace_id: `trace-${i.toString().padStart(3, '0')}`,
       },
+      credit: credit.toFixed(6).replace(/\.?0+$/, ''),
+      credit_status: creditStatus,
+      subjects: [user === 'alice' ? 'type:admin' : user === 'dave' ? 'type:limited' : 'type:user'],
+      // llm.code switches to gpt-5.1 under its "next model" policy when Claude is unavailable.
+      fallback_from: i % 20 === 0 ? 'claude-sonnet-4.5@anthropic-work' : undefined,
       status: i % 23 === 0 ? 'failed' : 'success',
     })
   }
 
   return events.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+}
+
+let usageEvents: UsageEvent[] | undefined
+
+export function getMockUsageEvents(): UsageEvent[] {
+  return usageEvents ??= generateUsageEvents()
 }
 
 function scoreInputs(cost: number, quality: number, preference: number, local: number) {
@@ -644,7 +668,7 @@ function scoreInputs(cost: number, quality: number, preference: number, local: n
 const routeTraces: RouteTrace[] = [
   {
     request_id: 'trace-llm-plan-001',
-    session_id: 'session-04',
+    session_id: usageTaskId(16),
     api_type: 'llm',
     requested_model: 'llm.plan',
     requested_model_type: 'logical',
@@ -652,10 +676,8 @@ const routeTraces: RouteTrace[] = [
     selected_exact_model: 'claude-opus-4.7@anthropic-work',
     selected_provider_instance_name: 'anthropic-work',
     pricing_snapshot: {
-      input_token_usd: 0.00001,
-      output_token_usd: 0.00004,
-      cache_input_token_usd: 0.0000025,
-      estimated_cost_usd: 0.023,
+      estimated_cost: 0.023,
+      currency: 'USD',
     },
     ranked_candidates: [
       {
@@ -663,10 +685,8 @@ const routeTraces: RouteTrace[] = [
         final_score: 0.94,
         selected: true,
         pricing_snapshot: {
-          input_token_usd: 0.00001,
-          output_token_usd: 0.00004,
-          cache_input_token_usd: 0.0000025,
-          estimated_cost_usd: 0.023,
+          estimated_cost: 0.023,
+          currency: 'USD',
         },
         exact_model_weight: 1,
         provider_weight: 1,
@@ -685,10 +705,8 @@ const routeTraces: RouteTrace[] = [
         final_score: 0.9,
         selected: false,
         pricing_snapshot: {
-          input_token_usd: 0.000003,
-          output_token_usd: 0.000012,
-          cache_input_token_usd: 0.00000075,
-          estimated_cost_usd: 0.008,
+          estimated_cost: 0.008,
+          currency: 'USD',
         },
         exact_model_weight: 1,
         provider_weight: 0.3,
@@ -707,7 +725,8 @@ const routeTraces: RouteTrace[] = [
         final_score: 0.62,
         selected: false,
         pricing_snapshot: {
-          estimated_cost_usd: 0.0,
+          estimated_cost: 0.0,
+          currency: 'USD',
         },
         exact_model_weight: 1.2,
         provider_weight: 1,
@@ -725,11 +744,8 @@ const routeTraces: RouteTrace[] = [
     filtered_candidates: [
       { exact_model: 'sn-router-balanced@sn-router', reason: 'quality score below llm.plan policy threshold' },
     ],
-    fallback_applied: false,
-    fallback_chain: [],
     session_sticky_hit: false,
     scheduler_profile: 'quality_first' satisfies SchedulerProfile,
-    runtime_failover_count: 0,
     user_summary: {
       display_name: 'Planning request',
       model_family: 'Claude Opus',
@@ -742,7 +758,7 @@ const routeTraces: RouteTrace[] = [
   },
   {
     request_id: 'trace-llm-code-018',
-    session_id: 'session-18',
+    session_id: usageTaskId(74),
     api_type: 'llm',
     requested_model: 'llm.code',
     requested_model_type: 'logical',
@@ -755,11 +771,8 @@ const routeTraces: RouteTrace[] = [
       { exact_model: 'gpt-5.1@openai-main', final_score: 0.81, selected: false, score_inputs: scoreInputs(0.35, 0.08, 0.6, 1) },
     ],
     filtered_candidates: [],
-    fallback_applied: false,
-    fallback_chain: [],
     session_sticky_hit: true,
     scheduler_profile: 'local_first' satisfies SchedulerProfile,
-    runtime_failover_count: 0,
     user_summary: {
       display_name: 'Code generation',
       model_family: 'Qwen Coder',
@@ -783,11 +796,8 @@ const directoryOnlyRouteTraces: RouteTrace[] = [
     filtered_candidates: [
       { exact_model: 'llm.reasoner', reason: 'logical mount exists, but no provider inventory supplies an exact model' },
     ],
-    fallback_applied: false,
-    fallback_chain: [],
     session_sticky_hit: false,
     scheduler_profile: 'quality_first' satisfies SchedulerProfile,
-    runtime_failover_count: 0,
     user_summary: {
       display_name: 'Reasoning request',
       model_family: 'Unresolved logical mount',
@@ -821,7 +831,7 @@ export function getEmptySeed(): SeedData {
 export function getPopulatedSeed(): SeedData {
   return {
     providers,
-    usageEvents: generateUsageEvents(),
+    usageEvents: getMockUsageEvents(),
     routingView: buildGlobalRoutingView(true),
     routeTraces,
     localModels,

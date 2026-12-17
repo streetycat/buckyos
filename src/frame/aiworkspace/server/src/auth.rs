@@ -2,6 +2,7 @@
 //! of a request body is consulted. Besides the token, the identity backend answers what grant matching needs per
 //! request: membership of `group:` / `contact:` subjects and the Zone's sign-in switches.
 
+use aiworkspace_core::{Code, WsError, WsResult};
 use aiworkspace_store::workspace::{CONTACT_PREFIX, GROUP_PREFIX};
 use aiworkspace_store::{Caller, CallerClass};
 use async_trait::async_trait;
@@ -23,6 +24,12 @@ fn unavailable() -> AccessDenial {
 #[async_trait]
 pub trait Authenticator: Send + Sync {
     async fn authenticate(&self, token: &str) -> Result<Caller, AuthError>;
+    async fn contacts_owner_did(&self, _account: &str) -> WsResult<String> {
+        Err(owner_lookup_unavailable())
+    }
+    async fn availability_grant(&self, _token: &str, _did: &str) -> aiworkspace_core::WsResult<serde_json::Value> {
+        Err(aiworkspace_core::WsError::denied("availability has not been shared"))
+    }
     /// Principals a grant can name (phase two §6.3 "主体选择"): users of the zone, or the static
     /// identities in standalone mode. Best effort; an empty list means "type the subject yourself".
     async fn subjects(&self) -> Vec<serde_json::Value> {
@@ -37,6 +44,38 @@ pub trait Authenticator: Send + Sync {
     }
     /// The Zone's sign-in switches (`system/sso/settings`, defaults when absent).
     async fn sso_settings(&self) -> Result<SsoSettings, AccessDenial>;
+    /// A principal someone asks about (`acl.query`), as a caller of the kind it is: an Agent with its owner, an
+    /// External DID, a guest or link, an account. Memberships are settled separately.
+    async fn caller_for(&self, principal: &str) -> Caller {
+        guessed_caller(principal)
+    }
+    /// Reconstruct the current authorization identity of a registered invitation author.
+    async fn share_author(&self, principal: &str) -> Result<Caller, AccessDenial> {
+        Ok(self.caller_for(principal).await)
+    }
+    /// The Agents of the account `owner` as `(AgentId, DID)`: whom a hosted run it starts can be handed to.
+    async fn agents_of(&self, owner: &str) -> Result<Vec<(String, String)>, String>;
+    /// Is the account `principal` an active Zone administrator (T0-16: installing from a package file is theirs, §3.7)?
+    async fn is_admin(&self, _principal: &str) -> bool {
+        false
+    }
+    /// Who a package's signer is to `installer` (G3): the Zone's users, the installer's contacts, trusted publishers.
+    async fn signer_directory(&self, _installer: &str) -> buckyos_api::pikg_trust::SignerDirectory {
+        Default::default()
+    }
+}
+
+/// The kind of a principal from its form alone.
+pub fn guessed_caller(principal: &str) -> Caller {
+    if principal.starts_with("guest:") || principal.starts_with("link:") {
+        let mut c = Caller::service(principal);
+        c.class = CallerClass::Guest;
+        return c;
+    }
+    if principal.starts_with("did:") {
+        return Caller::external(principal);
+    }
+    Caller::user(principal)
 }
 
 /// Standalone test mode: a fixed table of static tokens. Memberships (`groups`, `contacts`) are read again from
@@ -60,6 +99,8 @@ pub enum StaticClass {
     /// The principal is the DID.
     External,
     Service,
+    /// An Agent (its DID); `owner` names the account it belongs to.
+    Agent,
 }
 
 #[derive(Clone, Deserialize)]
@@ -79,15 +120,60 @@ pub struct StaticIdentity {
     /// `contact:<owner_did>#<tag>` subjects the identity belongs to.
     #[serde(default)]
     pub contacts: Vec<String>,
+    #[serde(default)]
+    pub availability_shared_with: Vec<String>,
     /// Every contact check fails, as with an unreachable msg-center.
     #[serde(default)]
     pub contacts_unavailable: bool,
     #[serde(default)]
     pub auth_method: Option<String>,
+    #[serde(default)]
+    pub oauth_source_id: Option<String>,
+    /// An Agent's owner (class `agent`).
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub agent_read_only: bool,
+    /// A Zone administrator (an account).
+    #[serde(default)]
+    pub admin: bool,
+    /// An Agent's Ed25519 public key (`x`, base64url): a package it signed is self-signed in this Zone (class `agent`).
+    #[serde(default)]
+    pub signing_key: Option<String>,
 }
 
 #[async_trait]
 impl Authenticator for StaticTokens {
+    async fn contacts_owner_did(&self, account: &str) -> WsResult<String> {
+        let fresh: Option<Self> = self.source.as_ref().map(|path| {
+            let data = std::fs::read(path).map_err(|_| owner_lookup_unavailable())?;
+            serde_json::from_slice(&data).map_err(|_| owner_lookup_unavailable())
+        }).transpose()?;
+        let mut did = None;
+        for identity in fresh.as_ref().unwrap_or(self).tokens.values().filter(|id| id.principal == account && id.class == StaticClass::Account) {
+            let current = identity.did.as_deref().filter(|s| name_lib::DID::from_str(s).is_ok()).ok_or_else(invalid_contacts_owner)?;
+            if identity.restricted || did.is_some_and(|d| d != current) {
+                return Err(invalid_contacts_owner());
+            }
+            did = Some(current);
+        }
+        did.map(str::to_string).ok_or_else(invalid_contacts_owner)
+    }
+    async fn availability_grant(&self, token:&str,did:&str)->aiworkspace_core::WsResult<serde_json::Value>{
+        let refused=||aiworkspace_core::WsError::denied("availability has not been shared");
+        let fresh:Option<StaticTokens>=self.source.as_ref().map(|p|std::fs::read(p).ok().and_then(|b|serde_json::from_slice(&b).ok()).ok_or_else(refused)).transpose()?;
+        let tokens=&fresh.as_ref().unwrap_or(self).tokens;
+        let id=tokens.get(token).ok_or_else(refused)?;
+        let user=match id.class {
+            StaticClass::Account=>id,
+            StaticClass::Agent=>tokens.values().find(|u|u.class==StaticClass::Account && id.owner.as_ref()==Some(&u.principal)).ok_or_else(refused)?,
+            _=>return Err(refused()),
+        };
+        let target=tokens.values().find(|u|u.class==StaticClass::Account && !u.restricted && u.did.as_deref()==Some(did)).ok_or_else(refused)?;
+        let viewer=user.did.as_ref().filter(|_|!user.restricted).ok_or_else(refused)?;
+        if viewer!=did && !target.availability_shared_with.contains(viewer){return Err(refused())}
+        Ok(serde_json::json!({"owner_user_id":target.principal,"mode":"default","binding_revision":0}))
+    }
     async fn authenticate(&self, token: &str) -> Result<Caller, AuthError> {
         let id = self.tokens.get(token).ok_or_else(|| AuthError::Invalid("invalid session token".to_string()))?;
         let mut caller = match id.class {
@@ -98,9 +184,21 @@ impl Authenticator for StaticTokens {
             }
             StaticClass::External => Caller::external(&id.principal),
             StaticClass::Service => Caller::service(&id.principal),
+            StaticClass::Agent => match &id.owner {
+                Some(o) => {
+                    let mut c = Caller::agent_of(&id.principal, o);
+                    if let (Some(owner), Some(oid)) = (c.acting_for.as_deref_mut(), self.tokens.values().find(|t| &t.principal == o)) {
+                        owner.class = CallerClass::Account { restricted: oid.restricted, did: oid.did.clone(), groups: oid.groups.clone() };
+                    }
+                    c
+                }
+                None => Caller::agent(&id.principal),
+            },
         };
+        caller.agent_read_only = id.class == StaticClass::Agent && id.agent_read_only;
         caller.app_id = id.app_id.clone();
         caller.auth_method = id.auth_method.clone();
+        caller.oauth_source_id = id.oauth_source_id.clone();
         Ok(caller)
     }
     async fn subjects(&self) -> Vec<serde_json::Value> {
@@ -133,6 +231,57 @@ impl Authenticator for StaticTokens {
     async fn sso_settings(&self) -> Result<SsoSettings, AccessDenial> {
         Ok(self.sso.clone())
     }
+    async fn caller_for(&self, principal: &str) -> Caller {
+        let Some(id) = self.tokens.values().find(|t| t.principal == principal) else { return guessed_caller(principal) };
+        match id.class {
+            StaticClass::Account => {
+                let mut c = Caller::account(&id.principal, id.restricted);
+                c.class = CallerClass::Account { restricted: id.restricted, did: id.did.clone(), groups: Vec::new() };
+                c
+            }
+            StaticClass::External => Caller::external(&id.principal),
+            StaticClass::Service => Caller::service(&id.principal),
+            StaticClass::Agent => match &id.owner {
+                Some(o) => Caller::agent_of(&id.principal, o),
+                None => Caller::agent(&id.principal),
+            },
+        }
+    }
+    /// The `agent` identities naming `owner`; the AgentId is their `app_id`, or what their DID names.
+    async fn agents_of(&self, owner: &str) -> Result<Vec<(String, String)>, String> {
+        let mut out: Vec<(String, String)> = self
+            .tokens
+            .values()
+            .filter(|t| t.class == StaticClass::Agent && t.owner.as_deref() == Some(owner))
+            .filter_map(|t| {
+                let id = t.app_id.clone().or_else(|| name_lib::DID::from_str(&t.principal).ok().and_then(|d| buckyos_api::AgentId::from_agent_did(&d).ok()).map(|a| a.to_string()))?;
+                Some((id, t.principal.clone()))
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+    async fn is_admin(&self, principal: &str) -> bool {
+        self.tokens.values().any(|t| t.principal == principal && t.class == StaticClass::Account && t.admin)
+    }
+    async fn signer_directory(&self, _installer: &str) -> buckyos_api::pikg_trust::SignerDirectory {
+        let mut agents: Vec<buckyos_api::pikg_trust::ZoneAgentSigner> = self
+            .tokens
+            .values()
+            .filter(|t| t.class == StaticClass::Agent)
+            .filter_map(|t| {
+                Some(buckyos_api::pikg_trust::ZoneAgentSigner {
+                    did: t.principal.clone(),
+                    owner_user_id: t.owner.clone()?,
+                    public_key: t.signing_key.clone()?,
+                })
+            })
+            .collect();
+        agents.sort_by(|a, b| a.did.cmp(&b.did));
+        agents.dedup();
+        buckyos_api::pikg_trust::SignerDirectory { agents, ..Default::default() }
+    }
 }
 
 /// System mode: session tokens issued by verify-hub, checked by the service
@@ -140,8 +289,43 @@ impl Authenticator for StaticTokens {
 /// authenticate requests, so every method goes through this.
 pub struct RuntimeAuth;
 
+fn invalid_contacts_owner() -> WsError {
+    WsError::denied("the workspace owner has no active Zone account eligible to own a contacts source")
+}
+
+fn owner_lookup_unavailable() -> WsError {
+    WsError::new(Code::DependencyUnavailable, "the workspace owner's current Zone identity is unavailable")
+}
+
 #[async_trait]
 impl Authenticator for RuntimeAuth {
+    async fn contacts_owner_did(&self, account: &str) -> WsResult<String> {
+        use buckyos_api::{get_buckyos_api_runtime, user_did_from_doc_value, SystemConfigError, UserSettings, UserType};
+        if account.is_empty() || account.len() > 64 || matches!(account, "." | "..")
+            || !account.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_')) {
+            return Err(invalid_contacts_owner());
+        }
+        let runtime = get_buckyos_api_runtime().map_err(|_| owner_lookup_unavailable())?;
+        let config = runtime.get_system_config_client().await.map_err(|_| owner_lookup_unavailable())?;
+        let read_error = |err: SystemConfigError| match err {
+            SystemConfigError::KeyNotFound(_) => invalid_contacts_owner(),
+            _ => owner_lookup_unavailable(),
+        };
+        let settings_key = format!("users/{account}/settings");
+        config.invalidate_cache(&settings_key).await;
+        let settings = config.get(&settings_key).await.map_err(read_error)?;
+        let user: UserSettings = serde_json::from_str(&settings.value).map_err(|_| owner_lookup_unavailable())?;
+        if user.user_id != account || !user.is_active() || !matches!(user.user_type, UserType::User | UserType::Admin) {
+            return Err(invalid_contacts_owner());
+        }
+        let doc_key = format!("users/{account}/doc");
+        config.invalidate_cache(&doc_key).await;
+        let doc = config.get(&doc_key).await.map_err(read_error)?;
+        user_did_from_doc_value(&doc_key, &doc.value).map(|did| did.to_string()).map_err(|_| owner_lookup_unavailable())
+    }
+    async fn availability_grant(&self,token:&str,did:&str)->aiworkspace_core::WsResult<serde_json::Value>{
+        crate::availability::grant(token,did).await
+    }
     /// Restricted sessions (Limited, External) are accepted when their ceiling includes `aiworkspace`; what they
     /// reach is then decided by grants (and they never match `*` or own anything).
     async fn authenticate(&self, token: &str) -> Result<Caller, AuthError> {
@@ -160,10 +344,32 @@ impl Authenticator for RuntimeAuth {
         let mut caller = match claims.principal_kind {
             TokenPrincipalKind::User if token_is_external(&verified) => Caller::external(&principal),
             TokenPrincipalKind::User => Caller::account(&principal, ceiling.restricted),
-            TokenPrincipalKind::Agent => Caller::agent(&principal),
+            // an Agent acts as itself; a Workspace that configured nothing for it judges it as its owner (权限需求 R16)
+            TokenPrincipalKind::Agent => {
+                let (owner, spec) = agent_for_did(&principal).await?.ok_or_else(inactive_agent)?;
+                self.bound_agent(token, &owner, &spec).await?
+            }
+            TokenPrincipalKind::App => {
+                let buckyos_api::AuthTarget::App { app_instance_id } = &claims.target else {
+                    return Err(AuthError::Invalid("App session has no verified App instance".into()));
+                };
+                if app_instance_id.owner_user_id() != principal {
+                    return Err(AuthError::Invalid("App instance owner does not match the session".into()));
+                }
+                match app_agent(app_instance_id).await? {
+                    Some(spec) => self.bound_agent(token, &principal, &spec).await?,
+                    None => Caller::service(&claims.target.canonical_key()),
+                }
+            }
             _ => Caller::service(&principal),
         };
-        caller.app_id = Some(claims.target.canonical_key());
+        // a service names itself in `appid` (kernel and frame services sign in with the device as subject); anyone
+        // else is recorded with the target the session was issued for
+        caller.app_id = match (&caller.class, verified.appid.as_deref().filter(|a| !a.is_empty())) {
+            (aiworkspace_store::CallerClass::Service, Some(app)) => Some(app.to_string()),
+            _ => Some(claims.target.canonical_key()),
+        };
+        caller.oauth_source_id = buckyos_api::token_oauth_source_id(&verified).map(str::to_owned);
         caller.auth_method = token_auth_method(&verified).map(|m| m.as_str().to_string());
         Ok(caller)
     }
@@ -192,6 +398,9 @@ impl Authenticator for RuntimeAuth {
         use buckyos_api::{get_buckyos_api_runtime, ContactCheckMembershipReq};
         let groups: Vec<&String> = subjects.iter().filter(|s| s.starts_with(GROUP_PREFIX)).collect();
         let contacts: Vec<&String> = subjects.iter().filter(|s| s.starts_with(CONTACT_PREFIX)).collect();
+        if subjects.iter().any(|s| s.starts_with("did:")) {
+            let _ = self.load_did(caller).await;
+        }
         if groups.is_empty() && contacts.is_empty() {
             return;
         }
@@ -276,6 +485,65 @@ impl Authenticator for RuntimeAuth {
             }
         }
     }
+    async fn caller_for(&self, principal: &str) -> Caller {
+        if principal.starts_with("did:") {
+            if let Ok(Some((owner, spec))) = agent_for_did(principal).await {
+                if let Ok(account) = self.share_author(&owner).await {
+                    let mut agent = Caller::agent(&spec.agent_did.to_string());
+                    agent.acting_for = Some(Box::new(account));
+                    agent.agent_read_only = spec.permission_mode == buckyos_api::AgentPermissionMode::ReadOnly;
+                    return agent;
+                }
+            }
+        }
+        guessed_caller(principal)
+    }
+    async fn is_admin(&self, principal: &str) -> bool {
+        use buckyos_api::{get_buckyos_api_runtime, UserState};
+        let Ok(runtime) = get_buckyos_api_runtime() else { return false };
+        let Ok(cp) = runtime.get_control_panel_client().await else { return false };
+        cp.get_user_settings_by_username(principal).await.is_ok_and(|u| u.user_id == principal && matches!(u.state, UserState::Active) && u.user_type.is_privileged())
+    }
+    async fn signer_directory(&self, installer: &str) -> buckyos_api::pikg_trust::SignerDirectory {
+        buckyos_api::pikg_trust::load_signer_directory(installer).await
+    }
+    async fn share_author(&self, principal: &str) -> Result<Caller, AccessDenial> {
+        use buckyos_api::{get_buckyos_api_runtime, UserState, UserType};
+        if principal.starts_with("did:") {
+            return Ok(self.caller_for(principal).await);
+        }
+        let runtime = get_buckyos_api_runtime().map_err(|_| unavailable())?;
+        let cp = runtime.get_control_panel_client().await.map_err(|_| unavailable())?;
+        let user = cp.get_user_settings_by_username(principal).await.map_err(|_| unavailable())?;
+        if !matches!(user.state, UserState::Active) || user.user_type == UserType::Root {
+            return Err(unavailable());
+        }
+        Ok(Caller::account(principal, user.user_type == UserType::Limited))
+    }
+    /// From system-config: `users/<owner>/agents/<id>/spec` (a trusted source, never a request parameter).
+    async fn agents_of(&self, owner: &str) -> Result<Vec<(String, String)>, String> {
+        use buckyos_api::{agent_spec_key, get_buckyos_api_runtime, AgentId, AgentSpec, SystemConfigError};
+        let client = get_buckyos_api_runtime().map_err(|e| e.to_string())?.get_system_config_client().await.map_err(|e| e.to_string())?;
+        let names = match client.list(&format!("users/{owner}/agents")).await {
+            Ok(names) => names,
+            Err(SystemConfigError::KeyNotFound(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut out = Vec::new();
+        for name in names {
+            let Ok(agent) = AgentId::parse(&name) else { continue };
+            match client.get(&agent_spec_key(owner, &agent)).await {
+                Ok(v) => {
+                    if let Ok(spec) = serde_json::from_str::<AgentSpec>(&v.value) {
+                        out.push((spec.agent_id.to_string(), spec.agent_did.to_string()));
+                    }
+                }
+                Err(SystemConfigError::KeyNotFound(_)) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(out)
+    }
     async fn sso_settings(&self) -> Result<SsoSettings, AccessDenial> {
         use buckyos_api::{get_buckyos_api_runtime, SystemConfigError, SSO_SETTINGS_KEY};
         let runtime = get_buckyos_api_runtime().map_err(|_| unavailable())?;
@@ -291,5 +559,140 @@ impl Authenticator for RuntimeAuth {
                 Err(unavailable())
             }
         }
+    }
+}
+
+fn inactive_agent() -> AuthError {
+    AuthError::Denied(AccessDenial::new(DenyReason::EntryUnavailable).at("aiworkspace", "*"))
+}
+
+impl RuntimeAuth {
+    async fn bound_agent(&self, token: &str, owner: &str, spec: &buckyos_api::AgentSpec) -> Result<Caller, AuthError> {
+        // The user's account state and actual DID are checked by Control Panel with this session.
+        // AIWS only reads the Agent's binding. It needs no access to the account's password-bearing settings.
+        let rt = buckyos_api::get_buckyos_api_runtime().map_err(|_| AuthError::Denied(unavailable()))?;
+        let endpoint = format!("http://{}:{}/kapi/control-panel", rt.get_local_gateway_host(), rt.node_gateway_port);
+        let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(10))
+            .build().map_err(|_| AuthError::Denied(unavailable()))?;
+        let response = http.post(endpoint).json(&serde_json::json!({"method":"owner.context","params":{},"sys":[0,token]}))
+            .send().await.map_err(|_| AuthError::Denied(unavailable()))?;
+        if !response.status().is_success() {
+            return Err(AuthError::Denied(unavailable()));
+        }
+        let reply: serde_json::Value = response.json().await.map_err(|_| AuthError::Denied(unavailable()))?;
+        let mut agent = Caller::agent(&spec.agent_did.to_string());
+        agent.agent_read_only = spec.permission_mode == buckyos_api::AgentPermissionMode::ReadOnly;
+        verified_owner_context(agent, owner, &reply)
+    }
+}
+
+fn verified_owner_context(mut agent: Caller, owner: &str, reply: &serde_json::Value) -> Result<Caller, AuthError> {
+    if let Some(error) = reply.get("error").filter(|e| !e.is_null()) {
+        // A session refused an owner context may still hold explicit grants as this verified Agent DID.
+        // No owner is attached and it cannot own or locate named workspaces.
+        let refusal = error.to_string().to_ascii_lowercase();
+        if refusal.contains("permission") || refusal.contains("denied") {
+            return Ok(agent);
+        }
+        return Err(AuthError::Denied(unavailable()));
+    }
+    let ctx = &reply["result"];
+    let did = ctx["owner_did"].as_str().filter(|s| name_lib::DID::from_str(s).is_ok()).ok_or_else(inactive_agent)?;
+    if ctx["owner_user_id"] != owner || ctx["caller_did"] != agent.principal {
+        return Err(inactive_agent());
+    }
+    agent.agent_read_only |= ctx["read_only"].as_bool().ok_or_else(inactive_agent)?;
+    let mut account = Caller::user(owner);
+    if let CallerClass::Account { did: owner_did, .. } = &mut account.class {
+        *owner_did = Some(did.to_string());
+    }
+    agent.acting_for = Some(Box::new(account));
+    Ok(agent)
+}
+
+async fn current_agent(client: &buckyos_api::SystemConfigClient, owner: &str, id: &buckyos_api::AgentId) -> Result<Option<buckyos_api::AgentSpec>, AuthError> {
+    use buckyos_api::{agent_settings_key, agent_spec_key, AgentSettings, AgentSpec, SystemConfigError};
+    let key = agent_spec_key(owner, id);
+    client.invalidate_cache(&key).await;
+    let spec: AgentSpec = match client.get(&key).await {
+        Ok(v) => serde_json::from_str(&v.value).map_err(|_| inactive_agent())?,
+        Err(SystemConfigError::KeyNotFound(_)) => return Ok(None),
+        Err(_) => return Err(AuthError::Denied(unavailable())),
+    };
+    if spec.validate().is_err() || spec.agent_id != *id || spec.binding.target_app_instance_id.owner_user_id() != owner {
+        return Err(inactive_agent());
+    }
+    let key = agent_settings_key(owner, id);
+    client.invalidate_cache(&key).await;
+    match client.get(&key).await {
+        Ok(v) if !AgentSettings::decode(&v.value).map_err(|_| inactive_agent())?.enabled => Ok(None),
+        Ok(_) | Err(SystemConfigError::KeyNotFound(_)) => Ok(Some(spec)),
+        Err(_) => Err(AuthError::Denied(unavailable())),
+    }
+}
+
+async fn app_agent(instance: &buckyos_api::AppInstanceId) -> Result<Option<buckyos_api::AgentSpec>, AuthError> {
+    use buckyos_api::{get_buckyos_api_runtime, AgentId, SystemConfigError};
+    let client = get_buckyos_api_runtime().map_err(|_| AuthError::Denied(unavailable()))?.get_system_config_client().await.map_err(|_| AuthError::Denied(unavailable()))?;
+    let owner = instance.owner_user_id();
+    let entries = match client.list(&format!("users/{owner}/agents")).await {
+        Ok(entries) => entries,
+        Err(SystemConfigError::KeyNotFound(_)) => return Ok(None),
+        Err(_) => return Err(AuthError::Denied(unavailable())),
+    };
+    let mut found = None;
+    for entry in entries {
+        let id = AgentId::parse(&entry).map_err(|_| inactive_agent())?;
+        if let Some(spec) = current_agent(&client, owner, &id).await? {
+            if spec.binding.references_runtime(instance) {
+                if found.is_some() { return Err(inactive_agent()); }
+                found = Some(spec);
+            }
+        }
+    }
+    Ok(found)
+}
+
+async fn agent_for_did(subject: &str) -> Result<Option<(String, buckyos_api::AgentSpec)>, AuthError> {
+    use buckyos_api::{get_buckyos_api_runtime, AgentId, SystemConfigError};
+    let did = name_lib::DID::from_str(subject).map_err(|_| inactive_agent())?;
+    let Ok(id) = AgentId::from_agent_did(&did) else { return Ok(None) };
+    let client = get_buckyos_api_runtime().map_err(|_| AuthError::Denied(unavailable()))?.get_system_config_client().await.map_err(|_| AuthError::Denied(unavailable()))?;
+    let key = buckyos_api::agent_name_reservation_key(&id);
+    client.invalidate_cache(&key).await;
+    let owner = match client.get(&key).await {
+        Ok(v) => serde_json::from_str::<buckyos_api::AgentNameReservation>(&v.value).map_err(|_| inactive_agent())?.owner_user_id,
+        Err(SystemConfigError::KeyNotFound(_)) => return Ok(None),
+        Err(_) => return Err(AuthError::Denied(unavailable())),
+    };
+    let spec = current_agent(&client, &owner, &id).await?;
+    Ok(spec.filter(|s| s.agent_did == did).map(|s| (owner, s)))
+}
+
+#[cfg(test)]
+mod owner_context_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn owner_and_caller_must_both_match_the_authenticated_agent() {
+        let mut ctx = json!({"result": {"owner_user_id":"alice", "owner_did":"did:bns:alice",
+            "caller_did":"did:bns:jarvis", "read_only":true}});
+        let agent = Caller::agent("did:bns:jarvis");
+        let authorized = verified_owner_context(agent.clone(), "alice", &ctx).unwrap();
+        assert_eq!(authorized.owner_principal(), "alice");
+        assert_eq!(authorized.acting_for.as_ref().unwrap().did(), Some("did:bns:alice"));
+        assert!(authorized.agent_read_only);
+        ctx["result"]["read_only"] = json!(false);
+        let mut already_read_only = agent.clone();
+        already_read_only.agent_read_only = true;
+        assert!(verified_owner_context(already_read_only, "alice", &ctx).unwrap().agent_read_only);
+        assert!(verified_owner_context(agent.clone(), "bob", &ctx).is_err());
+        ctx["result"]["caller_did"] = json!("did:bns:other");
+        assert!(verified_owner_context(agent.clone(), "alice", &ctx).is_err());
+        let explicit_only = verified_owner_context(agent.clone(), "alice", &json!({"error":"NoPermission"})).unwrap();
+        assert!(explicit_only.acting_for.is_none());
+        assert!(!explicit_only.may_own());
+        assert!(verified_owner_context(agent, "alice", &json!({"error":"control panel unavailable"})).is_err());
     }
 }

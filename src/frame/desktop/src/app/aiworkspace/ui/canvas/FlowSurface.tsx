@@ -1,36 +1,52 @@
 /* A flow-layout Surface (phase two §8.1; 流式页交互改进 §2): a document column in Notion's manner. Blocks and
  * groups follow in sibling order with no frame of their own; in edit mode every editor is live, so clicking puts
- * the caret where it lands. Hovering a Block shows its handles in the left margin: ＋ inserts below, ⋮⋮ drags it
- * to another place (or into a group) and, clicked, selects it and opens its menu. Below the last Block a click
- * continues writing. Moves are auto-merge (`tree.place` / `tree.move`). */
+ * the caret where it lands. Hovering a Block shows its handles in one column of the left margin: ⋮⋮ beside its first
+ * line drags it to another place (or into a group) and, clicked, selects it and opens its menu; ＋ on the line above
+ * inserts before it. Below the last Block a click continues writing. Moves are auto-merge (`tree.place` /
+ * `tree.move`). A phone edits a page the same way (UI improvement §16.5): touch has no hover, so ⋮⋮ stays faintly
+ * shown, ＋ shows for the Block being edited, and a finger drags ⋮⋮.
+ *
+ * A Block's title row (UI 框架 PRD §6.2) carries its tools: the type's icon, at most two primary actions, its quick
+ * properties and ⋯ — the Block's whole menu (§10.3), which the canvas view builds and shows (the same list as on a free
+ * canvas), as do ⋮⋮, a right click and Shift+F10. Whether a type has a heading line and whether ＋ offers it is the
+ * type's own declaration (`traits`). */
 
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
-import { GripVertical, Plus } from 'lucide-react'
+import { useWorkspaceEvent } from '../window'
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import type { ViewportDevice } from '@controls/placement'
+import { ArrowUpRight, GripVertical, Plus } from 'lucide-react'
 import { describeError } from '../../api/session'
 import type { EntityEnvelope } from '../../api/types'
 import { orderKeyBetween } from '../../api/wasm'
 import { aiwsT } from '../../i18n'
 import { useOutlineVersion, useReadOnlyReason, useStore } from '../../state/hooks'
+import { RunModeContext } from '../../state/runMode'
 import { useAiwsText } from '../../useAiwsText'
+import { BlockTitle } from '../blocks/BlockTitle'
+import { Attached } from '../notes/Targets'
 import { BlockHost } from '../blocks/BlockHost'
 import { requestIntent } from '../blocks/editorToolbar'
 import { FlowBlockContext, type FlowBlockApi } from '../blocks/flowContext'
-import { richtextToMindmap } from '../controls/mindmap/convert'
 import { controlRegistry } from '../controls/registry'
-import { modePolicy, type CanvasMode } from '../blocks/registry'
-import { MenuList, useOverlayMounted, type MenuItem } from '../shell/popover'
+import { blockRegistry, modePolicy, type CanvasMode } from '../blocks/registry'
+import { FlowRowTools, FlowTitleOnly } from '../blockui/FlowTools'
+import { insideSheet, MenuList, useOverlayMounted, type MenuItem } from '../shell/popover'
+import { useShell } from '../shell/shellContext'
 import { registryEntries, type CatalogEntry } from './catalog'
-import { deleteOps, flowChildren, moveInFlow } from './flowOps'
+import { exitFullscreen } from './fullscreen'
+import { flowChildren } from './flowOps'
 import { accepted, renameBase, renameSurface, surfaceWriteReason } from './surfaceManage'
-
-/** Types a page shows a heading line for (a table, a record…); text, pictures and notes carry their own. */
-const UNTITLED = new Set(['richtext', 'asset', 'note', 'shape', 'frame'])
-/** Kinds offered by ＋ (canvas-only ones left out). */
-const FLOW_SKIP = new Set(['note', 'shape', 'frame', 'connector'])
+import { ThemeContext } from './theme'
+import { Faces, usePeople } from '../people'
+import { FormatScope } from '../phone/FormatBar'
 
 interface DropTarget { parentId: string; refId: string | null; before: boolean; line: { top: number; left: number; width: number } }
 
 export interface FlowSurfaceProps {
+  secondary?: EntityEnvelope[]
+  onSecondary?: (id: string) => void
+  device: ViewportDevice
+  fullscreen: boolean
   surfaceId: string
   mode: CanvasMode
   selected: ReadonlySet<string>
@@ -38,11 +54,12 @@ export interface FlowSurfaceProps {
   /** The full insert menu (catalog, group, existing data, paste) for a container, at a point of the canvas area. */
   onInsertMenu: (parentId: string, at: { x: number; y: number }) => void
   /** Insert a Block of `entry` into `parentId` right after `afterId` (first when null). */
+  existingNote: (parent: string, after: string | null) => void
   insertAt: (entry: CatalogEntry, parentId: string, afterId: string | null) => void
   /** Insert a group into `parentId` right after `afterId`. */
   insertGroup: (parentId: string, afterId: string | null) => void
-  /** Open the Block's properties in the side panel. */
-  onInspect: (id: string) => void
+  /** Select the Block (or group) and open its menu at a point of the canvas area. */
+  onBlockMenu: (id: string, at: { x: number; y: number }) => void
 }
 
 export function FlowSurface(props: FlowSurfaceProps) {
@@ -56,12 +73,12 @@ export function FlowSurface(props: FlowSurfaceProps) {
   const [drag, setDrag] = useState<{ id: string; target: DropTarget | null } | null>(null)
   if (!surface) return null
   const canStructure = policy.insert && surface.capabilities.includes('structure')
-  const top = flowChildren(store, surfaceId)
+  const top = flowChildren(store, surfaceId, props.device, props.fullscreen).filter(e => !props.secondary?.some(item => item.entity_id === e.entity_id))
   const last = top.at(-1)
 
   // a click below the last Block continues writing: in the last text, or in a new one
   const continueWriting = () => {
-    if (last?.view_type === 'richtext' && last.type_id === 'buckyos.cell') { requestIntent(last.entity_id, 'newline'); return }
+    if (last?.view_type === 'richtext' && last.type_id === 'buckyos.cell') { requestIntent(store, last.entity_id, 'newline'); return }
     const text = registryEntries().find((entry) => entry.definition.type === 'richtext')
     if (text) props.insertAt(text, surfaceId, last?.entity_id ?? null)
   }
@@ -90,6 +107,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
   const drop = (id: string, target: DropTarget) => {
     const entity = store.outline.get(id)
     if (!entity) return
+    if (entity.placement?.viewport && entity.parent_id !== target.parentId) { store.notify('info', t('aiworkspace.float.detach')); return }
     const siblings = store.outline.childrenOf(target.parentId).filter((item) => item.entity_id !== id)
     let beforeKey: string | undefined
     let afterKey: string | undefined
@@ -112,8 +130,8 @@ export function FlowSurface(props: FlowSurfaceProps) {
       : { op: 'tree.move', entity_id: id, new_parent_id: target.parentId, order_key: key }] })
   }
 
-  /** Press on ⋮⋮: a drag moves the item, a click selects it and opens its menu. */
-  const startHandle = (event: ReactPointerEvent<HTMLButtonElement>, entity: EntityEnvelope, openMenu: () => void) => {
+  /** Press on ⋮⋮: a drag moves the item, a tap selects it and opens its menu. */
+  const startHandle = (event: ReactPointerEvent<HTMLButtonElement>, entity: EntityEnvelope, onTap: () => void) => {
     if (event.button !== 0) return
     event.preventDefault()
     const handle = event.currentTarget
@@ -143,7 +161,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
       handle.removeEventListener('pointercancel', end)
       setDrag(null)
       if (dragging) { if (target && e.type === 'pointerup') drop(entity.entity_id, target) }
-      else if (e.type === 'pointerup') { onSelect(new Set([entity.entity_id])); openMenu() }
+      else if (e.type === 'pointerup') { onSelect(new Set([entity.entity_id])); onTap() }
     }
     handle.addEventListener('pointermove', move)
     handle.addEventListener('pointerup', end)
@@ -154,6 +172,10 @@ export function FlowSurface(props: FlowSurfaceProps) {
   return (
     <div ref={bindColumn} className={`aiws-flow${drag ? ' is-dragging' : ''}`} data-testid="aiws-flow" data-surface-id={surfaceId} data-mode={mode}>
       <PageTitle surface={surface} mode={mode} />
+      {!!props.secondary?.length && <nav className="aiws-flow-secondary">
+        {props.secondary.map(item => <button type="button" className="aiws-link" key={item.entity_id} data-testid={'aiws-flow-open-' + item.entity_id}
+          onClick={() => props.onSecondary?.(item.entity_id)}>{item.title || item.name || item.entity_id}<ArrowUpRight size={14} /></button>)}
+      </nav>}
       <ContainerFlow container={surface} {...shared} />
       {canStructure ? (
         <div className="aiws-flow-tail">
@@ -163,18 +185,27 @@ export function FlowSurface(props: FlowSurfaceProps) {
             {t(top.length === 0 ? 'aiworkspace.canvas.flow.startWriting' : 'aiworkspace.canvas.flow.continueWriting')}
           </button>
         </div>
+      ) : policy.annotate && surface.capabilities.includes('comment') ? (
+        <button type="button" className="aiws-link" onClick={(event) => props.onInsertMenu(surfaceId, menuPoint(event.currentTarget))}>+ {t('aiworkspace.blocks.note.title')}</button>
       ) : top.length === 0 && <div className="aiws-muted aiws-flow-empty">{t('aiworkspace.canvas.flow.empty')}</div>}
       {drag?.target && <div className="aiws-flow-drop" data-testid="aiws-flow-drop" style={{ top: drag.target.line.top - 1, left: drag.target.line.left, width: drag.target.line.width }} />}
     </div>
   )
 }
 
-/** A point of the canvas area just below `element` (where the insert menu opens). */
+/** A point of the canvas area just below `element` (where the insert menu and the Block menu open). */
 function menuPoint(element: HTMLElement): { x: number; y: number } {
   const area = element.closest('.aiws-canvas-main') ?? element.offsetParent
   const box = area?.getBoundingClientRect() ?? { left: 0, top: 0 }
   const r = element.getBoundingClientRect()
   return { x: Math.round(r.left - box.left), y: Math.round(r.bottom - box.top + 4) }
+}
+
+/** The point of the canvas area where a right click happened. */
+function contextPoint(event: { clientX: number; clientY: number; currentTarget: Element }): { x: number; y: number } {
+  const area = event.currentTarget.closest('.aiws-canvas-main')
+  const box = area?.getBoundingClientRect() ?? { left: 0, top: 0 }
+  return { x: Math.round(event.clientX - box.left), y: Math.round(event.clientY - box.top) }
 }
 
 /** The page title, renamed in place (UI improvement §5: the version read when editing starts is expected). */
@@ -209,20 +240,21 @@ function PageTitle({ surface, mode }: { surface: EntityEnvelope; mode: CanvasMod
 }
 
 interface ItemProps extends FlowSurfaceProps {
-  startHandle: (event: ReactPointerEvent<HTMLButtonElement>, entity: EntityEnvelope, openMenu: () => void) => void
+  startHandle: (event: ReactPointerEvent<HTMLButtonElement>, entity: EntityEnvelope, onTap: () => void) => void
   dragging: string | null
   policy: ReturnType<typeof modePolicy>
 }
 
 function ContainerFlow({ container, ...props }: ItemProps & { container: EntityEnvelope }) {
   const store = useStore()
-  const shown = flowChildren(store, container.entity_id)
+  const shown = flowChildren(store, container.entity_id, props.device, props.fullscreen).filter(e => !props.secondary?.some(item => item.entity_id === e.entity_id))
   return (
     <>
       {shown.map((entity, index) => (
         entity.type_id === 'buckyos.cell'
           ? <FlowBlock key={entity.entity_id} cell={entity} siblings={shown} index={index} {...props} />
-          : entity.kind === 'group'
+          // a composite reads as a group on a page (扩展控件 P1): its Blocks in order, no layout of its own
+          : entity.kind === 'group' || entity.kind === 'composite'
             ? <FlowGroup key={entity.entity_id} group={entity} siblings={shown} index={index} {...props} />
             : <FlowControl key={entity.entity_id} control={entity} siblings={shown} index={index} {...props} />
       ))}
@@ -230,79 +262,89 @@ function ContainerFlow({ container, ...props }: ItemProps & { container: EntityE
   )
 }
 
-/** ＋ and ⋮⋮ in the left margin of a hovered Block or group, with the ＋ menu and the item menu. */
-function Gutter({ entity, siblings, index, kind, ...props }: ItemProps & { entity: EntityEnvelope; siblings: EntityEnvelope[]; index: number; kind: 'block' | 'group' }) {
+/** ⋮⋮ and ＋ stacked in the left margin of a hovered Block or group: ⋮⋮ beside its first line drags, or (clicked) selects
+ * it and opens its menu — the Block's whole menu, shown by the canvas view (§10.3); ＋ on the line above opens the menu
+ * that inserts before it. */
+function Gutter({ entity, kind, ...props }: ItemProps & { entity: EntityEnvelope; siblings: EntityEnvelope[]; index: number; kind: 'block' | 'group' }) {
   const store = useStore()
   const { t } = useAiwsText()
-  const [open, setOpen] = useState<'add' | 'menu' | null>(null)
-  useOverlayMounted(open !== null)
+  const [open, setOpen] = useState(false)
+  useOverlayMounted(open)
   const ref = useRef<HTMLDivElement>(null)
+  const ownsEvent = useWorkspaceEvent()
   useEffect(() => {
     if (!open) return
-    const onDown = (event: PointerEvent) => { if (!ref.current?.contains(event.target as Node)) setOpen(null) }
-    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') { event.stopPropagation(); setOpen(null) } }
+    const onDown = (event: PointerEvent) => { if (ownsEvent(event) && !ref.current?.contains(event.target as Node) && !insideSheet(event.target)) setOpen(false) }
+    const onKey = (event: KeyboardEvent) => { if (ownsEvent(event) && event.key === 'Escape') { event.stopPropagation(); setOpen(false) } }
     window.addEventListener('pointerdown', onDown, true)
     window.addEventListener('keydown', onKey, true)
     return () => { window.removeEventListener('pointerdown', onDown, true); window.removeEventListener('keydown', onKey, true) }
-  }, [open])
+  }, [ownsEvent, open])
   const { policy } = props
   const parentId = entity.parent_id ?? props.surfaceId
   const parent = store.outline.get(parentId)
   const canInsert = policy.insert && Boolean(parent?.capabilities.includes('structure'))
-  const canMove = policy.layout && entity.capabilities.includes('structure')
-  const canDelete = policy.layout && entity.capabilities.includes('delete')
-  if (!policy.select && !canInsert) return null
+  const canNote = policy.annotate && !!parent?.capabilities.includes('comment')
+  if (!policy.select && !canInsert && !canNote) return null
   const name = entity.title ?? entity.name ?? (kind === 'group' ? t('aiworkspace.canvas.group') : entity.view_type ?? 'Block')
+  // before this item: right after the one above it, first when it is the first
+  const afterId = props.siblings[props.index - 1]?.entity_id ?? null
   const addItems: MenuItem[] = [
-    ...registryEntries().filter((entry) => entry.catalog.standard && !FLOW_SKIP.has(entry.definition.type)).map((entry): MenuItem => ({
-      id: `add-${entry.definition.type}`, testId: `aiws-flow-add-${entry.definition.type}`, label: entry.title, run: () => props.insertAt(entry, parentId, entity.entity_id),
+    // a type that is canvas-only says so itself (`traits.flowInsertable`)
+    ...registryEntries().filter((entry) => entry.catalog.standard && (canInsert || entry.definition.type === 'note') && entry.definition.traits?.flowInsertable !== false).map((entry): MenuItem => ({
+      id: `add-${entry.definition.type}`, testId: `aiws-flow-add-${entry.definition.type}`, label: entry.title, run: () => props.insertAt(entry, parentId, afterId),
     })),
-    { id: 'add-group', testId: 'aiws-flow-add-group', label: t('aiworkspace.canvas.group'), run: () => props.insertGroup(parentId, entity.entity_id) },
+    { id: 'existing-note', label: t('aiworkspace.blocks.note.existing'), run: () => props.existingNote(parentId, afterId) },
+    ...(canInsert ? [{ id: 'add-group', testId: 'aiws-flow-add-group', label: t('aiworkspace.canvas.group'), run: () => props.insertGroup(parentId, afterId) },
     { id: 'sep-add', separator: true },
-    { id: 'add-more', testId: 'aiws-flow-add-more', label: t('aiworkspace.canvas.flow.more'), run: () => { if (ref.current) props.onInsertMenu(parentId, menuPoint(ref.current)) } },
+    { id: 'add-more', testId: 'aiws-flow-add-more', label: t('aiworkspace.canvas.flow.more'), run: () => { if (ref.current) props.onInsertMenu(parentId, menuPoint(ref.current)) } }] as MenuItem[] : []),
   ]
-  const menuItems: MenuItem[] = [
-    { id: 'up', testId: `aiws-up-${entity.entity_id}`, label: t('aiworkspace.canvas.flow.moveUp'), hint: 'Ctrl+Shift+↑', disabled: !canMove || index === 0, run: () => moveInFlow(store, entity, -1) },
-    { id: 'down', testId: `aiws-down-${entity.entity_id}`, label: t('aiworkspace.canvas.flow.moveDown'), hint: 'Ctrl+Shift+↓', disabled: !canMove || index === siblings.length - 1, run: () => moveInFlow(store, entity, 1) },
-    { id: 'inspect', testId: `aiws-inspect-${entity.entity_id}`, label: t('aiworkspace.canvas.inspector.title'), hint: 'F2', run: () => props.onInspect(entity.entity_id) },
-    // a text's lists as a mind map right after it (脑图方案 §8)
-    ...(entity.view_type === 'richtext' && canInsert ? [{ id: 'to-mindmap', testId: `aiws-to-mindmap-${entity.entity_id}`, label: t('aiworkspace.mindmap.fromList'), run: () => { void richtextToMindmap(store, null, entity, props.surfaceId) } }] : []),
-    { id: 'sep-delete', separator: true },
-    { id: 'delete', testId: kind === 'group' ? `aiws-delete-group-${entity.entity_id}` : `aiws-delete-block-${entity.entity_id}`, danger: true,
-      label: kind === 'group' ? t('aiworkspace.canvas.flow.deleteGroup') : t('aiworkspace.common.delete'), hint: 'Delete', disabled: !canDelete,
-      run: () => { void store.submit({ editId: `entity:${entity.entity_id}`, label: aiwsT(kind === 'group' ? 'aiworkspace.canvas.flow.deleteGroupLabel' : 'aiworkspace.canvas.flow.deleteBlockLabel', { name }), operations: deleteOps(store, entity) }) } },
-  ]
+  const openMenu = (anchor: HTMLElement) => props.onBlockMenu(entity.entity_id, menuPoint(anchor))
   return (
     <div ref={ref} className={`aiws-flow-gutter${open ? ' is-open' : ''}`} onPointerDown={(event) => event.stopPropagation()}>
-      {canInsert && (
-        <button type="button" className="aiws-flow-handle" aria-label={t('aiworkspace.canvas.flow.insertBelow')} title={t('aiworkspace.canvas.flow.insertBelow')} data-testid={`aiws-flow-plus-${entity.entity_id}`} aria-expanded={open === 'add'}
-          onMouseDown={(event) => event.preventDefault()} onClick={() => setOpen(open === 'add' ? null : 'add')}><Plus size={16} aria-hidden="true" /></button>
+      {(canInsert || canNote) && (
+        <button type="button" className="aiws-flow-handle aiws-flow-plus" aria-label={t('aiworkspace.canvas.flow.insertAbove')} title={t('aiworkspace.canvas.flow.insertAbove')} data-testid={`aiws-flow-plus-${entity.entity_id}`} aria-expanded={open}
+          onMouseDown={(event) => event.preventDefault()} onClick={() => setOpen(!open)}><Plus size={16} aria-hidden="true" /></button>
       )}
       {policy.select && (
         <button type="button" className="aiws-flow-handle aiws-flow-grip" aria-label={t('aiworkspace.canvas.flow.handleNamed', { name })} title={t('aiworkspace.canvas.flow.handle')} data-testid={`aiws-flow-handle-${entity.entity_id}`}
-          aria-expanded={open === 'menu'} onPointerDown={(event) => props.startHandle(event, entity, () => setOpen('menu'))}
-          onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); props.onSelect(new Set([entity.entity_id])); setOpen('menu') } }}>
+          aria-haspopup="menu" onPointerDown={(event) => { const handle = event.currentTarget; props.startHandle(event, entity, () => openMenu(handle)) }}
+          onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); props.onSelect(new Set([entity.entity_id])); openMenu(event.currentTarget) } }}>
           <GripVertical size={16} aria-hidden="true" />
         </button>
       )}
-      {open === 'add' && <MenuList items={addItems} label={t('aiworkspace.canvas.flow.insertBelow')} className="aiws-popover aiws-popover-start aiws-flow-menu" testId="aiws-flow-add-menu" onDone={() => setOpen(null)} />}
-      {open === 'menu' && <MenuList items={menuItems} label={name} className="aiws-popover aiws-popover-start aiws-flow-menu" testId="aiws-flow-block-menu" onDone={() => setOpen(null)} />}
+      {open && <MenuList items={addItems} label={t('aiworkspace.canvas.flow.insertAbove')} className="aiws-popover aiws-popover-start aiws-flow-menu" testId="aiws-flow-add-menu" onDone={() => setOpen(false)} />}
     </div>
   )
 }
+
+/** Inside an editor or a field a right click is the browser's (spelling, paste); elsewhere on a Block it is the Block's menu. */
+const OWN_CONTEXT_MENU = 'input, textarea, select, iframe, [contenteditable="true"], [contenteditable="plaintext-only"], .aiws-popover, .aiws-menu'
+/** A right click the Block does not take: one inside an editor or a field, or one a control in the Block already
+ * answered with its own menu (a to-do row, a directory row: they prevent the default and keep the event). */
+const ownContextMenu = (event: ReactMouseEvent) => event.defaultPrevented || Boolean((event.target as HTMLElement).closest(OWN_CONTEXT_MENU))
 
 function FlowGroup({ group, siblings, index, ...props }: ItemProps & { group: EntityEnvelope; siblings: EntityEnvelope[]; index: number }) {
   const store = useStore()
   const { t } = useAiwsText()
   const { policy } = props
   const isSelected = props.selected.has(group.entity_id)
-  const canInsert = policy.insert && group.capabilities.includes('structure')
-  const children = flowChildren(store, group.entity_id)
+  // a composite's Blocks fill its slots: they are added on the canvas, where the slots show
+  const canInsert = policy.insert && group.kind !== 'composite' && group.capabilities.includes('structure')
+  const children = flowChildren(store, group.entity_id, props.device, props.fullscreen)
+  // an extension's composite is a control (§6.2): its title row has the actions it declares and ⋯, as a titled Block's
+  const composite = group.kind === 'composite'
+  const name = group.title ?? group.name ?? (composite ? store.outline.get(group.def_id ?? '')?.title : null) ?? t('aiworkspace.canvas.group')
+  const title = <div className="aiws-fgroup-title" data-row-title="" data-testid={composite ? `aiws-flow-composite-title-${group.entity_id}` : undefined}>{name}</div>
   return (
     <section className={`aiws-group aiws-fgroup${isSelected ? ' is-selected' : ''}${props.dragging === group.entity_id ? ' is-dragged' : ''}`} data-testid={`aiws-group-${group.entity_id}`}
-      data-cell-id={group.entity_id} data-parent-id={group.parent_id ?? undefined} data-flow-item="group" tabIndex={-1}>
+      data-cell-id={group.entity_id} data-parent-id={group.parent_id ?? undefined} data-flow-item="group" data-kind={group.kind ?? undefined} tabIndex={-1}
+      onContextMenu={composite ? (event) => { if (!policy.select || ownContextMenu(event) || (event.target as HTMLElement).closest('[data-flow-item]') !== event.currentTarget) return; event.preventDefault(); props.onBlockMenu(group.entity_id, contextPoint(event)) } : undefined}>
       <Gutter entity={group} siblings={siblings} index={index} kind="group" {...props} />
-      <div className="aiws-fgroup-title">{group.title ?? group.name ?? t('aiworkspace.canvas.group')}</div>
+      {composite && policy.select
+        ? <FlowRowTools cellId={group.entity_id} mode={props.mode} editorActive={policy.editContent} selected={isSelected} untitled={false} title={title}
+            onMore={(anchor) => props.onBlockMenu(group.entity_id, menuPoint(anchor))} />
+        : title}
       <ContainerFlow container={group} {...props} />
       {canInsert && (
         <div className="aiws-fgroup-tail" data-flow-item="tail" data-flow-into={group.entity_id}>
@@ -315,26 +357,48 @@ function FlowGroup({ group, siblings, index, ...props }: ItemProps & { group: En
   )
 }
 
-/** A control on a page (脑图方案 §6.3): one self-contained Block — its own drawing, moved and deleted as a whole. */
+/** A control on a page (脑图方案 §6.3): one self-contained Block — its own drawing, moved and deleted as a whole. Its title
+ * row is a titled Block's (§6.2): the type's icon, its title, its primary actions and quick properties, ⋯. */
 function FlowControl({ control, siblings, index, ...props }: ItemProps & { control: EntityEnvelope; siblings: EntityEnvelope[]; index: number }) {
   const def = controlRegistry.get(control.kind)
   const { t } = useAiwsText()
   const Flow = def?.Flow
+  const isSelected = props.selected.has(control.entity_id)
+  // a control is a titled type: its row shows even before it has a title of its own
+  const title = <div className="aiws-fblock-title" data-row-title="" data-testid={`aiws-flow-control-title-${control.entity_id}`}>{control.title || def?.title || control.kind}</div>
   return (
-    <section className={`aiws-cell aiws-fblock aiws-fcontrol${props.selected.has(control.entity_id) ? ' is-selected' : ''}${props.dragging === control.entity_id ? ' is-dragged' : ''}`} tabIndex={-1}
-      data-testid={`aiws-flow-control-${control.entity_id}`} data-cell-id={control.entity_id} data-parent-id={control.parent_id ?? undefined} data-flow-item="block" data-kind={control.kind}>
+    <section className={`aiws-cell aiws-fblock aiws-fcontrol${isSelected ? ' is-selected' : ''}${props.dragging === control.entity_id ? ' is-dragged' : ''}`} tabIndex={-1}
+      data-testid={`aiws-flow-control-${control.entity_id}`} data-cell-id={control.entity_id} data-parent-id={control.parent_id ?? undefined} data-flow-item="block" data-kind={control.kind}
+      onContextMenu={(event) => { if (!props.policy.select || ownContextMenu(event)) return; event.preventDefault(); props.onBlockMenu(control.entity_id, contextPoint(event)) }}>
       <Gutter entity={control} siblings={siblings} index={index} kind="block" {...props} />
-      {control.title && <div className="aiws-fblock-title">{control.title}</div>}
+      {props.policy.select
+        ? <FlowRowTools cellId={control.entity_id} mode={props.mode} editorActive={props.policy.editContent} selected={isSelected} untitled={false} title={title}
+            onMore={(anchor) => props.onBlockMenu(control.entity_id, menuPoint(anchor))} />
+        : <FlowTitleOnly entityId={control.entity_id} title={title} />}
       {Flow ? <Flow containerId={control.entity_id} mode={props.mode} /> : <div className="aiws-muted">{t('aiworkspace.mindmap.unknownKind', { kind: control.kind ?? '' })}</div>}
     </section>
   )
 }
 
+function Creator({ id }: { id: string }) {
+  const people = usePeople()
+  const { t } = useAiwsText()
+  return <small className="aiws-flow-creator" data-testid="aiws-flow-creator">{t('aiworkspace.canvas.reading.creator')} <Faces people={people} ids={[id]} names/></small>
+}
+
 function FlowBlock({ cell, siblings, index, ...props }: ItemProps & { cell: EntityEnvelope; siblings: EntityEnvelope[]; index: number }) {
   const store = useStore()
+  const { t } = useAiwsText()
   const { policy, mode } = props
+  const theme = useContext(ThemeContext)
   const isSelected = props.selected.has(cell.entity_id)
   const ref = useRef<HTMLElement>(null)
+  // an HTML Block runs code: mounted after a click in run mode or "Run once", never just because the page is edited (Q27);
+  // a phone never runs it
+  const html = cell.view_type === 'html'
+  const [running, setRunning] = useState(false)
+  const runMode = useContext(RunModeContext)
+  const { phone } = useShell()
   // a selected Block takes the keyboard focus (arrows, Enter, Delete reach the page)
   useLayoutEffect(() => {
     const el = ref.current
@@ -342,12 +406,19 @@ function FlowBlock({ cell, siblings, index, ...props }: ItemProps & { cell: Enti
   }, [isSelected])
   const api: FlowBlockApi = {
     cellId: cell.entity_id,
+    reveal: props.fullscreen ? () => exitFullscreen(store, props.surfaceId) : undefined,
     insertAfter: (entry) => props.insertAt(entry, cell.parent_id ?? props.surfaceId, cell.entity_id),
     select: () => { props.onSelect(new Set([cell.entity_id])); ref.current?.focus() },
   }
   const source = cell.source_id ? store.outline.get(cell.source_id) : undefined
   const title = cell.title ?? (source ? source.title ?? source.name ?? '' : '')
-  const showTitle = !UNTITLED.has(cell.view_type ?? '')
+  // a type whose content carries its own heading (text, pictures, notes) says so (`traits.flowUntitled`)
+  const showTitle = !blockRegistry.get(cell.view_type ?? '')?.traits?.flowUntitled
+  const [tableHeading, setTableHeading] = useState<HTMLDivElement | null>(null)
+  api.tableHeading = tableHeading
+  const heading = cell.view_type === 'table' ? <div className="aiws-table-heading-slot" ref={setTableHeading} /> :
+    <BlockTitle cell={cell} title={title} canRename={policy.writes && mode === 'edit' && cell.capabilities.includes('update')} />
+  const openMenu = (anchor: HTMLElement) => props.onBlockMenu(cell.entity_id, menuPoint(anchor))
   // Esc in a field hands the selection to the page (Notion): the next Esc clears it. Rich text does the same
   // through FlowBlockContext (ProseMirror swallows Esc); a field that used Esc itself (cancel) prevents it.
   const onKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
@@ -364,46 +435,26 @@ function FlowBlock({ cell, siblings, index, ...props }: ItemProps & { cell: Enti
       <section ref={ref} className={`aiws-cell aiws-fblock${isSelected ? ' is-selected' : ''}${props.dragging === cell.entity_id ? ' is-dragged' : ''}`} tabIndex={-1}
         data-testid={`aiws-cell-frame-${cell.entity_id}`} data-cell-id={cell.entity_id} data-cell-source={cell.source_id ?? undefined} data-view={cell.view_type ?? undefined}
         data-mode={mode} data-parent-id={cell.parent_id ?? undefined} data-flow-item="block"
-        onKeyDown={onKeyDown} onPointerDown={() => { if (props.selected.size > 0) props.onSelect(new Set()) }}>
+        onKeyDown={onKeyDown} onPointerDown={() => { if (props.selected.size > 0) props.onSelect(new Set()) }}
+        onContextMenu={(event) => { if (!policy.select || ownContextMenu(event)) return; event.preventDefault(); props.onBlockMenu(cell.entity_id, contextPoint(event)) }}>
+        {theme.creators === true && cell.view_type !== 'note' && cell.created_by && <Creator id={cell.created_by}/>}
+        {mode !== 'print' && <Attached block={cell} flow />}
         <Gutter entity={cell} siblings={siblings} index={index} kind="block" {...props} />
-        {showTitle && <BlockTitle cell={cell} title={title} canRename={policy.writes && mode === 'edit' && cell.capabilities.includes('update')} />}
+        {policy.select && (
+          <FlowRowTools cellId={cell.entity_id} mode={mode} editorActive={html ? running : policy.editContent} selected={isSelected} untitled={!showTitle} onMore={openMenu}
+            title={showTitle ? heading : undefined} />
+        )}
+        {showTitle && !policy.select && heading}
         <div className="aiws-cell-body">
-          {/* every editor of a page in edit mode is live (phase two §8.1): no activation step */}
-          <BlockHost cellId={cell.entity_id} mode={mode} view="canvas" selected={isSelected} editorActive={policy.editContent} />
+          {html && !running && !runMode.interactive && policy.editContent && !phone && <button type="button" className="aiws-link" data-testid={`aiws-flow-run-${cell.entity_id}`} onClick={() => setRunning(true)}>{t('aiworkspace.extension.html.run')}</button>}
+          {/* every other editor of a page in edit mode is live (phase two §8.1): no activation step */}
+          {/* a phone's text editor hands its format tools to the bar over the keyboard (UI 框架 PRD §4.4) */}
+          <FormatScope id={cell.entity_id} enabled={phone && cell.view_type === 'richtext'}>
+            <BlockHost cellId={cell.entity_id} mode={mode} view="canvas" selected={isSelected} editorActive={html ? running : policy.editContent}
+              onActivate={html ? () => setRunning(true) : undefined} onDeactivate={html ? () => setRunning(false) : undefined} />
+          </FormatScope>
         </div>
       </section>
     </FlowBlockContext.Provider>
-  )
-}
-
-/** The heading line of a table, record or wish on a page: the Block's title, renamed in place (an empty one clears it). */
-function BlockTitle({ cell, title, canRename }: { cell: EntityEnvelope; title: string; canRename: boolean }) {
-  const store = useStore()
-  const { t } = useAiwsText()
-  const [text, setText] = useState<string | null>(null)
-  const save = async (next: string) => {
-    setText(null)
-    if (next === (cell.title ?? title)) return
-    const read = await store.session.read<{ key_revs: Record<string, number> }>(cell.entity_id)
-    const rev = read.content.key_revs.title ?? 0
-    void store.submit({
-      editId: `key:${cell.entity_id}:title`, label: next ? aiwsT('aiworkspace.canvas.blockTitleLabel', { title: next }) : aiwsT('aiworkspace.canvas.blockTitleClearedLabel'), mine: next, hasMine: true,
-      operations: [next === ''
-        ? { op: 'entity.unset_keys', entity_id: cell.entity_id, keys: [{ key: 'title', expect: { rev } }] }
-        : { op: 'entity.set_keys', entity_id: cell.entity_id, keys: [{ key: 'title', value: next, expect: { rev } }] }],
-    })
-  }
-  if (text !== null) {
-    return (
-      <input className="aiws-fblock-title aiws-fblock-title-input" aria-label={t('aiworkspace.canvas.blockTitle')} data-testid={`aiws-cell-title-input-${cell.entity_id}`} autoFocus value={text} placeholder={t('aiworkspace.canvas.noTitle')}
-        onChange={(event) => setText(event.target.value)} onBlur={() => { void save(text.trim()) }}
-        onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); void save(text.trim()) } else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setText(null) } }} />
-    )
-  }
-  return (
-    <div className={`aiws-fblock-title${canRename ? ' is-editable' : ''}${title ? '' : ' is-empty'}`} data-testid={`aiws-cell-title-${cell.entity_id}`}
-      title={canRename ? t('aiworkspace.canvas.clickToRename') : undefined} onClick={() => { if (canRename) setText(title) }}>
-      {title || t('aiworkspace.canvas.noTitle')}
-    </div>
   )
 }

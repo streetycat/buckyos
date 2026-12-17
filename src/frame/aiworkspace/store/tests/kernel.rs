@@ -81,11 +81,10 @@ fn fixture_replays_and_reads_back() {
     assert_eq!(refs["ok"], true, "{refs}");
     assert!(refs["count"].as_u64().unwrap() >= 9);
     // same source, two views: shared records, independent configuration
-    let all = ws.query(&alice(), &json!({ "view_id": "cell-all-tasks" }), &env.svc.sources).unwrap();
-    let open = ws.query(&alice(), &json!({ "view_id": "cell-open-tasks" }), &env.svc.sources).unwrap();
-    assert_eq!(all["total"], 5);
-    let ids: Vec<&str> = open["rows"].as_array().unwrap().iter().map(|r| r["record_id"].as_str().unwrap()).collect();
-    assert_eq!(ids, vec!["task-41", "task-42", "task-44", "task-43"], "due asc, empty last");
+    let all = view_ids(&ws, &alice(), "cell-all-tasks").unwrap();
+    let open = view_ids(&ws, &alice(), "cell-open-tasks").unwrap();
+    assert_eq!(all.len(), 5);
+    assert_eq!(open, vec!["task-41", "task-42", "task-44", "task-43"], "due asc, empty last");
 }
 
 /// V02 + V08: renames, moves and reordering keep stable references and content ObjectIds.
@@ -225,6 +224,23 @@ fn v12_idempotency_and_unknown_result() {
     assert_eq!(ws.get_submission(&bob(), &ws.epoch.clone(), &key).unwrap_err().code.as_str(), "NOT_FOUND");
 }
 
+#[test]
+fn table_submission_rechecks_the_writer_after_revocation() {
+    let env = env();
+    let id = project(&env);
+    let handle = env.svc.workspace(&id).unwrap();
+    let mut ws = handle.lock().unwrap();
+    ws.grant(&alice(), "bob", None, &caps(&["read", "update"])).unwrap();
+    let rev = cell_rev(&ws, &bob(), "task-42", "title");
+    let req = request(&ws, set_cell("task-42", "title", json!("review"), rev));
+    assert_eq!(ws.commit(&req, &bob(), &CommitOpts::default())["status"], "accepted");
+    let key = req["idempotency_key"].as_str().unwrap();
+    let receipt = ws.table_submission(&bob(), &ws.epoch, key, "tasks").unwrap();
+    assert_eq!(receipt["changed"], json!(["task-42"]));
+    ws.grant(&alice(), "bob", None, &caps(&["read"])).unwrap();
+    assert_eq!(ws.table_submission(&bob(), &ws.epoch, key, "tasks").unwrap_err().code.as_str(), "PERMISSION_DENIED");
+}
+
 /// V13: compensation never overwrites later changes of others; redo = undo of the undo.
 #[test]
 fn v13_undo_redo() {
@@ -340,7 +356,7 @@ fn v21_permissions() {
     assert_eq!(r["touched"].as_array().unwrap().len(), 1);
     assert_eq!(r["touched"][0]["selector"]["record_id"], "task-d1");
     assert_eq!(ws.read(&dave, "tasks", None).unwrap_err().code.as_str(), "NOT_FOUND");
-    assert!(ws.query(&dave, &json!({ "source_id": "tasks" }), &env.svc.sources).is_err());
+    assert_eq!(sql(&ws, &dave, "SELECT * FROM tasks").unwrap_err().code.as_str(), "NOT_FOUND");
     assert_eq!(code(&commit(&mut ws, &dave, set_cell("task-d1", "title", json!("改"), 0))), "PERMISSION_DENIED");
     let stream = ws.get_changes(&dave, &ws.epoch.clone(), 0, 100, true).unwrap();
     assert!(stream["changes"].as_array().unwrap().iter().all(|e| e.get("ops").is_none()), "no content events without read");
@@ -429,20 +445,21 @@ fn dangling_view_configuration() {
     assert!(diag.iter().any(|d| d["key"] == "filter" && d["code"] == "FIELD_DELETED" && d["field_id"] == "status"), "{diag:?}");
     assert!(diag.iter().any(|d| d["key"] == "fields" && d["field_id"] == "status"));
     // a broken filter refuses the query: ignoring it would show more rows than the view allows
-    let e = ws.query(&alice(), &json!({ "view_id": "cell-open-tasks" }), &env.svc.sources).unwrap_err();
-    assert_eq!((e.code.as_str(), e.sub), ("INVALID_OPERATION", Some("VIEW_BROKEN")));
+    let e = view_ids(&ws, &alice(), "cell-open-tasks").unwrap_err();
+    assert_eq!((e["code"].as_str(), e["sub_code"].as_str()), (Some("INVALID_OPERATION"), Some("VIEW_BROKEN")));
     // dangling columns do not change the row set: skipped and reported
-    let all = ws.query(&alice(), &json!({ "view_id": "cell-all-tasks" }), &env.svc.sources).unwrap();
-    assert_eq!(all["total"], 5);
-    assert!(all["diagnostics"].as_array().unwrap().iter().any(|d| d["key"] == "fields" && d["field_id"] == "status"));
-    assert!(all["rows"][0]["values"].get("status").is_none(), "residual values of a deleted field are unreadable");
+    assert_eq!(view_ids(&ws, &alice(), "cell-all-tasks").unwrap().len(), 5);
+    let shows = &meta(&ws, &alice(), "cell-all-tasks")["shows"];
+    assert!(shows["view_diagnostics"].as_array().unwrap().iter().any(|d| d["key"] == "fields" && d["field_id"] == "status"), "{shows}");
+    let q = sql(&ws, &alice(), "SELECT * FROM tasks").unwrap();
+    assert!(!q["columns"].as_array().unwrap().iter().any(|c| c.as_str().is_some_and(|c| c.starts_with("状态") || c.starts_with("status"))), "residual values of a deleted field are unreadable: {}", q["columns"]);
     // one click removes the dead condition: an ordinary set_keys
     // (not done here) — instead undo the deletion: the untouched configuration is valid again
     let undo_req = json!({ "epoch": ws.epoch, "commit_id": del["commit_id"], "idempotency_key": "undo-del-field" });
     let u = ws.undo(&alice(), &undo_req);
     assert_eq!(u["status"], "accepted", "{u}");
     assert_eq!(ws.read(&alice(), "cell-open-tasks", None).unwrap()["content"]["diagnostics"], json!([]));
-    assert_eq!(ws.query(&alice(), &json!({ "view_id": "cell-open-tasks" }), &env.svc.sources).unwrap()["total"], 4);
+    assert_eq!(view_ids(&ws, &alice(), "cell-open-tasks").unwrap().len(), 4);
 }
 
 /// V03: illegal structure and oversized batches are rejected as a whole.
@@ -477,4 +494,78 @@ fn v03_structure_and_limits() {
         { "op": "entity.delete", "entity_id": "cell-info", "expect": { "rev": cell_life } },
         { "op": "entity.delete", "entity_id": "project-info", "expect": { "rev": life } }]));
     assert_eq!(ws.verify_refs().unwrap()["ok"], true);
+}
+
+fn layout(conn: &rusqlite::Connection) -> Vec<(String, String)> {
+    let mut st = conn.prepare("SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*' ORDER BY name").unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+}
+
+/// A new Workspace has its whole layout from creation, the record order index and the entry tables included;
+/// opening one never adds to it.
+#[test]
+fn a_new_workspace_has_its_whole_layout_from_creation() {
+    use aiworkspace_store::schema::{DOC_DDL, LOCAL_DDL};
+    let env = env();
+    let id = env.svc.create_workspace(&alice(), "t", None).unwrap()["workspace_id"].as_str().unwrap().to_string();
+    let dir = env.svc.workspace(&id).unwrap().lock().unwrap().dir.clone();
+    env.svc.close(&id);
+    let reference = |ddl: &str| {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(ddl).unwrap();
+        layout(&conn)
+    };
+    let doc = rusqlite::Connection::open(dir.join("doc.sqlite")).unwrap();
+    let local = rusqlite::Connection::open(dir.join("local.sqlite")).unwrap();
+    assert_eq!(layout(&doc), reference(DOC_DDL));
+    assert_eq!(layout(&local), reference(LOCAL_DDL));
+    let names = |conn: &rusqlite::Connection| layout(conn).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+    assert!(names(&doc).contains(&"table_records_created".to_string()));
+    assert!(names(&local).contains(&"registered_entries".to_string()) && names(&local).contains(&"entry_acceptances".to_string()));
+    doc.execute_batch("DROP INDEX table_records_created").unwrap();
+    local.execute_batch("DROP TABLE entry_acceptances").unwrap();
+    drop(env.svc.workspace(&id).unwrap());
+    env.svc.close(&id);
+    assert!(!names(&doc).contains(&"table_records_created".to_string()));
+    assert!(!names(&local).contains(&"entry_acceptances".to_string()));
+}
+
+/// Every Commit records its row delta in the same transaction: one without it was written before this release.
+#[test]
+fn a_commit_without_its_row_delta_is_refused() {
+    let env = env();
+    let id = project(&env);
+    let (epoch, dir) = {
+        let h = env.svc.workspace(&id).unwrap();
+        let ws = h.lock().unwrap();
+        (ws.epoch.clone(), ws.dir.clone())
+    };
+    env.svc.close(&id);
+    rusqlite::Connection::open(dir.join("doc.sqlite")).unwrap().execute("DELETE FROM commit_deltas WHERE seq = 1", []).unwrap();
+    let h = env.svc.workspace(&id).unwrap();
+    let ws = h.lock().unwrap();
+    assert!(ws.get_changes(&alice(), &epoch, 0, 100, false).is_ok());
+    assert!(ws.get_changes(&alice(), &epoch, 1, 100, true).is_ok());
+    let e = ws.get_changes(&alice(), &epoch, 0, 100, true).unwrap_err();
+    assert_eq!(e.code.as_str(), "UNSUPPORTED_VERSION");
+    assert!(e.detail.contains(buckyos_api::completed_install::PRE_RELEASE_DATA_HINT), "{e}");
+}
+
+/// The control library reads only the version it creates: a library of format 1 is refused and left as it was.
+#[test]
+fn a_library_of_another_version_is_refused_and_left_alone() {
+    use aiworkspace_store::library::Library;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite");
+    rusqlite::Connection::open(&path).unwrap().execute_batch(
+        "CREATE TABLE library_packages (owner TEXT NOT NULL, pkg_id TEXT NOT NULL, version TEXT NOT NULL, title TEXT NOT NULL, author TEXT NOT NULL,
+           mode TEXT NOT NULL, digest TEXT NOT NULL, manifest_json TEXT NOT NULL, installed_at INTEGER NOT NULL, PRIMARY KEY (owner, pkg_id));
+         INSERT INTO library_packages VALUES ('alice', 'acme.chart', '1.0.0', 'Chart', 'acme', 'installer', 'd', '{}', 1);
+         PRAGMA user_version = 1;",
+    ).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let clock: aiworkspace_store::workspace::Clock = std::sync::Arc::new(|| T0);
+    let e = Library::open(&path, objects(dir.path()), clock).err().unwrap();
+    assert!(e.detail.contains(buckyos_api::completed_install::PRE_RELEASE_DATA_HINT), "{e}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
 }

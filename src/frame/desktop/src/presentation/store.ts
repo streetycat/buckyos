@@ -8,7 +8,7 @@
 import { useEffect, useSyncExternalStore } from 'react'
 import { buckyos, namelib } from 'buckyos'
 import { isMockRuntime } from '../runtime'
-import { presentDidDocument, presentUnresolvedDid, type ObjectPresentation, type PresentationKind } from './model'
+import { presentDidDocument, presentUnresolvedDid, presentUser, type ObjectPresentation, type PresentationKind } from './model'
 
 export const FAILED_RETRY_MS = 30_000
 
@@ -104,9 +104,19 @@ export function usePresentation(key: string | undefined, load?: Loader): ObjectP
   return value
 }
 
+/**
+ * The DID as the resolver API path wants it: the DID itself, `:` kept literal and the
+ * percent-encoding it already carries (`did:web:host%3A8443`) kept as is. The resolver reads
+ * the raw path, so a client-side `%3A` is no longer a DID. Only what would break the path
+ * (`/`, `?`, `#`, spaces, a stray `%`, non-ASCII) is encoded.
+ */
+export function didResolverPath(did: string): string {
+  return `/1.0/identifiers/${did.replace(/%(?![0-9A-Fa-f]{2})|[^A-Za-z0-9._~:%-]/gu, (c) => encodeURIComponent(c))}`
+}
+
 /** `/1.0/identifiers/<did>` (the Zone's system-config resolver) answers both bare and W3C-envelope documents. */
-export async function fetchDidDocument(did: string, fetcher: typeof fetch = fetch): Promise<unknown> {
-  const response = await fetcher(`/1.0/identifiers/${encodeURIComponent(did)}`, {
+export async function fetchDidDocument(did: string, fetcher: typeof fetch = fetch, docType?: DidDocType): Promise<unknown> {
+  const response = await fetcher(`${didResolverPath(did)}${docType ? `?type=${docType}` : ''}`, {
     headers: { accept: 'application/json' },
   })
   if (!response.ok) throw new Error(`resolve ${did}: HTTP ${response.status}`)
@@ -117,14 +127,26 @@ export async function fetchDidDocument(did: string, fetcher: typeof fetch = fetc
   return document
 }
 
+type DidDocType = 'user' | 'owner'
+type DocumentResolver = (did: string, docType?: DidDocType) => Promise<unknown>
+
+async function resolveDidDocument(did: string, docType?: DidDocType): Promise<unknown> {
+  const bridged = await Promise.resolve().then(() => buckyos.resolve_did(did, docType ?? null)).catch(() => null)
+  return bridged ? namelib.encodedDocumentToJsonValue(bridged) : fetchDidDocument(did, fetch, docType)
+}
+
 /** Resolves any DID to its presentation through its document; a failure yields the DID's readable name. */
-export function didPresentationLoader(did: string, kind: PresentationKind, locale: string): Loader {
+export function didPresentationLoader(did: string, kind: PresentationKind, locale: string, resolve: DocumentResolver = resolveDidDocument): Loader {
   return async () => {
     if (isMockRuntime()) return presentUnresolvedDid(did, kind, 'failed')
+    if (kind === 'user') {
+      const profile = await resolve(did, 'user').catch(() => null)
+      if (profile) return presentUser({ did, profile })
+      const owner = await resolve(did, 'owner').catch(() => null) as Record<string, unknown> | null
+      if (owner) return presentUser({ did, profile: owner.profile, document: owner })
+    }
     try {
-      const bridged = await buckyos.resolve_did(did).catch(() => null)
-      const document = bridged ? namelib.encodedDocumentToJsonValue(bridged) : await fetchDidDocument(did)
-      return presentDidDocument(did, document, locale)
+      return presentDidDocument(did, await resolve(did), locale)
     } catch {
       return presentUnresolvedDid(did, kind, 'failed')
     }

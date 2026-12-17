@@ -1,35 +1,13 @@
 import type { z } from 'zod'
-import type { ComposerAttachmentInput } from '../conversation/input/attachmentDraft'
-import type { ConversationMessageReader } from '../conversation/history/types'
-import type { MachineContent, MessageObject, MsgMentions, MsgRelation, VoiceNote } from '../protocol/msgobj'
+import type { ComposerAttachmentInput } from '../../../components/conversation/input/attachmentDraft'
+import type { OutgoingPayload, OutgoingUpload } from '../../../components/conversation/model/outgoing'
+
+export type { OutgoingPayload, OutgoingUpload }
+import type { ConversationMessageReader } from '../../../components/conversation/history/types'
+import type { MessageObject } from '../../../components/conversation/model/msgobj'
 import type { createSessionSchema } from '../sessionModel'
 import type { createGroupSchema } from '../groupModel'
-import type { CreationPolicy, Entity, EntityDetail, GroupInfo, GroupInvitation, GroupInvitationView, GroupSessionInfo, GroupSessionParticipants, MessageHubContext, ReadReceipt, RuntimeState, Session, SessionAccess, SessionBinding, SessionPreferences } from '../types'
-
-/**
- * What the composer hands to the store: text plus the raw browser files, and
- * for a relation message (edit / redact / reaction / reply) the MsgObject v2
- * `relates_to` and structured `mentions`, which travel in the message itself.
- * `machine` becomes `content.machine` (an answer that picked an option).
- * `voice` marks the only attachment as a voice note (`MsgObject.voice`).
- */
-export interface OutgoingPayload {
-  signal?: AbortSignal
-  content: string
-  attachments: ComposerAttachmentInput[]
-  relatesTo?: MsgRelation
-  mentions?: MsgMentions
-  machine?: MachineContent
-  voice?: VoiceNote
-  localId?: string
-  submittedAt?: number
-}
-
-/** `ui_upload` of a pending outgoing bubble: waiting behind an earlier send, preparing the files, or uploading them. */
-export type OutgoingUpload =
-  | { phase: 'queued' }
-  | { phase: 'preparing' }
-  | { phase: 'uploading'; loaded: number; total: number }
+import type { Entity, EntityDetail, GroupInfo, GroupInvitation, GroupProfileInput, GroupInvitationView, GroupSessionInfo, GroupSessionParticipants, MessageHubContext, ReadReceipt, RuntimeState, Session, SessionAccess, SessionBinding, SessionPreferences } from '../types'
 
 export interface ConnectionChoice {
   id: string
@@ -43,6 +21,11 @@ export type OwnerStatus =
   | { phase: 'ready'; refreshing?: boolean }
   | { phase: 'denied' }
   | { phase: 'error'; message: string }
+
+export interface DefaultSessionOptions {
+  /** The viewer is going to write: a native chat when an Agent's default is on a channel, which is read-only here. */
+  writable?: boolean
+}
 
 export type ManageAction = 'archive' | 'restore' | 'delete'
 
@@ -73,7 +56,7 @@ export interface MessageHubStore {
   /** Ensure the owner's data is loaded (idempotent); `refresh` forces a reload. */
   ensureOwner(context: MessageHubContext, refresh?: boolean): Promise<void>
   /** Start / stop background synchronisation for a context (events + polling). */
-  startSync(context: MessageHubContext, activeSessionId: string | null): () => void
+  startSync(context: MessageHubContext, activeSessionId: string | null, peerDid?: string): () => void
   findEntity(context: MessageHubContext, id: string): Entity | undefined
   /** The identity's own picture as the owner's contacts know it (the owner's own one included). */
   avatarOf(context: MessageHubContext, did: string): string | undefined
@@ -81,14 +64,31 @@ export interface MessageHubStore {
   hasMoreEntities(context: MessageHubContext): boolean
   loadMoreEntities(context: MessageHubContext): Promise<void>
   entityDetail(context: MessageHubContext, id: string): EntityDetail | null
+  /** The entity is an Agent of the viewer looking at their own messages: the Agent panel and the Turn controls are theirs to use. */
+  isOwnAgent(context: MessageHubContext, id: string): boolean
   /**
    * Lists a DID the owner has no conversation with yet (a person found by search, a link from another
    * app) as a person or Agent entity, so a conversation with it can open; it stays once a session exists.
    */
   addPeer(context: MessageHubContext, did: string, info?: { name?: string; type?: 'person' | 'agent' }): void
+  /**
+   * A contact was deleted elsewhere (My Network actions). With `deletedSessions` its conversations
+   * went too: it leaves the entity list at once, without waiting for the next poll.
+   */
+  contactRemoved(context: MessageHubContext, did: string, deletedSessions: boolean): Promise<void>
   sessions(context: MessageHubContext, entityId?: string, lifecycle?: Session['lifecycle']): Session[]
+  /** Where the entity's main entry leads. An Agent's is its stored default, as far as it is known here: null otherwise. */
   defaultSession(context: MessageHubContext, entityId: string): Session | null
-  ensureDefaultSession(context: MessageHubContext, entityId: string): Promise<Session | null>
+  /** An Agent's default, chosen or created by msg-center when none is stored, and listed here; null for any other entity. */
+  agentDefaultSession(context: MessageHubContext, entityId: string, options?: DefaultSessionOptions): Promise<Session | null>
+  /** The session the main entry opens: restored from the archive, or created when there is none. */
+  ensureDefaultSession(context: MessageHubContext, entityId: string, options?: DefaultSessionOptions): Promise<Session | null>
+  /** Reads an Agent's stored default and its conversations on channels. */
+  loadConversations(context: MessageHubContext, entityId: string): Promise<void>
+  /** Makes `session` (the owner's own or one of `channelSessions`) the default of its Agent: its main entry, and where the Agent's notifications go. */
+  setDefaultSession(context: MessageHubContext, session: Session): Promise<void>
+  /** An Agent's conversations with the owner on channels of other platforms, read from the Agent's mailbox (`readingContext`): read-only. */
+  channelSessions(context: MessageHubContext, entityId: string): Session[]
   connections(context: MessageHubContext, entityId: string): ConnectionChoice[]
   reader(context: MessageHubContext, sessionId: string): ConversationMessageReader
   historyStatus(context: MessageHubContext, sessionId: string): 'idle' | 'loading' | 'ready' | 'error'
@@ -107,8 +107,7 @@ export interface MessageHubStore {
   attachments(context: MessageHubContext, sessionId: string): ComposerAttachmentInput[]
   saveDraft(context: MessageHubContext, sessionId: string, value: string): Promise<void>
   saveAttachments(context: MessageHubContext, sessionId: string, attachments: ComposerAttachmentInput[]): Promise<void>
-  policy(context: MessageHubContext, entityId: string): CreationPolicy
-  setPolicy(context: MessageHubContext, entityId: string, policy: CreationPolicy): Promise<void>
+  /** A session created for an entity that is muted as a whole (every session of it is) starts muted. */
   create(context: MessageHubContext, input: z.infer<typeof createSessionSchema>): Promise<Session>
   manage(context: MessageHubContext, sessionId: string, action: ManageAction): Promise<void>
   preferences(context: MessageHubContext, sessionId: string): SessionPreferences
@@ -129,6 +128,8 @@ export interface MessageHubStore {
   forward(context: MessageHubContext, sessionId: string, message: MessageObject, confirmation: string | undefined): Promise<void>
   /** Remove a message from the owner's own view of the session; other participants keep it. */
   deleteMessage(context: MessageHubContext, sessionId: string, message: MessageObject): Promise<void>
+  /** Remove every message the session holds now from the owner's own view; the session, its settings and other participants' copies stay. */
+  clearHistory(context: MessageHubContext, sessionId: string): Promise<void>
   runtimeFor(context: MessageHubContext, sessionId: string): RuntimeState[]
   clearTransient(ownerDid: string): void
   title(context: MessageHubContext, session: Session): string
@@ -141,11 +142,14 @@ export interface MessageHubStore {
   ensureGroup(context: MessageHubContext, groupDid: string, refresh?: boolean): Promise<void>
   /** Creates the group and invites the members; resolves to the group DID (its entity id). */
   createGroup(context: MessageHubContext, input: z.infer<typeof createGroupSchema>): Promise<string>
-  /** `group.apply_config` on `profile` with the group's current revision. */
-  updateGroupProfile(context: MessageHubContext, groupDid: string, profile: { name: string; description: string }): Promise<void>
+  /** The full DID a short group id becomes in this Zone and whether it is free (`invalid-group-id` when it breaks the rule). */
+  checkGroupId(context: MessageHubContext, groupId: string): Promise<{ did: string; available: boolean }>
+  /** `group.apply_config` on `profile` (and `default_session.history_before_join` when given) with the group's current revision. */
+  updateGroupProfile(context: MessageHubContext, groupDid: string, profile: GroupProfileInput): Promise<void>
   /** Invites each DID; resolves to the DIDs whose invitation failed, with the reason. */
   inviteGroupMembers(context: MessageHubContext, groupDid: string, memberDids: string[]): Promise<Array<{ did: string; reason: string }>>
   removeGroupMember(context: MessageHubContext, groupDid: string, memberDid: string): Promise<void>
+  revokeGroupInvite(context: MessageHubContext, groupDid: string, memberDid: string): Promise<void>
   approveGroupMember(context: MessageHubContext, groupDid: string, memberDid: string): Promise<void>
   rejectGroupMember(context: MessageHubContext, groupDid: string, memberDid: string): Promise<void>
   updateGroupMemberRole(context: MessageHubContext, groupDid: string, memberDid: string, role: 'admin' | 'member'): Promise<void>

@@ -1,5 +1,6 @@
-import { expect, test, type Locator } from '@playwright/test'
-import { openFromAllApps, pinTaskbarApps, routeAppHost } from '../fixtures/desktop'
+import { expect, test, type Locator, type Page } from '@playwright/test'
+import { openFromAllApps, pinTaskbarApps, routeAppHost, seedDefaultDesktopWith } from '../fixtures/desktop'
+import { headerMetrics, taskbarBottom, taskbarMetrics, taskbarTop } from '../../../src/shared/appframe/metrics'
 
 // The taskbar tests below exercise its mechanics with these pins rather than the defaults.
 const systemPins = ['settings', 'diagnostics', 'users-agents', 'my-network']
@@ -102,7 +103,7 @@ test('desktop flow opens settings window and supports locale switch', async ({
 
   await page.goto('/?scenario=normal')
 
-  await expect(page.getByRole('button', { name: 'BuckyOS' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'BuckyOS', exact: true })).toBeVisible()
   await expect(page.getByTestId('desktop-item-Clock.widget')).toBeVisible()
   await expect(page.getByTestId('notepad-preview-Getting Started.widget')).toBeVisible()
   await expect(page.getByTestId('notepad-editor-Getting Started.widget')).toHaveCount(0)
@@ -110,22 +111,23 @@ test('desktop flow opens settings window and supports locale switch', async ({
   await expect(page.getByRole('button', { name: 'Prototype Lab' })).toHaveCount(0)
   await expect(page.getByTestId('drag-settings')).toHaveCount(0)
 
-  const settingsIcon = page.getByTestId('desktop-app-settings')
-  const beforeDrag = await settingsIcon.boundingBox()
-  await settingsIcon.hover()
+  const browserIcon = page.getByTestId('desktop-app-agent-browser')
+  const beforeDrag = await browserIcon.boundingBox()
+  await browserIcon.hover()
   await page.mouse.down()
   await page.mouse.move((beforeDrag?.x ?? 0) + 120, (beforeDrag?.y ?? 0) + 120, {
     steps: 12,
   })
   await page.mouse.up()
-  const afterDrag = await settingsIcon.boundingBox()
+  const afterDrag = await browserIcon.boundingBox()
   expect(afterDrag?.x).not.toBe(beforeDrag?.x)
 
+  // A click puts the caret in the note; it saves itself when it loses the focus.
   await page.getByTestId('notepad-preview-Getting Started.widget').click()
-  await expect(page.getByTestId('notepad-editor-Getting Started.widget')).toBeVisible()
-  await expect(page.getByTestId('notepad-save-Getting Started.widget')).toBeVisible()
+  await expect(page.getByTestId('notepad-editor-Getting Started.widget')).toBeFocused()
+  await expect(page.getByTestId('notepad-save-Getting Started.widget')).toHaveCount(0)
   await page.getByTestId('notepad-editor-Getting Started.widget').fill('Updated desktop note.')
-  await page.getByTestId('notepad-save-Getting Started.widget').click()
+  await page.getByTestId('notepad-editor-Getting Started.widget').blur()
   await expect(page.getByTestId('notepad-editor-Getting Started.widget')).toHaveCount(0)
   await expect(page.getByTestId('notepad-preview-Getting Started.widget')).toContainText(
     'Updated desktop note.',
@@ -142,11 +144,11 @@ test('desktop flow opens settings window and supports locale switch', async ({
   // Compare the grid tiles (exact cell boxes), not the inner buttons: a
   // two-line label makes the button taller than the cell, so two icons that
   // legitimately sit in vertically adjacent cells would otherwise "overlap".
-  const settingsAfterWidgetDrag = await page.getByTestId('desktop-item-Settings.lnk').boundingBox()
+  const browserAfterWidgetDrag = await page.getByTestId('desktop-item-Agent Browser.lnk').boundingBox()
   const filesAfterWidgetDrag = await page.getByTestId('desktop-item-Files.lnk').boundingBox()
-  expect(boxesOverlap(settingsAfterWidgetDrag, filesAfterWidgetDrag)).toBeFalsy()
+  expect(boxesOverlap(browserAfterWidgetDrag, filesAfterWidgetDrag)).toBeFalsy()
 
-  await page.getByTestId('desktop-app-settings').click()
+  await openFromAllApps(page, 'settings')
   await expect(page.getByText('Software Info')).toBeVisible()
   const windowBeforeDrag = await page.getByTestId('window-settings').boundingBox()
   await page.getByTestId('window-drag-settings').hover()
@@ -186,7 +188,7 @@ test('desktop flow opens settings window and supports locale switch', async ({
     .click()
   await expect(page.getByTestId('window-settings')).toHaveCount(0)
 
-  await page.getByTestId('desktop-app-settings').click()
+  await openFromAllApps(page, 'settings')
   await expect(page.getByTestId('window-settings')).toBeVisible()
   const reopenedWindow = await page.getByTestId('window-settings').boundingBox()
   expect(Math.abs((reopenedWindow?.x ?? 0) - (windowAfterResize?.x ?? 0))).toBeLessThan(2)
@@ -244,7 +246,7 @@ test('double-clicking a window title bar toggles maximize and restore', async ({
 }) => {
   await page.goto('/?scenario=normal')
 
-  await page.getByTestId('desktop-app-settings').click()
+  await openFromAllApps(page, 'settings')
 
   const settingsWindow = page.getByTestId('window-settings')
   const titleBar = page.getByTestId('window-drag-settings')
@@ -273,7 +275,7 @@ test('double-clicking a window title bar toggles maximize and restore', async ({
   expect(restoredBounds?.height).toBeCloseTo(windowedBounds?.height ?? 0, 0)
 })
 
-test('the AI Center desktop shortcut opens its panel content', async ({
+test('AI Center opens its panel content from All apps', async ({
   page,
 }) => {
   const consoleErrors: string[] = []
@@ -285,44 +287,31 @@ test('the AI Center desktop shortcut opens its panel content', async ({
 
   await page.goto('/?scenario=normal')
 
-  await expect(page.getByTestId('desktop-app-ai-center')).toBeVisible()
-  await page.getByTestId('desktop-app-ai-center').click()
+  await openFromAllApps(page, 'ai-center')
   await expect(page.getByTestId('window-ai-center')).toBeVisible()
-  await expect(page.getByText('AI Features Not Enabled')).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Get Started' })).toBeVisible()
-  await expect(page.getByText('Cloud metadata updates')).toHaveCount(0)
-
+  await expect(page.getByText('AI is not set up yet')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Add a Provider' })).toBeVisible()
   await page.getByRole('button', { name: 'Providers', exact: true }).click()
   await expect(page.getByTestId('aicenter-provider-global-settings')).toBeVisible()
-  await expect(page.getByText('Cloud metadata updates')).toHaveCount(0)
+  const feed = page.getByTestId('aicenter-config-feed')
+  await expect(feed.getByText('Configuration subscription', { exact: true })).toBeVisible()
+  await expect(feed.getByTestId('aicenter-config-feed-state')).toHaveAttribute('data-state', 'ok')
+  await expect(feed).toContainText('Config revision 27')
+  // A local override that hides a newer official release is named.
+  await expect(feed.getByTestId('aicenter-config-feed-shadow')).toHaveText('The local override of openai Model Driver hides the official version released 2026-12-03.')
 
-  await page.getByRole('button', { name: 'Advanced settings' }).click()
-  await expect(page.getByText('Provider metadata settings')).toBeVisible()
-  await expect(page.getByText('No source configured', { exact: true })).toBeVisible()
-  await expect(page.getByText('Set source', { exact: true })).toBeVisible()
-  await expect(page.getByLabel('Metadata source URL')).toHaveCount(0)
+  await feed.getByTestId('aicenter-config-feed-details').click()
+  await expect(feed.getByTestId('aicenter-config-feed-source')).toContainText('https://buckyos.org/config_feed')
+  await expect(feed.getByTestId('aicenter-config-feed-stream')).toHaveCount(0)
+  await expect(feed.getByTestId('aicenter-config-feed-detail')).toContainText('did:web:buckyos.org')
+  await expect(feed.getByTestId('aicenter-config-feed-detail')).toContainText('All Providers use config revision 27.')
 
-  await page.getByRole('button', { name: 'Set source' }).click()
-  const sourceInput = page.getByLabel('Metadata source URL')
-  await expect(sourceInput).toBeVisible()
-  await expect(sourceInput).toHaveAttribute('placeholder', 'Enter a source URL')
-  await expect(page.getByRole('dialog').getByRole('button', { name: 'Enable cloud updates' })).toBeDisabled()
-  await sourceInput.fill('https://metadata.example/aicc/driver-metadata/index.json')
-  await page.getByRole('dialog').getByRole('button', { name: 'Enable cloud updates' }).click()
-  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await feed.getByTestId('aicenter-config-feed-check').click()
+  await expect(feed.getByTestId('aicenter-config-feed-check-result')).toHaveText('Checked: nothing changed')
 
-  await page.getByRole('button', { name: 'Advanced settings' }).click()
-  await expect(page.getByText('Healthy', { exact: true })).toBeVisible()
-  await expect(page.getByTitle('https://metadata.example/aicc/driver-metadata/index.json')).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Change source' })).toBeVisible()
-  await expect(page.getByLabel('Metadata source URL')).toHaveCount(0)
-
-  await page.getByRole('button', { name: 'Change source' }).click()
-  await expect(page.getByLabel('New source URL')).toHaveValue('')
-  await expect(page.getByLabel('New source URL')).toHaveAttribute('placeholder', 'Enter a new source URL')
-  await expect(page.getByRole('dialog').getByRole('button', { name: 'Save' })).toBeDisabled()
-  await page.getByLabel('New source URL').fill('https://replacement.example/aicc/driver-metadata/index.json')
-  await expect(page.getByRole('dialog').getByRole('button', { name: 'Save' })).toBeEnabled()
+  await feed.getByTestId('aicenter-config-feed-settings').click()
+  await expect(page.getByTestId('settings-config-feed-page')).toBeVisible()
+  await expect(page.getByTestId('config-feed-publisher-did:web:buckyos.org')).toContainText('Trust: all domains 100')
 
   expect(consoleErrors).toEqual([])
 })
@@ -330,14 +319,14 @@ test('the AI Center desktop shortcut opens its panel content', async ({
 test('SN Router is shown as a system-managed provider', async ({ page }) => {
   await page.goto('/?scenario=normal&aiccScenario=populated')
 
-  await page.getByTestId('desktop-app-ai-center').click()
+  await openFromAllApps(page, 'ai-center')
   await page.getByRole('button', { name: 'Providers', exact: true }).click()
 
   await expect(page.getByText('SN Router', { exact: true }).first()).toBeVisible()
   await expect(page.getByText('System managed', { exact: true }).first()).toBeVisible()
   await page.getByRole('button', { name: 'Provider actions' }).click()
-  await expect(page.getByText('Refresh Models', { exact: true })).toBeVisible()
-  await expect(page.getByText('Update Key', { exact: true })).toHaveCount(0)
+  await expect(page.getByText('Refresh models', { exact: true })).toBeVisible()
+  await expect(page.getByText('Update key', { exact: true })).toHaveCount(0)
   await expect(page.getByText('Delete', { exact: true })).toHaveCount(0)
 
   await page.keyboard.press('Escape')
@@ -384,7 +373,7 @@ test('large window can move offscreen while keeping title bar reachable', async 
 }) => {
   await page.goto('/?scenario=normal')
 
-  await page.getByTestId('desktop-app-settings').click()
+  await openFromAllApps(page, 'settings')
   await expect(page.getByTestId('window-settings')).toBeVisible()
 
   const windowBeforeResize = await page.getByTestId('window-settings').boundingBox()
@@ -480,7 +469,7 @@ test('logout clears persisted desktop auth state before returning to login', asy
   })
 
   // Log out lives on the profile card that hovering the avatar shows.
-  await page.getByRole('button', { name: 'BuckyOS' }).hover()
+  await page.getByRole('button', { name: 'BuckyOS', exact: true }).hover()
   await page.getByTestId('taskbar-profile-card').getByRole('button', { name: 'Log out' }).click()
   await page.waitForURL('**/login?**')
 
@@ -529,7 +518,7 @@ test('desktop taskbar slides out from the avatar, pins, and leaves windows the f
   await pinTaskbarApps(page, systemPins)
   await page.goto('/?scenario=normal')
 
-  const avatar = page.getByRole('button', { name: 'BuckyOS' })
+  const avatar = page.getByRole('button', { name: 'BuckyOS', exact: true })
   const taskbar = page.getByTestId('desktop-taskbar')
   await expect(avatar).toBeVisible()
   await expect(taskbar).toHaveAttribute('aria-hidden', 'true')
@@ -539,7 +528,7 @@ test('desktop taskbar slides out from the avatar, pins, and leaves windows the f
 
   // Auto-hidden taskbar: a maximized window covers the whole viewport and
   // centres its title, clear of the floating avatar.
-  await page.getByTestId('desktop-app-settings').click()
+  await openFromAllApps(page, 'settings')
   const settingsWindow = page.getByTestId('window-settings')
   // A windowed window can also be dragged flush against the top edge.
   const titleBar = await page.getByTestId('window-drag-settings').boundingBox()
@@ -746,11 +735,11 @@ test('taskbar show desktop hides every window and brings them back', async ({ pa
 
 test('taskbar profile and system status cards open on hover and hold on click', async ({
   page,
-}) => {
+}, testInfo) => {
   await page.setViewportSize({ width: 1280, height: 800 })
   await page.goto('/?scenario=normal')
 
-  const avatar = page.getByRole('button', { name: 'BuckyOS' })
+  const avatar = page.getByRole('button', { name: 'BuckyOS', exact: true })
   await avatar.hover()
   const profile = page.getByTestId('taskbar-profile-card')
   await expect(profile).toBeVisible()
@@ -769,6 +758,29 @@ test('taskbar profile and system status cards open on hover and hold on click', 
   await expect(details).toBeVisible()
   await expect(details).toContainText('Memory')
   await expect(details).toContainText('Uptime')
+  await expect(details).not.toContainText('Load average')
+  await expect(details).not.toContainText('Processes')
+  const chart = details.getByTestId('taskbar-token-chart')
+  const totals = details.getByTestId('taskbar-token-totals')
+  await expect(chart).toBeVisible()
+  const buckets = chart.getByTestId('taskbar-token-bucket')
+  await expect.poll(() => buckets.count()).toBeGreaterThanOrEqual(12)
+  expect(await buckets.count()).toBeLessThanOrEqual(13)
+  await expect(buckets.first()).toHaveAccessibleName(/Input: [\d,]+ · Output: [\d,]+/)
+  await expect(buckets.first().locator('span').nth(0)).toHaveCSS('background-color', 'oklch(0.72 0.13 62)')
+  await expect(buckets.first().locator('span').nth(1)).toHaveCSS('background-color', 'oklch(0.553 0.171 265)')
+  await expect(totals).toContainText(/1\s*h/)
+  await expect(totals).toContainText(/5\s*h/)
+  await expect(totals).toContainText(/24\s*h/)
+  await expect(totals).not.toContainText('--')
+  const chartBox = await chart.boundingBox()
+  const totalsBox = await totals.boundingBox()
+  const networkBox = await details.getByText('Network', { exact: true }).boundingBox()
+  const storageBox = await details.getByText('Storage', { exact: true }).boundingBox()
+  expect(chartBox!.y + chartBox!.height).toBeLessThanOrEqual(totalsBox!.y)
+  expect(totalsBox!.y + totalsBox!.height).toBeLessThanOrEqual(networkBox!.y)
+  expect(networkBox!.y).toBeLessThan(storageBox!.y)
+  await details.screenshot({ path: testInfo.outputPath('system-status-desktop.png') })
 
   // A click holds the card after the pointer leaves; Escape lets it go.
   await status.click()
@@ -784,7 +796,7 @@ test('mobile All apps covers the screen and launches the chosen app', async ({ p
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto('/?scenario=normal')
 
-  await page.getByRole('button', { name: 'BuckyOS' }).first().click()
+  await page.getByRole('button', { name: 'BuckyOS', exact: true }).first().click()
   await page.getByTestId('mobile-taskbar').getByTestId('taskbar-all-apps').click()
   const allApps = page.getByTestId('all-apps-panel')
   await expect(allApps).toBeVisible()
@@ -793,37 +805,58 @@ test('mobile All apps covers the screen and launches the chosen app', async ({ p
   await page.getByTestId('all-apps-search').fill('sett')
   await page.getByTestId('all-apps-item-settings').click()
   await expect(allApps).toHaveCount(0)
-  await expect(page.getByPlaceholder('Search settings')).toBeVisible()
+  await expect(page.getByTestId('mobile-app-header').getByTestId('mobile-header-title')).toHaveText('Settings')
 })
 
 test('mobile taskbar mirrors the desktop one: profile card, pinning, status and show desktop', async ({
   page,
-}) => {
-  await page.setViewportSize({ width: 390, height: 844 })
+}, testInfo) => {
+  await page.setViewportSize({ width: 375, height: 844 })
   await pinTaskbarApps(page, systemPins)
   await page.goto('/?scenario=normal')
 
-  await page.getByRole('button', { name: 'BuckyOS' }).first().click()
+  await page.getByRole('button', { name: 'BuckyOS', exact: true }).first().click()
   const rail = page.getByTestId('mobile-taskbar')
   await expect(rail).toHaveAttribute('data-open', 'true')
-  await expect.poll(async () => (await rail.boundingBox())?.x).toBe(0)
-  expect((await rail.boundingBox())?.width).toBe(60)
+  // A floating panel clear of the screen's top and bottom (level with the footer tabs' bottom).
+  await expect.poll(async () => (await rail.boundingBox())?.x).toBe(taskbarMetrics.side)
+  const railBox = (await rail.boundingBox())!
+  expect(railBox.width).toBe(taskbarMetrics.width)
+  expect(railBox.y).toBe(taskbarTop(0))
+  expect(844 - (railBox.y + railBox.height)).toBe(taskbarBottom(0))
   // A tap on an app opens it and closes the rail.
   await rail.getByTestId('taskbar-app-settings').click()
   await expect(rail).toHaveAttribute('data-open', 'false')
-  await expect(page.getByPlaceholder('Search settings')).toBeVisible()
-  await page.getByRole('button', { name: 'BuckyOS' }).first().click()
+  await expect(page.getByTestId('mobile-app-header').getByTestId('mobile-header-title')).toHaveText('Settings')
+  await page.getByRole('button', { name: 'BuckyOS', exact: true }).first().click()
 
-  // The rail's avatar sits right over the status bar's and holds the profile card.
+  // The rail's avatar sits on its top edge, half out of it, right over the title row's, and holds the profile card.
   const avatar = page.getByTestId('mobile-taskbar-avatar')
-  const statusBarAvatar = await page.getByRole('button', { name: 'BuckyOS' }).first().boundingBox()
+  const statusBarAvatar = await page.getByRole('button', { name: 'BuckyOS', exact: true }).first().boundingBox()
   await expect.poll(() => avatar.boundingBox()).toEqual(statusBarAvatar)
+  const avatarBox = (await avatar.boundingBox())!
+  expect(avatarBox.x + avatarBox.width / 2).toBe(railBox.x + railBox.width / 2)
+  expect(avatarBox.y + avatarBox.height / 2).toBe(railBox.y)
   await avatar.click()
   const profile = page.getByTestId('taskbar-profile-card')
   await expect(profile.getByRole('button', { name: 'Log out' })).toBeVisible()
   await rail.getByTestId('taskbar-status').click()
   await expect(profile).toHaveCount(0)
-  await expect(page.getByTestId('taskbar-status-card')).toBeVisible()
+  const details = page.getByTestId('taskbar-status-card')
+  await expect(details).toBeVisible()
+  await expect(details.getByTestId('taskbar-token-chart')).toBeVisible()
+  const totals = details.getByTestId('taskbar-token-totals')
+  await expect(totals).toContainText(/1\s*h/)
+  await expect(totals).toContainText(/5\s*h/)
+  await expect(totals).toContainText(/24\s*h/)
+  await expect.poll(() => details.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
+  await expect.poll(() => totals.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
+  const detailsBox = await details.boundingBox()
+  expect(detailsBox!.x).toBeGreaterThanOrEqual(0)
+  expect(detailsBox!.y).toBeGreaterThanOrEqual(0)
+  expect(detailsBox!.x + detailsBox!.width).toBeLessThanOrEqual(375)
+  expect(detailsBox!.y + detailsBox!.height).toBeLessThanOrEqual(844)
+  await details.screenshot({ path: testInfo.outputPath('system-status-mobile.png') })
   await expect(rail.getByTestId('taskbar-status')).toContainText(/CPU\s*\d+%/)
 
   // The running app is marked; a long press opens its menu.
@@ -840,25 +873,25 @@ test('mobile taskbar mirrors the desktop one: profile card, pinning, status and 
   await settingsButton.click({ button: 'right' })
   await page.getByRole('menuitem', { name: 'Close window' }).click()
   await expect(settingsButton).toHaveCount(0)
-  await expect(page.getByPlaceholder('Search settings')).toHaveCount(0)
+  await expect(page.getByTestId('mobile-app-header')).toHaveCount(0)
 
-  // Show desktop is a full-size button at the bottom of the rail.
+  // Show desktop is a full-size button at the end of the rail.
   await rail.getByTestId('taskbar-app-diagnostics').click()
   await expect(rail).toHaveAttribute('data-open', 'false')
   await expect(page.getByText('Window system telemetry')).toBeVisible()
-  await page.getByRole('button', { name: 'BuckyOS' }).first().click()
+  await page.getByRole('button', { name: 'BuckyOS', exact: true }).first().click()
   const showDesktop = rail.getByTestId('taskbar-show-desktop')
-  expect((await showDesktop.boundingBox())?.height).toBe(48)
+  expect((await showDesktop.boundingBox())?.height).toBe(taskbarMetrics.button)
   await showDesktop.click()
   await expect(rail).toHaveAttribute('data-open', 'false')
   await expect(page.getByText('Window system telemetry')).toBeHidden()
-  await expect(page.getByRole('button', { name: 'Settings' })).toBeVisible()
+  await expect(page.getByTestId('desktop-app-files')).toBeVisible()
 })
 
 test('window modal only blocks its owner window', async ({ page }) => {
   await page.goto('/?scenario=normal')
 
-  await page.getByTestId('desktop-app-settings').click()
+  await openFromAllApps(page, 'settings')
   await expect(page.getByTestId('window-settings')).toBeVisible()
 
   const settingsBeforeDrag = await page.getByTestId('window-settings').boundingBox()
@@ -940,13 +973,18 @@ test('codeassistant history does not jump back to bottom while scrolling older m
 
 test('dragging a launcher icon keeps items that overflowed to another page', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 })
+  // A fuller desktop than a new account's, so the small grid below cannot hold everything on one screen.
+  await seedDefaultDesktopWith(page, {
+    'AI Center': 'ai-center', 'App Service': 'app-service', HomeStation: 'homestation', 'My Network': 'my-network',
+    Settings: 'settings', 'Task Center': 'task-center', 'Users & Agents': 'users-agents',
+  })
   await page.goto('/?scenario=normal')
   await expect(page.getByTestId('desktop-item-MessageHub.lnk')).toBeVisible()
 
   const noteText = 'Overflow note keeps its content.'
   await page.getByTestId('notepad-preview-Getting Started.widget').click()
   await page.getByTestId('notepad-editor-Getting Started.widget').fill(noteText)
-  await page.getByTestId('notepad-save-Getting Started.widget').click()
+  await page.getByTestId('notepad-editor-Getting Started.widget').blur()
   await expect(page.getByTestId('notepad-preview-Getting Started.widget')).toContainText(noteText)
 
   const tileIds = () =>
@@ -957,10 +995,10 @@ test('dragging a launcher icon keeps items that overflowed to another page', asy
   expect(allIds.length).toBeGreaterThan(0)
 
   // Move the (three rows tall) notepad three rows down so a short viewport can no longer fit it.
-  // MessageHub and AI Center sit in one column, a row apart.
+  // MessageHub and AI Workspace sit in one column, a row apart.
   const messageHubBox = (await page.getByTestId('desktop-item-MessageHub.lnk').boundingBox())!
-  const aiCenterBox = (await page.getByTestId('desktop-item-AI Center.lnk').boundingBox())!
-  const cellHeight = aiCenterBox.y - messageHubBox.y
+  const workspaceBox = (await page.getByTestId('desktop-item-AI Workspace.lnk').boundingBox())!
+  const cellHeight = workspaceBox.y - messageHubBox.y
   const notepad = page.getByTestId('desktop-item-Getting Started.widget')
   const notepadBox = (await notepad.boundingBox())!
   await notepad.hover()
@@ -984,7 +1022,7 @@ test('dragging a launcher icon keeps items that overflowed to another page', asy
   const messageHub = page.getByTestId('desktop-item-MessageHub.lnk')
   const before = (await messageHub.boundingBox())!
   const cellHeightSmall =
-    (await page.getByTestId('desktop-item-AI Center.lnk').boundingBox())!.y - before.y
+    (await page.getByTestId('desktop-item-AI Workspace.lnk').boundingBox())!.y - before.y
   await messageHub.hover()
   await page.mouse.down()
   await page.mouse.move(
@@ -1005,4 +1043,280 @@ test('dragging a launcher icon keeps items that overflowed to another page', asy
   await expect(page.getByTestId('desktop-item-MessageHub.lnk')).toBeVisible()
   expect(await tileIds()).toEqual(allIds)
   await expect(page.getByTestId('notepad-preview-Getting Started.widget')).toContainText(noteText)
+})
+
+// ---------------------------------------------------------------------------
+// The phone's one title row and its home (proposals/mobile-app-frame T2, T3, T7)
+// ---------------------------------------------------------------------------
+
+const rect = (locator: Locator) => locator.evaluate((el) => el.getBoundingClientRect().toJSON() as DOMRect)
+
+for (const colorScheme of ['light', 'dark'] as const) {
+  test.describe(`phone title row (${colorScheme})`, () => {
+    test.use({ colorScheme, viewport: { width: 375, height: 812 } })
+
+    test('one row per screen: home, a standard App below it, an immersive App under it, minimize back home', async ({ page }, testInfo) => {
+      // The Desktop's own theme (not the system's) decides the colours, the browser's bar included.
+      await page.addInitScript((mode) => window.localStorage.setItem('buckyos.prototype.theme.v1', mode), colorScheme)
+      await page.goto('/?scenario=normal')
+      const home = page.getByTestId('mobile-home-header')
+      await expect(home).toBeVisible()
+      await expect(page.getByTestId('mobile-home-trays')).toBeVisible()
+      await expect(page.locator('[data-testid=mobile-home-header] [data-testid=mobile-header-title]')).toHaveCount(0)
+      expect(await page.locator('meta[name="theme-color"]').getAttribute('content')).toBe(colorScheme === 'dark' ? '#141415' : '#f3f3f2')
+
+      // The avatar slides the system taskbar out from the left.
+      await page.getByTestId('mobile-header-avatar').click()
+      await expect(page.getByTestId('mobile-taskbar')).toHaveAttribute('data-open', 'true')
+      // Settings and System info are not on it.
+      await expect(page.getByTestId('taskbar-show-desktop')).toBeVisible()
+      await expect(page.getByTestId('taskbar-settings')).toHaveCount(0)
+      await expect(page.getByTestId('taskbar-system-info')).toHaveCount(0)
+      await page.keyboard.press('Escape')
+      await expect(page.getByTestId('mobile-taskbar')).toHaveAttribute('data-open', 'false')
+
+      // Files is a standard App: an opaque row, its content starts below it.
+      await page.getByTestId('desktop-app-files').click()
+      const header = page.getByTestId('mobile-app-header')
+      await expect(header).toHaveAttribute('data-kind', 'standard')
+      await expect(page.getByRole('banner')).toHaveCount(1)
+      const content = page.locator('[data-window-content]')
+      const headerBox = await rect(header)
+      expect((await rect(content)).top).toBeGreaterThanOrEqual(headerBox.bottom - 1)
+      await expect.poll(() => page.locator('meta[name="theme-color"]').getAttribute('content')).toBe(colorScheme === 'dark' ? '#242426' : '#f5f5f4')
+      await expect(page.getByTestId('mobile-header-avatar')).toBeVisible()
+      await page.screenshot({ path: testInfo.outputPath(`phone-files-${colorScheme}.png`) })
+      await page.getByTestId('mobile-header-minimize').click()
+      await expect(home).toBeVisible()
+
+      // Settings is immersive: the row floats over its content, which starts at the top edge.
+      await openFromAllApps(page, 'settings')
+      await expect(header).toHaveAttribute('data-kind', 'immersive')
+      expect((await rect(content)).top).toBe(0)
+      expect(await content.evaluate((el) => getComputedStyle(el).getPropertyValue('--buckyos-inset-top').trim())).toBe(`${headerMetrics.controlRow}px`)
+      await expect(page.getByTestId('mobile-header-title')).toHaveText('Settings')
+      await page.screenshot({ path: testInfo.outputPath(`phone-settings-${colorScheme}.png`) })
+      await page.getByTestId('mobile-header-minimize').click()
+      await expect(home).toBeVisible()
+      await expect(page.getByTestId('mobile-app-header')).toHaveCount(0)
+    })
+  })
+}
+
+test('phone home swipes its pages sideways: dots under them, the document stays put', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 })
+  // More than the default one screen holds (4 × 6 cells here, nine free): eleven more shortcuts. In file-name order
+  // the last two, Users & Agents and Workflow, go to the second screen.
+  await seedDefaultDesktopWith(page, {
+    'AI Center': 'ai-center', 'App Service': 'app-service', Demos: 'demos', Diagnostics: 'diagnostics', HomeStation: 'homestation',
+    'My Network': 'my-network', Preview: 'preview', Settings: 'settings', 'Task Center': 'task-center', 'Users & Agents': 'users-agents',
+    Workflow: 'workflow',
+  })
+  await page.goto('/?scenario=normal')
+  const pages = page.getByTestId('desktop-pages')
+  await expect(pages).toBeVisible()
+  await expect(pages.locator('.swiper-slide')).toHaveCount(2)
+  const dots = page.getByTestId('mobile-pager').locator('.swiper-pagination-bullet')
+  await expect(dots).toHaveCount(2)
+  // The pages fit between the title row and the dots: nothing to scroll.
+  expect(await page.evaluate(() => document.scrollingElement!.scrollHeight <= window.innerHeight)).toBe(true)
+  const pager = await rect(page.getByTestId('mobile-pager'))
+  expect(pager.bottom).toBeLessThanOrEqual(812)
+  expect((await rect(page.locator('.swiper-slide-active .react-grid-layout'))).bottom).toBeLessThanOrEqual(pager.top)
+
+  // The second page is a swipe (or a dot) away.
+  const workflow = page.getByTestId('desktop-app-workflow')
+  await dots.nth(1).click()
+  await expect(page.locator('.swiper-slide-active').getByTestId('desktop-app-workflow')).toBeVisible()
+  const box = await rect(workflow)
+  expect(box.top).toBeGreaterThanOrEqual(headerMetrics.controlRow)
+
+  // An App over the home: the dots go with the pages.
+  await workflow.click()
+  await expect(page.getByTestId('mobile-app-header')).toBeVisible()
+  await expect(page.getByTestId('mobile-pager')).toBeHidden()
+  await page.getByTestId('mobile-header-minimize').click()
+  await expect(page.getByTestId('mobile-pager')).toBeVisible()
+  await expect(page.locator('.swiper-slide-active').getByTestId('desktop-app-workflow')).toBeVisible()
+})
+
+/** No Agent yet, so My Agent is the setup guide rather than the main Agent. */
+async function withoutAgents(page: Page) {
+  await page.addInitScript(() => window.localStorage.setItem('buckyos.mock.control-panel.v1', JSON.stringify({ agents: [] })))
+}
+
+test('phone: My Agent opens the setup wizard below the title row', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 })
+  await withoutAgents(page)
+  await page.goto('/?scenario=normal')
+  const guide = page.getByTestId('desktop-app-agent-guide')
+  await expect(guide).toHaveAttribute('title', 'My Agent')
+  await guide.click()
+  const steps = page.getByTestId('agent-setup-steps')
+  await expect(steps).toBeVisible()
+  await expect(page.getByTestId('mobile-app-header')).toHaveAttribute('data-kind', 'immersive')
+  expect((await rect(steps)).top).toBeGreaterThanOrEqual(headerMetrics.controlRow)
+})
+
+const NOTES_SITE = /^http:\/\/notes-fixture\.localhost:4173\//
+const NOTES_PAGE = '<main data-testid="notes-site">Notes</main>'
+const withNotesApp = `/?scenario=normal&contentApps=${encodeURIComponent(JSON.stringify({ window: {} }))}`
+
+test('phone: an explicit tab preference opens a site from All apps even with a standard header', async ({ page, context }) => {
+  await page.setViewportSize({ width: 375, height: 812 })
+  await context.route(NOTES_SITE, (route) => route.fulfill({ contentType: 'text/html', body: NOTES_PAGE }))
+  const window = { mobile_browser_open: 'tab', mobile_header: 'standard' }
+  await page.goto(`/?scenario=normal&contentApps=${encodeURIComponent(JSON.stringify({ window }))}`)
+  const opened = context.waitForEvent('page')
+  await openFromAllApps(page, 'notes-fixture')
+  await expect((await opened).getByTestId('notes-site')).toBeVisible()
+  await expect(page.getByTestId('web-app-frame')).toHaveCount(0)
+})
+
+test('phone: an installed App opens its own site in a new tab when a tap asks for it', async ({ page, context }) => {
+  await page.setViewportSize({ width: 375, height: 812 })
+  await context.route(NOTES_SITE, (route) => route.fulfill({ contentType: 'text/html', body: NOTES_PAGE }))
+  await page.goto(withNotesApp)
+  await expect(page.getByTestId('desktop-pages')).toBeVisible()
+  await page.getByTestId('desktop-app-files').click()
+  const front = page.locator('[data-window-id]')
+  await expect(front).toHaveAttribute('data-window-id', /\|files\|/)
+  const opened = context.waitForEvent('page')
+  await page.evaluate(async () => {
+    const desktop = '/src/models/DesktopUIDataModel.ts'
+    const { desktopUIStore } = await import(desktop)
+    desktopUIStore.openAppWindow('notes-fixture')
+  })
+  const tab = await opened
+  await expect(tab).toHaveURL(NOTES_SITE)
+  await expect(tab.getByTestId('notes-site')).toBeVisible()
+  // Files is still where it was: no sheet for the App, nothing else moved.
+  await expect(page).toHaveURL(/\/\?scenario=normal/)
+  await expect(front).toHaveAttribute('data-window-id', /\|files\|/)
+  expect(await page.evaluate(async () => {
+    const desktop = '/src/models/DesktopUIDataModel.ts'
+    const { desktopUIStore } = await import(desktop)
+    return desktopUIStore.getSnapshot().runtime.windows.map((w: { appId: string }) => w.appId)
+  })).toEqual(['files'])
+})
+
+test('phone: a link that asks for an installed App takes this tab to its site', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 })
+  await page.route(NOTES_SITE, (route) => route.fulfill({ contentType: 'text/html', body: NOTES_PAGE }))
+  // Nothing was tapped here: a browser would block a new tab. (`waitForURL` watches navigations; an assertion that
+  // polls the page would run in it as a user gesture.)
+  await page.goto(`${withNotesApp}&open-app=notes-fixture`)
+  await page.waitForURL(NOTES_SITE)
+  await expect(page.getByTestId('notes-site')).toBeVisible()
+})
+
+test('phone: MessageHub and HomeStation open over the home and the taskbar switches between them', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 })
+  await page.goto('/?scenario=normal')
+  const front = page.locator('[data-window-id]')
+  await page.getByTestId('desktop-app-messagehub').click()
+  await expect(front).toHaveAttribute('data-window-id', /\|messagehub\|/)
+  await expect(page.getByTestId('mobile-app-header')).toHaveCount(1)
+  await expect(page).toHaveURL(/\/\?scenario=normal$/)
+
+  // The avatar opens the taskbar; HomeStation from it opens over the home as well.
+  await page.getByTestId('mobile-header-avatar').click()
+  await expect(page.getByTestId('mobile-taskbar')).toHaveAttribute('data-open', 'true')
+  await openFromAllApps(page, 'homestation')
+  await expect(front).toHaveAttribute('data-window-id', /\|homestation\|/)
+  await expect(page).toHaveURL(/\/\?scenario=normal$/)
+
+  // Both are running; the taskbar brings MessageHub to the front again.
+  await page.getByTestId('mobile-header-avatar').click()
+  await page.getByTestId('mobile-taskbar').getByTestId('taskbar-app-messagehub').click()
+  await expect(front).toHaveAttribute('data-window-id', /\|messagehub\|/)
+  expect(await page.evaluate(async () => {
+    const desktop = '/src/models/DesktopUIDataModel.ts'
+    const { desktopUIStore } = await import(desktop)
+    return desktopUIStore.getSnapshot().runtime.windows.map((w: { appId: string }) => w.appId).sort()
+  })).toEqual(['homestation', 'messagehub'])
+})
+
+/** The BuckyOS phone client around the page: its bridge, which answers the handshake and records what the page sends. */
+async function asClientTab(page: Page) {
+  await page.addInitScript(() => {
+    const listeners = new Set<(message: unknown) => void>()
+    const posted: Array<{ type: string; id?: string; payload: Record<string, unknown> }> = []
+    const answer = (message: unknown) => queueMicrotask(() => listeners.forEach((cb) => cb(message)))
+    const w = window as unknown as Record<string, unknown>
+    w.__posted = posted
+    w.__send = (type: string, payload: unknown) => answer({ protocol: 'buckyos.app-frame', version: 1, type, payload })
+    w.BuckyApi = {
+      env: { container: 'mobile-app', formFactor: 'mobile', platform: 'ios', clientVersion: '1', capabilities: [], presentation: 'tab' },
+      call: async (name: string, message: { type: string; id?: string; payload: Record<string, unknown> }) => {
+        if (name !== 'frame.post') return undefined
+        posted.push(message)
+        if (message.type === 'frame.hello') {
+          answer({ protocol: 'buckyos.app-frame', version: 1, type: 'frame.init', payload: {
+            nonce: message.payload.nonce, windowId: 'home', formFactor: 'mobile', theme: { mode: 'light' }, locale: 'en',
+            shellCapabilities: ['app.open', 'header.v2'], presentation: 'tab', container: 'mobile-app', insets: { top: 100, bottom: 96 },
+          } })
+        }
+        if (message.type === 'app.open') answer({ protocol: 'buckyos.app-frame', version: 1, type: 'app.openResult', replyTo: message.id, payload: { ok: true } })
+        return undefined
+      },
+      on: (event: string, cb: (message: unknown) => void) => {
+        if (event === 'frame.message') listeners.add(cb)
+        return () => listeners.delete(cb)
+      },
+    }
+  })
+}
+
+test('phone client Home tab: the client draws the row, the page pads for its bars, opens Apps through it and searches', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 })
+  await asClientTab(page)
+  await withoutAgents(page)
+  await page.goto('/?scenario=normal')
+  await expect(page.getByTestId('desktop-pages')).toBeVisible()
+  await expect(page.getByTestId('mobile-home-header')).toHaveCount(0)
+  await expect(page.getByTestId('mobile-taskbar')).toHaveCount(0)
+  const posted = () => page.evaluate(() => (window as unknown as { __posted: Array<{ type: string; payload: Record<string, unknown> }> }).__posted)
+  await expect.poll(async () => (await posted()).some((m) => m.type === 'header.set' && (m.payload.search as { placeholder?: string } | undefined)?.placeholder)).toBe(true)
+  // Room for the client's row and tabs.
+  const workspace = page.getByTestId('desktop-workspace')
+  await expect.poll(() => workspace.evaluate((el) => getComputedStyle(el).paddingTop)).toBe('104px')
+  // The page dots sit right above the client's tabs.
+  expect(await workspace.evaluate((el) => getComputedStyle(el).paddingBottom)).toBe('120px')
+  expect(await page.getByTestId('mobile-pager').evaluate((el) => getComputedStyle(el).bottom)).toBe('96px')
+
+  await page.getByTestId('desktop-app-files').click()
+  await expect.poll(async () => (await posted()).filter((m) => m.type === 'app.open').map((m) => m.payload.app)).toEqual(['files'])
+  await expect(page.getByTestId('mobile-app-header')).toHaveCount(0)
+  // My Agent's setup opens in a view of the client too, not in a sheet of this page under the client's row.
+  await page.getByTestId('desktop-app-agent-guide').click()
+  await expect.poll(async () => (await posted()).filter((m) => m.type === 'app.open').map((m) => m.payload.app)).toEqual(['files', 'agent-setup'])
+  await expect(page.getByTestId('agent-setup')).toHaveCount(0)
+
+  // The client's search filters the apps.
+  await page.evaluate(() => (window as unknown as { __send: (type: string, payload: unknown) => void }).__send('header.event', { kind: 'search', value: 'sett' }))
+  await expect(page.getByTestId('desktop-search-results')).toBeVisible()
+  await expect(page.getByTestId('desktop-search-app-settings')).toBeVisible()
+  await expect(page.getByTestId('desktop-search-app-files')).toHaveCount(0)
+})
+
+test('phone client Home finds a shared workspace by title and opens its own app id', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 })
+  await asClientTab(page)
+  await withoutAgents(page)
+  await page.addInitScript(() => localStorage.setItem('aiworkspace.dev', JSON.stringify({ token: 'tok-alice' })))
+  await page.route('**/kapi/aiworkspace', route => {
+    const { params } = route.request().postDataJSON()
+    const result = params.joined_zones ? { ok: true, joined: [] } : {
+      ok: true, workspaces: [{ workspace_id: 'ws_2612a0b3', owner_principal: 'bob', title: 'Shared trip' }],
+    }
+    return route.fulfill({ json: { result } })
+  })
+  await page.goto('/?scenario=normal')
+  await expect(page.getByTestId('desktop-pages')).toBeVisible()
+  await page.evaluate(() => (window as unknown as { __send: (type: string, payload: unknown) => void }).__send('header.event', { kind: 'search', value: 'trip' }))
+  await page.getByTestId('desktop-search-app-aiws-2612a0b3').click()
+  const opened = () => page.evaluate(() => (window as unknown as { __posted: Array<{ type: string; payload: { app?: string } }> })
+    .__posted.filter(entry => entry.type === 'app.open').map(entry => entry.payload.app))
+  await expect.poll(opened).toEqual(['aiws-2612a0b3'])
 })

@@ -173,19 +173,6 @@ impl ServicePkg {
         false
     }
 
-    pub fn set_context(
-        &mut self,
-        current_dir: Option<&PathBuf>,
-        env_vars: Option<&HashMap<String, String>>,
-    ) {
-        if let Some(current_dir) = current_dir {
-            self.current_dir = Some(current_dir.clone());
-        }
-        if let Some(env_vars) = env_vars {
-            self.env_vars = env_vars.clone();
-        }
-    }
-
     pub async fn execute_operation(
         &self,
         op_name: &str,
@@ -1076,6 +1063,12 @@ fn spawn_detached_with(
     let pid = child.id();
     DETACHED_CHILDREN.lock().unwrap().insert(pid);
     Ok(pid)
+}
+
+/// A child started elsewhere (a model engine) that the main loop reaps like
+/// the detached ones.
+pub(crate) fn track_detached_child(pid: u32) {
+    DETACHED_CHILDREN.lock().unwrap().insert(pid);
 }
 
 /// Detached service processes whose `Child` was dropped; nothing else waits

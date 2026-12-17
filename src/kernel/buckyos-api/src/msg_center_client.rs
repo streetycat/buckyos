@@ -16,6 +16,120 @@ pub const MSG_CENTER_SERVICE_UNIQUE_ID: &str = "msg-center";
 pub const MSG_CENTER_SERVICE_NAME: &str = "msg-center";
 pub const MSG_CENTER_SERVICE_PORT: u16 = 4050;
 
+pub const MSG_CENTER_SETTINGS_KEY: &str = "services/msg-center/settings";
+pub const MSG_CENTER_SETTINGS_SCHEMA: &str = "buckyos.msg_center.settings.v1";
+pub const MSG_CENTER_DEFAULT_TG_TUNNEL_DID: &str = "did:bns:msg-center-default-tunnel";
+pub const MSG_CENTER_DEFAULT_TG_TUNNEL_INSTANCE_ID: &str = "tg-main-tunnel";
+
+/// `services/msg-center/settings`, seeded by the scheduler boot builder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MsgCenterSettings {
+    pub schema: String,
+    #[serde(default)]
+    pub telegram_tunnel: TelegramTunnelSettings,
+    /// Native dispatch routes, written by hand; msg-center checks them when it loads them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cyfs_dispatch: Option<Value>,
+}
+
+impl Default for MsgCenterSettings {
+    fn default() -> Self {
+        Self {
+            schema: MSG_CENTER_SETTINGS_SCHEMA.to_string(),
+            telegram_tunnel: TelegramTunnelSettings::default(),
+            cyfs_dispatch: None,
+        }
+    }
+}
+
+impl MsgCenterSettings {
+    pub fn parse(raw: &str) -> std::result::Result<Self, String> {
+        crate::completed_install::decode_marked_json(MSG_CENTER_SETTINGS_KEY, raw, MSG_CENTER_SETTINGS_SCHEMA)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramGatewayMode {
+    #[default]
+    DryRun,
+    Grammers,
+    BotApi,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramGatewaySettings {
+    #[serde(default)]
+    pub mode: TelegramGatewayMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramBindingSettings {
+    pub owner_did: String,
+    pub bot_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub extra: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramTunnelSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// The tunnel instance's own DID: DELIVERY_QUEUE owner / delivery executor.
+    #[serde(default = "default_tg_transport_did")]
+    pub transport_did: String,
+    /// Stable tunnel instance id embedded in shadow endpoint DIDs
+    /// (e.g. `tg-main-tunnel`). Locally unique, never reused.
+    #[serde(default = "default_tg_tunnel_instance_id")]
+    pub tunnel_instance_id: String,
+    #[serde(default = "default_true")]
+    pub supports_ingress: bool,
+    #[serde(default = "default_true")]
+    pub supports_egress: bool,
+    #[serde(default)]
+    pub gateway: TelegramGatewaySettings,
+    #[serde(default)]
+    pub bindings: Vec<TelegramBindingSettings>,
+}
+
+impl Default for TelegramTunnelSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            transport_did: default_tg_transport_did(),
+            tunnel_instance_id: default_tg_tunnel_instance_id(),
+            supports_ingress: true,
+            supports_egress: true,
+            gateway: TelegramGatewaySettings::default(),
+            bindings: vec![],
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_tg_transport_did() -> String {
+    MSG_CENTER_DEFAULT_TG_TUNNEL_DID.to_string()
+}
+
+fn default_tg_tunnel_instance_id() -> String {
+    MSG_CENTER_DEFAULT_TG_TUNNEL_INSTANCE_ID.to_string()
+}
+
 /// Logical name of the msg-center rdb instance. The scheduler writes this into
 /// `services/msg-center/spec` and the msg-center service resolves it at start
 /// via `get_rdb_instance`.
@@ -422,9 +536,14 @@ pub const MSG_CENTER_STORAGE_QUOTA_MIB: u64 = 100 * 1024;
 /// A chat zone outgrows the per-bucket default of one million keys.
 const MSG_CENTER_BUCKET_MAX_OBJECTS: u64 = 100_000_000;
 pub const METHOD_MSG_COLLECT_ATTACHMENT: &str = "msg.collect_attachment";
+/// Makes an attachment the caller reads readable to the caller's own session, which then
+/// commits it into the caller's files (nfs-server `commit_object`).
+pub const METHOD_MSG_PREPARE_SAVE_ATTACHMENT: &str = "msg.prepare_save_attachment";
+/// Asked of the sender's Zone for a recipient: a short read token for one attachment key.
+pub const METHOD_MSG_ATTACHMENT_TICKET: &str = "msg.attachment_ticket";
 
 /// Buckets the scheduler declares in `services/msg-center/spec`
-/// (`doc/message_hub/Message Center Durable Data Schema.md`, Storage Strategy).
+/// (`design/message_hub/Message Center Durable Data Schema.md`, Storage Strategy).
 pub fn msg_center_bucket_decls() -> HashMap<String, crate::bucket_client::BucketDecl> {
     use crate::bucket_client::{BucketDecl, BucketKind, BucketScope, DataPolicy};
     let decl = |kind, data_policy, scope, max_objects| BucketDecl {
@@ -497,7 +616,11 @@ const METHOD_MSG_CREATE_SESSION: &str = "msg.create_session";
 const METHOD_MSG_ARCHIVE_SESSION: &str = "msg.archive_session";
 const METHOD_MSG_RESTORE_SESSION: &str = "msg.restore_session";
 const METHOD_MSG_DELETE_SESSION: &str = "msg.delete_session";
+const METHOD_MSG_CLEAR_SESSION: &str = "msg.clear_session";
 const METHOD_MSG_GET_SESSION_STATE: &str = "msg.get_session_state";
+const METHOD_MSG_LIST_CONVERSATIONS: &str = "msg.list_conversations";
+const METHOD_MSG_SET_DEFAULT_SESSION: &str = "msg.set_default_session";
+const METHOD_MSG_GET_DEFAULT_SESSION: &str = "msg.get_default_session";
 
 const METHOD_CONTACT_RESOLVE_DID: &str = "contact.resolve_did";
 const METHOD_CONTACT_RESOLVE_ENDPOINT_DID: &str = "contact.resolve_endpoint_did";
@@ -659,7 +782,7 @@ impl MailboxAddress {
         format!("{}/contacts", self.owner_resource())
     }
 
-    /// Object events of a change in this mailbox's `box_kind` box (doc/key url.md §7): the session's
+    /// Object events of a change in this mailbox's `box_kind` box (design/key url.md §7): the session's
     /// `/obj/msg-center/owners/<owner>/sessions/<session_id>/<box>` (when it fits a kevent id) and the
     /// owner's session collection `/obj/msg-center/owners/<owner>/sessions/<box>` — both objects declare it.
     pub fn box_event_ids(&self, box_kind: MailboxKind) -> Vec<String> {
@@ -976,6 +1099,34 @@ pub enum SessionLifecycle {
     Archived,
 }
 
+/// What a conversation of an Agent takes from and leaves in the Agent's
+/// long-term memory. Chosen when the session is created; the work it starts
+/// inherits it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMemoryMode {
+    #[default]
+    Normal,
+    /// Reads memory, leaves nothing in it.
+    NoWrite,
+    /// Neither reads memory nor leaves anything in it.
+    NoReadWrite,
+}
+
+impl SessionMemoryMode {
+    pub fn is_normal(&self) -> bool {
+        *self == Self::Normal
+    }
+
+    pub fn writes(&self) -> bool {
+        *self == Self::Normal
+    }
+
+    pub fn reads(&self) -> bool {
+        *self != Self::NoReadWrite
+    }
+}
+
 /// Persisted owner-scoped session metadata: lifecycle, delete watermark and
 /// (for manually created sessions) the registration that makes an empty
 /// session visible before its first message.
@@ -1007,8 +1158,50 @@ pub struct OwnerSessionState {
     pub delete_watermark_record_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_at_ms: Option<u64>,
+    /// Owner-scoped UI state `memory_mode` of the session.
+    #[serde(default, skip_serializing_if = "SessionMemoryMode::is_normal")]
+    pub memory_mode: SessionMemoryMode,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+}
+
+/// A one-to-one conversation of `owner` with a peer, named by the endpoint
+/// the peer replies to: a native session of the owner (`to` is the owner) or
+/// a tunnel conversation (`to` is the tunnel endpoint).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerConversation {
+    /// The session in the peer's mailbox.
+    pub session_id: String,
+    /// `native`, or the tunnel platform.
+    pub platform: String,
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_session: Option<String>,
+    pub last_active_at_ms: u64,
+}
+
+/// The owner's default conversation with a peer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DefaultSession {
+    /// `native`: the owner's own session. A tunnel: the session in the
+    /// peer's mailbox.
+    pub session_id: String,
+    pub platform: String,
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_session: Option<String>,
+    pub set_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerConversations {
+    /// The default as it is now; `msg.get_default_session` makes sure there
+    /// is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<DefaultSession>,
+    /// Where the owner has spoken, most recent first.
+    #[serde(default)]
+    pub conversations: Vec<PeerConversation>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -1877,11 +2070,63 @@ pub struct MsgCenterCreateSessionReq {
     pub binding: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// Also make it the owner's default conversation with the peer.
+    #[serde(default)]
+    pub set_default: bool,
+    #[serde(default, skip_serializing_if = "SessionMemoryMode::is_normal")]
+    pub memory_mode: SessionMemoryMode,
 }
 
 impl MsgCenterCreateSessionReq {
     pub fn from_json(value: Value) -> std::result::Result<Self, RPCErrors> {
         parse_from_json(value, "MsgCenterCreateSessionReq")
+    }
+}
+
+/// `msg.list_conversations`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MsgCenterListConversationsReq {
+    pub owner: DID,
+    pub peer_did: DID,
+}
+
+impl MsgCenterListConversationsReq {
+    pub fn from_json(value: Value) -> std::result::Result<Self, RPCErrors> {
+        parse_from_json(value, "MsgCenterListConversationsReq")
+    }
+}
+
+/// `msg.get_default_session`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MsgCenterGetDefaultSessionReq {
+    pub owner: DID,
+    pub peer_did: DID,
+    /// A native session the owner can write in, also while the default one
+    /// is a tunnel conversation (the default stays).
+    #[serde(default)]
+    pub native: bool,
+}
+
+impl MsgCenterGetDefaultSessionReq {
+    pub fn from_json(value: Value) -> std::result::Result<Self, RPCErrors> {
+        parse_from_json(value, "MsgCenterGetDefaultSessionReq")
+    }
+}
+
+/// `msg.set_default_session`: `to` and `to_session` name one of the owner's
+/// conversations with the peer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MsgCenterSetDefaultSessionReq {
+    pub owner: DID,
+    pub peer_did: DID,
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_session: Option<String>,
+}
+
+impl MsgCenterSetDefaultSessionReq {
+    pub fn from_json(value: Value) -> std::result::Result<Self, RPCErrors> {
+        parse_from_json(value, "MsgCenterSetDefaultSessionReq")
     }
 }
 
@@ -2865,6 +3110,26 @@ impl MsgCenterClient {
         }
     }
 
+    pub async fn clear_session(
+        &self,
+        owner: DID,
+        session_id: String,
+    ) -> std::result::Result<OwnerSessionState, RPCErrors> {
+        match self {
+            Self::InProcess(handler) => {
+                handler
+                    .handle_clear_session(owner, session_id, RPCContext::default())
+                    .await
+            }
+            Self::KRPC(client) => {
+                let req = MsgCenterSessionRefReq::new(owner, session_id);
+                let req_json = serialize_to_json(&req, "MsgCenterSessionRefReq")?;
+                let result = client.call(METHOD_MSG_CLEAR_SESSION, req_json).await?;
+                parse_rpc_response(result, "OwnerSessionState")
+            }
+        }
+    }
+
     pub async fn get_session_state(
         &self,
         owner: DID,
@@ -2881,6 +3146,63 @@ impl MsgCenterClient {
                 let req_json = serialize_to_json(&req, "MsgCenterSessionRefReq")?;
                 let result = client.call(METHOD_MSG_GET_SESSION_STATE, req_json).await?;
                 parse_rpc_response(result, "Option<OwnerSessionState>")
+            }
+        }
+    }
+
+    pub async fn list_conversations(
+        &self,
+        req: MsgCenterListConversationsReq,
+    ) -> std::result::Result<PeerConversations, RPCErrors> {
+        match self {
+            Self::InProcess(handler) => {
+                handler
+                    .handle_list_conversations(req, RPCContext::default())
+                    .await
+            }
+            Self::KRPC(client) => {
+                let req_json = serialize_to_json(&req, "MsgCenterListConversationsReq")?;
+                let result = client.call(METHOD_MSG_LIST_CONVERSATIONS, req_json).await?;
+                parse_rpc_response(result, "PeerConversations")
+            }
+        }
+    }
+
+    /// There always is one: without a default the service picks the owner's
+    /// earliest chat with the peer, else (or after the default was deleted)
+    /// creates one.
+    pub async fn get_default_session(
+        &self,
+        req: MsgCenterGetDefaultSessionReq,
+    ) -> std::result::Result<DefaultSession, RPCErrors> {
+        match self {
+            Self::InProcess(handler) => {
+                handler
+                    .handle_get_default_session(req, RPCContext::default())
+                    .await
+            }
+            Self::KRPC(client) => {
+                let req_json = serialize_to_json(&req, "MsgCenterGetDefaultSessionReq")?;
+                let result = client.call(METHOD_MSG_GET_DEFAULT_SESSION, req_json).await?;
+                parse_rpc_response(result, "DefaultSession")
+            }
+        }
+    }
+
+    pub async fn set_default_session(
+        &self,
+        req: MsgCenterSetDefaultSessionReq,
+    ) -> std::result::Result<DefaultSession, RPCErrors> {
+        match self {
+            Self::InProcess(handler) => {
+                handler
+                    .handle_set_default_session(req, RPCContext::default())
+                    .await
+            }
+            Self::KRPC(client) => {
+                let req_json = serialize_to_json(&req, "MsgCenterSetDefaultSessionReq")?;
+                let result = client.call(METHOD_MSG_SET_DEFAULT_SESSION, req_json).await?;
+                parse_rpc_response(result, "DefaultSession")
             }
         }
     }
@@ -3811,6 +4133,32 @@ impl MsgCenterClient {
             .await
     }
 
+    /// Open notifications and unread messages of the caller's user.
+    pub async fn notify_summary(
+        &self,
+        req: NotifySummaryReq,
+    ) -> std::result::Result<NotifySummary, RPCErrors> {
+        self.notify_call(METHOD_NOTIFY_SUMMARY, &req, "NotifySummary")
+            .await
+    }
+
+    /// The Apps that may notify the user or did, with the user's switches.
+    pub async fn notify_list_apps(
+        &self,
+        req: NotifyListAppsReq,
+    ) -> std::result::Result<NotifyListAppsResult, RPCErrors> {
+        self.notify_call(METHOD_NOTIFY_LIST_APPS, &req, "NotifyListAppsResult")
+            .await
+    }
+
+    pub async fn notify_set_app(
+        &self,
+        req: NotifySetAppReq,
+    ) -> std::result::Result<NotifyApp, RPCErrors> {
+        self.notify_call(METHOD_NOTIFY_SET_APP, &req, "NotifyApp")
+            .await
+    }
+
     /// Mark a `notice` read; `on_behalf` names who acknowledges for the user.
     pub async fn notify_ack(
         &self,
@@ -3979,6 +4327,19 @@ pub trait MsgCenterHandler: Send + Sync {
         ))
     }
 
+    /// Hide every record the owner's session holds now and keep the session
+    /// itself (`Message Center.md` §5.8).
+    async fn handle_clear_session(
+        &self,
+        _owner: DID,
+        _session_id: String,
+        _ctx: RPCContext,
+    ) -> std::result::Result<OwnerSessionState, RPCErrors> {
+        Err(RPCErrors::UnknownMethod(
+            METHOD_MSG_CLEAR_SESSION.to_string(),
+        ))
+    }
+
     async fn handle_get_session_state(
         &self,
         _owner: DID,
@@ -3987,6 +4348,37 @@ pub trait MsgCenterHandler: Send + Sync {
     ) -> std::result::Result<Option<OwnerSessionState>, RPCErrors> {
         Err(RPCErrors::UnknownMethod(
             METHOD_MSG_GET_SESSION_STATE.to_string(),
+        ))
+    }
+
+    /// The owner's conversations with a peer and the default one among them.
+    async fn handle_list_conversations(
+        &self,
+        _req: MsgCenterListConversationsReq,
+        _ctx: RPCContext,
+    ) -> std::result::Result<PeerConversations, RPCErrors> {
+        Err(RPCErrors::UnknownMethod(
+            METHOD_MSG_LIST_CONVERSATIONS.to_string(),
+        ))
+    }
+
+    async fn handle_get_default_session(
+        &self,
+        _req: MsgCenterGetDefaultSessionReq,
+        _ctx: RPCContext,
+    ) -> std::result::Result<DefaultSession, RPCErrors> {
+        Err(RPCErrors::UnknownMethod(
+            METHOD_MSG_GET_DEFAULT_SESSION.to_string(),
+        ))
+    }
+
+    async fn handle_set_default_session(
+        &self,
+        _req: MsgCenterSetDefaultSessionReq,
+        _ctx: RPCContext,
+    ) -> std::result::Result<DefaultSession, RPCErrors> {
+        Err(RPCErrors::UnknownMethod(
+            METHOD_MSG_SET_DEFAULT_SESSION.to_string(),
         ))
     }
 
@@ -4502,12 +4894,35 @@ impl<T: MsgCenterHandler> RPCHandler for MsgCenterServerHandler<T> {
                     .await?;
                 RPCResult::Success(json!(result))
             }
+            METHOD_MSG_CLEAR_SESSION => {
+                let ref_req = MsgCenterSessionRefReq::from_json(req.params)?;
+                let result = self
+                    .0
+                    .handle_clear_session(ref_req.owner, ref_req.session_id, ctx)
+                    .await?;
+                RPCResult::Success(json!(result))
+            }
             METHOD_MSG_GET_SESSION_STATE => {
                 let ref_req = MsgCenterSessionRefReq::from_json(req.params)?;
                 let result = self
                     .0
                     .handle_get_session_state(ref_req.owner, ref_req.session_id, ctx)
                     .await?;
+                RPCResult::Success(json!(result))
+            }
+            METHOD_MSG_LIST_CONVERSATIONS => {
+                let list_req = MsgCenterListConversationsReq::from_json(req.params)?;
+                let result = self.0.handle_list_conversations(list_req, ctx).await?;
+                RPCResult::Success(json!(result))
+            }
+            METHOD_MSG_GET_DEFAULT_SESSION => {
+                let get_req = MsgCenterGetDefaultSessionReq::from_json(req.params)?;
+                let result = self.0.handle_get_default_session(get_req, ctx).await?;
+                RPCResult::Success(json!(result))
+            }
+            METHOD_MSG_SET_DEFAULT_SESSION => {
+                let set_req = MsgCenterSetDefaultSessionReq::from_json(req.params)?;
+                let result = self.0.handle_set_default_session(set_req, ctx).await?;
                 RPCResult::Success(json!(result))
             }
             METHOD_MSG_LIST_SESSION => {
@@ -4891,7 +5306,10 @@ impl<T: MsgCenterHandler> RPCHandler for MsgCenterServerHandler<T> {
             | METHOD_NOTIFY_LIST
             | METHOD_NOTIFY_ACK
             | METHOD_NOTIFY_DISMISS
-            | METHOD_NOTIFY_CANCEL => {
+            | METHOD_NOTIFY_CANCEL
+            | METHOD_NOTIFY_SUMMARY
+            | METHOD_NOTIFY_LIST_APPS
+            | METHOD_NOTIFY_SET_APP => {
                 let result = self
                     .0
                     .handle_notify(req.method.as_str(), req.params, ctx)
@@ -4926,122 +5344,5 @@ pub fn generate_msg_center_service_doc() -> AppDoc {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_box_change_is_an_event_of_the_session_and_of_the_owners_sessions() {
-        let owner = DID::from_str("did:bns:alice").unwrap();
-        let session = MailboxAddress::new(owner.clone(), Some("s-1".into())).unwrap();
-        let hex = crate::kevent_segment("did:bns:alice");
-        assert_eq!(
-            session.box_event_ids(MailboxKind::Inbox),
-            vec![format!("/obj/msg-center/owners/{hex}/sessions/s-1/inbox"), format!("/obj/msg-center/owners/{hex}/sessions/inbox")]
-        );
-        let default = MailboxAddress::new(owner, None).unwrap();
-        assert_eq!(default.box_event_ids(MailboxKind::Inbox), vec![format!("/obj/msg-center/owners/{hex}/sessions/inbox")]);
-    }
-
-    #[test]
-    fn mailbox_address_is_exact_and_requires_the_new_wire_field() {
-        let owner = DID::new("bns", "alice");
-        let default = MailboxAddress::new(owner.clone(), None).unwrap();
-        let a = MailboxAddress::new(owner, Some("session-a".into())).unwrap();
-        assert_eq!(
-            serde_json::to_value(&default).unwrap(),
-            json!("did:bns:alice")
-        );
-        assert_eq!(
-            serde_json::to_value(&a).unwrap(),
-            json!("did:bns:alice/session-a")
-        );
-        let complex = MailboxAddress::new(
-            DID::new("web", "example.com%3A8080"),
-            Some("审批/a b%*".into()),
-        )
-        .unwrap();
-        assert_eq!(
-            complex.to_string(),
-            "did:web:example.com%3A8080/%E5%AE%A1%E6%89%B9%2Fa%20b%25%2A"
-        );
-        assert_eq!(
-            MailboxAddress::try_from(complex.to_string()).unwrap(),
-            complex
-        );
-        assert!(MailboxAddress::try_from("did".to_string()).is_err());
-        assert!(MailboxAddress::try_from("alice".to_string()).is_err());
-        assert_ne!(
-            default.resource(MailboxKind::Inbox),
-            a.resource(MailboxKind::Inbox)
-        );
-        assert_eq!(
-            serde_json::from_value::<MailboxAddress>(json!(a.to_string())).unwrap(),
-            a
-        );
-        for invalid in [
-            "did:bns:alice/",
-            "did:bns:alice/../b",
-            "did:bns:alice/*",
-            "did:bns:alice/a/b",
-            "did:bns:alice/a%2fb",
-            "did:bns:alice/a?x",
-            "did:bns:alice/a b",
-        ] {
-            assert!(
-                serde_json::from_value::<MailboxAddress>(json!(invalid)).is_err(),
-                "{invalid}"
-            );
-        }
-        assert!(MsgCenterGetNextReq::from_json(
-            json!({"owner":"did:bns:alice", "box_kind":"INBOX"})
-        )
-        .is_err());
-        let req = MsgCenterGetNextReq::from_json(
-            json!({"mailbox":"did:bns:alice/session-a", "box_kind":"INBOX"}),
-        )
-        .unwrap();
-        assert_eq!(req.mailbox, a);
-    }
-
-    #[test]
-    fn build_telegram_ui_session_id_uses_canonical_parts() {
-        assert_eq!(
-            build_telegram_ui_session_id("lzc_jarvis", 5_397_330_802_i64),
-            "tg:lzc_jarvis:5397330802"
-        );
-    }
-
-    #[test]
-    fn build_msg_tunnel_ui_session_id_normalizes_delimiters() {
-        assert_eq!(
-            build_msg_tunnel_ui_session_id(" tg ", "bot:one", " chat:1 "),
-            "tg:bot_one:chat_1"
-        );
-    }
-
-    #[test]
-    fn bucket_declarations_pass_the_install_checks() {
-        let decls = msg_center_bucket_decls();
-        assert_eq!(
-            crate::validate_app_buckets(&decls, Some(MSG_CENTER_STORAGE_QUOTA_MIB)),
-            Vec::<String>::new()
-        );
-        assert!(!crate::validate_app_buckets(&decls, None).is_empty());
-        assert!(decls.values().all(|d| d.lifecycle.is_empty()));
-    }
-
-    #[test]
-    fn schema_v13_scopes_inboxes_and_has_owner_sessions() {
-        assert_eq!(MSG_CENTER_RDB_SCHEMA_VERSION, 13);
-        for schema in [MSG_CENTER_RDB_SCHEMA_SQLITE, MSG_CENTER_RDB_SCHEMA_POSTGRES] {
-            assert!(schema.contains("owner_scope     TEXT NOT NULL"));
-            assert!(schema.contains("PRIMARY KEY (scope, owner_scope, idempotency_key)"));
-            assert!(schema.contains("CREATE TABLE IF NOT EXISTS msg_tunnel_cursors"));
-            assert!(schema.contains("PRIMARY KEY (tunnel_key, cursor_key)"));
-            assert!(schema.contains("CREATE TABLE IF NOT EXISTS owner_sessions"));
-            assert!(schema.contains("PRIMARY KEY (owner, session_id, state_key)"));
-            assert!(schema.contains("CREATE TABLE IF NOT EXISTS msg_jwt_originals"));
-            assert!(schema.contains("PRIMARY KEY (owner_key, peer_did, request_id)"));
-        }
-    }
-}
+#[path = "msg_center_client_tests.rs"]
+mod tests;

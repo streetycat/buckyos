@@ -5,6 +5,7 @@ import type { AppServiceNav } from './components/layout/navigation'
 import { HomePage } from './pages/HomePage'
 import { DetailPage } from './pages/DetailPage'
 import { InstallWizard } from './pages/InstallWizard'
+import { ShelfPage } from './pages/ShelfPage'
 import {
   AppServiceStoreProvider,
 } from './hooks/use-app-service-store'
@@ -13,6 +14,8 @@ import {
   useSystemDialog,
   type AppInstallerDialogParams,
 } from '../../sysdlg'
+import type { AppContentLoaderProps } from '../types'
+import { appServiceLaunchSchema } from './launch'
 
 function PageRouter({
   nav,
@@ -51,16 +54,19 @@ function PageRouter({
       )
     case 'install':
       return <InstallWizard onNavigate={onNavigate} onOpenInstaller={openAppInstaller} />
+    case 'shelf':
+      return <ShelfPage onNavigate={onNavigate} />
     case 'home':
     default:
       return <HomePage onNavigate={onNavigate} onOpenInstaller={openAppInstaller} />
   }
 }
 
-export function AppServiceAppPanel() {
+export function AppServiceAppPanel({ launch }: AppContentLoaderProps) {
+  const parsed = appServiceLaunchSchema.safeParse(launch?.payload)
   return (
     <AppServiceStoreProvider>
-      <AppServiceShell>
+      <AppServiceShell key={launch?.requestId ?? 'default'} initialNav={parsed.success ? parsed.data : undefined}>
         {(nav, navigate) => <PageRouter nav={nav} onNavigate={navigate} />}
       </AppServiceShell>
     </AppServiceStoreProvider>

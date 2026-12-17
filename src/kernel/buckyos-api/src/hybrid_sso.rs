@@ -1,4 +1,4 @@
-//! Shared model of hybrid SSO (doc/arch/verify-hub/混合SSO技术契约.md): session
+//! Shared model of hybrid SSO (design/arch/verify-hub/混合SSO技术契约.md): session
 //! ceilings carried in signed claims, the D-4 denial codes, the current
 //! identity response, Zone SSO settings, exclusive invites and share entries.
 
@@ -7,6 +7,12 @@ use ::kRPC::{RPCErrorDetail, RPCErrors, RPCSessionToken};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
+
+/// Protected, unique binding of a verified native credential to an invited local account.
+pub fn native_login_binding_key(did: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("services/control_panel/native_login_bindings/{}", hex::encode(Sha256::digest(did)))
+}
 
 pub const TOKEN_AUTH_METHOD_CLAIM: &str = "auth_method";
 pub const TOKEN_RESTRICTED_CLAIM: &str = "restricted";
@@ -17,32 +23,41 @@ pub const TOKEN_SCOPES_CLAIM: &str = "scopes";
 #[serde(rename_all = "snake_case")]
 pub enum AuthMethod {
     Password,
+    #[serde(rename = "oauth")]
+    OAuth,
     ExclusiveInvite,
     DidFederation,
     Assertion,
     /// An App signed its external customer in with a one-time code it obtained
     /// from Control Panel (self-host-group-extension TODO EXT-09).
     AppAccessToken,
+    /// A device of another Zone vouched for its user or Agent with a signed assertion
+    /// (design/arch/verify-hub/跨Zone登录断言契约.md).
+    CrossZoneAssertion,
 }
 
 impl AuthMethod {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::OAuth => "oauth",
             Self::Password => "password",
             Self::ExclusiveInvite => "exclusive_invite",
             Self::DidFederation => "did_federation",
             Self::Assertion => "assertion",
             Self::AppAccessToken => "app_access_token",
+            Self::CrossZoneAssertion => "cross_zone_assertion",
         }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
         match value {
+            "oauth" => Some(Self::OAuth),
             "password" => Some(Self::Password),
             "exclusive_invite" => Some(Self::ExclusiveInvite),
             "did_federation" => Some(Self::DidFederation),
             "assertion" => Some(Self::Assertion),
             "app_access_token" => Some(Self::AppAccessToken),
+            "cross_zone_assertion" => Some(Self::CrossZoneAssertion),
             _ => None,
         }
     }
@@ -58,21 +73,27 @@ pub enum SessionScope {
     MsgGroup,
     #[serde(rename = "aiworkspace")]
     AiWorkspace,
+    #[serde(rename = "aiworkspace_list")]
+    AiWorkspaceList,
     #[serde(rename = "homestation")]
     HomeStation,
     /// AICC inference, the caller's model list and own quota; what a Limited
     /// account may use still comes from the visibility policy of its groups.
     #[serde(rename = "aicc")]
     Aicc,
+    /// Another Zone delivering to an inbox of this Zone (`/kapi/msg-center/<did>/inbox`).
+    MsgInbox,
 }
 
 impl SessionScope {
-    pub const ALL: [SessionScope; 5] = [
+    pub const ALL: [SessionScope; 7] = [
         SessionScope::AccountSelf,
         SessionScope::MsgGroup,
         SessionScope::AiWorkspace,
+        SessionScope::AiWorkspaceList,
         SessionScope::HomeStation,
         SessionScope::Aicc,
+        SessionScope::MsgInbox,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -80,8 +101,10 @@ impl SessionScope {
             Self::AccountSelf => "account_self",
             Self::MsgGroup => "msg_group",
             Self::AiWorkspace => "aiworkspace",
+            Self::AiWorkspaceList => "aiworkspace_list",
             Self::HomeStation => "homestation",
             Self::Aicc => "aicc",
+            Self::MsgInbox => "msg_inbox",
         }
     }
 
@@ -113,7 +136,14 @@ impl SessionCeiling {
     /// Ceiling of an account session by its current type.
     pub fn for_user_type(user_type: UserType) -> Self {
         match user_type {
-            UserType::Limited => Self::restricted(SessionScope::ALL),
+            // `msg_inbox` belongs to cross-Zone logins only.
+            UserType::Limited => Self::restricted([
+                SessionScope::AccountSelf,
+                SessionScope::MsgGroup,
+                SessionScope::AiWorkspace,
+                SessionScope::HomeStation,
+                SessionScope::Aicc,
+            ]),
             UserType::Admin | UserType::User | UserType::Root => Self::unrestricted(),
         }
     }
@@ -217,6 +247,13 @@ pub fn token_auth_method(token: &RPCSessionToken) -> Option<AuthMethod> {
         .get(TOKEN_AUTH_METHOD_CLAIM)
         .and_then(Value::as_str)
         .and_then(AuthMethod::parse)
+}
+
+pub fn token_oauth_source_id(token: &RPCSessionToken) -> Option<&str> {
+    if token_auth_method(token) != Some(AuthMethod::OAuth) {
+        return None;
+    }
+    token.extra.get("oauth_source_id")?.as_str().filter(|s| crate::valid_oauth_id(s))
 }
 
 // ─── D-4 denial codes ───────────────────────────────────────────────────────
@@ -375,6 +412,8 @@ pub enum CurrentIdentity {
         zone_host: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auth_method: Option<AuthMethod>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth_source_id: Option<String>,
         restricted: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         scopes: Vec<SessionScope>,
@@ -386,6 +425,8 @@ pub enum CurrentIdentity {
         zone_host: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auth_method: Option<AuthMethod>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth_source_id: Option<String>,
         restricted: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         scopes: Vec<SessionScope>,
@@ -405,6 +446,8 @@ fn default_true() -> bool {
 /// `system/sso/settings`; a missing key means every default (D-8a: both on).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SsoSettings {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oauth_sources: Vec<crate::OAuthSource>,
     #[serde(default = "default_true")]
     pub self_register_enabled: bool,
     #[serde(default = "default_true")]
@@ -419,6 +462,7 @@ pub struct SsoSettings {
 impl Default for SsoSettings {
     fn default() -> Self {
         Self {
+            oauth_sources: Vec::new(),
             self_register_enabled: true,
             did_login_enabled: true,
             jump_base_url: None,
@@ -438,6 +482,7 @@ impl SsoSettings {
 
     pub fn public_config(&self) -> SsoPublicConfig {
         SsoPublicConfig {
+            oauth_sources: self.oauth_sources.iter().filter(|s| s.enabled).map(|s|crate::PublicOAuthSource{id:s.id.clone(),display_name:s.display_name.clone()}).collect(),
             self_register_enabled: self.self_register_enabled,
             did_login_enabled: self.did_login_enabled,
             jump_base_url: self.effective_jump_base_url().to_string(),
@@ -447,6 +492,8 @@ impl SsoSettings {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SsoPublicConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oauth_sources: Vec<crate::PublicOAuthSource>,
     pub self_register_enabled: bool,
     pub did_login_enabled: bool,
     pub jump_base_url: String,
@@ -457,6 +504,8 @@ pub struct SsoPublicConfig {
 /// Authentication methods an entry offers (contract §8.2).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct EntryMethods {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub oauth: bool,
     #[serde(default)]
     pub guest: bool,
     /// An existing local account of this Zone may sign in.
@@ -473,6 +522,10 @@ impl EntryMethods {
     pub fn effective(self, settings: &SsoSettings) -> (Self, Vec<EntryMethod>) {
         let mut closed = Vec::new();
         let mut effective = self;
+        if self.oauth && !settings.oauth_sources.iter().any(|s|s.enabled) {
+            effective.oauth = false;
+            closed.push(EntryMethod::OAuth);
+        }
         if self.self_register && !settings.self_register_enabled {
             effective.self_register = false;
             closed.push(EntryMethod::SelfRegister);
@@ -491,6 +544,7 @@ impl EntryMethods {
 
     pub fn allows(&self, method: EntryMethod) -> bool {
         match method {
+            EntryMethod::OAuth => self.oauth,
             EntryMethod::Guest => self.guest,
             EntryMethod::Password => self.password || self.self_register,
             EntryMethod::SelfRegister => self.self_register,
@@ -502,6 +556,8 @@ impl EntryMethods {
     pub fn allows_session(&self, auth_method: Option<AuthMethod>) -> bool {
         match auth_method {
             Some(AuthMethod::DidFederation) => self.did_login,
+            Some(AuthMethod::OAuth) => self.oauth,
+            Some(AuthMethod::CrossZoneAssertion) => false,
             _ => self.password || self.self_register,
         }
     }
@@ -510,6 +566,8 @@ impl EntryMethods {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryMethod {
+    #[serde(rename = "oauth")]
+    OAuth,
     Guest,
     Password,
     SelfRegister,
@@ -792,6 +850,7 @@ impl ExclusiveInvite {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SessionSource {
+    ResourceShare { invite_id: String, did: String },
     ExclusiveInvite { invite_id: String, version: u32 },
     DidFederation { canonical_host: String },
     /// Signed in through a credential an App issued (`user.app_login.issue`): a one-time
@@ -803,6 +862,10 @@ pub enum SessionSource {
         invite_id: String,
         version: u32,
     },
+    /// A device of another Zone vouched for `did` with a cross-Zone assertion and the family is
+    /// the account of this Zone that DID is bound to (`CrossZoneSessionKind::Account` targets).
+    /// The binding is checked again on every refresh.
+    CrossZone { did: String },
 }
 
 // ─── App 代登录 (self-host-group-extension TODO EXT-09, D-7) ──────────────
@@ -866,6 +929,30 @@ pub struct AppIdentityBinding {
 
 /// Scopes of a session an App signed in (contract §3.4: the App backend keeps its own
 /// service identity; the customer session reaches its groups and own account only).
+pub const TOKEN_SUPPORT_TICKET: &str = "support_ticket";
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SupportTicket {
+    pub group_did: String,
+    pub session_id: String,
+}
+
+impl SupportTicket {
+    pub fn allows_method(method: &str) -> bool {
+        matches!(method, "group.accept_session_invitation" | "group.list_messages" | "msg.post_send")
+    }
+
+    pub fn allows_request(&self, method: &str, params: &serde_json::Value) -> bool {
+        if method == "msg.post_send" {
+            let msg = &params["msg"];
+            return msg["to"].as_array().is_some_and(|to| to.len() == 1 && to[0] == self.group_did)
+                && msg["kind"] == "group_msg" && msg["to_session"] == self.session_id;
+        }
+        Self::allows_method(method) && params["group_did"] == self.group_did && params["session_id"] == self.session_id
+    }
+}
+
 pub fn app_login_scopes() -> [SessionScope; 2] {
     [SessionScope::MsgGroup, SessionScope::AccountSelf]
 }
@@ -893,6 +980,83 @@ pub fn owner_canonical_zone(owner: &name_lib::OwnerDocument) -> name_lib::DID {
 /// What invite records keep instead of the secret (`name_lib::bearer_token::digest`).
 pub fn invite_secret_digest(secret: &str) -> String {
     name_lib::bearer_token::digest(secret)
+}
+
+pub const USER_INVITE_PREFIX: &str = "services/control_panel/user_invites";
+/// `<prefix>/<invite_id>`: the account an invitation created (a JSON string), written once
+/// in the transaction that accepts it.
+pub const USER_INVITE_RECEIPTS_PREFIX: &str = "services/control_panel/user_invite_receipts";
+
+pub fn valid_user_invite_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// `services/control_panel/user_invites/<invite_id>`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UserInviteRecord {
+    pub invite_id: String,
+    pub created_by: String,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_did: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_email: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bind_existing: bool,
+    pub default_user_type: UserType,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_user_id: Option<String>,
+}
+
+pub const DID_BINDING_PREFIX: &str = "services/control_panel/did_bindings";
+
+/// A DID of another Zone an administrator bound to an account of this Zone (UserType.md §3.1,
+/// `user.did_binding.add` / `user.create` with `bound_did`): that Zone still proves the DID with
+/// its own device's signature, and verify-hub then signs it in as the account (for now only to
+/// AICC, the cross-Zone target `aicc`). The login mapping itself is the
+/// `native_login_binding_key(did)` record; this one keeps the DID so the binding can be listed
+/// and removed. Unlike an invitation, nothing requires the DID's OwnerDocument to name this Zone.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DidBindingRecord {
+    pub did: String,
+    pub user_id: String,
+    pub created_by: String,
+    pub created_at: u64,
+}
+
+/// `services/control_panel/did_bindings/<sha256(did)>`, the same digest as the login mapping.
+pub fn did_binding_key(did: &str) -> String {
+    let login_key = native_login_binding_key(did);
+    let digest = login_key.rsplit('/').next().unwrap_or_default();
+    format!("{DID_BINDING_PREFIX}/{digest}")
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FederationConsent {
+    pub granted_at: u64,
+    pub profile_scope: u32,
+}
+
+/// `users/<id>/federation_app_consents`: `<client zone DID>|<App canonical key>` → consent.
+pub type FederationConsents = std::collections::BTreeMap<String, FederationConsent>;
+
+pub fn federation_consents_key(user_id: &str) -> String {
+    format!("users/{user_id}/federation_app_consents")
 }
 
 #[cfg(test)]
@@ -987,6 +1151,7 @@ mod tests {
     #[test]
     fn entry_methods_intersect_zone_switches() {
         let methods = EntryMethods {
+            oauth: false,
             guest: true,
             password: false,
             self_register: true,

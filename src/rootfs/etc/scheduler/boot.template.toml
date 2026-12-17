@@ -15,7 +15,7 @@
     },
     "buckyos-systest.buckyos.bns.did": {
       "schema_version": 1,
-      "pikg_path": "data/cache/buckyos-systest.buckyos.bns.did-0.5.1.pikg",
+      "pikg_path": "data/cache/buckyos-systest.buckyos.bns.did-0.5.2.pikg",
       "install_plan": {}
     }
   },
@@ -30,6 +30,7 @@
 
 "services/gateway/settings" = """
 {
+  "schema": "buckyos.gateway.settings.v1",
   "shortcuts": {
     "_": {"type": "system", "service_id": "control-panel"}
   }

@@ -235,7 +235,7 @@ View/Collection/namespace binding 成员显示"失联"并提供重新定位或 u
 | 引用绑定 | `bind_ref` / `unlink` | 报文与 schema 从 v1 固定;首版可不广告 `reference-binding`,但 list 必须能返回 Binding Entry |
 | 上传 | `probe` + tus 续传 + `commit_file` | 完整(见 §5.3) |
 | 元数据 | `get_meta` / `set_meta`(user ns) | 完整 |
-| 视图 | `open_view` + 通用 `list(view_ref)` | 只读;`view_patch` 延后 |
+| 视图 | `open_view` + 通用 `list(view_ref)` | 只读;`view_patch` 延后。内置 `view://recent`(启动时建行,成员不落库):每次 list 现场遍历调用者自己的 `home/<user>`,跳过以 `.` 开头的项和顶层 `agents/`(AgentRootFS),按 max(mtime, 创建时间) 取最新 50 个文件;revision 是成员与 mtime/size 的摘要,内容变了缓存会重验;单次最多看 10 万个条目,超过就从已看到的里取 |
 | 集合 | `create_collection` / `open_collection` / `collection_patch` + 通用 `list` | 完整;只管理引用/Group,不是上传目标 |
 | 搜索 | `search` | v1 只做 `name` mode,但**响应结构完整**(带 `match_source`/`sources[]`),后续加 mode 不改结构 |
 | 分享 | `grant` / `revoke` | 签发完整(活子树 bearer cap),数据面不放行 |
@@ -392,10 +392,13 @@ NFSP hello session 不参与创建者推断。Web SDK token 只发向当前页�
 其 `nh_*` payload 为 `{r,p,i,d,b,k}`：export、相对路径、inode、device、可用 birth time、
 kind。Copy 必须保存 copy_ref，Paste 不能重新仅按路径取得源，也不能使用会按编辑器
 覆盖规则重绑的 `n_*` 引用替代。不存在稳定原生身份的平台不开放复制。
+Windows 上浏览用的 `ref` 原生 ID 仍为 0；copy_ref 的 `i/d` 是经句柄读取的文件索引与卷序列号
+（每个条目多打开一次只取属性的句柄），解析 copy_ref 时同样按句柄核对，此后的复检与 Unix 一致。
+不能只靠创建时间：NTFS 的名称隧道会让 15 秒内删除或改名后再建的同名文件沿用原创建时间。
 
 | 方法 | args | result / 行为 |
 |---|---|---|
-| `copy_capabilities` | `{}` | 验证用户及 TaskMgr schema 可用后返回 `{supported,schema_id}`；Unix 本地 FS 支持 |
+| `copy_capabilities` | `{}` | 验证用户及 TaskMgr schema 可用后返回 `{supported,schema_id}`；Unix 与 Windows 本地 FS 支持 |
 | `copy_submit` | `{idempotency_key,input}` | 立即返回 `{task_id}`；每次主动 Paste 新键，同次提交重试同键同 Input |
 | `copy_list` | `{cursor?}` | TaskMgr `ListTasksResp`，同 creator 的本 schema 任务；每页 50 项及 `next_cursor` |
 | `copy_get` | `{task_id,after?}` | `{task,summary,items,next,conflict}`；明细按递增 id 分页，每页至多 100 项 |
@@ -448,14 +451,16 @@ copy_job 与分页 copy_item。每项记录源/目标父目录身份、所选名
 
 普通文件读取使用 1 MiB buffer，不经浏览器下载再上传。Linux 读取使用
 O_NOFOLLOW/O_NONBLOCK，读取前核对 open/fstat 与 lstat，提交前复检 inode/device/birth、
-size、mtime 及 Unix 纳秒 ctime。目录复制没有树级快照；允许 Copy 后同一文件内容更新，
+size、mtime 及 Unix 纳秒 ctime（Windows 不打开 O_NOFOLLOW 的等价项，打开后核对句柄身份；
+没有 ctime，不复制权限位和只读属性，符号链接与 junction 逐项报 UNSUPPORTED）。目录复制没有树级快照；允许 Copy 后同一文件内容更新，
 读取执行时内容；检测到替换、移动或读取中变化时报失败。祖先路径禁止软链接。
 不承诺检测所有本机进程并发修改，目录元数据只表示各目录执行时捕获的状态。
 
 提交用 `hard_link(新建临时文件,目标)` 实现不覆盖的原子名称创建，再同步父目录并删除
 临时名；绝不把源文件硬链接到目标。源硬链接分别读写成独立普通文件。EEXIST 回到冲突
 处理，不覆盖目标。目录用原子 create_dir，不合并已有目录。保留两者保持扩展名，并按
-UTF-8 边界截断到 255 字节。目标目录是自身或源的后代时拒绝。
+UTF-8 边界截断到 255 字节。目标目录是自身或源的后代时拒绝。Windows 上提交同样用硬链接，
+目标所在卷须支持硬链接（NTFS）；NTFS 记日志且目录句柄不能刷盘，同步父目录在 Windows 上省略。
 
 取消通过 TaskMgr 请求/ack 完成，读取循环约每 100 ms 检查控制，约每 500 ms 更新
 大文件字节进度。停止新工作、对账 prepared 项、清理已识别的未提交临时文件；保留
@@ -559,7 +564,7 @@ UTF-8 边界截断到 255 字节。目标目录是自身或源的后代时拒绝
 
 ## 12. 分享（ShareContentMgr，实现扩展）
 
-2026-10-19 实现，设计与实施记录见 `notepads/share-content-mgr-tech-design-todo.md`（§3 设计、§9 记录）。
+2026-10-19 实现，设计与实施记录见 `notepads/done/share-content-mgr-tech-design-todo.md`（§3 设计、§9 记录）。
 代码在 `src/frame/nfs_server/src/share/`，客户端见 websdk `nfsp.ts` 的 `share*` 方法、CLI `buckyos share`、
 Desktop `sysdlg/share` 与“我的内容”。
 
@@ -594,8 +599,194 @@ zone 协议 §2.4。
 - **查重、`/ndm/v1/store/*` 与 `/ndm/proxy/v1/*`** 先在 nfs-server 授权，再交给 cyfs-ndn 的 `NamedDataMgrZoneGateway` /
   `NamedDataMgrNodeGateway`（后者受限能力打开，由前置授权决定）。
 - **授权**：RBAC 资源 `obj://ndm/uploads`（write）、`obj://ndm/objects`（read）、`obj://ndm/retain`（write）、
-  `obj://ndm/manage`（write），用户主体与 App/服务主体都要放行；默认策略见 buckyos-api `rbac_config.rs`。
+  `obj://ndm/grant`（write，只能 `bucket.grant_holdings`）、`obj://ndm/manage`（write），用户主体与 App/服务主体都要放行；默认策略见 buckyos-api `rbac_config.rs`。
   本主体上传、写入或登记过的对象记入 `ndm_holdings`，可读回；`put_object` 要求对象体哈希到 id、引用的 chunk/子对象
   由本主体持有（manage 除外）；pin 类调用要求 manage，或 retain 且 owner 在 `<App 主体>/<用户>/` 前缀下。
 - **已知边界**：`chunk_hash` 秒传不证明持有内容；读写模式之外的 Agent 没有对象读取权；独立模式未鉴权时所有调用者
   视为 `local` 且全部放行。
+
+## 14. 本机目录（host realm，实现扩展）
+
+2026-11-16 实现（任务见 `notepads/filebrowser-interaction-optimization-todo.md` T8–T10）。BuckyOS Desktop Lite 上，
+Zone owner 用 BuckyOS sudo 解锁后可以浏览、读写运行该节点的这台电脑的文件系统。代码集中在
+`src/frame/nfs_server/src/{config,acl,auth,access,namespace,mutate,copy}.rs`，回归见 `tests/host.rs`。
+
+### 14.1 何时存在、通告给谁
+
+- 服务模式只在已安装的产品 profile 为 Lite（`$BUCKYOS_ROOT/etc/product.json`，`ProductProfile::is_lite()`，与 node_daemon、
+  control-panel 同一来源）时存在；名字（`label`）取电脑的主机名。独立模式用 `--host-root <dir>` 与 `--host-label <name>`
+  开启（与 `--auth-test-config` 一样须 loopback + `--debug-api`），行为等同 Lite。
+- 内部是一个隐藏的导出根 `@host`：不在 `cyfs:///` 根列表、搜索、最近使用、Reconciler、ACL 列表中出现；DFS 路径
+  `/@host/...`、`cyfs:///@host/...`、从根 walk `@host` 一律 `NOT_FOUND`。
+- `hello.realms` 在 host realm 存在且调用者是 Zone owner（`identity.role = admin` 且有 `user_id`）时追加
+  `{"id": "host", "writable": true, "label": "<电脑名>"}`；普通用户、System/Device 主体与未鉴权模式都没有这一项。
+  前端只凭这一项决定是否显示“设备”分区。
+
+### 14.2 授权：只认 BuckyOS sudo 会话
+
+- 一个请求持有 host 授权，当且仅当：`Authorization: Bearer` 的 token 经 verify-hub 签名校验通过，`sudo = true`，
+  `aud = "nfs-server"`，principal 为 User 且是 Zone owner，未过 `exp`；并且控制面请求所用的 session 是用这样的
+  token `hello` 出来的。cookie 永不授权。verify-hub `sudo_by_password` 的 `expires_in_secs` 可申请最长 30 分钟
+  （超过按 30 分钟签发，不传或 0 为 3 分钟）；Files 申请 30 分钟。
+- sudo 会话记下 token 的 `exp`（hello 结果带 `sudo_exp`），过期后该会话不能再访问 host；换新 token 要重新 `hello`。
+  授权期限取 token `exp` 与会话 `sudo_exp` 的较小者。
+- 错误：owner 没有授权（普通会话、非 sudo token、`aud` 不对、已过期、cookie、会话已过 `sudo_exp`，以及已知
+  sudo 会话上 token 校验失败）访问 host 时一律 `SUDO_REQUIRED`（HTTP 403）。非 owner 访问 host 为
+  `PERMISSION_DENIED`（`reason: "host_owner_only"`）；host realm 不存在为 `NOT_FOUND`。授权检查在访问文件系统之前。
+- 长操作只在开始时检查：复制任务提交时需要授权，之后的执行与重启恢复只要求创建者仍是 Zone owner 且 host realm
+  仍存在；已经开始的下载不受 token 过期影响。上传（`open_write` + `commit_file`）需在 token 有效期内提交。
+- 所有修改类操作写审计日志（`log::info!`，前缀 `host-audit`，含用户、操作、路径）：解锁、mkdir、move、delete、
+  写入（commit_file / commit_object）、提交复制。
+
+### 14.3 路径与 locator
+
+- locator 为 `{"realm": "host", "path": "/Users/alice"}`；`/` 是电脑根。Unix 为文件系统 `/`；Windows 为虚拟根，列出现有
+  盘符（`C:`、`D:` …，只读），`/C:/Users` 对应 `C:\Users`。路径按 `normalize_rel` 规范化，`..`、`\` 等被拒绝
+  （`INVALID_ARGUMENT`）。
+- ref 是普通的签名 `nh_` handle（`r = "@host"`，没有锚点、没有 `n_` id），`copy_ref` 同 ref。
+- `canonical_path`、`locations[].url`、`access_urls` 的 `fs` 为 RFC 8089 file URI，按 Node `pathToFileURL` 的规则
+  百分号编码（控制字符、空格、`"#%<>?[\]^`{|}~` 与非 ASCII）：`file:///Users/alice/My%20Doc.txt`、
+  `file:///C:/Users/alice/a.txt`，盘符根为 `file:///C:/`。它按 realm 路径生成；独立模式 `--host-root` 指向子目录时
+  不是真实的系统路径。不会出现 `cyfs:///@host/...`。
+
+### 14.4 列表与读取
+
+- 列表项形状与 DFS 相同。符号链接按目标显示：指向目录的是 `kind: "dir"`（可按路径或 ref 进入），指向文件的是
+  `kind: "file"`，`flags` 含 `"symlink"`；断链保持 `kind: "symlink"`。非 owner 的符号链接限制不适用于 host。
+- `access_level`：节点进程的系统账户读不了的（Unix `access(2)`：文件 `R_OK`，目录 `R_OK|X_OK`；Windows 暂不判断）
+  为 `"none"`，其余为 `"manage"`。进入或读取被系统拒绝的路径返回 `PERMISSION_DENIED`。
+- 设备文件、FIFO、socket：`kind: "file"`、`flags: ["special"]`、`access_level: "none"`，数据面读取返回
+  `PERMISSION_DENIED`（`reason: "special_file"`），`repr` 返回 `unsupported`。这条规则对 DFS 同样生效。
+- 数据面读取：浏览器的 `<img>`/下载只带 cookie，所以 host 文件的 `read` URL 是能力 URL
+  `/nfs/v1/read/<nh_handle>?hx=<exp>.<sig>`，`sig = HMAC(handle 密钥, node_id + exp)`，`exp` 为授权期限；只在持有授权的
+  响应里出现。读取时要求 `hx` 有效未过期，且请求（cookie 或 Bearer）认证为 Zone owner；否则 owner 得到
+  `SUDO_REQUIRED`、其他人得到 `PERMISSION_DENIED`。`download=1&name=`、`Range` 照常可用。DFS 的 read URL 不变。
+- `repr`（预览、缩略图）接受 host locator / ref，结果照常经 bucket read URL 返回。按路径缓存的输入哈希
+  （filedb `preview_inputs`，key 为 `@host/<rel>`）会写入，这是预览缓存。
+
+### 14.5 修改与复制
+
+- mkdir（ref 形式与路径形式）、move（host 内改名/移动）、delete（含递归）、上传（`open_write` + tus PATCH +
+  `commit_file`，以及 NDM 上传后 `commit_object`），能否成功由系统权限决定，失败按现有错误码返回。暂存文件跨文件系统
+  时先复制到目标目录旁、fsync 后再 rename。
+- host 与 DFS 之间的 `move` 返回 `UNSUPPORTED`（`reason: "cross_realm"`），客户端改为复制 + 删除源；host 内跨磁盘的
+  move 返回 `UNSUPPORTED`（`reason: "cross_device"`）。
+- 跨 realm 复制复用 §10 的复制任务：源可以是 host 的 `copy_ref`、目标是 DFS 目录，反之亦然。`source_path` 与
+  条目结果里的 host 路径写作 `/@host/<path>`（例如 `/@host/Users/alice/a.txt`）。用户直接选中的源与目标目录若是
+  符号链接，按目标复制；目录内部的符号链接照 §10 复制为链接本身。复制按原生 ID 校验，Windows 上的身份与边界见 §10。
+- host 节点从不建锚点、实体、meta、ACL 记录、content index、最近使用或 watch 事件。以下能力对 host 节点返回
+  `UNSUPPORTED`：`get_acl` / `set_acl`、`set_meta`、`bind_ref`（父目录或目标在 host）、Collection 添加、`grant`、
+  `share.*`（`reason: "source_unsupported"`）、以 host 目录为范围的 `search`。`get_meta` 返回空记录。
+
+## 15. 挂载（mount，实现扩展）
+
+2026-12-01 实现。Zone 里的一个文件夹可以是指向另一个地址的链接，例如
+`cyfs:///home/lzc/photo -> smb://192.168.100.1/photo`。本版支持 `file://`（运行 nfs-server 的这台设备上的目录）和
+`smb://`（网络共享）；`cyfs://<其他 Zone>/...` 留给以后，现在返回 `UNSUPPORTED`（`reason: "mount_scheme"`）。
+`hello` 的 `features` 含 `mount`。代码在 `src/frame/nfs_server/src/mount/`（`target.rs` 地址、`os.rs` 系统调用与工具、
+`discover.rs` 局域网扫描、`mod.rs` 挂载表与方法），回归见 `tests/mount.rs`；客户端是 Desktop Files 的“添加挂载”向导。
+
+### 15.1 在命名空间里是什么
+
+- 挂载在文件系统里就是一个符号链接，由操作系统解析：`file://` 链到那个目录；`smb://` 先用系统自带的 SMB 客户端
+  挂到 `<mount_dir>/<挂载 id>`，再链过去。服务模式的 `<mount_dir>` 在安装目录之外：Linux 是
+  `/run/buckyos/mnt-<安装路径的哈希>`，macOS 是 `~/.buckyos/mnt-<哈希>`；独立模式是 `<data-dir>/mnt`。
+  放在外面是因为重置、卸载、全新安装的清理（`clean_paths` 含 `local/`）和备份都会遍历 `$BUCKYOS_ROOT`，
+  而服务停了内核挂载还在：挂载点如果在里面，这些操作会把共享里的文件一起删掉或打包。符号链接本身不会被跟随，
+  留在 `data/` 里是安全的。这个目录只在共享挂着的时候存在：没连上时链接是断的，不会有人把文件写进一个空的本地目录。
+- nfs-server 另记一张挂载表（filedb `kv` 的 `mounts`，JSON 数组：`id, root, path, target, username, password,
+  created_by, created_at`）。只有表里登记的链接才当作目录跟随；别的符号链接行为不变（列表里是 `kind: "symlink"`，
+  非 owner 不能穿过，见 §11.2）。
+- 列表项与 `stat`：连上的挂载是 `kind: "dir"`，`flags` 含 `"mount"`，`attrs.mount` 为
+  `{id, path, target, scheme, state: "online", username?, created_by, created_at}`；没连上（共享不可达、目标目录不在）
+  是 `kind: "symlink"`，`flags` 为 `["mount", "offline"]`，`attrs.mount.state` 为 `"offline"`，可带最近一次失败的
+  `error`。密码从不返回。挂载里面的文件和文件夹是普通节点。
+
+### 15.2 谁能做什么
+
+- 添加、移除、重连都要求对挂载所在的父目录有 `write`（移除和重连还要对挂载路径本身有 `write`）。列表只返回调用者
+  可读路径上的挂载。App / Agent 会话与匿名调用被拒绝。
+- `file://`（添加和浏览）只对 Zone owner 开放，并且要求 BuckyOS sudo 会话（与 §14.2 同一种 token：`sudo = true`、
+  `aud = "nfs-server"`）；owner 没有 sudo 会话时返回 `SUDO_REQUIRED`，其他用户返回 `PERMISSION_DENIED`
+  （`reason: "mount_owner_only"`）。System / Device 主体与未鉴权的独立模式不需要 sudo。为此 sudo 授权不再依赖
+  host realm 是否存在：非 Lite 上用 sudo token `hello` 也会得到 `sudo_exp`，但没有 `host` realm 可访问。
+- `smb://` 任何有写权限的用户都能加。挂载以后，访问按挂载路径上的 ACL 判定（§11.2），共享一侧的权限由挂载时
+  给的那个账号决定，所有经这个挂载访问的 Zone 用户共用它。
+- `file://` 的目标不能在 Zone 的导出目录里，也不能包含它们（`reason: "mount_inside_zone"`）；挂载不能加在另一个
+  挂载里面，也不能移进去（`reason: "mount_nested"`）；父目录必须是 DFS 里的本地目录（`reason: "mount_parent"`）。
+
+### 15.3 方法
+
+都不是带 `seq` 的写方法；参数在 `args` 里。
+
+| 方法 | args | 结果 |
+|---|---|---|
+| `mount.list` | `{}` | `{mounts[], schemes: {file: {available, sudo?, reason?}, smb: {available, discover?, list_shares?, reason?, detail?}}}`；`file.sudo` 表示还差一个 sudo 会话 |
+| `mount.add` | `{parent: <locator>, name, target, username?, password?}` | `{mount, ref, revision}`；名字按新名字规则检查（R7 等），同名返回 `NAMESPACE_CONFLICT`（`reason: "mount_name"`） |
+| `mount.remove` | `{id}` | `{removed, revision}`：删链接、卸载、删记录，目标内容不动 |
+| `mount.reconnect` | `{id, username?, password?}` | `{mount}`：立即重连；带 `username` 时换账号（空串为访客） |
+| `mount.discover` | `{}` | `{hosts[{address, name?, url}], networks[], scanned}`：见 §15.5 |
+| `mount.browse` | `{target, username?, password?}` | `{target, parent, mountable, truncated, entries[{name, kind: "share"\|"dir", url, comment?}]}` |
+
+- `target` 接受 `smb://[user[:password]@]host[:port]/share[/dir...]`、`\\host\share\dir`、`file:///<path>`
+  和裸的绝对路径；记录里存规范形式，不含账号。地址里的账号等同于 `username` / `password` 参数。
+- `mount.browse`：`smb://host` 列出共享（用系统工具，见 §15.4；没有工具时 `UNSUPPORTED`、
+  `reason: "smb_unavailable"`，由用户手填共享名）；`smb://host/share[/dir]` 列出里面的文件夹（临时挂载这个共享，
+  向导闲置两分钟后卸载，同一时间只保留一个）；`file:///...` 列出这台设备的文件夹（Windows 的 `file:///` 是盘符）。
+  以 `.` 开头的文件夹不列，最多 2000 个。
+- SMB 失败的 `reason`：`smb_auth`（`PERMISSION_DENIED`，账号或密码被拒）、`smb_share`（`NOT_FOUND`，没有这个共享
+  或文件夹）、`smb_host`（`NOT_FOUND`，地址上没有文件服务器应答）、`smb_unavailable`（`UNSUPPORTED`，这个节点做不了）。
+  其余：`mount_target`（目标不是已有的文件夹 / 没写共享名）、`link_privilege`（Windows 没有建符号链接的权限）。
+- 添加、移除和经 `delete` 移除写审计日志（前缀 `mount-audit`）。
+
+### 15.4 用的是系统的哪些机制
+
+| 平台 | 挂载 | 列共享 | 说明 |
+|---|---|---|---|
+| Linux | 内核 CIFS，直接调用 `mount(2)`（`cifs`，`MS_NOSUID\|MS_NODEV`，`soft`，`uid` / `gid` 取父目录的属主） | `smbclient -g -L`（密码经环境变量 `PASSWD`） | 需要 root（服务模式本来就是）；不依赖 `cifs-utils`，主机名在用户态解析后以 `ip=` 传入；没有账号时先试 `guest`，被拒再试匿名（`sec=none`）；卸载是 `umount2(MNT_DETACH)` |
+| macOS | `/sbin/mount_smbfs -N -o nobrowse` | `/usr/bin/smbutil view -N` | 以运行节点的用户挂载；账号在命令行地址里（进程列表可见）；访客访问一个需要账号的共享时系统报“不存在”（`smb_share`），向导此时也给出账号输入；系统的隐私保护不让未获许可的程序读网络卷，挂上但读不了时返回 `smb_unavailable` 并提示去“隐私与安全性 > 文件与文件夹 > 网络卷”放行 |
+| Windows | 链接直接指向 `\\host\share\dir`，连接用 `net use ... /persistent:no` | `net view \\host /all` | 没有挂载目录；建指向网络路径的符号链接需要管理员权限或开发者模式，本机目录退回 junction |
+
+非 root 的 Linux 进程（开发时的独立模式）不能挂载：`schemes.smb.available = false`。
+
+### 15.5 局域网扫描
+
+`mount.discover` 对本机各网卡所在的私有 IPv4 网络逐个地址尝试连接 445 端口（宽于 /24 的网络只扫本机地址所在的
+/24，总数上限 1024，跳过 docker / veth / 隧道类网卡和本机自己），500 毫秒内连上的算文件服务器，再向它发 NetBIOS
+节点状态查询（UDP 137）取名字，取不到就只给地址。整个过程约 1–2 秒。不用 mDNS、WS-Discovery，也不引入新依赖。
+
+### 15.6 生命周期与其他操作的联动
+
+- 维护循环每 15 秒一轮：链接被旁路删掉（父目录还在）的挂载连同记录一起清掉；每个 `smb://` 挂载在工作线程里
+  探测一次（是不是挂载点、能不能列目录），3 秒内没有结果算没连上；没连上的先卸载再重新挂载，失败后按
+  60 秒、2 分钟、5 分钟、10 分钟的间隔重试，失败原因记在内存里随 `mount.list` 返回。服务启动后的第一轮就是
+  重启后的重新挂载；启动时还会清理 `<mount_dir>` 里没有记录的目录（含向导留下的临时挂载，以及重置后留下的
+  旧挂载）。恢复到另一处安装时，链接会被改指向当前的 `<mount_dir>`。
+- `smb://` 挂载连没连上只读探测记下的结果，请求路径不去碰一个已经标成没连上的共享（对失效 CIFS 挂载的一次
+  `stat` 会被内核阻塞约 10 秒）。共享刚掉线、还标着连上的那一小段时间里，第一个请求会等这一次超时，随即把它标成
+  没连上，后面的请求立即返回。状态变化时，挂载所在的文件夹发一次 `container_changed`，打开着的列表自己刷新。
+  `file://` 挂载每次直接看目标目录在不在。
+- `delete` 作用在挂载上等同于 `mount.remove`（即使带 `recursive`），结果里多一个 `unmounted`；删除包含挂载的
+  文件夹不会进入挂载的目标，挂载随文件夹一起移除。挂载里面的删除是真删除。
+- 改名和移动：挂载本身、包含它的文件夹被移动时记录跟着走。跨文件系统的 `move`（挂载内外之间）返回
+  `UNSUPPORTED`、`reason: "cross_device"`（以前 DFS 上是 `INTERNAL`），客户端改为复制后删除源。
+- 复制（§10）：路径可以穿过挂载；用户直接选中的源或目标是挂载时按目标处理；被复制的文件夹里面嵌着的挂载
+  不复制，该项报 `UNSUPPORTED`（`reason: "mount_nested"`）。
+- Reconciler 不进入挂载，也不处理挂载路径上和其下的锚点；因此挂载里的内容不在按名字搜索和“最近”里。
+- 上传进挂载：暂存文件跨文件系统，按既有逻辑先复制到目标旁再改名。
+
+### 15.7 已知边界
+
+- SMB 密码明文存在 filedb 里（`data/.fsdb/filedb.sqlite`，随 Zone 备份走）；macOS 上挂载时密码出现在命令行里。
+- 共享掉线后、被标成没连上之前，正在访问这个挂载里面的请求会等内核 CIFS 自己的超时（实测约 10 秒）；
+  已经进到挂载里面的路径不经过上面的状态判断，要等维护循环（最长约 18 秒）把它标成没连上。
+- 扫描只覆盖本机直连的网段和 445 端口；改了端口的服务器、别的网段的服务器要手填地址。
+- Linux 的实现在 Ubuntu 24.04（内核 6.8，未装 `cifs-utils`）对 Samba 验证过：访客与账号挂载、密码含逗号和空格、
+  子目录、错误分类、重启后重连、服务器掉线与恢复、换密码后重连、删除与移除、`smbclient` 列共享、局域网扫描。
+  macOS（26.7，对同一台 Samba）：`cargo check` 与挂载的单元测试通过；`mount_smbfs`（访客、账号、子目录）、
+  `smbutil view`、卸载和各类错误文本按实现所用的命令行手工跑过，输出与解析和分类一致；经 nfs-server 的整条链路
+  没有跑（SSH 会话读不了网络卷）。Windows 的实现没有在真机上验证过，也没有在 Windows 上编译过（解析器和命令行
+  拼装有单元测试）；Windows 上非管理员进程建不了指向共享的链接。
+- 复制任务进出挂载用真实的复制执行器跑过（`tests/e2e/pages/filebrowser.mounts.nfsp.spec.ts`，`file://` 挂载）；
+  `smb://` 挂载上的复制没有单独跑。
+- 挂载表登记的是路径：旁路把链接改名后，旧记录在下一轮维护时被清掉，新名字下只是一个普通符号链接。

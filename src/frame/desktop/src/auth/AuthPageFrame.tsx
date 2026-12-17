@@ -1,3 +1,4 @@
+import { useI18n } from '../i18n/provider'
 import type { ReactNode } from 'react'
 import { Box, Container, Link, Paper, Typography } from '@mui/material'
 import { Lock } from 'lucide-react'
@@ -19,6 +20,8 @@ export function AuthPageFrame({
   maxWidth?: 'xs' | 'sm'
   testId?: string
 }) {
+  const { t } = useI18n()
+  const [beforeBrand, afterBrand] = t('sso.brand.credit').split('{{brand}}')
   const zone = useZonePresentation()
   return (
     <Box
@@ -27,8 +30,7 @@ export function AuthPageFrame({
         display: 'flex',
         alignItems: { xs: 'flex-start', sm: 'center' },
         justifyContent: 'center',
-        background:
-          'linear-gradient(135deg, var(--cp-bg) 0%, var(--cp-bg-strong) 100%)',
+        background: 'var(--cp-bg)',
         px: 2,
         pt: { xs: 6, sm: 4 },
         pb: 4,
@@ -40,9 +42,8 @@ export function AuthPageFrame({
           elevation={0}
           sx={{
             p: { xs: 3, sm: 4 },
-            borderRadius: 4,
+            borderRadius: '16px',
             border: '1px solid var(--cp-border)',
-            backdropFilter: 'blur(24px)',
             boxShadow: 'var(--cp-panel-shadow)',
           }}
         >
@@ -63,7 +64,7 @@ export function AuthPageFrame({
                   sx={{
                     width: 48,
                     height: 48,
-                    borderRadius: 3,
+                    borderRadius: '12px',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
@@ -78,7 +79,7 @@ export function AuthPageFrame({
             />
             <Typography
               variant="h5"
-              sx={{ fontWeight: 700, fontFamily: '"Space Grotesk", sans-serif', textAlign: 'center' }}
+              sx={{ fontWeight: 500, textAlign: 'center' }}
             >
               {title}
             </Typography>
@@ -97,19 +98,19 @@ export function AuthPageFrame({
               lineHeight: 1.6,
             }}
           >
-            Powered by{' '}
+            {beforeBrand}
             <Link
               href="https://github.com/buckyos/buckyos/"
               target="_blank"
               rel="noreferrer noopener"
               color="inherit"
               underline="hover"
-              aria-label="BuckyOS on GitHub (opens in a new tab)"
+              aria-label={t('sso.brand.github')}
               sx={{ fontWeight: 600 }}
             >
               BuckyOS
             </Link>
-            , an open-source AI operating system.
+            {afterBrand}
           </Typography>
         </Paper>
       </Container>

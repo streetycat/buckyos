@@ -5,7 +5,7 @@
 use crate::contacts::ContactInfo;
 use crate::error::HsResult;
 use crate::evaluation::{latest_record, overrides_for, EvalRequest, EvalTarget, RULES_PROFILE};
-use crate::objects::get_feed;
+use crate::objects::{feed_search_text, get_feed};
 use crate::protocol::*;
 use crate::publish::get_head;
 use crate::resources::ResourceState;
@@ -43,7 +43,7 @@ pub fn dimension_of_tag(tag: &str) -> &'static str {
         "ai_full" | "ai_assisted" => "generation_method",
         "low_quality" => "quality",
         "ad" => "ad",
-        _ => "topic",
+        _ => feed_tag_dimension(tag),
     }
 }
 
@@ -71,7 +71,7 @@ pub fn effective_tags(conn: &Conn, obj_id: &str, feed: &FeedObject, scope: &str)
             if tags.iter().any(|t| t.tag.eq_ignore_ascii_case(&a.tag)) {
                 continue;
             }
-            if a.source == "author" && a.dimension == "topic" {
+            if a.source == "author" && matches!(a.dimension.as_str(), "topic" | "person" | "place") {
                 continue;
             }
             tags.push(EffectiveTag {
@@ -194,6 +194,9 @@ pub struct ReadingQuery {
     pub topic_id: Option<String>,
     pub search: String,
     pub show_filtered: bool,
+    /// Only what joined the list at or after this time (ms); `reading.list {since}`.
+    #[serde(skip)]
+    pub since: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -204,6 +207,49 @@ pub struct ReadingPage {
     pub hidden_by_rules: usize,
     pub hidden_by_mute: usize,
     pub total: usize,
+    /// The owner's own posts among `total` (F1): not unread.
+    #[serde(skip)]
+    pub own: usize,
+    /// Per entry of this page: `{why?, rule?, corrected_from?}` (only entries with any of them).
+    pub meta: std::collections::BTreeMap<String, Value>,
+}
+
+pub const OWN_REASON: &str = r#"{"code":"own","text":"You posted this","refs":[]}"#;
+
+pub(crate) const OLDER_THAN_WINDOW: &str = "older_than_window";
+
+pub(crate) fn order_key(conn: &Conn, obj_id: &str, iat: u64, now: i64) -> HsResult<i64> {
+    let arrived: Option<i64> =
+        conn.query_row("SELECT arrived_at FROM candidates WHERE obj_id=?1 AND owner=?2", params![obj_id, conn.owner], |r| r.get(0)).optional()?;
+    let arrived = arrived.unwrap_or(now);
+    Ok(if iat == 0 { arrived } else { (iat as i64).saturating_mul(1000).min(arrived) })
+}
+
+pub(crate) fn list_key(conn: &Conn, list: &str, keep: i64, obj_id: &str, iat: u64, now: i64) -> HsResult<Option<i64>> {
+    let key = order_key(conn, obj_id, iat, now)?;
+    if crate::rules::in_list(conn, list, obj_id)? {
+        return Ok(Some(key));
+    }
+    let floor: Option<i64> = conn
+        .query_row(
+            "SELECT order_key FROM reading WHERE owner=?1 AND list=?2 ORDER BY order_key DESC, obj_id LIMIT 1 OFFSET ?3",
+            params![conn.owner, list, keep - 1],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(if floor.is_some_and(|floor| key <= floor) { None } else { Some(key) })
+}
+
+/// The owner's own active posts, reposts and quotes as they join the reading list (F1): the
+/// current version and the time the entry was published, newest first.
+fn own_reading(conn: &Conn, limit: i64) -> HsResult<Vec<(String, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT h.current, p.created_at FROM published p JOIN heads h ON h.owner=p.owner AND h.entry=p.entry
+         WHERE p.owner=?1 AND p.kind IN ('post','repost','quote') AND h.state='active' AND h.current IS NOT NULL
+         ORDER BY p.created_at DESC LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![conn.owner, limit], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -246,6 +292,15 @@ fn source_label(conn: &Conn, path: &Value) -> HsResult<String> {
     Ok(String::new())
 }
 
+fn mark_opened(conn: &Conn, obj_id: &str, now: i64) -> HsResult<()> {
+    conn.execute(
+        "INSERT INTO admission_history(owner, obj_id, opened_at) VALUES (?3, ?1, ?2)
+         ON CONFLICT(owner, obj_id) DO UPDATE SET opened_at=COALESCE(admission_history.opened_at, excluded.opened_at)",
+        params![obj_id, now, conn.owner],
+    )?;
+    Ok(())
+}
+
 impl Station {
     pub(crate) async fn selection_loop(self: std::sync::Arc<Self>) {
         loop {
@@ -262,7 +317,7 @@ impl Station {
     async fn classify(&self, obj_id: &str, refresh: bool) -> HsResult<()> {
         let request = EvalRequest {
             target: EvalTarget { kind: "content".into(), object_id: Some(obj_id.to_string()), ..Default::default() },
-            dimensions: vec!["topic".into(), "generation_method".into(), "quality".into(), "ad".into()],
+            dimensions: crate::evaluation::CONTENT_DIMENSIONS.iter().map(|d| d.to_string()).collect(),
             profile_id: Some(RULES_PROFILE.into()),
             refresh,
             ..Default::default()
@@ -385,13 +440,18 @@ impl Station {
                         continue;
                     }
                     tx.execute("UPDATE candidates SET score=?2, updated_at=?3 WHERE obj_id=?1 AND owner=?4", params![obj_id, score, now, tx.owner])?;
-                    scored.push((obj_id.clone(), score, reason));
+                    scored.push((obj_id.clone(), score, reason, list_key(&tx, crate::rules::FEED, window as i64, obj_id, feed.iat, now)?));
                 }
-                scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                let reading: i64 = tx.query_row("SELECT COUNT(*) FROM reading WHERE owner=?1", params![tx.owner], |r| r.get(0))?;
+                scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(b.3.cmp(&a.3)));
+                let reading: i64 = tx.query_row("SELECT COUNT(*) FROM reading WHERE owner=?1 AND list='feed'", params![tx.owner], |r| r.get(0))?;
                 let mut chosen = Vec::new();
-                for (obj_id, score, reason) in scored {
-                    if chosen.len() < batch && score >= 1.0 {
+                for (obj_id, score, reason, key) in scored {
+                    if score >= 1.0 && key.is_none() {
+                        tx.execute(
+                            "UPDATE candidates SET selection='not_selected', reason=?2, updated_at=?3 WHERE obj_id=?1 AND owner=?4 AND selection!='preparing'",
+                            params![obj_id, OLDER_THAN_WINDOW, now, tx.owner],
+                        )?;
+                    } else if chosen.len() < batch && score >= 1.0 {
                         tx.execute("UPDATE candidates SET selection='preparing', reason=?2, updated_at=?3 WHERE obj_id=?1 AND owner=?4", params![obj_id, reason.to_string(), now, tx.owner])?;
                         chosen.push((obj_id, reason));
                     } else {
@@ -416,10 +476,12 @@ impl Station {
         let (chosen, changed) = chosen;
         let mut admitted = 0;
         for (obj_id, reason) in chosen {
-            if self.prepare_and_admit(&obj_id, reason).await? {
+            if self.prepare_and_admit(&obj_id, reason, None).await? {
                 admitted += 1;
             }
         }
+        // The built-in rule above is the default Feed's; the reading rules come after it.
+        admitted += self.match_new_candidates().await?;
         self.trim_reading_window().await?;
         if changed > 0 || admitted > 0 {
             self.bump(&["reading", "candidates"]);
@@ -427,9 +489,30 @@ impl Station {
         Ok(admitted)
     }
 
-    async fn prepare_and_admit(&self, obj_id: &str, reason: Value) -> HsResult<bool> {
+    /// Into the default Feed: by its scoring, by the user, or by a reading rule (`rule`: id, why).
+    pub(crate) async fn prepare_and_admit(&self, obj_id: &str, reason: Value, rule: Option<(String, String)>) -> HsResult<bool> {
         let obj_id = self.maybe_snapshot(obj_id).await.unwrap_or_else(|_| obj_id.to_string());
         let obj_id = obj_id.as_str();
+        let window = self.cfg.reading_window as i64;
+        let id = obj_id.to_string();
+        let fits = self
+            .db
+            .call(move |c| {
+                let now = now_ms();
+                let Some(feed) = get_feed(c, &id)? else { return Ok(true) };
+                if list_key(c, crate::rules::FEED, window, &id, feed.iat, now)?.is_some() {
+                    return Ok(true);
+                }
+                c.execute(
+                    "UPDATE candidates SET selection='not_selected', reason=?2, updated_at=?3 WHERE obj_id=?1 AND owner=?4",
+                    params![id, OLDER_THAN_WINDOW, now, c.owner],
+                )?;
+                Ok(false)
+            })
+            .await?;
+        if !fits {
+            return Ok(false);
+        }
         let state = self.prepare_resources(obj_id).await.unwrap_or(ResourceState::Unavailable);
         let id = obj_id.to_string();
         if state == ResourceState::Unavailable {
@@ -464,11 +547,20 @@ impl Station {
                     tx.commit()?;
                     return Ok(false);
                 }
+                let Some(key) = list_key(&tx, crate::rules::FEED, window, &id, feed.iat, now)? else {
+                    tx.execute(
+                        "UPDATE candidates SET selection='not_selected', reason=?2, resources=?3, updated_at=?4 WHERE obj_id=?1 AND owner=?5",
+                        params![id, OLDER_THAN_WINDOW, state.as_str(), now, tx.owner],
+                    )?;
+                    tx.commit()?;
+                    return Ok(false);
+                };
                 let topics = topics_for(&tags, &settings);
+                let (rule_id, why) = rule.unzip();
                 tx.execute(
-                    "INSERT INTO reading(owner, obj_id, admitted_at, order_key, reason, resources, topics) VALUES (?6, ?1, ?2, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(owner, obj_id) DO UPDATE SET resources=excluded.resources",
-                    params![id, now, reason.to_string(), state.as_str(), serde_json::to_string(&topics)?, tx.owner],
+                    "INSERT INTO reading(owner, list, obj_id, admitted_at, order_key, reason, resources, topics, rule_id, why) VALUES (?6, 'feed', ?1, ?2, ?9, ?3, ?4, ?5, ?7, ?8)
+                     ON CONFLICT(owner, list, obj_id) DO UPDATE SET resources=excluded.resources",
+                    params![id, now, reason.to_string(), state.as_str(), serde_json::to_string(&topics)?, tx.owner, rule_id, why, key],
                 )?;
                 tx.execute(
                     "INSERT INTO admission_history(owner, obj_id, first_admitted_at) VALUES (?3, ?1, ?2)
@@ -486,15 +578,23 @@ impl Station {
     }
 
     /// Leaving the window is not deletion, not "read", and the admission record stays (A39).
-    async fn trim_reading_window(&self) -> HsResult<()> {
+    /// The default Feed keeps `reading_window` entries, each Thread its newest 500.
+    pub(crate) async fn trim_reading_window(&self) -> HsResult<()> {
         let window = self.cfg.reading_window as i64;
         let trimmed = self
             .db
             .call(move |c| {
-                let mut stmt = c.prepare("SELECT obj_id FROM reading WHERE owner=?2 ORDER BY order_key DESC LIMIT -1 OFFSET ?1")?;
-                let ids = stmt.query_map(params![window, c.owner], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-                for id in &ids {
-                    c.execute("DELETE FROM reading WHERE obj_id=?1 AND owner=?2", params![id, c.owner])?;
+                let mut stmt = c.prepare("SELECT DISTINCT list FROM reading WHERE owner=?1")?;
+                let lists = stmt.query_map(params![c.owner], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+                let mut ids = Vec::new();
+                for list in lists {
+                    let keep = if list == crate::rules::FEED { window } else { crate::rules::THREAD_LIST_CAP as i64 };
+                    let mut stmt = c.prepare("SELECT obj_id FROM reading WHERE owner=?2 AND list=?3 ORDER BY order_key DESC, obj_id LIMIT -1 OFFSET ?1")?;
+                    let out = stmt.query_map(params![keep, c.owner, list], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+                    for id in out {
+                        c.execute("DELETE FROM reading WHERE obj_id=?1 AND owner=?2 AND list=?3", params![id, c.owner, list])?;
+                        ids.push(id);
+                    }
                 }
                 Ok(ids)
             })
@@ -508,9 +608,11 @@ impl Station {
         let expired = self
             .db
             .call(move |c| {
-                let mut stmt = c.prepare("SELECT obj_id FROM candidates WHERE arrived_at<?1 AND selection!='admitted' AND owner=?2")?;
+                // What a Thread list holds keeps its candidate row (source paths) like admitted ones.
+                let expired = "arrived_at<?1 AND selection!='admitted' AND owner=?2 AND obj_id NOT IN (SELECT obj_id FROM reading WHERE owner=?2)";
+                let mut stmt = c.prepare(&format!("SELECT obj_id FROM candidates WHERE {expired}"))?;
                 let ids = stmt.query_map(params![before, c.owner], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-                c.execute("DELETE FROM candidates WHERE arrived_at<?1 AND selection!='admitted' AND owner=?2", params![before, c.owner])?;
+                c.execute(&format!("DELETE FROM candidates WHERE {expired}"), params![before, c.owner])?;
                 Ok(ids)
             })
             .await?;
@@ -518,38 +620,59 @@ impl Station {
         Ok(())
     }
 
-    /// Reading query (§17.4): one list, views by filter / Topic / search; mute and filter rules
-    /// are applied at read time so rule changes take effect at once.
-    pub async fn list_reading(&self, query: ReadingQuery, cursor: Option<String>, page: usize) -> HsResult<ReadingPage> {
+    /// Reading query (§17.4): one list (`feed` or a Thread's `th-…`), views by filter / Topic /
+    /// search; mute and filter rules are applied at read time so rule changes take effect at once.
+    pub async fn list_reading(&self, list: &str, query: ReadingQuery, cursor: Option<String>, page: usize) -> HsResult<ReadingPage> {
+        let list = list.to_string();
         let settings = self.settings().await?;
         let contacts = self.contacts.list().await;
         let names = self.identity_names().await;
         let since = now_ms() - self.cfg.candidate_retention_days * 86_400_000;
+        let window = self.cfg.reading_window as i64;
         self.db
             .call(move |c| {
-                // Admitted entries plus candidates the rules filtered before admission: both are
-                // "hidden by rules" and both can be shown on request (§8.5, A56).
+                // Default Feed: admitted entries plus candidates the rules filtered before admission:
+                // both are "hidden by rules" and both can be shown on request (§8.5, A56). The
+                // owner's own posts join by publication time and are never hidden (F1).
+                let feed = list == crate::rules::FEED;
+                let joined = query.since.unwrap_or(0);
                 let mut stmt = c.prepare(
-                    "SELECT obj_id, reason, order_key AS k FROM reading WHERE owner=?2
+                    "SELECT obj_id, reason, order_key AS k, 0 FROM reading WHERE owner=?2 AND list=?3 AND admitted_at>=?5
                      UNION ALL
-                     SELECT obj_id, COALESCE(reason, '{}'), arrived_at AS k FROM candidates
-                       WHERE owner=?2 AND selection='filtered' AND arrived_at>=?1 AND obj_id NOT IN (SELECT obj_id FROM reading WHERE owner=?2)
-                     ORDER BY k DESC, obj_id",
+                     SELECT obj_id, COALESCE(reason, '{}'), arrived_at AS k, 1 FROM candidates
+                       WHERE ?4 AND owner=?2 AND selection='filtered' AND arrived_at>=MAX(?1, ?5) AND obj_id NOT IN (SELECT obj_id FROM reading WHERE owner=?2 AND list=?3)",
                 )?;
-                let rows = stmt.query_map(params![since, c.owner], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+                let mut rows = Vec::new();
+                for row in stmt.query_map(params![since, c.owner, list, feed, joined], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, bool>(3)?)))? {
+                    let (obj_id, reason, mut k, candidate) = row?;
+                    if candidate {
+                        if let Some(obj) = get_feed(c, &obj_id)? {
+                            k = order_key(c, &obj_id, obj.iat, k)?;
+                        }
+                    }
+                    rows.push((obj_id, reason, k, false));
+                }
+                if feed {
+                    for (obj_id, at) in own_reading(c, window)?.into_iter().filter(|(_, at)| *at >= joined) {
+                        if !rows.iter().any(|(id, ..)| id == &obj_id) {
+                            rows.push((obj_id, OWN_REASON.to_string(), at, true));
+                        }
+                    }
+                }
+                rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
                 let mut visible = Vec::new();
-                let (mut hidden_rules, mut hidden_mute) = (0, 0);
+                let (mut hidden_rules, mut hidden_mute, mut own_count) = (0, 0, 0);
                 let search = query.search.trim().to_lowercase();
-                for (obj_id, reason) in rows {
+                for (obj_id, reason, _, own) in rows {
                     let Some(feed) = get_feed(c, &obj_id)? else { continue };
                     let reason: Value = serde_json::from_str(&reason).unwrap_or_default();
                     let code = reason.get("code").and_then(Value::as_str).unwrap_or_default();
-                    let content_type = feed.content.as_ref().map(|c| c.content_type);
+                    let content_type = feed.content.as_ref().map(|c| c.content_type.clone());
                     let matches = match query.filter.as_str() {
                         "following" => code == "followed" || code == "friend",
-                        "images" => content_type == Some(ContentType::Image),
-                        "videos" => content_type == Some(ContentType::Video),
-                        "longform" => content_type == Some(ContentType::Article),
+                        "images" => content_type == Some(FeedContentType::Image),
+                        "videos" => content_type == Some(FeedContentType::Video),
+                        "longform" => content_type == Some(FeedContentType::Article),
                         "news" => feed.source.is_some(),
                         _ => true,
                     };
@@ -563,7 +686,7 @@ impl Station {
                         }
                     }
                     if !search.is_empty() {
-                        let mut haystack = vec![feed.search_text().to_lowercase(), names.get(&feed.publisher).cloned().unwrap_or_default().to_lowercase()];
+                        let mut haystack = vec![feed_search_text(c, &feed)?.to_lowercase(), names.get(&feed.publisher).cloned().unwrap_or_default().to_lowercase()];
                         if let Some(source) = &feed.source {
                             haystack.push(source.original_author.clone().unwrap_or_default().to_lowercase());
                         }
@@ -573,6 +696,11 @@ impl Station {
                         if !haystack.iter().any(|h| h.contains(&search)) {
                             continue;
                         }
+                    }
+                    if own {
+                        own_count += 1;
+                        visible.push(obj_id);
+                        continue;
                     }
                     if is_muted(&feed.publisher, &settings.mute_rules, &contacts) {
                         hidden_mute += 1;
@@ -590,7 +718,8 @@ impl Station {
                 };
                 let slice: Vec<String> = visible.iter().skip(start).take(page).cloned().collect();
                 let next_cursor = if start + page < visible.len() && !slice.is_empty() { slice.last().cloned() } else { None };
-                Ok(ReadingPage { obj_ids: slice, next_cursor, hidden_by_rules: hidden_rules, hidden_by_mute: hidden_mute, total: visible.len() })
+                let meta = crate::rules::reading_meta(c, &list, &slice)?;
+                Ok(ReadingPage { obj_ids: slice, next_cursor, hidden_by_rules: hidden_rules, hidden_by_mute: hidden_mute, total: visible.len(), own: own_count, meta })
             })
             .await
     }
@@ -678,25 +807,38 @@ impl Station {
         if state == ResourceState::Unavailable {
             return Ok((false, state));
         }
-        let now = now_ms();
-        self.db
-            .call(move |c| {
-                c.execute(
-                    "INSERT INTO admission_history(owner, obj_id, opened_at) VALUES (?3, ?1, ?2)
-                     ON CONFLICT(owner, obj_id) DO UPDATE SET opened_at=COALESCE(admission_history.opened_at, excluded.opened_at)",
-                    params![id, now, c.owner],
-                )?;
-                Ok(())
-            })
-            .await?;
+        self.db.call(move |c| mark_opened(c, &id, now_ms())).await?;
         self.bump(&["candidates"]);
         Ok((true, state))
+    }
+
+    /// `reading.opened`: the owner opened an object of the Inbox or a reading list; the first time
+    /// is kept. `None` for anything else.
+    pub async fn reading_opened(&self, obj_id: &str) -> HsResult<Option<i64>> {
+        let id = normalize_obj_id(obj_id);
+        self.db
+            .call(move |c| {
+                let known = c
+                    .query_row(
+                        "SELECT 1 WHERE EXISTS (SELECT 1 FROM candidates WHERE owner=?1 AND obj_id=?2) OR EXISTS (SELECT 1 FROM reading WHERE owner=?1 AND obj_id=?2)",
+                        params![c.owner, id],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if !known {
+                    return Ok(None);
+                }
+                mark_opened(c, &id, now_ms())?;
+                Ok(c.query_row("SELECT opened_at FROM admission_history WHERE owner=?1 AND obj_id=?2", params![c.owner, id], |r| r.get(0))?)
+            })
+            .await
     }
 
     /// Add an opened candidate to the reading list by the user's choice (§9.5).
     pub async fn admit_candidate(&self, obj_id: &str) -> HsResult<bool> {
         let reason = json!({ "code": "rule", "text": "Added by you", "refs": [] });
-        let admitted = self.prepare_and_admit(&normalize_obj_id(obj_id), reason).await?;
+        let admitted = self.prepare_and_admit(&normalize_obj_id(obj_id), reason, None).await?;
         self.bump(&["reading", "candidates"]);
         Ok(admitted)
     }
@@ -708,17 +850,31 @@ impl Station {
             .call(move |c| {
                 let row: Option<(i64, String, String)> = c
                     .query_row(
-                        "SELECT admitted_at, reason, resources FROM reading WHERE obj_id=?1 AND owner=?2
-                         UNION ALL SELECT arrived_at, COALESCE(reason, '{}'), CASE resources WHEN 'unknown' THEN 'reachable' ELSE resources END
-                           FROM candidates WHERE obj_id=?1 AND owner=?2 AND selection='filtered' LIMIT 1",
+                        "SELECT a, reason, resources FROM (
+                           SELECT admitted_at AS a, reason, resources, CASE list WHEN 'feed' THEN 0 ELSE 1 END AS pri FROM reading WHERE obj_id=?1 AND owner=?2
+                           UNION ALL SELECT arrived_at, COALESCE(reason, '{}'), CASE resources WHEN 'unknown' THEN 'reachable' ELSE resources END, 2
+                             FROM candidates WHERE obj_id=?1 AND owner=?2 AND selection='filtered')
+                         ORDER BY pri LIMIT 1",
                         params![&id, c.owner],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
+                let row = match row {
+                    Some(row) => Some(row),
+                    None => c
+                        .query_row(
+                            "SELECT p.created_at FROM published p JOIN heads h ON h.owner=p.owner AND h.entry=p.entry
+                             WHERE p.owner=?2 AND h.current=?1 AND h.state='active' AND p.kind IN ('post','repost','quote')",
+                            params![&id, c.owner],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .optional()?
+                        .map(|at| (at, OWN_REASON.to_string(), "local".to_string())),
+                };
                 let Some((admitted_at, reason, resources)) = row else { return Ok(None) };
                 let Some(feed) = get_feed(c, &id)? else { return Ok(None) };
                 let (tags, classified) = effective_tags(c, &id, &feed, "global")?;
-                let hits = filter_hits(&tags, &classified, &settings.filter_rules);
+                let hits = if reason == OWN_REASON { vec![] } else { filter_hits(&tags, &classified, &settings.filter_rules) };
                 let topics = topics_for(&tags, &settings);
                 Ok(Some(json!({
                     "objId": id,
@@ -742,7 +898,7 @@ impl Station {
             .call({
                 let settings = settings.clone();
                 move |c| {
-                    let mut stmt = c.prepare("SELECT obj_id FROM reading WHERE admitted_at>=?1 AND owner=?2")?;
+                    let mut stmt = c.prepare("SELECT obj_id FROM reading WHERE admitted_at>=?1 AND owner=?2 AND list='feed'")?;
                     let ids = stmt.query_map(params![week_ago, c.owner], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
                     let mut counts: std::collections::HashMap<String, usize> = Default::default();
                     for id in ids {

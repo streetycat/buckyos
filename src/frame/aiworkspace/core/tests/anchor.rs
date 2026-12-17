@@ -1,7 +1,7 @@
 //! Annotation anchors (design doc §3.7): graded resolution, rich text ranges that follow edits
 //! and fall back to their quote, application ranges, replay of newer anchors, re-anchoring.
 
-use aiworkspace_core::access::{Access, Cap, CapSet};
+use aiworkspace_core::access::{Access, Applied, Cap, CapSet, Tier};
 use aiworkspace_core::model::*;
 use aiworkspace_core::read;
 use aiworkspace_core::richtext;
@@ -284,7 +284,7 @@ fn only_the_author_reanchors() {
 fn list_annotations_by_target_and_page() {
     let mut ws = setup(json!([para("p1", "甲")]));
     tasks(&mut ws);
-    let carol = Access { principal: "carol".into(), ws_caps: CapSet(Cap::Read as u16 | Cap::Comment as u16), scoped: Default::default() };
+    let carol = Access::granted("carol", CapSet(Cap::Read as u16 | Cap::Comment as u16), []);
     ws.ok(json!([note("n1", json!({ "target": block("p1") })), note("n2", json!({ "target": { "entity_id": "tasks" } }))]));
     let env = ws.env("carol", "human", None, false);
     let mut mine = note("n3", json!({ "target": block("p1") }));
@@ -299,4 +299,130 @@ fn list_annotations_by_target_and_page() {
     assert_eq!(all[2]["scope"], "personal");
     assert_eq!(all[0]["content"]["anchor"]["state"], "resolved");
     assert_eq!(code(&read::list_annotations(&ws.store, &carol, &[], Some("ghost")).unwrap_err().to_json()), "NOT_FOUND");
+}
+
+#[test]
+fn annotation_reads_follow_target_permissions() {
+    let mut ws = setup(json!([para("p1", "before selected after")]));
+    let client = Client::open(&ws);
+    let quote = json!({ "prefix": "before ", "exact": "selected", "suffix": " after" });
+    ws.ok(json!([note("n1", json!({ "target": block("p1"), "range": client.range(("p1", 7), ("p1", 15)),
+        "context": { "quote": quote, "label": "selected" } }))]));
+    let entry = |allow, deny| Applied { subject: "peer".into(), tier: Tier::Single, creator: false, allow, deny };
+    let read_cap = CapSet(Cap::Read as u16);
+    let peer = Access::from_layers("peer", true, [
+        (String::new(), vec![entry(read_cap, CapSet::NONE)]),
+        ("notes".into(), vec![entry(CapSet::NONE, read_cap)]),
+    ].into());
+    let key = json!({ "kind": "doc_key", "key": "context" });
+    let check = |ws: &MemWorkspace| {
+        let item = read::read(&ws.store, &peer, "n1", None).unwrap();
+        assert!(item["content"]["payload"].get("context").is_none());
+        assert_eq!(item["content"]["payload"]["body"], "body of n1");
+        assert!(item["content"].get("anchor").is_none());
+        assert!(!item.to_string().contains("selected"));
+        assert_eq!(read::list_annotations(&ws.store, &peer, &["notes".into()], None).unwrap(), [item.clone()]);
+        assert_eq!(read::list_annotations(&ws.store, &peer, &[], Some("data")).unwrap(), [item]);
+        let context = read::read(&ws.store, &peer, "n1", Some(&key)).unwrap();
+        assert_eq!(context["content"]["value"], Value::Null);
+    };
+    check(&ws);
+    let owner = read::read(&ws.store, &Access::full("alice"), "n1", None).unwrap();
+    assert_eq!(owner["content"]["payload"]["context"]["quote"], quote);
+    assert_eq!(owner["content"]["anchor"]["position"]["text"], "selected");
+
+    ws.store.entities.get_mut("n1").unwrap().schema_version += 1;
+    check(&ws);
+}
+
+#[test]
+fn poll_ballots_are_immutable_and_resolution_links_are_weak() {
+    let mut ws = MemWorkspace::new();
+    tasks(&mut ws);
+    let record = json!({"entity_id":"tasks","selector":{"kind":"table_record","record_id":"task-1"}});
+    let mut poll = json!({"options":[{"id":"a","text":"A","ref":record},{"id":"b","text":"B"}]});
+    for invalid in [json!({}), json!({"text":"x".repeat(501)}), json!({"ref":{"entity_id":"tasks","selector":{"kind":"table_record","record_id":"missing"}}})] {
+        ws.fail(json!([note("bad", json!({"resolution":invalid}))]));
+    }
+    for invalid in [json!({"options":[]}), json!({"options":[{"id":"a","text":"A"},{"id":"a","text":"B"}]}), json!({"options":[{"id":"a","text":"A"},{"id":"b","text":"B"}],"closed":0})] {
+        ws.fail(json!([note("bad", json!({"poll":invalid}))]));
+    }
+    let start = ws.ok(json!([note("thread", json!({"resolution":{"ref":record},"poll":poll}))]));
+    let ballot = |id: &str, ids: Value| note(id, json!({"target":{"entity_id":"thread"},"vote":ids}));
+    ws.fail(json!([ballot("bad", json!(["a","b"]))]));
+    ws.fail(json!([ballot("bad", json!(["nonexistent"]))]));
+    let seq = ws.ok(json!([ballot("r1", json!(["a"]))]));
+    let set = |id: &str, key: &str, value: Value, rev: u64| json!([{"op":"entity.set_keys","entity_id":id,"keys":[{"key":key,"value":value,"expect":{"rev":rev}}]}]);
+    ws.fail(set("r1", "vote", json!(["b"]), seq));
+    ws.ok(json!([ballot("r2", json!([]))]));
+    poll["multiple"] = json!(true);
+    let multi = ws.ok(set("thread", "poll", poll.clone(), start));
+    ws.fail(json!([ballot("bad", json!(["a","a"]))]));
+    ws.ok(json!([ballot("r3", json!(["a","b"]))]));
+    poll["closed"] = json!(true);
+    ws.ok(set("thread", "poll", poll, multi));
+    ws.fail(json!([ballot("bad", json!(["a"]))]));
+    assert_eq!(ws.store.refs_to("tasks").unwrap().iter().filter(|r| r.kind == "value_link" && !r.blocks_delete()).count(), 2);
+    ws.ok(json!([{"op":"table.delete_records","source_id":"tasks","records":[{"record_id":"task-1","expect":{"rev":1}}]}]));
+    ws.ok(set("thread", "resolution", json!({"text":"updated","ref":record}), start));
+    ws.fail(set("thread", "resolution", json!({"text":"conflict"}), start));
+}
+
+#[test]
+fn photo_ranges_follow_file_identity_and_require_both_reads() {
+    use aiworkspace_core::canonical::{chunk_id, file_object};
+
+    let mut ws = setup(json!([para("p1", "甲")]));
+    let file = |bytes: &[u8]| file_object(bytes.len() as u64, &chunk_id(bytes)).unwrap().0;
+    let (a, b) = (file(b"one"), file(b"two"));
+    for id in [&a, &b] {
+        ws.store.assets.insert(id.clone(), AssetInfo { object_id: id.clone(), media_type: "image/jpeg".into(), size: 3 });
+    }
+    let member = |object: &str| json!({"kind":"file","object_id":object});
+    let start = ws.ok(json!([
+        {"op":"entity.create","entity_id":"album","type_id":TYPE_DIR,"parent_id":DATA_ID,"order_key":"a","payload":{"members":{"a.jpg":member(&a)}}},
+        {"op":"entity.create","entity_id":"other","type_id":TYPE_DIR,"parent_id":DATA_ID,"order_key":"c","payload":{"members":{"a.jpg":member(&a)}}}
+    ]));
+    let comment = |target: &str, object: &str| note("n", json!({"target":{"entity_id":target},"range":{"kind":"aiws/photo","object_id":object}}));
+    for (target, object, expected) in [
+        ("album", b.as_str(), "REFERENCE_BROKEN"),
+        ("album", "", "INVALID_SCHEMA"),
+        ("notes", a.as_str(), "INVALID_SCHEMA"),
+    ] {
+        assert_eq!(code(&ws.fail(json!([comment(target, object)]))["errors"][0]), expected);
+    }
+    ws.ok(json!([comment("album", &a)]));
+    let owner = Access::full("alice");
+    let listed = |ws: &MemWorkspace, access: &Access, id: &str| read::list_annotations(&ws.store, access, &[id.into()], None).unwrap();
+    let hits = |ws: &MemWorkspace, access: &Access| aiworkspace_core::search::text_query(
+        &ws.store, access, &json!({"type":"annotation","text":"body of n"}), ws.head_seq, None, &|| false
+    ).unwrap()["hits"].as_array().unwrap().len();
+    assert_eq!(hits(&ws, &owner), 1);
+    assert!(listed(&ws, &owner, "other").is_empty());
+    assert_eq!(listed(&ws, &owner, "album")[0]["content"]["payload"]["range"]["object_id"], a);
+    assert_eq!(anchor(&ws, "n"), json!({"state":"resolved","level":"range","range_status":"exact"}));
+    let rule = |allow, deny| Applied { subject: "peer".into(), tier: Tier::Single, creator: false, allow, deny };
+    let read_cap = CapSet::of(Cap::Read);
+    for blocked in ["n", "album"] {
+        let peer = Access::from_layers("peer", true, [
+            (String::new(), vec![rule(read_cap, CapSet::NONE)]),
+            (blocked.into(), vec![rule(CapSet::NONE, read_cap)]),
+        ].into());
+        assert!(read::read(&ws.store, &peer, "n", Some(&json!({"kind":"doc_key","key":"body"}))).is_err());
+        assert!(listed(&ws, &peer, "album").is_empty());
+        assert_eq!(hits(&ws, &peer), 0);
+        assert!(read::list_annotations(&ws.store, &peer, &[], Some(DATA_ID)).unwrap().is_empty());
+        assert!(!read::outline(&ws.store, &peer).unwrap().iter().any(|e| e["entity_id"] == "n"));
+    }
+    let renamed = ws.ok(json!([
+        {"op":"dir.remove_member","entity_id":"album","name":"a.jpg","expect":{"rev":start}},
+        {"op":"dir.set_member","entity_id":"album","name":"b.jpg","member":member(&a),"expect":{"rev":0}}
+    ]));
+    assert_eq!(listed(&ws, &owner, "album").len(), 1);
+    let replaced = ws.ok(json!([{"op":"dir.set_member","entity_id":"album","name":"b.jpg","member":member(&b),"expect":{"rev":renamed}}]));
+    assert!(listed(&ws, &owner, "album").is_empty());
+    assert_eq!(hits(&ws, &owner), 0);
+    assert!(read::read(&ws.store, &owner, "n", None).is_err());
+    ws.undo(replaced).ok().expect("undo replacement");
+    assert_eq!(listed(&ws, &owner, "album")[0]["content"]["payload"]["body"], "body of n");
 }

@@ -1,4 +1,5 @@
 import { test, expect, type CopyServices } from '../fixtures/nfs-copy'
+import { closeSelect, selectDialog, selectGoto, selectRow } from '../fixtures/selectDialog'
 import type { Page } from '@playwright/test'
 import { readFile, stat, lstat, readdir, chmod, unlink, symlink, link, readlink, rename, writeFile, utimes, rm } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
@@ -17,7 +18,7 @@ async function go(page: Page, path: string) {
   const win = page.getByTestId('window-files')
   await win.getByTestId('filebrowser').focus()
   await page.keyboard.press('Control+l')
-  const input = win.getByRole('textbox', { name: 'path', exact: true })
+  const input = win.getByRole('textbox', { name: 'Path', exact: true })
   await input.fill(path); await input.press('Enter')
   await expect(win.locator('[data-pane="left"]')).toHaveAttribute('data-location', `dfs://${path}`)
   await expect(win.locator('[data-pane="left"]')).toHaveAttribute('data-list-status', 'ready')
@@ -27,9 +28,8 @@ async function copyTo(page: Page, source: string, target: string) {
   const win = page.getByTestId('window-files')
   await win.getByRole('cell', { name: source, exact: true }).click({ button: 'right' })
   await page.getByRole('menuitem', { name: 'Copy to…', exact: true }).click()
-  const dialog = page.getByTestId('target-dialog')
-  await dialog.getByRole('textbox', { name: 'Destination' }).fill(target)
-  await dialog.getByRole('button', { name: 'Go', exact: true }).click()
+  const dialog = selectDialog(page)
+  await selectGoto(dialog, target)
   await dialog.getByRole('button', { name: 'Copy here', exact: true }).click()
   await expect(win.getByTestId('copy-task-id')).toBeVisible({ timeout: 15000 })
   return (await win.getByTestId('copy-task-id').textContent())!
@@ -43,13 +43,15 @@ test.use({ actionTimeout: 15000 })
 test.describe('FB-04 real copy tasks', () => {
   test.skip(!process.env.FB_COPY_AUTO || !process.env.FB_NFSP_E2E, 'requires the real NFSP + signed TaskMgr/RDB fixture')
   test.describe.configure({ mode: 'default', timeout: 120000 })
+  // Copy and Paste from the toolbar go through the system clipboard.
+  test.beforeEach(async ({ context }) => { await context.grantPermissions(['clipboard-read', 'clipboard-write']) })
 
   test('browser Copy/Paste to third-level destination, independence, refresh and restart', async ({ page, services: fixture }, testInfo) => {
     const services = fixture!
     const win = await openFiles(page)
     await go(page, '/home/Documents')
     await win.getByRole('cell', { name: 'notes.txt', exact: true }).click({ button: 'right' })
-    await page.getByRole('menuitem', { name: 'Copy files', exact: true }).click()
+    await page.getByRole('menuitem', { name: 'Copy', exact: true }).click()
     await go(page, '/home/Dest/a/b')
     await page.keyboard.press('Control+v')
     await expect(win.getByTestId('batch-results')).toContainText('1 succeeded', { timeout: 30000 })
@@ -105,6 +107,7 @@ test.describe('FB-04 real copy tasks', () => {
   })
 
   test('recursive real filesystem, empty directories, paging, links, metadata and 128 MiB', async ({ page, services: fixture }, testInfo) => {
+    test.skip(process.platform === 'win32', 'creating symlinks needs elevation on Windows; the server reports them UNSUPPORTED there')
     const services = fixture!
     await services.directory('Documents/tree/empty')
     await services.directory('Documents/tree/deep/a/b')
@@ -147,6 +150,7 @@ test.describe('FB-04 real copy tasks', () => {
   })
 
   test('real read denial, partial directory retry reuses verified copies, and read-only target', async ({ page, services: fixture }) => {
+    test.skip(process.platform === 'win32', 'chmod cannot deny reads on Windows')
     const services = fixture!
     await services.write('Documents/partial/A.txt', 'success A')
     await services.write('Documents/partial/C.txt', 'denied C')
@@ -236,7 +240,7 @@ test.describe('FB-04 real copy tasks', () => {
     await services.write('Documents/change.txt', 'before copy')
     const win = await openFiles(page); await go(page, '/home/Documents')
     await win.getByRole('cell', { name: 'change.txt', exact: true }).click()
-    await expect(win.getByRole('button', { name: 'Copy files', exact: true })).toBeVisible()
+    await expect(win.getByRole('button', { name: 'Copy', exact: true })).toBeVisible()
     await page.keyboard.press('Control+c')
     await expect(win.getByRole('button', { name: 'Paste', exact: true })).toBeVisible()
     await services.write('Documents/change.txt', 'changed before paste')
@@ -246,7 +250,7 @@ test.describe('FB-04 real copy tasks', () => {
     await win.getByTestId('batch-results').getByRole('button', { name: 'Close', exact: true }).click()
     await go(page, '/home/Documents')
     await win.getByRole('cell', { name: 'change.txt', exact: true }).click()
-    await expect(win.getByRole('button', { name: 'Copy files', exact: true })).toBeVisible()
+    await expect(win.getByRole('button', { name: 'Copy', exact: true })).toBeVisible()
     await page.keyboard.press('Control+c')
     await expect(win.getByRole('button', { name: 'Paste', exact: true })).toBeVisible()
     await rename(services.path('Documents/change.txt'), services.path('Documents/change-old.txt'))
@@ -307,6 +311,7 @@ test.describe('FB-04 real copy tasks', () => {
   })
 
   test('special files fail without reading and virtual bindings are reported as skipped', async ({ page, services: fixture }) => {
+    test.skip(process.platform === 'win32', 'Windows has no FIFOs')
     const services = fixture!
     await services.write('Documents/virtual/normal.txt', 'normal')
     execFileSync('mkfifo', [services.path('Documents/virtual/pipe')])
@@ -330,7 +335,9 @@ test.describe('FB-04 real copy tasks', () => {
     await services.write('Documents/drag.txt', 'drag bytes')
     await services.large('Documents/slow-selection.bin', 128)
     const win = await openFiles(page)
-    await win.getByRole('button', { name: 'Pictures', exact: true }).last().click({ button: 'right' })
+    await win.getByRole('button', { name: 'New tab', exact: true }).click()
+    await win.getByRole('cell', { name: 'Pictures', exact: true }).dblclick()
+    await win.getByRole('tab', { name: 'Pictures', exact: true }).click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Send to Right', exact: true }).click()
     const left = win.locator('[data-pane="left"]')
     const right = win.locator('[data-pane="right"]')
@@ -348,13 +355,13 @@ test.describe('FB-04 real copy tasks', () => {
     await sameBytes(services, 'Documents/drag.txt', 'Pictures/drag.txt')
     await win.getByTestId('batch-results').getByRole('button', { name: 'Close', exact: true }).click()
     await left.getByRole('cell', { name: 'pane.txt', exact: true }).click()
-    await left.getByRole('button', { name: 'Copy files', exact: true }).click()
+    await left.getByRole('button', { name: 'Copy', exact: true }).click()
     await left.getByRole('button', { name: 'Copy to', exact: true }).click()
-    const target = page.getByTestId('target-dialog')
-    const input = target.getByRole('textbox', { name: 'Destination' })
-    await input.fill('/home/Dest/a/b'); await input.press('Control+a'); await input.press('Control+c'); await input.press('Control+v')
-    await expect(input).toHaveValue('/home/Dest/a/b')
-    await target.getByRole('button', { name: 'Cancel', exact: true }).click()
+    const target = selectDialog(page)
+    await selectGoto(target, '/home/Dest/a/b')
+    await target.press('Control+a'); await target.press('Control+c'); await target.press('Control+v')
+    await expect(target.getByTestId('select-crumbs')).toContainText('b')
+    await closeSelect(page)
     await services.restartNfs({ NFS_COPY_TEST_SLOW: '1' })
     await left.getByRole('cell', { name: 'slow-selection.bin', exact: true }).click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Copy to other pane', exact: true }).click()
@@ -381,9 +388,8 @@ test.describe('FB-04 real copy tasks', () => {
       const row = files.getByRole('button', { name: /mobile.txt/ }).first()
       await row.getByRole('button', { name: 'More actions', exact: true }).tap()
       await page.getByRole('button', { name: 'Copy to…', exact: true }).tap()
-      const target = page.getByTestId('target-dialog')
-      await target.getByRole('textbox', { name: 'Destination' }).fill('/home/Dest/a/b')
-      await target.getByRole('button', { name: 'Go', exact: true }).tap()
+      const target = selectDialog(page)
+      await selectGoto(target, '/home/Dest/a/b', true)
       await target.getByRole('button', { name: 'Copy here', exact: true }).tap()
       await expect(files.getByTestId('batch-results')).toContainText('1 succeeded', { timeout: 30000 })
       await sameBytes(services, 'Documents/mobile.txt', 'Dest/a/b/mobile.txt')
@@ -431,7 +437,7 @@ test.describe('FB-04 real copy tasks', () => {
     await dialog.getByRole('textbox').fill('Not a folder')
     await dialog.getByRole('button', { name: 'Create', exact: true }).click()
     await win.getByRole('cell', { name: 'Not a folder', exact: true }).click({ button: 'right' })
-    await expect(page.getByRole('menuitem', { name: /^Copy files/ })).toHaveAttribute('aria-disabled', 'true')
+    await expect(page.getByRole('menuitem', { name: /^Copy(\s*(Ctrl|⌘)|$)/ })).toHaveAttribute('aria-disabled', 'true')
     await page.keyboard.press('Escape')
     const input = await services.input(['Documents/member.txt'], 'Pictures')
     const object = await services.submit({ ...input, sources: [{ name: 'object', source_path: 'obj://test', source_ref: { type: 'object', obj_id: 'sha256:aaaaaaaa' } }] })
@@ -459,6 +465,7 @@ test.describe('FB-04 real copy tasks', () => {
   })
 
   test('mixed success, skipped conflict and filesystem denial retry without duplicate success', async ({ page, services: fixture }) => {
+    test.skip(process.platform === 'win32', 'chmod cannot deny reads on Windows')
     const services = fixture!
     for (const name of ['A.txt', 'B.txt', 'C.txt']) await services.write(`Documents/mixed/${name}`, name)
     await services.write('Pictures/mixed/B.txt', 'keep existing B')
@@ -495,7 +502,7 @@ test.describe('FB-04 real copy tasks', () => {
       await route.abort('failed')
     })
     await win.getByRole('cell', { name: 'lost-all.bin', exact: true }).click()
-    await win.getByRole('button', { name: 'Copy files', exact: true }).click()
+    await win.getByRole('button', { name: 'Copy', exact: true }).click()
     await go(page, '/home/Dest/a/b'); await win.getByRole('button', { name: 'Paste', exact: true }).click()
     await expect(win.getByTestId('batch-results')).toContainText('1 failed')
     expect(submissions.length).toBe(3)
@@ -556,29 +563,27 @@ test.describe('FB-04 real copy tasks', () => {
     await services.restartNfs()
   })
 
-  test('copy destination browser creates a deep folder and reuses breadcrumb and recent targets', async ({ page, services: fixture }) => {
+  test('copy destination browser creates a deep folder and reuses the breadcrumb', async ({ page, services: fixture }) => {
     const services = fixture!
     await services.write('Documents/browse.txt', 'destination browser')
     const win = await openFiles(page); await go(page, '/home/Documents')
     await win.getByRole('cell', { name: 'browse.txt', exact: true }).click()
     await win.getByRole('button', { name: 'Copy to', exact: true }).click()
-    const target = page.getByTestId('target-dialog')
-    await target.getByRole('textbox', { name: 'Destination' }).fill('/home/Dest/a')
-    await target.getByRole('button', { name: 'Go', exact: true }).click()
-    await target.getByRole('button', { name: 'New folder here', exact: true }).click()
+    const target = selectDialog(page)
+    await selectGoto(target, '/home/Dest/a')
+    await target.getByTestId('select-new-folder').click()
     const prompt = page.getByTestId('name-prompt-dialog')
     await prompt.getByRole('textbox').fill('copy-created')
     await prompt.getByRole('button', { name: 'Create', exact: true }).click()
-    await target.getByRole('button', { name: '📁 copy-created', exact: true }).click()
-    await target.getByRole('button', { name: 'a /', exact: true }).click()
-    await target.getByRole('button', { name: '📁 copy-created', exact: true }).click()
+    await expect(target.getByTestId('select-crumbs')).toContainText('copy-created')
+    await target.getByTestId('select-crumbs').getByRole('button', { name: 'a', exact: true }).click()
+    await selectRow(target, 'copy-created').click()
     await target.getByRole('button', { name: 'Copy here', exact: true }).click()
     await expect(win.getByTestId('batch-results')).toContainText('1 succeeded')
     await sameBytes(services, 'Documents/browse.txt', 'Dest/a/copy-created/browse.txt')
     await win.getByTestId('batch-results').getByRole('button', { name: 'Close', exact: true }).click()
     await win.getByRole('button', { name: 'Copy to', exact: true }).click()
-    await target.getByText('Recent destinations', { exact: true }).click()
-    await target.getByRole('button', { name: '/home/Dest/a/copy-created', exact: true }).click()
+    await selectGoto(target, '/home/Dest/a/copy-created')
     await target.getByRole('button', { name: 'Copy here', exact: true }).click()
     await page.getByTestId('conflict-dialog').getByRole('button', { name: 'Keep both', exact: true }).click()
     await expect(win.getByTestId('batch-results')).toContainText('1 succeeded')

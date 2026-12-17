@@ -2,7 +2,7 @@
 
 ## 1. 概述
 
-服务：`msg-center`。协议依据：[Self-Host Group v2](../../../../doc/message_hub/Self-Host-Groupv2.md)。本实现保存 host 的群配置、成员、Session、消息顺序、历史可见区间、操作日志和幂等结果，并保存本 Zone 成员从远端 host 获取的投影及同步水位。群规则与业务消息都必须在进程重启后保持一致。
+服务：`msg-center`。协议依据：[Self-Host Group v2](../../../../design/message_hub/Self-Host-Groupv2.md)。本实现保存 host 的群配置、成员、Session、消息顺序、历史可见区间、操作日志和幂等结果，并保存本 Zone 成员从远端 host 获取的投影及同步水位。群规则与业务消息都必须在进程重启后保持一致。
 
 实现入口：[group_store.rs](../src/group_store.rs)、[group_types.rs](../src/group_types.rs)、[group_remote.rs](../src/group_remote.rs)。新表与既有邮箱表使用同一个平台 RDB 实例；生产环境不另开数据库文件。
 
@@ -30,7 +30,7 @@
 
 host 每群一行 `GroupState` JSON 聚合。同群写入先在事务中 UPDATE 锁定该行，再读取并修改状态。序号、配置 CAS、幂等结果、正文、GROUP_INBOX、成员投影与投递队列使用同一个事务。创建使用 `group_locks` 的单行锁，原子提交群、初始 Session 和邀请。
 
-MsgObject 以 ObjectId 索引的独立 `group_objects` 行保存，不复制正文到邮箱记录。保存 canonical JSON 和 JWT 原文是为了支持事务内提交、原样返回签名及可靠撤回。附件在 NamedStore 中，由 `zone/msg-center/_/attachments` 桶绑定保留（撤回时解绑，见 `doc/message_hub/Message Center Durable Data Schema.md`），群表仅存 ObjectId 引用，不内联二进制。
+MsgObject 以 ObjectId 索引的独立 `group_objects` 行保存，不复制正文到邮箱记录。保存 canonical JSON 和 JWT 原文是为了支持事务内提交、原样返回签名及可靠撤回。附件在 NamedStore 中，由 `zone/msg-center/_/attachments` 桶绑定保留（撤回时解绑，见 `design/message_hub/Message Center Durable Data Schema.md`），群表仅存 ObjectId 引用，不内联二进制。
 
 该聚合布局用于第一版单 host 默认实现：读写群状态的成本与该群累计记录数相关，同群操作串行。大量历史或接近 10,000 个 Session 时，需要基准测试后将元数据和日志拆为可索引的行；配置上限不是已经验证的吞吐保证。
 
@@ -95,7 +95,7 @@ MsgObject 以 ObjectId 索引的独立 `group_objects` 行保存，不复制正�
 | group_seq | BIGINT | 否 | 无 | 内部扫描位置，不对外暴露 |
 | created_at_ms | BIGINT | 否 | 无 | 生成时间及到期判断 |
 
-索引：`idx_group_sync_reader(group_did,reader_did)`。仅三个键一起匹配且未过期时可用。
+索引：`idx_group_sync_reader(group_did,reader_did)`、`idx_group_sync_token_expiry(created_at_ms)`。仅三个键一起匹配且未过期时可用。宿主另在内存中保留最近拉取或确认的读者游标及成员周期，用于构造推送前驱。缓存丢失后由无正文提示或定时拉取重建。
 
 ### `group_create_operations`
 
@@ -132,7 +132,11 @@ MsgObject 以 ObjectId 索引的独立 `group_objects` 行保存，不复制正�
 | group_did | TEXT | 否 | 无 | 远端群 |
 | state_json | TEXT | 否 | 无 | `JoinedGroupState` JSON |
 
-联合主键 `(owner,group_did)`。JSON 包含 `schema_version=1`、owner_did、group_did、可见 session_cache、doc_cache、changes_token、session_seqs、last_read_seq、reported_read_seq 和 stopped。本表保存同步结果，不承担接受邀请的恢复队列。凭据不存于本表；自动登记从 `group_joined_bindings` 取得宿主并为每次请求生成 G3 签名，显式配置可从服务 Settings 取得 authorization/upstream。
+联合主键 `(owner,group_did)`。JSON 包含 `schema_version=1`、owner_did、group_did、可见 session_cache、doc_cache、changes_token、member_epoch、recent_push_tokens、session_seqs、last_read_seq、reported_read_seq、stopped，以及可选的 unverified（验签确定失败、被跳过的消息，最新 100 条：obj_id、session_id、seq、reason、kid、自称的 from / created_at_ms、正文前 1000 字、accepted_at_ms；缺省为空）。recent_push_tokens 随投影事务保存最近 32 个快路径已提交的后继游标，成员周期改变时清空。旧记录缺少该字段时视为空列表。凭据不存于本表；自动登记从 `group_joined_bindings` 取得宿主，通过跨 Zone 断言登录取得目标会话，显式配置可从服务 Settings 取得 authorization/upstream。
+
+### `joined_group_projections`
+
+每次同步或快投在投影事务中记录成员周期已知的消息位置，包括本人仅记 SENT 的消息。联合主键为 `(owner, group_did, member_epoch, session_key, session_seq)`，`obj_id` 记录该位置对应的对象。遇到已超出最近 32 个游标的重放时，成员按完整位置和 ObjId 判断该读者是否已提交过这条消息。旧数据库在启动时建表，缺少对应投影记录时沿用补拉。
 
 ### `group_joined_bindings`
 
@@ -168,7 +172,7 @@ MsgObject 以 ObjectId 索引的独立 `group_objects` 行保存，不复制正�
 | document_status | TEXT | 否 | 无 | active 或 tombstoned |
 | document_json | TEXT | 是 | NULL | 公开 GroupDoc；删除为 NULL |
 
-与群状态同事务更新，仅公开 Doc 改变时推进 generation。后台一次 system-config `exec_tx` 更新 `resolver/cache/<转义DID>/group/doc` 与 `/state`，成功后仅确认匹配代数。崩溃、网络失败或服务权限不足时保留待办；重试幂等。system-config 数据是可由该行重建的发布投影，遵循现有 Zone resolver 的版本、控制者和墓碑格式，不是另一份群规则来源。
+与群状态同事务更新，仅公开 Doc 改变时推进 generation。后台一次 system-config `exec_tx` 更新 did.json 槽位 `resolver/cache/<转义DID>/did/doc` 与 `/state`（state 的 `doc_type` 为 `group`；群只有这一种文档，按 group 类型查询也由它回答）。doc 是本 Zone OOD 设备 key 签名的 JWT（Zone 托管签名，`exp` 为 iat 加默认有效期），设备 key 未加载时不发布，成功后仅确认匹配代数。崩溃、网络失败或服务权限不足时保留待办；重试幂等。system-config 数据是可由该行重建的发布投影，遵循现有 Zone resolver 的版本、控制者和墓碑格式，不是另一份群规则来源。
 
 ### 复用表与对象类型
 

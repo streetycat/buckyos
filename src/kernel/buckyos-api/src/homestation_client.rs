@@ -16,11 +16,11 @@ pub const HOMESTATION_PROTOCOL_PREFIX: &str = "/home/";
 pub const HOMESTATION_HOST_PREFIX: &str = "homestation";
 
 /// The one database of the service: every user's home (rows carry the `owner` username) and
-/// the zone feed list. Schema in doc/homestation/HomeStation Durable Data Schema.md.
+/// the zone feed list. Schema in design/homestation/HomeStation Durable Data Schema.md.
 pub const HOMESTATION_RDB_INSTANCE_ID: &str = "homestation-main";
-pub const HOMESTATION_RDB_SCHEMA_VERSION: u64 = 3;
+pub const HOMESTATION_RDB_SCHEMA_VERSION: u64 = 4;
 
-/// `user/homestation/<user>/<name>` buckets (doc/homestation/HomeStation Durable Data Schema.md).
+/// `user/homestation/<user>/<name>` buckets (design/homestation/HomeStation Durable Data Schema.md).
 /// Files of the user's published entries, key `<namespace>/<entry key>/<version>/<n>`.
 pub const HOMESTATION_BUCKET_PUBLISHED: &str = "published";
 /// Object versions of the user's published entries, key `<namespace>/<entry key>/<version>`.
@@ -35,8 +35,12 @@ pub const HOMESTATION_BUCKET_CACHE: &str = "cache";
 /// `snapshots/<capture obj id>.html`.
 pub const HOMESTATION_BUCKET_SCRATCH: &str = "scratch";
 pub const HOMESTATION_SCRATCH_TTL_DAYS: u32 = 7;
-/// The `scratch` pool of each user's HomeStation.
-pub const HOMESTATION_STORAGE_QUOTA_MIB: u64 = 4096;
+/// The user's Spider library (sources, articles, images, reading records), written by the
+/// user's Agents and read by HomeStation for gardens; key layout in Personal Site Protocol §2.
+pub const HOMESTATION_BUCKET_SPIDER: &str = "spider";
+pub const HOMESTATION_SPIDER_QUOTA_MIB: u64 = 8192;
+/// The app pool (`scratch` + `spider`) of each user's HomeStation.
+pub const HOMESTATION_STORAGE_QUOTA_MIB: u64 = 4096 + HOMESTATION_SPIDER_QUOTA_MIB;
 
 pub fn homestation_bucket_decls() -> HashMap<String, BucketDecl> {
     let decl = |kind, data_policy| BucketDecl {
@@ -61,6 +65,15 @@ pub fn homestation_bucket_decls() -> HashMap<String, BucketDecl> {
             HOMESTATION_BUCKET_SCRATCH.to_string(),
             BucketDecl { default_ttl_days: Some(HOMESTATION_SCRATCH_TTL_DAYS), ..decl(BucketKind::Data, DataPolicy::Temp) },
         ),
+        // app_data: per-key expiry (`_read/`) is allowed and the quota is the bucket's own.
+        (
+            HOMESTATION_BUCKET_SPIDER.to_string(),
+            BucketDecl {
+                versioning: Some(false),
+                quota_mib: Some(HOMESTATION_SPIDER_QUOTA_MIB),
+                ..decl(BucketKind::Data, DataPolicy::AppData)
+            },
+        ),
     ])
 }
 
@@ -74,9 +87,13 @@ pub fn homestation_default_rdb_instance_config() -> RdbInstanceConfig {
     }
 }
 
+pub const HOMESTATION_SETTINGS_SCHEMA: &str = "buckyos.homestation.settings.v1";
+
+/// `services/homestation/settings`, seeded by the scheduler boot builder.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct HomeStationSettings {
+    pub schema: String,
     /// Accept and index public submissions from anyone (collector role).
     pub collector: bool,
     /// Attach the `candidate` / `preferred` admission disclosure to `accepted`.
@@ -100,6 +117,7 @@ pub struct HomeStationSettings {
 impl Default for HomeStationSettings {
     fn default() -> Self {
         Self {
+            schema: HOMESTATION_SETTINGS_SCHEMA.to_string(),
             collector: false,
             disclose_admission: true,
             peers: HashMap::new(),
@@ -110,6 +128,12 @@ impl Default for HomeStationSettings {
             zone_feed_writers: None,
             zone_name: None,
         }
+    }
+}
+
+impl HomeStationSettings {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        crate::completed_install::decode_marked_json("services/homestation/settings", raw, HOMESTATION_SETTINGS_SCHEMA)
     }
 }
 
@@ -133,8 +157,6 @@ pub const HOMESTATION_RDB_SCHEMA_SQLITE: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 CREATE TABLE IF NOT EXISTS settings (owner TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (owner, key));
-
-CREATE TABLE IF NOT EXISTS import_metadata (owner TEXT NOT NULL, obj_id TEXT NOT NULL, metadata TEXT NOT NULL, PRIMARY KEY (owner, obj_id));
 
 CREATE TABLE IF NOT EXISTS objects (
   owner TEXT NOT NULL,
@@ -297,7 +319,6 @@ CREATE TABLE IF NOT EXISTS sources (
   description TEXT,
   basis TEXT NOT NULL DEFAULT '[]',
   paused INTEGER NOT NULL DEFAULT 0,
-  intent_id TEXT,
   notify TEXT NOT NULL,
   follow_entry TEXT,
   cursor INTEGER,
@@ -310,17 +331,6 @@ CREATE TABLE IF NOT EXISTS sources (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS sources_did ON sources(owner, did) WHERE did IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS sources_url ON sources(owner, url) WHERE url IS NOT NULL;
-
-CREATE TABLE IF NOT EXISTS intents (
-  owner TEXT NOT NULL,
-  id TEXT NOT NULL,
-  text TEXT NOT NULL,
-  status TEXT NOT NULL,
-  source_ids TEXT NOT NULL DEFAULT '[]',
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (owner, id)
-);
 
 CREATE TABLE IF NOT EXISTS followers (
   owner TEXT NOT NULL,
@@ -345,6 +355,8 @@ CREATE TABLE IF NOT EXISTS candidates (
   score REAL,
   resources TEXT NOT NULL DEFAULT 'unknown',
   replaced_by TEXT,
+  matched_at INTEGER,
+  related_at INTEGER,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (owner, obj_id)
 );
@@ -360,15 +372,54 @@ CREATE TABLE IF NOT EXISTS admission_history (
 
 CREATE TABLE IF NOT EXISTS reading (
   owner TEXT NOT NULL,
+  list TEXT NOT NULL,
   obj_id TEXT NOT NULL,
   admitted_at INTEGER NOT NULL,
   order_key INTEGER NOT NULL,
   reason TEXT NOT NULL,
   resources TEXT NOT NULL,
   topics TEXT NOT NULL DEFAULT '[]',
-  PRIMARY KEY (owner, obj_id)
+  rule_id TEXT,
+  why TEXT,
+  corrected_from TEXT,
+  PRIMARY KEY (owner, list, obj_id)
 );
-CREATE INDEX IF NOT EXISTS reading_order ON reading(owner, order_key);
+CREATE INDEX IF NOT EXISTS reading_order ON reading(owner, list, order_key);
+CREATE INDEX IF NOT EXISTS reading_obj ON reading(owner, obj_id);
+
+CREATE TABLE IF NOT EXISTS scan_verdicts (
+  owner TEXT NOT NULL,
+  rule_id TEXT NOT NULL,
+  rev INTEGER NOT NULL,
+  obj_id TEXT NOT NULL,
+  hit INTEGER NOT NULL,
+  why TEXT,
+  at INTEGER NOT NULL,
+  PRIMARY KEY (owner, rule_id, obj_id)
+);
+CREATE INDEX IF NOT EXISTS scan_verdicts_obj ON scan_verdicts(owner, obj_id);
+
+CREATE TABLE IF NOT EXISTS relations (
+  owner TEXT NOT NULL,
+  a TEXT NOT NULL,
+  b TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  why TEXT,
+  by_did TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  PRIMARY KEY (owner, a, b, kind)
+);
+CREATE INDEX IF NOT EXISTS relations_b ON relations(owner, b, kind);
+
+CREATE TABLE IF NOT EXISTS events (
+  owner TEXT NOT NULL,
+  id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (owner, id)
+);
+CREATE INDEX IF NOT EXISTS events_updated ON events(owner, updated_at);
 
 CREATE TABLE IF NOT EXISTS view_cursors (
   owner TEXT NOT NULL,
@@ -579,6 +630,7 @@ mod tests {
         let buckets = homestation_bucket_decls();
         assert_eq!(crate::validate_app_buckets(&buckets, Some(HOMESTATION_STORAGE_QUOTA_MIB)), Vec::<String>::new());
         assert!(!crate::validate_app_buckets(&buckets, None).is_empty(), "scratch needs the app pool quota");
+        assert!(buckets[HOMESTATION_BUCKET_SPIDER].data_policy.object_expiry_allowed(), "spider `_read/` keys expire");
         crate::validate_rdb_instance_config(&homestation_default_rdb_instance_config(), HOMESTATION_SERVICE_NAME, HOMESTATION_RDB_INSTANCE_ID, false)
             .unwrap();
     }

@@ -10,11 +10,13 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use buckyos_api::bucket_client::{now_ms, Conditions, ListRequest, PutRequest};
 use buckyos_api::{
-    get_buckyos_api_runtime, init_buckyos_api_runtime, is_precondition_failed,
+    bucket_obj_url, get_buckyos_api_runtime, init_buckyos_api_runtime, is_precondition_failed,
+    verify_nfs_session_token,
     repo_service_packages_bucket, set_buckyos_api_runtime, BucketClient, BuckyOSRuntimeType,
     RepoActionProof, RepoContentRef, RepoHandler, RepoListFilter, RepoProof, RepoProofFilter,
     RepoRecord, RepoServeRequestContext, RepoServeResult, RepoServerHandler, RepoStat,
-    REPO_ACCESS_POLICY_FREE, REPO_ACCESS_POLICY_PAID, REPO_ORIGIN_LOCAL, REPO_ORIGIN_REMOTE,
+    REPO_ACCESS_POLICY_FREE, REPO_ACCESS_POLICY_PAID, REPO_META_PUBLISHED_BY, REPO_ORIGIN_LOCAL,
+    REPO_ORIGIN_REMOTE,
     REPO_PROOF_TYPE_COLLECTION, REPO_PROOF_TYPE_DOWNLOAD, REPO_PROOF_TYPE_INSTALL,
     REPO_PROOF_TYPE_REFERRAL, REPO_SERVE_REJECT_NOT_FOUND, REPO_SERVE_REJECT_NO_RECEIPT,
     REPO_SERVICE_SERVICE_NAME, REPO_SERVICE_SERVICE_PORT, REPO_STATUS_COLLECTED,
@@ -210,7 +212,7 @@ impl RepoService {
                     Ok(false)
                 } else {
                     Err(RPCErrors::ReasonError(format!(
-                        "{key} is already pinned with other content ({}); unpin it first",
+                        "{key} is already published with other content ({}): a version does not change, publish the next one or unpin it first",
                         bound.obj_id.unwrap_or_default()
                     )))
                 }
@@ -231,6 +233,48 @@ impl RepoService {
         if let Err(err) = result {
             warn!("unbind repo package {key} failed, left to reconciliation: {err}");
         }
+    }
+
+    /// `serve` with a session: the caller may read the package's key in the packages
+    /// bucket (a Zone node, an administrator, a system service), and then holds its
+    /// objects in nfs-server, named as nfs-server names the session's holder.
+    async fn grant_to_caller(
+        &self,
+        token: &str,
+        record: &DbRecord,
+        content_id: &ObjId,
+    ) -> std::result::Result<(), RPCErrors> {
+        let key = record.bucket_key.as_deref().ok_or_else(|| {
+            RPCErrors::ReasonError(format!("{content_id} is not bound in the packages bucket"))
+        })?;
+        let resource = bucket_obj_url(&repo_service_packages_bucket(), key);
+        let runtime = get_buckyos_api_runtime().map_err(to_rpc_error)?;
+        let mut req = RPCRequest::new("repo.serve", Value::Null);
+        req.token = Some(token.to_string());
+        runtime
+            .enforce(&req, "read", &resource)
+            .await
+            .map_err(|err| RPCErrors::NoPermission(format!("serve {content_id}: {err}")))?;
+        let caller = verify_nfs_session_token(token, None).await?;
+        self.grant(&caller.subject, &caller.app_id, content_id).await?;
+        Ok(())
+    }
+
+    /// Makes exactly the objects of `content_id` readable to `user_id` through `app_id`
+    /// in the Zone's NDM: the file, its chunk list and its chunks.
+    async fn grant(
+        &self,
+        user_id: &str,
+        app_id: &str,
+        content_id: &ObjId,
+    ) -> std::result::Result<Vec<String>, RPCErrors> {
+        let objects = served_objects(&self.storage.store().await?, content_id).await?;
+        self.storage
+            .buckets()
+            .await?
+            .grant_holdings(user_id, app_id, &objects)
+            .await?;
+        Ok(objects)
     }
 
     /// Design §15.1 reconciliation of `objects` with the packages bucket: keys no
@@ -384,17 +428,24 @@ impl RepoHandler for RepoService {
     async fn handle_store(
         &self,
         content_id: &str,
+        publisher: Option<&str>,
         _ctx: RPCContext,
     ) -> std::result::Result<ObjId, RPCErrors> {
         let content_id = parse_obj_id(content_id)?;
         let existing = self.load_record(content_id.to_string()).await?;
         let (content_size, inspected_meta) = self.inspect_local_content(&content_id).await?;
-        let meta = existing
+        let mut meta = existing
             .as_ref()
             .map(|row| row.meta.clone())
             .or(inspected_meta)
             .map(|meta| normalize_store_meta(meta, &content_id.to_string(), content_size))
             .unwrap_or_else(|| fallback_meta_for_store(&content_id.to_string(), content_size));
+        if let (Some(publisher), Some(object)) = (publisher, meta.as_object_mut()) {
+            object.insert(
+                REPO_META_PUBLISHED_BY.to_string(),
+                Value::String(publisher.to_string()),
+            );
+        }
         let record = DbRecord {
             content_id: content_id.to_string(),
             content_name: extract_content_name(&meta),
@@ -657,7 +708,7 @@ impl RepoHandler for RepoService {
         &self,
         content_id: &str,
         request_context: RepoServeRequestContext,
-        _ctx: RPCContext,
+        ctx: RPCContext,
     ) -> std::result::Result<RepoServeResult, RPCErrors> {
         let content_id = parse_obj_id(content_id)?;
         let record = match self.load_record(content_id.to_string()).await? {
@@ -692,6 +743,9 @@ impl RepoHandler for RepoService {
             };
             let receipt = validate_receipt(&record, receipt_value)?;
             self.cache_receipt(receipt).await?;
+        }
+        if let Some(token) = ctx.token.as_deref() {
+            self.grant_to_caller(token, &record, &content_id).await?;
         }
 
         let actor_identity = request_context
@@ -859,6 +913,31 @@ fn to_rpc_error<E: std::fmt::Display>(err: E) -> RPCErrors {
 
 fn parse_obj_id(raw: &str) -> std::result::Result<ObjId, RPCErrors> {
     ObjId::new(raw).map_err(|err| RPCErrors::ReasonError(format!("invalid obj id `{raw}`: {err}")))
+}
+
+/// What reading `content_id` takes: itself, a file's content, a chunk list's chunks.
+async fn served_objects(
+    store: &NamedDataMgr,
+    content_id: &ObjId,
+) -> std::result::Result<Vec<String>, RPCErrors> {
+    let mut objects = vec![content_id.clone()];
+    let mut content = content_id.clone();
+    if content.obj_type == OBJ_TYPE_FILE {
+        let body = store.get_object(&content).await.map_err(to_rpc_error)?;
+        let file = load_named_obj::<FileObject>(&body).map_err(to_rpc_error)?;
+        content = parse_obj_id(&file.content)?;
+        objects.push(content.clone());
+    }
+    if content.is_chunk_list() {
+        let body = store.get_object(&content).await.map_err(to_rpc_error)?;
+        let list = ChunkList::from_json(&body).map_err(to_rpc_error)?;
+        objects.extend(list.body.iter().map(ChunkId::to_obj_id));
+    } else if !content.is_chunk() {
+        return Err(RPCErrors::ReasonError(format!(
+            "{content_id}: only a file or chunk content is served to a session"
+        )));
+    }
+    Ok(objects.iter().map(ObjId::to_string).collect())
 }
 
 fn build_actor_obj_id(raw: &str) -> ObjId {
@@ -1178,6 +1257,11 @@ fn record_matches_filter(record: &DbRecord, filter: &RepoListFilter) -> bool {
             return false;
         }
     }
+    if let Some(publisher) = filter.publisher.as_deref() {
+        if record.meta.get(REPO_META_PUBLISHED_BY).and_then(Value::as_str) != Some(publisher) {
+            return false;
+        }
+    }
     true
 }
 
@@ -1287,6 +1371,7 @@ mod tests {
         client: RepoClient,
         store: NamedDataMgr,
         buckets: Arc<BucketClient>,
+        nfs: nfs_server::state::SharedState,
     }
 
     /// A repo-service whose bucket service is a standalone nfs-server (no auth)
@@ -1322,6 +1407,7 @@ mod tests {
             .await
             .expect("bind nfs-server");
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let nfs = state.clone();
         let app = nfs_server::build_router(state);
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let buckets = Arc::new(BucketClient::new(kRPC::kRPC::new(
@@ -1352,6 +1438,7 @@ mod tests {
             client,
             store,
             buckets,
+            nfs,
         }
     }
 
@@ -1451,6 +1538,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_publisher_lists_what_they_stored_and_unpinning_takes_it_off() {
+        let repo = test_service().await;
+        let (_, alice_id) = put_content(&repo.store, "a.pikg", b"alice's package").await;
+        let (_, bob_id) = put_content(&repo.store, "b.pikg", b"bob's package").await;
+        repo.client
+            .store_by(&alice_id.to_string(), Some("alice"))
+            .await
+            .expect("alice publishes");
+        repo.client
+            .store_by(&bob_id.to_string(), Some("bob"))
+            .await
+            .expect("bob publishes");
+        let mine = |who: &str| RepoListFilter {
+            status: Some(REPO_STATUS_PINNED.to_string()),
+            publisher: Some(who.to_string()),
+            ..Default::default()
+        };
+        let listed = repo.client.list(Some(mine("alice"))).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].content_id, alice_id.to_string());
+        assert_eq!(listed[0].meta[REPO_META_PUBLISHED_BY], "alice");
+        assert_eq!(repo.client.list(None).await.unwrap().len(), 2);
+
+        repo.client
+            .unpin(&alice_id.to_string(), true)
+            .await
+            .expect("unpublish");
+        assert!(repo.client.list(Some(mine("alice"))).await.unwrap().is_empty());
+        assert_eq!(repo.client.list(Some(mine("bob"))).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn store_promotes_existing_record_to_local_via_pin_path() {
         let repo = test_service().await;
         let (file_object, content_id) =
@@ -1487,6 +1606,39 @@ mod tests {
             .expect("package bound by name and version");
         assert_eq!(wrapper.name, "existing-app");
         assert_eq!(wrapper.content, content_id.to_string());
+    }
+
+    #[tokio::test]
+    async fn a_served_package_is_granted_object_by_object() {
+        use sha2::{Digest, Sha256};
+        let repo = test_service().await;
+        let mut chunks = Vec::new();
+        for part in [&b"ext-tools-part-one"[..], &b"ext-tools-part-two"[..]] {
+            let chunk = ChunkId::from_mix_hash_result(part.len() as u64, &Sha256::digest(part), ndn_lib::ChunkType::Mix256);
+            repo.store.put_chunk(&chunk, part).await.unwrap();
+            chunks.push(chunk);
+        }
+        let (list_id, list_body) = ChunkList::from_chunk_list(chunks.clone()).unwrap().gen_obj_id();
+        repo.store.put_object(&list_id, &list_body).await.unwrap();
+        let (file_id, file_body) = FileObject::new("ext-demo.pikg".to_string(), 36, list_id.to_string()).gen_obj_id();
+        repo.store.put_object(&file_id, &file_body).await.unwrap();
+        repo.client.store(&file_id.to_string()).await.expect("store package");
+        let (_, other) = put_content(&repo.store, "other.pikg", b"another package").await;
+
+        let granted = repo.service.grant("node1", "system:node-daemon", &file_id).await.expect("grant");
+        let mut expected = vec![file_id.to_string(), list_id.to_string()];
+        expected.extend(chunks.iter().map(|c| c.to_obj_id().to_string()));
+        assert_eq!(granted, expected);
+        let node = nfs_server::ndm::Principal::new("node1".into(), "system:node-daemon".into(), "system:node-daemon".into(), None);
+        let other_node = nfs_server::ndm::Principal::new("node2".into(), "system:node-daemon".into(), "system:node-daemon".into(), None);
+        for id in &expected {
+            assert!(nfs_server::ndm::holds(&repo.nfs, &node, id), "{id}");
+            assert!(!nfs_server::ndm::holds(&repo.nfs, &other_node, id), "{id}");
+        }
+        assert!(!nfs_server::ndm::holds(&repo.nfs, &node, &other.to_string()));
+
+        let raw = repo.service.grant("node1", "system:node-daemon", &other).await.expect("grant raw chunk content");
+        assert_eq!(raw, vec![other.to_string()]);
     }
 
     #[tokio::test]

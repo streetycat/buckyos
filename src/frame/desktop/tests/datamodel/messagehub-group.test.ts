@@ -1,7 +1,8 @@
-import { formatInviteLink, groupErrorText, parseGroupNotice, sortSessionParticipants, withinWindow } from '../../src/app/messagehub/groupModel.ts'
-import { displayedContent, foldMessageRelations, isHiddenRelationMessage, mentionsViewer, messageObjId, messageRelations, ownReactionId } from '../../src/app/messagehub/conversation/history/relations.ts'
-import { applyMention, collectMentions, matchMentionCandidates, mentionQueryAt } from '../../src/app/messagehub/conversation/input/mentions.ts'
-import type { MessageObject } from '../../src/app/messagehub/protocol/msgobj.ts'
+import { createGroupSchema, formatInviteLink, groupIdSchema, sortSessionParticipants, suggestGroupId } from '../../src/app/messagehub/groupModel.ts'
+import { groupErrorText, messageActionErrorText, parseGroupNotice, withinWindow } from '../../src/components/conversation/model/groupNotice'
+import { displayedContent, foldMessageRelations, isHiddenRelationMessage, mentionsViewer, messageObjId, messageRelations, ownReactionId } from '../../src/components/conversation/history/relations.ts'
+import { applyMention, collectMentions, matchMentionCandidates, mentionQueryAt } from '../../src/components/conversation/input/mentions.ts'
+import type { MessageObject } from '../../src/components/conversation/model/msgobj.ts'
 
 const GROUP = 'did:buckyos:group:team'
 const ME = 'did:user:me', BOB = 'did:user:bob', AGENT = 'did:agent:mine'
@@ -21,6 +22,9 @@ Deno.test('group notices carry the invitation state, the agent member, transfer 
   equal(parseGroupNotice(notice('invite', { invite_id: 'inv-3', role: 'owner', state: 'bogus' }))?.invitation?.state, undefined)
   equal(parseGroupNotice(notice('pending_approval', { member_did: BOB, invited_by: ME })), { groupDid: GROUP, action: 'pending_approval', memberDid: BOB, invitedBy: ME })
   equal(parseGroupNotice(notice('owner_transfer', { transfer_id: 'tr-1', expires_at_ms: now + 5 })), { groupDid: GROUP, action: 'owner_transfer', transferId: 'tr-1', expiresAt: now + 5 })
+  const fromGroup = notice('removed', {}, GROUP)
+  ;(fromGroup.content.machine!.data as Record<string, unknown>).by = BOB
+  equal(parseGroupNotice(fromGroup), { groupDid: GROUP, action: 'removed', by: BOB })
   equal(parseGroupNotice(notice('session_invite', { session_id: 'reading', title: 'Reading list' })), { groupDid: GROUP, action: 'session_invite', sessionId: 'reading', sessionTitle: 'Reading list' })
   equal(parseGroupNotice({ ...notice('invite', {}), content: { content: 'x' } }), null)
 })
@@ -30,6 +34,16 @@ Deno.test('group error texts know the post-proof reason codes and keep unknown o
   equal(groupErrorText(t, Error('revision-conflict:abc')), 'messagehub.groupError.revision-conflict')
   equal(groupErrorText(t, Error('member-proof-required')), 'messagehub.groupError.generic:{"reason":"member-proof-required"}')
   equal(groupErrorText(t, Error('agent_observer')), 'messagehub.reason.agent_observer')
+})
+
+Deno.test('a failed message action names the group service only in a group', () => {
+  for (const error of [Error('Failed to fetch'), Error('rejected: relation-target-not-found'), Error('not-found'), Error('permission_denied')]) {
+    equal(messageActionErrorText(t, error, false), 'messagehub.message.actionFailed')
+    equal(messageActionErrorText(t, error, true), groupErrorText(t, error))
+  }
+  // These say nothing about a group.
+  for (const [message, code] of [['rejected: post-not-allowed', 'post-not-allowed'], ['rejected: rate-limited', 'rate-limited'], ['rejected: session-archived', 'session-archived'], ['unavailable', 'unavailable']]) equal(messageActionErrorText(t, Error(message), false), `messagehub.groupError.${code}`)
+  equal(messageActionErrorText(t, Error('agent_observer'), false), 'messagehub.reason.agent_observer')
 })
 
 Deno.test('invite links are formatted from the group DID and token; edit windows', () => {
@@ -139,4 +153,25 @@ Deno.test('session participants list the owner first and pending guests last', (
     { did: 'admin', kind: 'group_member', role: 'admin', state: 'included' },
   ])
   equal(sorted.map(item => item.did), ['owner', 'admin', 'member', 'guest', 'g-invited'])
+})
+
+Deno.test('a group name suggests its short DID; a name without ASCII leaves it to the host', () => {
+  equal(suggestGroupId('reading-club'), 'reading-club')
+  equal(suggestGroupId('  Reading Club!  '), 'reading-club')
+  equal(suggestGroupId('Café  Society'), 'cafe-society')
+  equal(suggestGroupId('周末读书会'), '')
+  equal(suggestGroupId('周末 Book 会 2026'), 'book-2026')
+  equal(suggestGroupId('x'.repeat(70)).length, 63)
+  equal(suggestGroupId(`${'a'.repeat(62)}-b`), 'a'.repeat(62))
+  // The host's rule (`validate_zone_child_label`), checked before any request.
+  for (const id of ['books', 'a', 'reading-club', '2026', 'a'.repeat(63)]) equal(groupIdSchema.safeParse(id).success, true)
+  for (const id of ['', '-books', 'books-', 'Books', 'reading_club', 'café', 'a'.repeat(64)]) equal(groupIdSchema.safeParse(id).success, false)
+  equal(createGroupSchema.safeParse({ name: 'Weekend', members: [], groupId: 'books', joinPolicy: 'passphrase', passphrase: 'open sesame' }).success, true)
+  equal(createGroupSchema.safeParse({ name: 'Weekend', members: [], joinPolicy: 'open' }).success, false)
+})
+
+Deno.test('passphrase and short DID refusals read as their own text', () => {
+  for (const code of ['invalid-group-id', 'group-did-already-used', 'passphrase-required', 'passphrase-mismatch', 'passphrase-expired', 'passphrase-already-expired']) {
+    equal(groupErrorText(t, new Error(`rejected: NoPermission(${code})`)), `messagehub.groupError.${code}`)
+  }
 })

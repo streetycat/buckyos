@@ -2,10 +2,17 @@
  * "expand into pages") and what happens after. ImportPdfDialog.tsx shows it outside the canvas view; the canvas
  * being shown registers how an import ends (switch to the new canvas, fit it, notify). */
 
-import { Emitter } from '../../state/emitter'
+import { Emitter, perWorkspace } from '../../state/emitter'
 import type { ImportOutcome } from './drawioImport'
 
-export interface PdfImportSource { name: string; bytes: Uint8Array; /** The PDF is already an asset (a PDF file Block): no upload of the original. */ asset?: { object_id: string } | null }
+export interface PdfImportSource {
+  name: string
+  bytes: Uint8Array
+  /** The PDF is already an asset (a PDF file Block): no upload of the original. */
+  asset?: { object_id: string } | null
+  /** The PDF was made from this Office file by LibreOffice (Office 导入 §5.2): the file Block keeps it, not the PDF. */
+  original?: { object_id: string; file_name: string } | null
+}
 
 export interface PdfImportRequest {
   source: PdfImportSource
@@ -26,4 +33,4 @@ class RequestSink {
   open(request: PdfImportRequest | null) { this.request = request; this.emitter.emit() }
   get busy() { return this.request !== null }
 }
-export const pdfImports = new RequestSink()
+export const pdfImportsOf = perWorkspace(() => new RequestSink())

@@ -10,6 +10,11 @@ on:
         required: false
         type: boolean
         default: false
+      ext_tools:
+        description: Pin ext-core with the ext-tools-manifest artifact of this run
+        required: false
+        type: boolean
+        default: false
       paios_images:
         description: Pin paios images with the paios-images-manifest artifact of this run
         required: false
@@ -20,6 +25,7 @@ permissions:
   contents: read
 
 env:
+  BUCKYOS_MIN_APP_SDK: ${{ vars.BUCKYOS_MIN_APP_SDK }}
   DENO_VERSION: v2.9.2
 
 jobs:
@@ -33,7 +39,7 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v6
     - name: Setup pnpm
-      uses: pnpm/action-setup@v4
+      uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
       with:
         version: "10.13.1"
     - name: Setup Node.js
@@ -41,16 +47,16 @@ jobs:
       with:
         node-version: '24.x'
     - name: Setup Deno
-      uses: denoland/setup-deno@v2
+      uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2
       with:
         deno-version: ${{ env.DENO_VERSION }}
     - name: Setup Rust
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable on 2026-12-04
       with:
         toolchain: stable
         targets: ${{inputs.arch}}-pc-windows-msvc
     - name: Setup MSVC
-      uses: ilammy/msvc-dev-cmd@v1
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
     - uses: actions/setup-python@v6
       with:
         python-version: '3.11'
@@ -67,6 +73,8 @@ jobs:
         python -c "import sys, yaml; print('Python:', sys.executable); print('PyYAML:', yaml.__version__)"
     - name: Build BuckyOS
       working-directory: ./src
+      env:
+        BUCKYOS_EXT_TOOLS_SKIP: '1'
       run: python buckyos-build.py --app=buckyos --target=${{ inputs.arch }}-pc-windows-msvc
     - name: Install staged payload
       working-directory: ./src
@@ -101,6 +109,19 @@ jobs:
         if ($LASTEXITCODE -ne 0) {
           throw "paios_images.json validation failed with exit code $LASTEXITCODE"
         }
+    - name: Download ext_tools.json
+      if: ${{ inputs.ext_tools }}
+      uses: actions/download-artifact@v6
+      with:
+        name: ext-tools-manifest
+        path: ${{ runner.temp }}/ext-tools-manifest
+    - name: Pin ext-core
+      if: ${{ inputs.ext_tools }}
+      shell: pwsh
+      run: |
+        $dir = Join-Path $env:RUNNER_TEMP 'staged/buckyos/bin/ext-tools'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        Copy-Item (Join-Path $env:RUNNER_TEMP 'ext-tools-manifest/ext_tools.json') (Join-Path $dir 'ext_tools.json')
     - name: Get staged BuckyOS version
       id: version
       shell: pwsh
@@ -127,6 +148,7 @@ jobs:
         if ($LASTEXITCODE -ne 0) {
           throw "Installation descriptor generation failed with exit code $LASTEXITCODE"
         }
+        python ../.github/scripts/verify-staged-updater.py "$payloadRoot"
     - name: Archive staged payload
       shell: pwsh
       run: |

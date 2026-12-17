@@ -54,7 +54,9 @@ import type {
   AgentNameCheck,
   AgentPermissionMode,
   AgentProfile,
-  AgentRuntimeOffer,
+  AgentRuntimeChanges,
+  AgentRuntimeInfo,
+  ExecutorDevice,
   AgentSettings,
   AgentStatus,
   AgentTemplate,
@@ -62,7 +64,8 @@ import type {
   UserTunnelBinding,
   UserInviteRecord,
 } from './user_mgr.ts'
-import type { ExclusiveInvite, InviteResource } from './sso.ts'
+import type { AppAvailabilityPolicy } from './app_mgr.ts'
+import type { ExclusiveInvite, InviteResource, OAuthSource, SsoSettings } from './sso.ts'
 
 export const MOCK_CONTROL_PANEL_STORAGE_KEY = 'buckyos.mock.control-panel.v1'
 
@@ -115,7 +118,13 @@ interface MockAgent {
   installed: boolean
 }
 
+interface MockExecutorDevice extends ExecutorDevice {
+  owner_user_id: string
+  profiles: Record<string, { workdir_roots?: string[]; ops?: string[] }>
+}
+
 interface MockState {
+  intentHandlers?: Record<string, { app: string, path: string }>
   zone: string
   zone_owner: string
   account: MockAccount
@@ -123,7 +132,9 @@ interface MockState {
   user_names: string[]
   host_names: string[]
   templates: AgentTemplate[]
-  runtime_offers: AgentRuntimeOffer[]
+  /** The nodes open to the zone owner's Agents (`host` first). */
+  runtime_offers: AgentRuntimeInfo[]
+  executor_devices?: MockExecutorDevice[]
   /** A node of the zone runs Agent containers (default true). */
   container_available?: boolean
   /** `lite`: BuckyOS Desktop Lite, one Agent and no containers (default full). */
@@ -144,6 +155,12 @@ interface MockState {
   user_invites?: Record<string, UserInviteRecord>
   /** `apps.app_login.*`: the owner's switch per App instance (EXT-09 / EXT-11). */
   app_logins?: Record<string, { enabled: boolean; updated_by: string; updated_at: number }>
+  /** `apps.availability.*`: the owner's policy per App instance; unset is `owner_default`. */
+  app_availability?: Record<string, AppAvailabilityPolicy>
+  /** `user.did_binding.*`: DIDs of other Zones that sign in as an account. */
+  did_bindings?: { did: string; user_id: string; created_by: string; created_at: number }[]
+  /** `user.main_agent.set`: the explicit choice per user. */
+  main_agents?: Record<string, string>
 }
 
 type MockSession =
@@ -169,13 +186,15 @@ interface MockEntry {
 type MockInvite = ExclusiveInvite & { secret: string }
 
 interface MockSso {
-  settings: { self_register_enabled: boolean; did_login_enabled: boolean; jump_base_url?: string }
+  settings: SsoSettings
   entries: MockEntry[]
   accounts: Record<string, MockSsoAccount>
   invites: MockInvite[]
   /** Target Zones the signed-in account agreed to (canonical side). */
   consents: string[]
   did_logins?: Record<string, { did: string; redirect_url: string }>
+  /** `sso.oauth_source.accounts`: local accounts bound to each login source, by source ID. */
+  oauth_accounts?: Record<string, { user_id: string; show_name: string; email: string; state: string }[]>
 }
 
 const RESERVED_NAMES = new Set(['root', 'system', 'admin', 'guest', '_', 'www', 'sys', 'homestation'])
@@ -224,8 +243,8 @@ function defaultState(): MockState {
     templates: [jarvisTemplate],
     runtime_offers: [{
       runtime_id: 'host', kind: 'node', node_id: 'desktop', node_did: 'did:dev:desktop',
-      device_type: 'desktop', name: 'Alice’s computer', computer_max: 'control', os: 'windows',
-      workdir_roots: ['/home/alice'], closed: false, enabled: false, computer: 'none', baseline: 'standard',
+      device_type: 'desktop', executor_id: null, name: 'Alice’s computer', computer: 'control', os: 'windows',
+      workdir_roots: ['/home/alice'], read_only: false, expires_at_ms: null, run_as: true, closed: false,
     }],
     agents: [
       {
@@ -320,6 +339,23 @@ function requireAdmin(state: MockState) {
 
 function liveAgents(state: MockState) {
   return state.agents.filter((agent) => agent.install.state !== 'removed')
+}
+
+/** `user.main_agent.get`: the explicit choice while it counts, else the earliest read-and-write Agent. */
+function mainAgentOf(state: MockState, userId: string): { agent_id: string | null; did: string | null; explicit: boolean } {
+  const own = state.agents.filter((agent) => agent.owner_user_id === userId && agent.install.state !== 'failed' && agent.install.state !== 'removed')
+  const chosen = own.find((agent) => agent.agent_id === state.main_agents?.[userId])
+  if (chosen) return { agent_id: chosen.agent_id, did: chosen.agent_did, explicit: true }
+  const first = own
+    .filter((agent) => agent.permission_mode === 'read_write')
+    .sort((a, b) => a.install.created_at - b.install.created_at || a.agent_id.localeCompare(b.agent_id))[0]
+  return first ? { agent_id: first.agent_id, did: first.agent_did, explicit: false } : { agent_id: null, did: null, explicit: false }
+}
+
+function mainAgentUser(state: MockState, params: Record<string, unknown>) {
+  const userId = typeof params.user_id === 'string' && params.user_id.trim() ? params.user_id.trim() : state.account.user_id
+  if (userId !== state.account.user_id && !isAdmin(state.account)) throw new MockRpcError(`NoPermission: ${state.account.user_id} may not use the main Agent of ${userId}`)
+  return userId
 }
 
 function nameTaken(state: MockState, name: string): 'reserved' | 'user_exists' | 'agent_exists' | 'host_taken' | null {
@@ -439,6 +475,132 @@ function findAgent(state: MockState, agentId: string) {
   return agent
 }
 
+function effectiveDefaultRuntime(agent: MockAgent) {
+  const configured = agent.settings.configured_default_runtime_id
+  return configured && agent.settings.runtimes?.[configured]?.enabled ? configured : 'container'
+}
+
+/** The runtimes `owner` may assign: the nodes (zone owner only), then the devices the owner issued. */
+function runtimeOffers(state: MockState, owner: string): AgentRuntimeInfo[] {
+  const devices = (state.executor_devices ?? []).filter((device) => device.owner_user_id === owner).map((device): AgentRuntimeInfo => {
+    const profile = Object.values(device.profiles)[0] ?? {}
+    const ops = profile.ops ?? []
+    return {
+      runtime_id: `exec-${device.executor_id}`, kind: 'executor', node_id: '', node_did: '', device_type: '',
+      executor_id: device.executor_id, name: device.name,
+      computer: ops.includes('computer_act') ? 'control' : ops.includes('computer_observe') ? 'observe' : 'none',
+      workdir_roots: profile.workdir_roots ?? [],
+      read_only: !ops.some((op) => ['exec', 'write', 'edit'].includes(op)),
+      expires_at_ms: device.expires_at_ms, run_as: false,
+      closed: !device.enabled || (device.expires_at_ms !== null && device.expires_at_ms <= Date.now()),
+      os: '',
+    }
+  })
+  return [...(owner === state.zone_owner ? state.runtime_offers : []), ...devices]
+}
+
+function isRuntimeTarget(offer: AgentRuntimeInfo, target: NonNullable<AgentSettings['runtimes']>[string]['target']) {
+  return target.kind === 'executor' ? offer.executor_id === target.executor_id : !offer.executor_id && offer.node_id === target.node_id
+}
+
+/** The Agent of `owner`, other than `except`, that has the device switched on. */
+function deviceUser(state: MockState, owner: string, executorId: string, except?: MockAgent) {
+  return state.agents.find((agent) => agent !== except && agent.owner_user_id === owner
+    && Object.values(agent.settings.runtimes ?? {}).some((runtime) => runtime.enabled && runtime.target.kind === 'executor' && runtime.target.executor_id === executorId))
+}
+
+function applyRuntimeChanges(state: MockState, agent: MockAgent, changes: unknown, defaultRuntimeId: unknown) {
+  const runtimes = { ...(agent.settings.runtimes ?? {}) }
+  if (changes !== undefined && changes !== null) {
+    if (typeof changes !== 'object' || Array.isArray(changes)) throw new MockRpcError('invalid_runtimes: runtimes must be an object')
+    const offers = runtimeOffers(state, agent.owner_user_id)
+    for (const [id, change] of Object.entries(changes as AgentRuntimeChanges)) {
+      if (change === null) {
+        delete runtimes[id]
+        continue
+      }
+      if (typeof change !== 'object' || typeof change.enabled !== 'boolean' || Object.keys(change).some((key) => key !== 'enabled')) {
+        throw new MockRpcError(`invalid_runtimes: runtime \`${id}\` takes \`enabled\` only`)
+      }
+      const offer = offers.find((item) => (runtimes[id] ? isRuntimeTarget(item, runtimes[id].target) : item.runtime_id === id))
+      if (!offer || (offer.closed && change.enabled)) throw new MockRpcError(`runtime_not_offered: ${id} is not open to this owner`)
+      const user = change.enabled && offer.executor_id ? deviceUser(state, agent.owner_user_id, offer.executor_id, agent) : undefined
+      if (user) throw new MockRpcError(`runtime_in_use: device ${offer.name} is in use by Agent ${user.agent_id}`)
+      runtimes[id] = {
+        enabled: change.enabled,
+        target: offer.executor_id
+          ? { kind: 'executor', executor_id: offer.executor_id }
+          : { kind: 'node', node_id: offer.node_id ?? '', node_did: offer.node_did ?? '' },
+      }
+    }
+  }
+  agent.settings.runtimes = runtimes
+  if (defaultRuntimeId !== undefined) {
+    const id = defaultRuntimeId === null || defaultRuntimeId === 'container' ? null : String(defaultRuntimeId)
+    if (id && !runtimes[id]) throw new MockRpcError(`invalid_runtimes: default runtime \`${id}\` is not assigned to this Agent`)
+    agent.settings.configured_default_runtime_id = id
+  }
+  agent.settings.default_runtime_id = effectiveDefaultRuntime(agent)
+}
+
+function unassignDevice(state: MockState, executorId: string): string[] {
+  const changed: string[] = []
+  for (const agent of state.agents) {
+    const ids = Object.entries(agent.settings.runtimes ?? {})
+      .filter(([, runtime]) => runtime.target.kind === 'executor' && runtime.target.executor_id === executorId)
+      .map(([id]) => id)
+    if (ids.length === 0) continue
+    applyRuntimeChanges(state, agent, Object.fromEntries(ids.map((id) => [id, null])), undefined)
+    if (agent.settings.configured_default_runtime_id && ids.includes(agent.settings.configured_default_runtime_id)) {
+      applyRuntimeChanges(state, agent, undefined, null)
+    }
+    changed.push(agent.agent_id)
+  }
+  return changed
+}
+
+function handleExecutorDevice(state: MockState, method: string, params: Record<string, unknown>): unknown {
+  requireAdmin(state)
+  const owner = state.account.user_id
+  const devices = state.executor_devices ?? (state.executor_devices = [])
+  if (method === 'executor.device.list') {
+    return { devices: devices.filter((device) => device.owner_user_id === owner).map((device) => ({ device, online: null })) }
+  }
+  const issued = (device: MockExecutorDevice) => {
+    const access_url = `wss://${state.zone}.web3.buckyos.ai/kapi/control-panel/executor/manage?executor_id=${device.executor_id}#mock-credential-for-desktop-preview-only`
+    return {
+      device,
+      access_url,
+      start_command: `printf '%s\\n' '${access_url}' | ./buckyos_agent_daemon run --url-stdin`,
+      windows_start_command: `'${access_url}' | .\\buckyos_agent_daemon.exe run --url-stdin`,
+    }
+  }
+  if (method === 'executor.device.create') {
+    const profiles = Object.fromEntries(Object.entries((params.profiles ?? {}) as MockExecutorDevice['profiles']).map(([id, profile]) => [id, {
+      workdir_roots: profile.workdir_roots, ops: profile.ops,
+    }]))
+    if (Object.keys(profiles).length === 0) throw new MockRpcError('profiles are required')
+    const device: MockExecutorDevice = {
+      executor_id: crypto.randomUUID(), name: stringParam(params, 'name'), owner_user_id: owner, enabled: true,
+      expires_at_ms: typeof params.expires_at_ms === 'number' ? params.expires_at_ms : null, profiles,
+    }
+    devices.push(device)
+    return issued(device)
+  }
+  const id = stringParam(params, 'executor_id')
+  const device = devices.find((item) => item.executor_id === id && item.owner_user_id === owner)
+  if (!device) throw new MockRpcError(`device '${id}' not found`)
+  if (method === 'executor.device.issue') {
+    device.enabled = true
+    device.expires_at_ms = typeof params.expires_at_ms === 'number' ? params.expires_at_ms : null
+    return issued(device)
+  }
+  const unassigned = unassignDevice(state, id)
+  if (method === 'executor.device.delete') state.executor_devices = devices.filter((item) => item !== device)
+  else device.enabled = false
+  return { unassigned }
+}
+
 function displayName(agent: MockAgent) {
   return agent.profile.display_name?.trim() || agent.name
 }
@@ -454,9 +616,15 @@ function toEntry(state: MockState, agent: MockAgent): AgentEntry {
     name: agent.name,
     display_name: displayName(agent),
     profile: { ...agent.profile },
-    settings: { ...agent.settings, msg_tunnels: agent.settings.msg_tunnels.map((tunnel) => ({ ...tunnel })) },
+    settings: {
+      ...agent.settings,
+      msg_tunnels: agent.settings.msg_tunnels.map((tunnel) => ({ ...tunnel })),
+      runtimes: agent.settings.runtimes ?? {},
+      default_runtime_id: effectiveDefaultRuntime(agent),
+      configured_default_runtime_id: agent.settings.configured_default_runtime_id ?? null,
+    },
     install: { ...agent.install },
-    template: { ...agent.template },
+    template: templateBinding(state, agent),
     runtime: agent.installed
       ? {
         app_instance_id: `${agent.agent_id}@${agent.owner_user_id}`,
@@ -466,6 +634,67 @@ function toEntry(state: MockState, agent: MockAgent): AgentEntry {
       }
       : null,
   }
+}
+
+function templateBinding(state: MockState, agent: MockAgent) {
+  const latest = state.templates.find((template) => template.template_id === agent.template.template_id)
+  return {
+    ...agent.template,
+    latest_version: latest?.version ?? null,
+    update_available: !!latest && latest.version !== agent.template.version,
+  }
+}
+
+/** `agent.list_templates`: each template with the caller's Agents built from it (U7). */
+function templatesWithUsers(state: MockState) {
+  return state.templates.map((template) => {
+    const used_by = liveAgents(state)
+      .filter((agent) => agent.owner_user_id === state.account.user_id && agent.template.template_id === template.template_id)
+      .map((agent) => ({
+        agent_id: agent.agent_id,
+        display_name: displayName(agent),
+        version: agent.template.version,
+        follows_template: agent.settings.template_auto_update,
+        update_available: agent.template.version !== template.version,
+      }))
+    return { ...template, used_by, deletable: template.source === 'installed' && used_by.length === 0 }
+  })
+}
+
+/** `agent.template.update_plan`: a fixed summary of what the move changes (XA6). */
+function templateUpdatePlan(state: MockState, params: Record<string, unknown>) {
+  const agent = findAgent(state, stringParam(params, 'agent_id'))
+  const templateId = typeof params.template_id === 'string' && params.template_id ? params.template_id : agent.template.template_id
+  const template = state.templates.find((item) => item.template_id === templateId)
+  if (!template) throw new MockRpcError(`template_not_found: ${templateId}`)
+  const satisfied = template.template_id === agent.template.template_id && template.version === agent.template.version
+  return {
+    agent_id: agent.agent_id,
+    from: { template_id: agent.template.template_id, version: agent.template.version, app_doc_object_id: `appdoc:${agent.template.version}` },
+    to: { template_id: template.template_id, source: template.source, version: template.version, app_doc_object_id: `appdoc:${template.version}` },
+    satisfied,
+    changes: satisfied
+      ? { available: false, reason: 'satisfied' }
+      : {
+        available: true,
+        added: [{ path: 'cmd_skills/release_notes/SKILL.md' }],
+        updated: [{ path: 'behaviors/chat_route.toml' }, { path: 'agent.toml', kept_keys: ['runtime.language'] }],
+        kept: [{ path: 'role.md', reason: 'modified' }],
+        removed: [{ path: 'cmd_skills/legacy/SKILL.md' }],
+        unchanged: 120,
+      },
+    plan_digest: `agenttplupdate:${agent.agent_id}:${agent.template.version}:${template.template_id}:${template.version}`,
+  }
+}
+
+/** `user.did_binding.add` / `user.create { bound_did }`: a DID of another Zone, a bare host meaning `did:web:<host>`. */
+function bindableDid(state: MockState, raw: string): string {
+  const text = raw.trim()
+  const did = text.startsWith('did:') ? text : `did:web:${text.toLowerCase()}`
+  if (!/^did:[a-z0-9]+:[A-Za-z0-9.%:_-]+$/.test(did) || did.includes('*')) throw new MockRpcError(`ParseRequestError: \`${raw}\` is not a DID`)
+  if (did.endsWith(`:${state.zone}`) || did === state.account.did) throw new MockRpcError('ParseRequestError: the DID belongs to this Zone')
+  if ((state.did_bindings ?? []).some((binding) => binding.did === did)) throw new MockRpcError(`NoPermission: ${did} is already bound to an account`)
+  return did
 }
 
 function zoneUser(state: MockState, userId: string): MockZoneUser {
@@ -544,7 +773,7 @@ function userList(state: MockState, includeDeleted = false) {
         can_edit_contacts: effective.allow_contact_edit && (user.state ?? 'active') === 'active',
       }
     })
-  return { total: users.length, users }
+  return { total: users.length, users, zone_owner: state.zone_owner }
 }
 
 function optionParam(params: Record<string, unknown>, key: string): boolean | null | undefined {
@@ -701,6 +930,9 @@ function createAgent(state: MockState, params: Record<string, unknown>) {
     return { agent_id: existing.agent_id, agent_did: existing.agent_did, status: { ...existing.install } }
   }
   if (request.allow_other_users) throw new MockRpcError('sharing_unsupported: sharing an Agent with other users is not available yet')
+  if (permissionMode === 'read_only' && mainAgentOf(state, state.account.user_id).agent_id === null) {
+    throw new MockRpcError('main_agent_read_only: the first Agent becomes the main Agent and must read and write')
+  }
   const check = checkName(state, String(request.name ?? ''))
   if (!check.available) {
     if (check.reason === 'invalid') throw new MockRpcError(`invalid_name: ${check.message ?? ''}`)
@@ -734,7 +966,7 @@ function createAgent(state: MockState, params: Record<string, unknown>) {
     },
     settings: {
       ...defaultSettings(),
-      allow_group: Boolean(request.allow_group),
+      allow_group: request.allow_group !== false,
       homestation: request.homestation !== false,
       auto_share_results: request.auto_share_results !== false,
       role_supplement: request.role_supplement ?? '',
@@ -759,20 +991,12 @@ function createAgent(state: MockState, params: Record<string, unknown>) {
     step_started_at: now,
     installed: false,
   }
-  const host = state.account.user_id === state.zone_owner
-    ? state.runtime_offers.find((offer) => offer.runtime_id === 'host' && !offer.closed)
-    : undefined
-  const choice = request.runtimes?.host
-  const enableHost = host && choice !== null && choice?.enabled !== false
-  if (choice?.enabled && !host) throw new MockRpcError('runtime_not_offered: host is not open to this owner')
-  agent.settings.runtimes = enableHost ? {
-    host: {
-      enabled: true,
-      computer: choice?.computer ?? host.computer_max,
-      target: { kind: 'node', node_id: host.node_id!, node_did: host.node_did! },
-    },
-  } : {}
-  agent.settings.default_runtime_id = request.default_runtime_id ?? (enableHost ? 'host' : 'container')
+  const requested = request.runtimes ?? {}
+  const offers = runtimeOffers(state, state.account.user_id)
+  const host = offers.find((offer) => offer.runtime_id === 'host' && !offer.closed)
+  const changes: AgentRuntimeChanges = Object.fromEntries(Object.entries(requested).filter(([, change]) => change !== null))
+  if (host && !('host' in requested) && (host.os !== 'linux' || state.container_available === false)) changes.host = { enabled: true }
+  applyRuntimeChanges(state, agent, changes, request.default_runtime_id ?? (changes.host?.enabled ? 'host' : null))
   if (agent.settings.default_runtime_id === 'container' && state.container_available === false) {
     throw new MockRpcError('container_unavailable: no node of this zone runs Agent containers')
   }
@@ -1100,17 +1324,83 @@ function handleAppLogin(state: MockState, method: string, params: Record<string,
   }
 }
 
+/**
+ * `apps.availability.get/set`: the App's owner (the part of the AppInstanceId after `@`) reads and writes the policy,
+ * an admin reads it; the rules are checked as control-panel checks them (buckyos-api `validate_availability_rules`).
+ */
+function handleAppAvailability(state: MockState, method: string, params: Record<string, unknown>): unknown {
+  requireSignedIn(state, method)
+  const appInstanceId = stringParam(params, 'app_instance_id')
+  const owner = appInstanceId.slice(appInstanceId.lastIndexOf('@') + 1)
+  state.app_availability ??= {}
+  const current: AppAvailabilityPolicy = state.app_availability[appInstanceId]
+    ?? { schema_version: 1, app_instance_id: appInstanceId as AppAvailabilityPolicy['app_instance_id'], default_effect: 'deny', group_rules: [], user_rules: [], revision: 0, updated_by: '', updated_at: 0 }
+  switch (method) {
+    case 'apps.availability.get':
+      if (owner !== state.account.user_id && state.account.user_type !== 'admin') throw new MockRpcError('only the app owner or an admin can inspect the policy')
+      return current
+    case 'apps.availability.set': {
+      if (owner !== state.account.user_id) throw new MockRpcError('only the app owner can modify availability')
+      const groupRules = Array.isArray(params.group_rules) ? params.group_rules as AppAvailabilityPolicy['group_rules'] : []
+      const userRules = Array.isArray(params.user_rules) ? params.user_rules as AppAvailabilityPolicy['user_rules'] : []
+      const groups = new Set<string>()
+      for (const rule of groupRules) {
+        const known = ['admins', 'users', 'limited', 'guest'].includes(rule.group_id)
+          || state.user_groups.some((group) => `group:${group.group_id}` === rule.group_id)
+        if (!known || groups.has(rule.group_id)) throw new MockRpcError(`invalid or duplicate availability group \`${rule.group_id}\``)
+        groups.add(rule.group_id)
+      }
+      const users = new Set<string>()
+      for (const rule of userRules) {
+        if (!state.zone_users[rule.user_id] || users.has(rule.user_id)) throw new MockRpcError(`invalid or duplicate availability user \`${rule.user_id}\``)
+        users.add(rule.user_id)
+      }
+      if (params.expected_revision !== current.revision) throw new MockRpcError(`availability revision conflict: expected ${String(params.expected_revision)}, current ${current.revision}`)
+      const next: AppAvailabilityPolicy = { ...current, group_rules: groupRules, user_rules: userRules, revision: current.revision + 1, updated_by: state.account.user_id, updated_at: nowSecs() }
+      state.app_availability[appInstanceId] = next
+      return next
+    }
+    default:
+      throw new MockRpcError(`Unknown method: ${method}`)
+  }
+}
+
+/** The one resource invitation the mock serves: Alice invites did:bns:bob to edit a Workspace. */
+const MOCK_SHARE_ID = 'inv-MockDirectedShareForBob000000000'
+
+function mockShare(state: MockState, inviteId: string, method: string) {
+  if (inviteId !== MOCK_SHARE_ID) deny('entry_unavailable', method)
+  return {
+    invite_id: MOCK_SHARE_ID,
+    issuer: `did:bns:${state.zone}`,
+    target: { kind: 'system' as const, service_id: 'aiworkspace' },
+    target_url: `https://aiws-ws1.${zoneHostOf(state)}/`,
+    resource_id: 'ws1',
+    sharer: 'Alice',
+    title: 'Team notes',
+    operations: ['read', 'update'],
+    audience: { kind: 'directed' as const, did: 'did:bns:bob' },
+    methods: { guest: false, password: true, self_register: false, did_login: true, oauth: false },
+    unavailable_reason: null,
+  }
+}
+
 function handleSso(state: MockState, method: string, params: Record<string, unknown>): unknown {
   const sso = ssoOf(state)
   const now = nowSecs()
   switch (method) {
+    case 'invoke.resolve':
+      requireSignedIn(state, method)
+      return state.intentHandlers?.[stringParam(params, 'action')] ?? {}
     case 'auth.describe_target':
       return { target: { kind: 'system', service_id: 'control-panel' }, display_name: 'Desktop' }
     case 'auth.sso_config':
       return {
+        oauth_sources: (sso.settings.oauth_sources ?? []).filter((source) => source.enabled).map(({ id, display_name }) => ({ id, display_name })),
         self_register_enabled: sso.settings.self_register_enabled,
         did_login_enabled: sso.settings.did_login_enabled,
         jump_base_url: sso.settings.jump_base_url || DEFAULT_JUMP_BASE_URL,
+        zone_origin: `https://${zoneHostOf(state)}`,
       }
     case 'auth.current_identity':
       requireSignedIn(state, method)
@@ -1204,6 +1494,7 @@ function handleSso(state: MockState, method: string, params: Record<string, unkn
       const redirectUrl = stringParam(params, 'redirect_url')
       if (!sso.settings.did_login_enabled) return { status: 'denied', denial: denialFor('zone_method_disabled', undefined, method) }
       if (!did.startsWith('did:')) throw new MockRpcError('invalid did')
+      if (new URL(redirectUrl).origin !== window.location.origin) throw new MockRpcError('DID login returns to a page on the Zone root')
       if (did.includes('offline')) return { status: 'canonical_unavailable' }
       const canonicalHost = `${did.split(':').pop()}.web3.buckyos.ai`
       const url = new URL(`https://${canonicalHost}/sso/federate`)
@@ -1216,14 +1507,33 @@ function handleSso(state: MockState, method: string, params: Record<string, unkn
       url.searchParams.set('state', flowState)
       url.searchParams.set('nonce', 'mock-nonce')
       url.searchParams.set('code_challenge', 'mock-challenge')
+      url.searchParams.set('app_context','mock-system-context')
       return { status: 'redirect', url: url.toString() }
+    }
+    case 'auth.share.describe':
+    case 'auth.share.identity': {
+      const share = mockShare(state, stringParam(params, 'invite_id'), method)
+      if (method === 'auth.share.describe') return share
+      const session = sessionOf(state)
+      if (session.kind === 'external') deny('session_kind_not_allowed', method)
+      const held = session.kind === 'account' ? state.account.did : null
+      const recipient = share.audience.kind === 'directed' ? share.audience.did : null
+      return {
+        session: held, native: null, oauth: null, required_source: null,
+        mismatches: held && recipient && held !== recipient ? ['session'] : [],
+      }
+    }
+    case 'auth.federation.consents':
+    case 'auth.federation.forget': {
+      if (method === 'auth.federation.forget') sso.consents = sso.consents.filter(id => id !== params.id)
+      return {consents: sso.consents.map(id => ({ id, client_zone: id, target: 'system:control-panel' }))}
     }
     case 'auth.federation.describe': {
       const { clientZone, clientHost } = federationChecks(state, method, params)
       return {
         status: 'consent',
         client_zone: clientZone,
-        client_host: clientHost,
+        client_host: clientHost, app_host: clientHost,
         profile: { show_name: state.account.user_name, avatar: state.account.profile?.avatar ?? null },
         already_granted: sso.consents.includes(clientZone),
       }
@@ -1247,18 +1557,36 @@ function handleSso(state: MockState, method: string, params: Record<string, unkn
       requireSsoAdmin(state, method)
       return { ...sso.settings }
     case 'sso.settings.set': {
+      // Fields left out keep their value, as on the real service.
       requireSsoAdmin(state, method)
-      if (typeof params.self_register_enabled !== 'boolean' || typeof params.did_login_enabled !== 'boolean') {
-        throw new MockRpcError('self_register_enabled and did_login_enabled must be booleans')
+      for (const key of ['self_register_enabled', 'did_login_enabled'] as const) {
+        if (params[key] !== undefined && typeof params[key] !== 'boolean') throw new MockRpcError(`${key} must be a boolean`)
       }
-      const jump = typeof params.jump_base_url === 'string' ? params.jump_base_url.trim() : ''
-      if (jump && !/^https:\/\/[^/?#]+\/?$/.test(jump)) throw new MockRpcError('jump_base_url must be an https origin')
-      sso.settings = {
-        self_register_enabled: params.self_register_enabled,
-        did_login_enabled: params.did_login_enabled,
-        ...(jump ? { jump_base_url: jump } : {}),
+      const next: SsoSettings = { ...sso.settings }
+      if (typeof params.self_register_enabled === 'boolean') next.self_register_enabled = params.self_register_enabled
+      if (typeof params.did_login_enabled === 'boolean') next.did_login_enabled = params.did_login_enabled
+      if (params.jump_base_url !== undefined) {
+        const jump = typeof params.jump_base_url === 'string' ? params.jump_base_url.trim() : ''
+        if (jump && !/^https:\/\/[^/?#]+\/?$/.test(jump)) throw new MockRpcError('jump_base_url must be an https origin')
+        if (jump) next.jump_base_url = jump
+        else delete next.jump_base_url
       }
-      return { ...sso.settings }
+      if (Array.isArray(params.oauth_sources)) {
+        const sources = params.oauth_sources as OAuthSource[]
+        const ids = new Set(sources.map((source) => source.id))
+        if (ids.size !== sources.length || sources.some((source) => !source.id || !source.display_name?.trim() || !source.client_id?.trim())) {
+          throw new MockRpcError('invalid or duplicate OAuth source ID, display name, client ID or secret reference')
+        }
+        next.oauth_sources = sources
+      }
+      sso.settings = next
+      return { oauth_sources: [], ...sso.settings }
+    }
+    case 'sso.oauth_source.accounts': {
+      requireSsoAdmin(state, method)
+      const id = String(params.source_id ?? '')
+      if (!sso.settings.oauth_sources?.some((source) => source.id === id)) throw new MockRpcError(`unknown login source \`${id}\``)
+      return { accounts: sso.oauth_accounts?.[id] ?? [] }
     }
     case 'user.exclusive_invite.create': {
       requireSsoAdmin(state, method)
@@ -1342,6 +1670,30 @@ function handleSso(state: MockState, method: string, params: Record<string, unkn
 
 function handle(state: MockState, method: string, params: Record<string, unknown>): unknown {
   switch (method) {
+    case 'user.invite.directory': {
+      requireAdmin(state)
+      const rows = Object.values(state.user_invites ?? {}).map(invite => ({
+        did:invite.target_did, email:invite.oauth_email, user_id:invite.target_user_id,
+        account_state:invite.state === 'pending' ? 'pending' : 'active',
+        sources:[{invite_id:invite.invite_id, target:'system:control-panel', issuer:invite.created_by, title:'Zone login',state:invite.state}],
+      }))
+      return {users:rows}
+    }
+    case 'user.invite.create': {
+      requireAdmin(state)
+      const userId = stringParam(params, 'user_id')
+      const targetDid = stringParam(params, 'target_did')
+      if (!userId || !targetDid) throw new MockRpcError('A user and target DID are required')
+      if (state.zone_users[userId]) throw new MockRpcError('Account already exists')
+      const id = crypto.randomUUID()
+      const invite: UserInviteRecord = {invite_id:id, target_user_id:userId, target_did:targetDid, created_at:nowSecs(),
+        created_by:state.account.user_id, state:'pending', default_user_type: stringParam(params,'user_type') || 'user',
+        groups: Array.isArray(params.groups) ? params.groups.map(String) : [],
+        expires_at: nowSecs() + Number(params.ttl_secs || 604800)}
+      ;(state.user_invites ??= {})[id] = invite
+      state.zone_users[userId] = {user_type:invite.default_user_type, state:'pending'}
+      return {ok:true,invite,invite_url:new URL(`/users/invite/${id}`,location.origin).href}
+    }
     case 'user.invite.get':
     case 'user.invite.accept': {
       const invite = state.user_invites?.[stringParam(params, 'invite_id')]
@@ -1352,14 +1704,11 @@ function handle(state: MockState, method: string, params: Record<string, unknown
       }
       const identity = identityOf(state)
       if (identity.kind === 'anonymous' || identity.auth_method !== 'did_federation') deny('session_kind_not_allowed', method)
-      const document = typeof params.owner_config === 'string' ? JSON.parse(params.owner_config) : params.owner_config
-      if (!document || typeof document !== 'object' || Array.isArray(document)) throw new MockRpcError('Invalid owner_config')
-      const owner = document as Record<string, unknown>
-      if (owner.id !== identity.did || (invite.target_did && invite.target_did !== identity.did)) {
+      if (invite.target_did !== identity.did) {
         deny('session_ceiling_exceeded', method)
       }
       if (expired || invite.state !== 'pending') throw new MockRpcError('Invitation is no longer pending')
-      const userId = invite.target_user_id || String(owner.name || '').trim().toLowerCase()
+      const userId = invite.target_user_id
       if (!userId) throw new MockRpcError('Account name is required')
       invite.state = 'accepted'
       invite.accepted_at = nowSecs()
@@ -1372,7 +1721,30 @@ function handle(state: MockState, method: string, params: Record<string, unknown
       requireCreator(state)
       return checkName(state, stringParam(params, 'name'))
     case 'agent.list_templates':
-      return { templates: state.templates.map((template) => ({ ...template })) }
+      return { templates: templatesWithUsers(state) }
+    case 'agent.template.delete': {
+      requireAdmin(state)
+      const templateId = stringParam(params, 'template_id')
+      const template = templatesWithUsers(state).find((item) => item.template_id === templateId)
+      if (!template) throw new MockRpcError(`template_not_found: ${templateId}`)
+      if (template.source === 'bundled') throw new MockRpcError('template_bundled: a built-in template cannot be deleted')
+      if (template.used_by.length > 0) {
+        throw new MockRpcError(`template_in_use: ${templateId} is used by ${template.used_by.map((user) => user.agent_id).join(', ')}`)
+      }
+      state.templates = state.templates.filter((item) => item.template_id !== templateId)
+      return { ok: true, template_id: templateId, owner_user_id: state.account.user_id, version: template.version }
+    }
+    case 'agent.template.update_plan':
+      return templateUpdatePlan(state, params)
+    case 'agent.template.update': {
+      const plan = templateUpdatePlan(state, params)
+      if (plan.plan_digest !== params.plan_digest) throw new MockRpcError('plan_changed: the template or the Agent changed since the summary was made; look at it again')
+      const agent = findAgent(state, plan.agent_id)
+      if (!plan.satisfied) {
+        agent.template = { ...agent.template, template_id: plan.to.template_id, source: plan.to.source, version: plan.to.version, loaded_version: plan.to.version }
+      }
+      return { action: plan.satisfied ? 'satisfied' : 'template_updated', agent_id: agent.agent_id, template_id: plan.to.template_id, version: plan.to.version, runtime_task_id: null }
+    }
     case 'system.product.get': {
       const lite = state.edition === 'lite'
       const holder = lite ? agentSlotHolder(state) : undefined
@@ -1395,23 +1767,79 @@ function handle(state: MockState, method: string, params: Record<string, unknown
       const agent = typeof params.agent_id === 'string' ? findAgent(state, params.agent_id) : null
       const owner = agent?.owner_user_id ?? state.account.user_id
       const containerAvailable = state.container_available !== false
-      const host = owner === state.zone_owner ? state.runtime_offers.find((offer) => offer.runtime_id === 'host') : undefined
-      const defaultTarget = agent?.settings.runtimes?.[agent.settings.default_runtime_id ?? '']?.target
+      const offers = runtimeOffers(state, owner)
+      const host = offers.find((offer) => offer.runtime_id === 'host')
+      const settings = agent?.settings.runtimes ?? {}
+      const defaultTarget = agent ? settings[effectiveDefaultRuntime(agent)]?.target : undefined
       return {
         container_available: containerAvailable,
         host_by_default: Boolean(host && !host.closed && (host.os !== 'linux' || !containerAvailable)),
-        agent_service: owner === state.zone_owner && defaultTarget?.kind === 'node'
-          ? { mode: 'native', node_id: defaultTarget.node_id }
-          : { mode: 'container' },
-        runtimes: owner === state.zone_owner ? state.runtime_offers.map((offer) => ({
-          ...offer,
-          enabled: agent?.settings.runtimes?.[offer.runtime_id]?.enabled ?? false,
-          computer: agent?.settings.runtimes?.[offer.runtime_id]?.computer ?? 'none',
-        })) : [],
-        default_runtime_id: agent?.settings.default_runtime_id ?? null,
+        ...(agent ? {
+          agent_service: defaultTarget?.kind === 'node' && offers.some((offer) => !offer.closed && isRuntimeTarget(offer, defaultTarget))
+            ? { mode: 'native', node_id: defaultTarget.node_id }
+            : { mode: 'container' },
+        } : {}),
+        runtimes: [
+          ...offers.map((offer) => {
+            const chosen = Object.entries(settings).find(([, runtime]) => isRuntimeTarget(offer, runtime.target))
+            return {
+              ...offer,
+              runtime_id: chosen?.[0] ?? offer.runtime_id,
+              assigned: Boolean(chosen),
+              enabled: chosen?.[1].enabled ?? false,
+              in_use_by: offer.executor_id ? deviceUser(state, owner, offer.executor_id, agent ?? undefined)?.agent_id ?? null : null,
+            }
+          }),
+          ...Object.entries(settings).filter(([, runtime]) => !offers.some((offer) => isRuntimeTarget(offer, runtime.target))).map(([id, runtime]) => ({
+            runtime_id: id, ...runtime.target, closed: true, withdrawn: true, assigned: true, enabled: runtime.enabled,
+            computer: 'none', in_use_by: null,
+          })),
+        ],
+        default_runtime_id: agent ? effectiveDefaultRuntime(agent) : null,
+        configured_default_runtime_id: agent?.settings.configured_default_runtime_id ?? null,
         container: 'container',
       }
     }
+    case 'agent.runtime_catalog': {
+      const owner = state.account.user_id
+      const offers = runtimeOffers(state, owner)
+      const host = offers.find((offer) => offer.runtime_id === 'host')
+      const containerAvailable = state.container_available !== false
+      return {
+        runtimes: offers.map((offer) => ({
+          ...offer,
+          online: offer.executor_id ? false : null,
+          assigned_to: state.agents.filter((agent) => agent.owner_user_id === owner).flatMap((agent) =>
+            Object.entries(agent.settings.runtimes ?? {}).filter(([, runtime]) => isRuntimeTarget(offer, runtime.target)).map(([id, runtime]) => ({
+              agent_id: agent.agent_id, runtime_id: id, enabled: runtime.enabled, default: agent.settings.configured_default_runtime_id === id,
+            }))),
+        })),
+        container: 'container',
+        container_available: containerAvailable,
+        host_by_default: Boolean(host && !host.closed && (host.os !== 'linux' || !containerAvailable)),
+      }
+    }
+    case 'node.owner_agents_set': {
+      requireAdmin(state)
+      if (state.account.user_id !== state.zone_owner) throw new MockRpcError('only the zone owner changes what a node allows Agents')
+      const nodeId = stringParam(params, 'node_id')
+      const node = state.runtime_offers.find((offer) => offer.node_id === nodeId)
+      if (!node) throw new MockRpcError('no_policy: this node is not open to Agents: no account for them was chosen when it was activated')
+      if (Array.isArray(params.workdir_roots)) {
+        const roots = params.workdir_roots.map(String)
+        if (roots.some((root) => !/^(\/|[A-Za-z]:[\\/])/.test(root))) throw new MockRpcError('invalid_policy: workdir_roots must be absolute paths')
+        node.workdir_roots = roots
+      }
+      if (typeof params.enabled === 'boolean') node.closed = !params.enabled
+      if (params.computer === 'none' || params.computer === 'observe' || params.computer === 'control') node.computer = params.computer
+      return { runtime: { ...node } }
+    }
+    case 'executor.device.list':
+    case 'executor.device.create':
+    case 'executor.device.issue':
+    case 'executor.device.revoke':
+    case 'executor.device.delete':
+      return handleExecutorDevice(state, method, params)
     case 'agent.create': {
       // BuckyOS Desktop Lite runs one Agent: the run slot is taken until it is deleted.
       const holder = state.edition === 'lite' ? agentSlotHolder(state) : undefined
@@ -1435,7 +1863,36 @@ function handle(state: MockState, method: string, params: Record<string, unknown
       if (typeof params.allow_group === 'boolean') agent.settings.allow_group = params.allow_group
       if (typeof params.homestation === 'boolean') agent.settings.homestation = params.homestation
       if (typeof params.auto_share_results === 'boolean') agent.settings.auto_share_results = params.auto_share_results
+      if (typeof params.template_auto_update === 'boolean') agent.settings.template_auto_update = params.template_auto_update
+      if (typeof params.role_supplement === 'string') agent.settings.role_supplement = params.role_supplement.trim()
+      if (params.permission_mode === 'read_write' || params.permission_mode === 'read_only') {
+        if (params.permission_mode === 'read_only' && mainAgentOf(state, agent.owner_user_id).agent_id === agent.agent_id) {
+          throw new MockRpcError('main_agent_read_only: make another Agent the main Agent before making this one read-only')
+        }
+        if (params.permission_mode !== agent.permission_mode && !agent.settings.template_auto_update && templateBinding(state, agent).update_available) {
+          throw new MockRpcError('template_update_required: changing the permission mode rebuilds the Agent from its template; update the template first')
+        }
+        agent.permission_mode = params.permission_mode
+      }
+      if ('runtimes' in params || 'default_runtime_id' in params) applyRuntimeChanges(state, agent, params.runtimes, params.default_runtime_id)
       return toEntry(state, agent)
+    }
+    case 'user.main_agent.get':
+      return mainAgentOf(state, mainAgentUser(state, params))
+    case 'user.main_agent.set': {
+      const userId = mainAgentUser(state, params)
+      const others = { ...state.main_agents }
+      delete others[userId]
+      if (params.agent_id === null) {
+        state.main_agents = others
+        return mainAgentOf(state, userId)
+      }
+      const agentId = stringParam(params, 'agent_id')
+      const agent = state.agents.find((item) => item.agent_id === agentId && item.owner_user_id === userId && item.install.state !== 'failed' && item.install.state !== 'removed')
+      if (!agent) throw new MockRpcError(`agent_not_found: ${agentId} is not an Agent of ${userId}`)
+      if (agent.permission_mode === 'read_only') throw new MockRpcError(`main_agent_read_only: ${agentId} is read-only; a main Agent must read and write`)
+      state.main_agents = { ...others, [userId]: agentId }
+      return mainAgentOf(state, userId)
     }
     case 'agent.profile.get':
       return { profile: { ...findAgent(state, stringParam(params, 'agent_id')).profile } }
@@ -1449,6 +1906,9 @@ function handle(state: MockState, method: string, params: Record<string, unknown
     }
     case 'agent.delete': {
       const agent = findAgent(state, stringParam(params, 'agent_id'))
+      if (mainAgentOf(state, agent.owner_user_id).agent_id === agent.agent_id) {
+        throw new MockRpcError('main_agent_undeletable: make another Agent the main Agent before deleting this one')
+      }
       state.agents = state.agents.filter((item) => item !== agent)
       return { ok: true }
     }
@@ -1466,7 +1926,8 @@ function handle(state: MockState, method: string, params: Record<string, unknown
       if (!check.available) throw new MockRpcError(`name_conflict: ${check.message}`)
       const userType = params.user_type ?? 'user'
       if (userType !== 'user' && userType !== 'limited') throw new MockRpcError('user.create supports the User and Limited types')
-      stringParam(params, 'password_hash')
+      const boundDid = typeof params.bound_did === 'string' && params.bound_did.trim() ? bindableDid(state, params.bound_did) : null
+      if (!boundDid) stringParam(params, 'password_hash')
       const groups = stringListParam(params, 'groups')
       for (const groupId of groups) {
         if (!state.user_groups.some((group) => group.group_id === groupId)) throw new MockRpcError(`Unknown group '${groupId}'`)
@@ -1483,7 +1944,30 @@ function handle(state: MockState, method: string, params: Record<string, unknown
       for (const group of state.user_groups) {
         if (groups.includes(group.group_id)) group.members.push(userId)
       }
-      return { ok: true, created: true, user_id: userId, user_type: userType, state: 'active', rbac_refreshed: true }
+      if (boundDid) state.did_bindings = [...(state.did_bindings ?? []), { did: boundDid, user_id: userId, created_by: state.account.user_id, created_at: nowSecs() }]
+      return { ok: true, created: true, user_id: userId, user_type: userType, state: 'active', rbac_refreshed: true, ...(boundDid ? { bound_did: boundDid } : {}) }
+    }
+    case 'user.did_binding.list': {
+      requireAdmin(state)
+      const userId = typeof params.user_id === 'string' ? params.user_id.toLowerCase() : null
+      return { bindings: (state.did_bindings ?? []).filter((binding) => !userId || binding.user_id === userId).sort((a, b) => a.user_id.localeCompare(b.user_id) || a.did.localeCompare(b.did)) }
+    }
+    case 'user.did_binding.add': {
+      requireAdmin(state)
+      const userId = stringParam(params, 'user_id').toLowerCase()
+      const user = zoneUser(state, userId)
+      if (user.user_type === 'root' || user.state === 'deleted') throw new MockRpcError(`NoPermission: '${userId}' cannot be bound to a DID`)
+      const binding = { did: bindableDid(state, stringParam(params, 'did')), user_id: userId, created_by: state.account.user_id, created_at: nowSecs() }
+      state.did_bindings = [...(state.did_bindings ?? []), binding]
+      return { ok: true, binding }
+    }
+    case 'user.did_binding.remove': {
+      requireAdmin(state)
+      const did = stringParam(params, 'did')
+      const binding = (state.did_bindings ?? []).find((item) => item.did === did)
+      if (!binding) throw new MockRpcError(`no binding of ${did}`)
+      state.did_bindings = (state.did_bindings ?? []).filter((item) => item !== binding)
+      return { ok: true, binding }
     }
     case 'user.delete':
     case 'user.change_state': {
@@ -1498,6 +1982,17 @@ function handle(state: MockState, method: string, params: Record<string, unknown
       if (nextState !== 'active' && userId === state.account.user_id) throw new MockRpcError('Cannot disable yourself')
       user.state = nextState
       return { ok: true, user_id: userId, state: nextState, rbac_refreshed: true }
+    }
+    case 'user.change_password': {
+      stringParam(params, 'new_password_hash')
+      const userId = typeof params.user_id === 'string' ? params.user_id.toLowerCase() : state.account.user_id
+      if (userId !== state.account.user_id) {
+        if (userId === state.zone_owner) throw new MockRpcError("only the Zone owner changes the owner's password")
+        requireAdmin(state)
+      } else if (!effectiveOptions({ ...state.zone_users[userId], user_type: state.account.user_type }).allow_password_change) {
+        throw new MockRpcError('This account is not allowed to change its password')
+      }
+      return { ok: true, user_id: userId }
     }
     case 'user.change_type': {
       requireAdmin(state)
@@ -1560,8 +2055,9 @@ function handle(state: MockState, method: string, params: Record<string, unknown
     }
     default:
       if (method.startsWith('user_group.')) return handleUserGroup(state, method, params)
-      if (method.startsWith('auth.') || method.startsWith('sso.') || method.startsWith('user.exclusive_invite.')) return handleSso(state, method, params)
+      if (method === 'invoke.resolve' || method.startsWith('auth.') || method.startsWith('sso.') || method.startsWith('user.exclusive_invite.')) return handleSso(state, method, params)
       if (method.startsWith('apps.app_login.')) return handleAppLogin(state, method, params)
+      if (method.startsWith('apps.availability.')) return handleAppAvailability(state, method, params)
       throw new MockRpcError(`Unknown method: ${method}`)
   }
 }
@@ -1596,6 +2092,10 @@ export function mockCurrentAccount() {
   if (sessionOf(state).kind !== 'account') return null
   const { account } = state
   return { user_id: account.user_id, user_name: account.user_name, user_type: account.user_type }
+}
+
+export function mockZoneOwner(): string {
+  return loadState().zone_owner
 }
 
 export function mockCurrentIdentity(): CurrentIdentity {

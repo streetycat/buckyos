@@ -21,7 +21,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use llm_context::{escape_xml_attr, escape_xml_text};
+use agent_tool::{escape_xml_attr, escape_xml_text};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -99,10 +99,17 @@ pub(super) async fn load(sh: &Arc<Shared>) -> Result<()> {
         state,
         published_rev: published,
         unwritten: Vec::new(),
+        context: GoalContext::default(),
         activation: None,
         ending: None,
     });
     commit_and_report(sh, &mut s).await
+}
+
+/// The Activation that opens next reads nothing of the earlier ones.
+pub(super) fn opens_fresh(sh: &Shared, goal: &GoalDefinition, class: &str) -> bool {
+    let d = crate::goal::defaults(sh.agent_root.as_deref(), class);
+    crate::goal::context_of(goal, &d) == GoalContext::Fresh
 }
 
 /// The Goal's word on this session right now.
@@ -184,6 +191,130 @@ pub(super) fn ending(state: &SessionState) -> Option<&GoalEnding> {
     state.goal.as_ref().and_then(|g| g.ending.as_ref())
 }
 
+/// The clock of Goal decisions (the host's Goal clock).
+fn now(sh: &Shared) -> u64 {
+    sh.deps.options.goal_clock.now_ms()
+}
+
+/// How often a budget hold reads the budget again.
+const BUDGET_HOLD_RECHECK_MS: u64 = 60_000;
+
+/// Whether the inputs picked for a new Activation must wait (TODO H2, steps
+/// 2–4: the hard interval, the hard guarantee, the budgets; a dormant Goal
+/// holds its inputs before this). Explicit acts and run opportunities the
+/// host already let through (`activate`, scheduled checks, the hard
+/// guarantee, an epoch's start) open at once; a Work's end, a message and
+/// an answer wait in the queue and open one Activation together when the
+/// gate lets them through. A hold is recorded once in the Goal State.
+pub(super) async fn hold_events(sh: &Arc<Shared>, goal: &GoalDefinition, picked: &[FetchedInput]) -> Result<bool> {
+    let bypass = picked.iter().any(|p| crate::goal::reason_of(p).kind.bypasses_gate());
+    let t = now(sh);
+    let (st, class) = {
+        let s = sh.session.lock().await;
+        let Some(g) = s.state.goal.as_ref() else {
+            return Ok(false);
+        };
+        (g.state.clone(), s.config.session.class.clone())
+    };
+    if bypass {
+        release_hold(sh).await?;
+        return Ok(false);
+    }
+    // A budget hold read less than a minute ago stands without a new scan.
+    if let Some(h) = &st.holding {
+        if h.reason != HoldReason::MinInterval
+            && t.saturating_sub(h.checked_at_ms) < BUDGET_HOLD_RECHECK_MS
+            && h.until_ms.is_none_or(|u| u > t)
+        {
+            return Ok(true);
+        }
+    }
+    let d = crate::goal::defaults(sh.agent_root.as_deref(), &class);
+    // What the user says does not wait for the hard interval.
+    let spoken = picked.iter().any(|p| crate::goal::reason_of(p).kind == ActivationReasonKind::Feedback);
+    let verdict = match crate::goal::last_inference_ms(Some(&st)) {
+        Some(last) if !spoken && t.saturating_sub(last) < crate::goal::min_interval_secs(goal, &d) * 1000 => {
+            crate::goal::GateVerdict::Held {
+                reason: HoldReason::MinInterval,
+                until_ms: Some(last + crate::goal::min_interval_secs(goal, &d) * 1000),
+                why: String::new(),
+            }
+        }
+        _ => crate::goal::gate_for(sh.agent(), goal, Some(&st), &d, t, spoken).await?.0,
+    };
+    match verdict {
+        crate::goal::GateVerdict::Pass { .. } => {
+            release_hold(sh).await?;
+            Ok(false)
+        }
+        crate::goal::GateVerdict::Dormant => Ok(true),
+        crate::goal::GateVerdict::Held { reason, until_ms, .. } => {
+            let window = crate::goal::window_secs(&crate::goal::effective_budget(goal, &d));
+            note_hold(sh, reason, until_ms, window, t).await?;
+            Ok(true)
+        }
+    }
+}
+
+async fn note_hold(sh: &Shared, reason: HoldReason, until_ms: Option<u64>, window_secs: u64, t: u64) -> Result<()> {
+    let mut s = sh.session.lock().await;
+    let Some(g) = s.state.goal.as_mut() else {
+        return Ok(());
+    };
+    let st = &mut g.state;
+    match st.holding.as_mut() {
+        Some(h) if h.reason == reason => {
+            if reason == HoldReason::MinInterval {
+                return Ok(());
+            }
+            h.until_ms = until_ms;
+            h.checked_at_ms = t;
+        }
+        _ => {
+            let start = crate::goal::period_start(t, window_secs);
+            if st.holds.period_start_ms != start {
+                st.holds = GoalHolds {
+                    period_start_ms: start,
+                    ..Default::default()
+                };
+            }
+            match reason {
+                HoldReason::MinInterval => st.holds.min_interval += 1,
+                HoldReason::PeriodBudget | HoldReason::AgentBudget => st.holds.budget += 1,
+            }
+            st.holding = Some(GoalHold {
+                reason,
+                since_ms: t,
+                until_ms,
+                checked_at_ms: t,
+            });
+            log::info!(
+                "session {}: goal {} holds its events ({})",
+                sh.dir.sid(),
+                g.goal_id,
+                reason.as_str()
+            );
+        }
+    }
+    let st = &mut g.state;
+    st.rev += 1;
+    st.updated_at_ms = t;
+    commit_and_report(sh, &mut s).await
+}
+
+async fn release_hold(sh: &Shared) -> Result<()> {
+    let mut s = sh.session.lock().await;
+    let Some(g) = s.state.goal.as_mut() else {
+        return Ok(());
+    };
+    if g.state.holding.take().is_none() {
+        return Ok(());
+    }
+    g.state.rev += 1;
+    g.state.updated_at_ms = now(sh);
+    commit_and_report(sh, &mut s).await
+}
+
 /// Tokens and run ids recorded in `usage.jsonl` after `offset`.
 fn usage_since(dir: &SessionDir, offset: u64) -> (u64, BTreeSet<String>) {
     let path = dir.file(USAGE_FILE);
@@ -215,6 +346,14 @@ fn usage_len(dir: &SessionDir) -> u64 {
 pub(super) async fn activation_exhausted(sh: &Shared, creating: bool) -> Option<String> {
     let s = sh.session.lock().await;
     let open = s.state.goal.as_ref()?.activation.as_ref()?;
+    if let Some(max) = open.budget.max_wall_secs {
+        let ran = now(sh).saturating_sub(open.started_at_ms) / 1000;
+        if ran >= max {
+            return Some(format!(
+                "the activation ran {ran}s of its {max}s: whatever it started that still runs is left to run, its end is not followed (start the next step in a work session)"
+            ));
+        }
+    }
     let (tokens, runs) = usage_since(&sh.dir, open.usage_offset);
     if let Some(max) = open.budget.max_total_tokens {
         if tokens >= max {
@@ -309,7 +448,9 @@ async fn works_of(sh: &Shared, goal: &GoalDefinition, st: &GoalState) -> Result<
         })
         .await?
     {
-        if e.kind == SessionKind::Goal || st.is_absorbed(&e.session_id) {
+        // Work that ended comes as its event and then in `<recent_works>`:
+        // `<works>` lists what still runs (TODO B5).
+        if e.kind == SessionKind::Goal || st.is_absorbed(&e.session_id) || e.status.run_state == RunState::Finished {
             continue;
         }
         let o = e.origin.as_ref().and_then(|o| o.goal.clone());
@@ -340,6 +481,136 @@ fn xml_list(out: &mut String, tag: &str, item: &str, items: &[String]) {
     out.push_str(&format!("</{tag}>\n"));
 }
 
+/// What the gate and the check did lately (the `<gate>` of a Goal header).
+#[derive(Debug, Clone, Default, Serialize)]
+pub(super) struct GateView {
+    hard_interval_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hard_guarantee_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timetable: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    check_script: Option<GoalCheckScript>,
+    period_resets_at_ms: u64,
+    agent: crate::goal::AgentUsage,
+    stats: GateStats,
+    holds: GoalHolds,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_check: Option<CheckRecord>,
+    check_errors: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_check_error: Option<String>,
+    no_action_in_a_row: u32,
+    context: GoalContext,
+}
+
+fn render_gate(v: &GateView) -> String {
+    let mut s = format!("<gate hard_interval_secs=\"{}\"", v.hard_interval_secs);
+    match v.hard_guarantee_secs {
+        Some(g) => s.push_str(&format!(" hard_guarantee_secs=\"{g}\"")),
+        None => s.push_str(" hard_guarantee=\"off\""),
+    }
+    s.push_str(&format!(
+        " check_timetable=\"{}\"",
+        escape_xml_attr(v.timetable.as_deref().unwrap_or("none"))
+    ));
+    match &v.check_script {
+        Some(c) => s.push_str(&format!(
+            " check_script=\"version {} by {}\"",
+            c.version,
+            escape_xml_attr(&c.source)
+        )),
+        None => s.push_str(" check_script=\"none\""),
+    }
+    s.push_str(&format!(
+        " context=\"{}\" no_action_in_a_row=\"{}\">\n",
+        v.context.as_str(),
+        v.no_action_in_a_row
+    ));
+    s.push_str(&format!(
+        "<this_period checks_true=\"{}\" checks_false=\"{}\" checks_error=\"{}\" notifications_by_checks=\"{}\" skipped_by_interval=\"{}\" skipped_by_budget=\"{}\" events_held_by_interval=\"{}\" events_held_by_budget=\"{}\" hard_guarantees=\"{}\"/>\n",
+        v.stats.checks_true,
+        v.stats.checks_false,
+        v.stats.checks_error,
+        v.stats.notified,
+        v.stats.skipped_min_interval,
+        v.stats.skipped_budget,
+        v.holds.min_interval,
+        v.holds.budget,
+        v.stats.guarantees
+    ));
+    if let Some(c) = &v.last_check {
+        let mut attrs = format!(
+            "at=\"{}\" outcome=\"{}\"",
+            crate::runner::input_view::utc_rfc3339(c.at_ms),
+            c.outcome.as_str()
+        );
+        if let Some(h) = &c.held {
+            attrs.push_str(&format!(" held=\"{}\"", escape_xml_attr(h)));
+        }
+        if let Some(n) = &c.notified {
+            attrs.push_str(&format!(" notified=\"{}\"", escape_xml_attr(n)));
+        }
+        s.push_str(&format!(
+            "<last_check {attrs}>{}</last_check>\n",
+            escape_xml_text(c.reason.as_deref().unwrap_or_default())
+        ));
+    }
+    if v.check_errors > 0 {
+        s.push_str(&format!(
+            "<check_errors in_a_row=\"{}\">{}</check_errors>\n",
+            v.check_errors,
+            escape_xml_text(v.last_check_error.as_deref().unwrap_or_default())
+        ));
+    }
+    s.push_str("</gate>\n");
+    s
+}
+
+/// The programs the host runs for the Goal, and how their last runs went.
+fn render_jobs(jobs: &[crate::goal_jobs::JobView]) -> String {
+    if jobs.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from("<jobs run=\"installed copies: `goal job put` again after a repair of the source\">\n");
+    for j in jobs {
+        let mut attrs = format!(
+            "id=\"{}\" version=\"{}\" timetable=\"{}\"",
+            escape_xml_attr(&j.job.job_id),
+            j.job.version,
+            escape_xml_attr(&j.job.timetable().map(|t| t.describe()).unwrap_or_default())
+        );
+        if !j.job.enabled {
+            attrs.push_str(" enabled=\"false\"");
+        }
+        if let Some(r) = &j.last_run {
+            attrs.push_str(&format!(
+                " last=\"{}\" at=\"{}\" of_version=\"{}\"",
+                r.status.as_str(),
+                crate::runner::input_view::utc_rfc3339(r.at_ms),
+                r.version
+            ));
+            if let Some(k) = &r.kind {
+                attrs.push_str(&format!(" kind=\"{}\"", escape_xml_attr(k)));
+            }
+        }
+        if j.failures > 0 {
+            attrs.push_str(&format!(" failures_in_a_row=\"{}\"", j.failures));
+        }
+        if j.running.is_some() {
+            attrs.push_str(" running=\"true\"");
+        }
+        let said = j.last_run.as_ref().map(|r| cut(&r.summary, 300)).filter(|t| !t.is_empty());
+        s.push_str(&format!(
+            "<job {attrs}>{}{}</job>\n",
+            escape_xml_text(&j.job.title),
+            said.map(|t| format!(" — {}", escape_xml_text(&t))).unwrap_or_default()
+        ));
+    }
+    s.push_str("</jobs>\n");
+    s
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_builtin(
     goal: &GoalDefinition,
@@ -349,6 +620,9 @@ fn render_builtin(
     works: &[WorkView],
     budget: &GoalBudget,
     usage: &GoalUsage,
+    gate: &GateView,
+    jobs: &[crate::goal_jobs::JobView],
+    agent_root: Option<&std::path::Path>,
     extra: &str,
 ) -> String {
     let mut s = format!(
@@ -420,16 +694,20 @@ fn render_builtin(
     }
     xml_list(&mut s, "scope", "item", &scope);
     s.push_str("</definition>\n");
-    // Skills: a stable place, never lost with history.
+    // Skills: a stable place, never lost with history. A goal skill's text
+    // is read when needed (`path`), never copied here (TODO F1, N2).
     if !st.current_skills.is_empty() {
-        s.push_str("<current_skills>\n");
+        s.push_str("<current_skills read_with=\"cat <path>\">\n");
         for k in &st.current_skills {
             s.push_str(&format!(
-                "<skill name=\"{}\"{}{}>{}</skill>\n",
+                "<skill name=\"{}\"{}{}{}>{}</skill>\n",
                 escape_xml_attr(&k.name),
                 k.reference
                     .as_ref()
                     .map(|r| format!(" ref=\"{}\"", escape_xml_attr(r)))
+                    .unwrap_or_default(),
+                crate::goal::skill_path(agent_root, k)
+                    .map(|p| format!(" path=\"{}\"", escape_xml_attr(&p.display().to_string())))
                     .unwrap_or_default(),
                 k.version
                     .as_ref()
@@ -441,7 +719,16 @@ fn render_builtin(
         s.push_str("</current_skills>\n");
     }
     // The state the last Activations left.
-    s.push_str("<state>\n");
+    s.push_str("<state");
+    for (name, n) in [
+        ("activations_failed_in_a_row", st.activations_failed_in_a_row),
+        ("works_failed_in_a_row", st.works_failed_in_a_row),
+    ] {
+        if n > 0 {
+            s.push_str(&format!(" {name}=\"{n}\""));
+        }
+    }
+    s.push_str(">\n");
     match &st.last_activation {
         Some(l) => s.push_str(&format!(
             "<last_activation epoch=\"{}\" activation=\"{}\" outcome=\"{}\" decision=\"{}\" at=\"{}\">{}</last_activation>\n",
@@ -472,6 +759,13 @@ fn render_builtin(
             }
             s.push('>');
             s.push_str(&escape_xml_text(&q.text));
+            for o in &q.options {
+                s.push_str(&format!(
+                    "<option id=\"{}\">{}</option>",
+                    escape_xml_attr(&o.id),
+                    escape_xml_text(&o.label)
+                ));
+            }
             if let Some(a) = &q.answer {
                 s.push_str("<answer>");
                 s.push_str(&escape_xml_text(a));
@@ -484,7 +778,7 @@ fn render_builtin(
     if let Some(e) = &st.last_error {
         s.push_str(&format!(
             "<last_error>{}</last_error>\n",
-            escape_xml_text(e.get("message").and_then(Value::as_str).unwrap_or_default())
+            escape_xml_text(&super::outcome::error_line(e).unwrap_or_default())
         ));
     }
     s.push_str("</state>\n");
@@ -529,7 +823,9 @@ fn render_builtin(
         }
         s.push_str("</recent_works>\n");
     }
-    // Budget of this Activation and of the period.
+    s.push_str(&render_jobs(jobs));
+    // Budget of this Activation and of the period: everything the user gives
+    // this goal to work in the background, its Work included.
     let mut b = String::new();
     if let Some(n) = open.budget.max_total_tokens {
         b.push_str(&format!(" activation_max_tokens=\"{n}\""));
@@ -537,10 +833,17 @@ fn render_builtin(
     if let Some(n) = open.budget.max_runs {
         b.push_str(&format!(" activation_max_runs=\"{n}\""));
     }
+    if let Some(n) = open.budget.max_wall_secs {
+        b.push_str(&format!(" activation_max_wall_secs=\"{n}\""));
+    }
     b.push_str(&format!(
-        " period_secs=\"{}\" period_tokens_used=\"{}\" period_activations_used=\"{}\" period_works_created=\"{}\"",
+        " period_secs=\"{}\" period_resets_at=\"{}\" period_tokens_used=\"{}\" tokens_used_by_goal=\"{}\" tokens_used_by_works=\"{}\" tokens_used_by_jobs=\"{}\" period_activations_used=\"{}\" period_works_created=\"{}\"",
         crate::goal::window_secs(budget),
-        usage.tokens + usage.work_tokens,
+        crate::runner::input_view::utc_rfc3339(gate.period_resets_at_ms),
+        usage.total_tokens(),
+        usage.tokens,
+        usage.work_tokens,
+        usage.job_tokens,
         usage.activations,
         usage.works
     ));
@@ -553,9 +856,16 @@ fn render_builtin(
     if let Some(n) = budget.period.max_works {
         b.push_str(&format!(" period_max_works=\"{n}\""));
     }
+    if let Some(n) = gate.agent.max {
+        b.push_str(&format!(
+            " agent_background_tokens_used=\"{}\" agent_background_max_tokens=\"{n}\"",
+            gate.agent.used
+        ));
+    }
     s.push_str(&format!("<budget{b}/>\n"));
+    s.push_str(&render_gate(gate));
     s.push_str(extra);
-    s.push_str("<result_format>End this activation with report(is_end=true, result={decision: no_action | acted | created_work | needs_info, distance?: text, pending?: [..], questions?: [..], skills?: {add?: [..], remove?: [..]}}). Not acting is a valid result; not observed is not \"no change\".</result_format>\n");
+    s.push_str("<result_format>End this activation with report(is_end=true, result={decision: no_action | acted | created_work | needs_info, distance?: text, pending?: [..], questions?: [\"text\" | {text, options?: [{id, label}], allow_text?}], skills?: {add?: [..], remove?: [..]}}). Not acting is a valid result; not observed is not \"no change\".</result_format>\n");
     s.push_str("</goal_activation>");
     s
 }
@@ -568,7 +878,7 @@ pub(super) async fn opening(
     picked: &[FetchedInput],
     template: Option<&str>,
 ) -> Result<Opening> {
-    let (st, seq, class) = {
+    let (mut st, seq, class) = {
         let s = sh.session.lock().await;
         let g = s
             .state
@@ -578,10 +888,51 @@ pub(super) async fn opening(
         (g.state.clone(), s.state.turn_seq + 1, s.config.session.class.clone())
     };
     let d = crate::goal::defaults(sh.agent_root.as_deref(), &class);
+    let context = crate::goal::context_of(goal, &d);
+    let worklog_offset = {
+        let mut s = sh.session.lock().await;
+        if let Some(g) = s.state.goal.as_mut() {
+            g.context = context;
+        }
+        s.state.worklog.committed_bytes
+    };
     let budget = crate::goal::effective_budget(goal, &d);
-    let usage = crate::goal::current_usage(Some(&st), crate::now_ms(), crate::goal::window_secs(&budget));
+    let t = now(sh);
+    let window = crate::goal::window_secs(&budget);
+    let usage = crate::goal::period_usage(sh.agent(), &goal.goal_id, Some(&st), t, window).await?;
+    let schedule = sh.agent().goals().schedule(&goal.goal_id).await?.unwrap_or_else(|| GoalSchedule::new(&goal.goal_id, "local"));
+    let mut stats = schedule.stats.clone();
+    if stats.period_start_ms != usage.period_start_ms {
+        stats = GateStats::default();
+    }
+    let mut holds = st.holds.clone();
+    if holds.period_start_ms != usage.period_start_ms {
+        holds = GoalHolds::default();
+    }
+    let gate = GateView {
+        hard_interval_secs: crate::goal::min_interval_secs(goal, &d),
+        hard_guarantee_secs: crate::goal::guarantee_secs(goal, &d),
+        timetable: crate::goal_time::Timetable::of(goal, &d).map(|t| t.describe()),
+        check_script: goal.schedule.check.clone(),
+        period_resets_at_ms: usage.period_start_ms + window * 1000,
+        agent: crate::goal::agent_usage(sh.agent(), &d, t).await?,
+        stats,
+        holds,
+        last_check: schedule.last_check.clone(),
+        check_errors: schedule.check_errors,
+        last_check_error: schedule.last_check_error.clone(),
+        no_action_in_a_row: st.consecutive_no_action,
+        context,
+    };
     let mut reasons: Vec<ActivationReason> = picked.iter().map(crate::goal::reason_of).collect();
     reasons.dedup_by(|a, b| a.key == b.key);
+    // Slots that came while the scheduled one waited for the session are
+    // told with it.
+    if let Some(w) = &schedule.waiting {
+        if let Some(r) = reasons.iter_mut().find(|r| r.key == w.key) {
+            r.missed = Some(w.missed).filter(|n| *n > 1);
+        }
+    }
     let changed: Vec<String> = if st.goal_revision_seen > 0 && st.goal_revision_seen < goal.revision {
         let mut fields: Vec<String> = sh
             .agent()
@@ -605,6 +956,19 @@ pub(super) async fn opening(
     } else {
         Vec::new()
     };
+    // Skills a revision handed over join the current ones.
+    if changed.iter().any(|f| f == "initial_skills") {
+        let mut s = sh.session.lock().await;
+        if let Some(g) = s.state.goal.as_mut() {
+            let given: Vec<GoalSkill> =
+                goal.initial_skills.iter().filter(|k| !g.state.current_skills.contains(k)).cloned().collect();
+            if !given.is_empty() {
+                apply_skills(&mut g.state.current_skills, &given, &[]);
+                g.state.rev += 1;
+                st.current_skills = g.state.current_skills.clone();
+            }
+        }
+    }
     let works = works_of(sh, goal, &st).await?;
     let mut activation_budget = budget.activation.clone();
     let caps = super::consolidation::caps(sh);
@@ -612,7 +976,7 @@ pub(super) async fn opening(
         // Every model entry of the consolidation Goal (scheduled, created,
         // manual, answer) stays inside what the period has left.
         if let (Some(max), Some(period)) = (activation_budget.max_total_tokens, budget.period.max_total_tokens) {
-            let used = usage.tokens + usage.work_tokens;
+            let used = usage.total_tokens();
             activation_budget.max_total_tokens = Some(max.min(period.saturating_sub(used)).max(1));
         }
     }
@@ -625,12 +989,15 @@ pub(super) async fn opening(
         seq,
         goal_revision: goal.revision,
         reasons: reasons.clone(),
-        started_at_ms: crate::now_ms(),
+        started_at_ms: t,
         usage_offset: usage_len(&sh.dir),
+        context,
+        worklog_offset,
         budget: activation_budget,
         absorbed: Vec::new(),
     };
-    let builtin = render_builtin(goal, &st, &open, &changed, &works, &budget, &usage, &extra);
+    let jobs = sh.agent().goals().jobs(&goal.goal_id).await?;
+    let builtin = render_builtin(goal, &st, &open, &changed, &works, &budget, &usage, &gate, &jobs, sh.agent_root.as_deref(), &extra);
     let text = match template {
         Some(tpl) => {
             let view = GoalView {
@@ -644,11 +1011,11 @@ pub(super) async fn opening(
                 definition: serde_json::to_value(goal).unwrap_or(Value::Null),
                 state: serde_json::to_value(&st).unwrap_or(Value::Null),
                 works,
-                budget: json!({ "activation": open.budget, "period": budget.period, "used": usage }),
+                budget: json!({ "activation": open.budget, "period": budget.period, "used": usage, "gate": gate }),
                 reasons,
                 text: builtin.clone(),
             };
-            super::assembler::render_template(tpl, json!({ "goal": view })).await?
+            super::assembler::render_template("goal_activation", tpl, json!({ "goal": view })).await?
         }
         None => builtin,
     };
@@ -735,7 +1102,10 @@ pub(super) async fn close_activation(sh: &Shared, s: &mut Session, end: TurnEnd<
     let Some(open) = s.state.goal.as_mut().and_then(|g| g.activation.take()) else {
         return Ok(());
     };
-    let now = crate::now_ms();
+    // What the Activation started and still runs is left to run; its end is
+    // not followed (TODO H0).
+    s.state.watched_tasks.clear();
+    let now = now(sh);
     let class = s.config.session.class.clone();
     let goal = sh.agent().goals().get(&binding.goal_id).await?;
     let d = crate::goal::defaults(sh.agent_root.as_deref(), &class);
@@ -805,15 +1175,11 @@ pub(super) async fn close_activation(sh: &Shared, s: &mut Session, end: TurnEnd<
         })
         .map(|e| e.session_id.clone())
         .collect();
-    let mut work_tokens = 0;
     let mut recent = Vec::new();
     for sid in &open.absorbed {
         let Some(e) = entries.iter().find(|e| &e.session_id == sid) else {
             continue;
         };
-        if let Ok(st) = SessionDir::open(&e.location).and_then(|d| d.statistics()) {
-            work_tokens += st.total_tokens;
-        }
         recent.push(RecentWork {
             sid: sid.clone(),
             outcome: e.status.outcome,
@@ -853,13 +1219,31 @@ pub(super) async fn close_activation(sh: &Shared, s: &mut Session, end: TurnEnd<
         result: end.report.and_then(|r| r.result.clone()),
     };
     let sid = s.sid().to_string();
+    let period_start = crate::goal::period_start(now, window);
+    let used = crate::goal::goal_tokens_since(sh.agent(), &binding.goal_id, period_start)
+        .await
+        .unwrap_or_default();
     let g = s.state.goal.as_mut().expect("goal state");
     let st = &mut g.state;
     let mut dropped: Vec<GoalQuestion> = Vec::new();
     crate::goal::roll_usage(&mut st.usage, now, window);
-    st.usage.tokens += tokens;
+    st.usage.tokens = used.own;
     st.usage.activations += 1;
-    st.usage.work_tokens += work_tokens;
+    st.usage.work_tokens = used.works;
+    st.usage.job_tokens = used.jobs;
+    st.consecutive_no_action = if decision == ActivationDecision::NoAction {
+        st.consecutive_no_action.saturating_add(1)
+    } else {
+        0
+    };
+    st.note_activation_end(outcome, decision, now);
+    for w in &recent {
+        st.works_failed_in_a_row = match w.outcome {
+            Some(Outcome::Succeeded) => 0,
+            _ => st.works_failed_in_a_row.saturating_add(1),
+        };
+    }
+    st.holding = None;
     st.usage.works = entries
         .iter()
         .filter(|e| {
@@ -876,7 +1260,7 @@ pub(super) async fn close_activation(sh: &Shared, s: &mut Session, end: TurnEnd<
         reasons: open.reasons.clone(),
         outcome,
         decision,
-        summary: cut(&summary, 600),
+        summary: summary.clone(),
     });
     st.goal_revision_seen = open.goal_revision;
     if let Some(r) = &result {
@@ -908,10 +1292,10 @@ pub(super) async fn close_activation(sh: &Shared, s: &mut Session, end: TurnEnd<
             let before = std::mem::take(&mut st.questions);
             st.questions = q
                 .iter()
-                .map(|t| match before.iter().find(|b| &b.text == t) {
+                .map(|t| match before.iter().find(|b| b.text == t.text()) {
                     Some(b) => b.clone(),
                     None => GoalQuestion {
-                        text: t.clone(),
+                        text: t.text().to_string(),
                         at_ms: now,
                         epoch: binding.epoch,
                         activation: open.seq,
@@ -919,6 +1303,8 @@ pub(super) async fn close_activation(sh: &Shared, s: &mut Session, end: TurnEnd<
                         status: None,
                         answer: None,
                         candidate_id: None,
+                        options: t.options().to_vec(),
+                        allow_text: t.allow_text(),
                     },
                 })
                 .collect();
@@ -944,6 +1330,8 @@ pub(super) async fn close_activation(sh: &Shared, s: &mut Session, end: TurnEnd<
                 status: None,
                 answer: None,
                 candidate_id: None,
+                options: Vec::new(),
+                allow_text: false,
             });
         }
     }
@@ -997,10 +1385,35 @@ pub(super) async fn close_activation(sh: &Shared, s: &mut Session, end: TurnEnd<
     Ok(())
 }
 
-fn question_key(goal_id: &str, text: &str) -> String {
+/// The Goal Session failed for good (its workspace binding is invalid): an
+/// open Activation is closed as failed; without one the Goal State alone
+/// says why. The Goal stays as it is until it is restarted.
+pub(super) async fn fail_session(sh: &Shared, s: &mut Session, error: &Value) -> Result<()> {
+    let Some(g) = s.state.goal.as_mut() else {
+        return Ok(());
+    };
+    let mut error = error.clone();
+    error["recovery"] = json!("resolve the workspace, then restart the goal for a new goal session");
+    if g.activation.is_some() {
+        let end = TurnEnd {
+            status: TurnStatus::Failed,
+            needs_input: false,
+            answer: None,
+            report: None,
+            error: Some(&error),
+        };
+        return close_activation(sh, s, end).await;
+    }
+    g.state.last_error = Some(error);
+    g.state.rev += 1;
+    g.state.updated_at_ms = crate::now_ms();
+    Ok(())
+}
+
+fn question_key(goal_id: &str, question: &GoalQuestion) -> String {
     use sha2::{Digest, Sha256};
-    let digest = hex::encode(Sha256::digest(text.as_bytes()));
-    format!("goal:{goal_id}:q:{}", &digest[..16])
+    let digest = hex::encode(Sha256::digest(question.text.as_bytes()));
+    format!("goal:{goal_id}:q:{}:{}:{}", question.epoch, question.activation, &digest[..16])
 }
 
 fn question_status(status: NotifyStatus) -> GoalQuestionStatus {
@@ -1015,7 +1428,7 @@ fn question_status(status: NotifyStatus) -> GoalQuestionStatus {
 
 /// Inside the commit that closes an Activation: questions the Goal no
 /// longer asks are canceled, new ones are sent (one notification per
-/// question text, whatever how often it is asked), answers this Activation
+/// question instance, including retries of the same activation), answers this Activation
 /// took in are recorded. A failure leaves the question unsent: the next
 /// Activation that keeps it tries again.
 #[allow(clippy::too_many_arguments)]
@@ -1046,18 +1459,7 @@ async fn questions_to_user(
         match notify.state(id).await {
             Ok(v) => {
                 q.status = Some(question_status(v.status));
-                q.answer = v.result.as_ref().and_then(|r| {
-                    r.text().map(str::to_string).or_else(|| {
-                        let o = r.option()?;
-                        Some(
-                            crate::notify::prompt_options(&v.prompt)
-                                .into_iter()
-                                .find(|x| x.value == o)
-                                .map(|x| x.label)
-                                .unwrap_or_else(|| o.to_string()),
-                        )
-                    })
-                });
+                q.answer = crate::notify::answer_text(&v);
             }
             Err(e) => log::warn!("goal {goal_id}: answer {id} not readable: {e}"),
         }
@@ -1067,6 +1469,7 @@ async fn questions_to_user(
         let head = cut(&first, 120);
         let message = if q.text.trim() == head { String::new() } else { q.text.trim().to_string() };
         let mut source = crate::notify::NotifySource {
+            event_type: Some("agent.question".into()),
             session_id: Some(sid.to_string()),
             goal_id: Some(goal_id.to_string()),
             operation: title.map(|t| cut(t, 200)),
@@ -1078,10 +1481,15 @@ async fn questions_to_user(
             kind: crate::notify::NotifyKind::Input,
             level: Some(crate::notify::NotifyLevel::Normal),
             category: None,
-            prompt: crate::notify::input_prompt(head, message, Vec::new(), true),
+            prompt: crate::notify::input_prompt(
+                head,
+                message,
+                q.options.iter().map(|o| crate::notify::HumanPromptOption::new(o.id.clone(), o.label.clone())).collect(),
+                q.options.is_empty() || q.allow_text,
+            ),
             source: Some(source),
             expires_at_ms: None,
-            idempotency_key: question_key(goal_id, &q.text),
+            idempotency_key: question_key(goal_id, q),
         };
         match notify.send(req).await {
             Ok(v) => {
@@ -1169,4 +1577,54 @@ pub(super) async fn flush(sh: &Shared) {
     if let Err(e) = s.commit_state(&sh.lease) {
         log::warn!("session {}: goal flush marks not committed: {e}", sh.dir.sid());
     }
+}
+
+/// A stop of the Goal Session itself: its Goal goes dormant (the session
+/// and its state stay, no Activation opens until the Goal is woken).
+pub(super) async fn sleep(sh: &Shared, s: &Session, from: &str, reason: Option<&str>) -> Result<()> {
+    let b = binding(&s.config)
+        .ok_or_else(|| OpenDanError::InvalidArgument("not a goal session".into()))?;
+    let req = crate::state::goals::GoalStatusChange {
+        status: GoalStatus::Paused,
+        reason: reason.map(str::to_string),
+        evidence: None,
+    };
+    sh.agent()
+        .goals()
+        .set_status(&b.goal_id, &req, &crate::state::goals::GoalCaller::owner(from))
+        .await
+        .map(|_| ())
+}
+
+/// A Goal that is dormant (`ended`: or ended) infers no more: the
+/// Activation in progress is stopped at this boundary. `true`: it is being
+/// stopped.
+pub(super) async fn stop_if_dormant(sh: &Shared, ended: bool) -> Result<bool> {
+    let why = match gate(sh).await? {
+        Some(Gate::Paused(_)) => "the goal is dormant",
+        Some(Gate::End(_)) if ended => "the goal ended",
+        _ => return Ok(false),
+    };
+    let mut s = sh.session.lock().await;
+    if s.state.open_turn.is_none() || s.state.turn_stop_requested {
+        return Ok(s.state.turn_stop_requested);
+    }
+    s.state.turn_stop_requested = true;
+    super::inputs::clear_interruption(&mut s);
+    let rev = s.state.rev;
+    s.append_worklog(
+        &sh.lease,
+        vec![WorklogBody::ControlApplied {
+            input: InputRef {
+                src: "_runner".into(),
+                index: 0,
+                key: format!("stop@{rev}"),
+                kind: INPUT_TYPE_CONTROL.into(),
+            },
+            command: "stop".into(),
+            detail: json!({ "reason": why, "from": sh.deps.who, "scope": "turn", "applied": true }),
+        }],
+    )?;
+    commit_and_report(sh, &mut s).await?;
+    Ok(true)
 }

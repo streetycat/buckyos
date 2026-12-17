@@ -8,9 +8,9 @@ use super::super::{
 };
 #[cfg(test)]
 use crate::catalog::{CurrentCatalogFile, ProviderRulesCatalog};
-use crate::protocol::{
-    CredentialKind, HttpRequest, HttpResponse, HttpTransport, GEMINI_ADAPTER_ID,
-};
+#[cfg(test)]
+use crate::protocol::{CredentialKind, GEMINI_ADAPTER_ID};
+use crate::protocol::{HttpRequest, HttpResponse, HttpTransport};
 use async_trait::async_trait;
 use reqwest::{Method, Url};
 use serde::Deserialize;
@@ -19,8 +19,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
 pub(crate) const GEMINI_PROVIDER_PROFILE_ID: &str = "gemini";
-pub(crate) const GEMINI_CREDENTIAL_HEADER: &str = "x-goog-api-key";
 
 const MODELS_RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 const DISCOVERY_PAGE_SIZE: usize = 1000;
@@ -71,39 +71,19 @@ impl GeminiModelsTransport for HttpTransport {
 
 #[derive(Clone)]
 pub(crate) struct GeminiDiscovery {
-    provider_profile_id: String,
-    protocol_adapter_id: String,
     transport: Arc<dyn GeminiModelsTransport>,
 }
 
 impl GeminiDiscovery {
     pub(crate) fn new(transport: HttpTransport) -> Self {
         Self {
-            provider_profile_id: GEMINI_PROVIDER_PROFILE_ID.to_owned(),
-            protocol_adapter_id: GEMINI_ADAPTER_ID.to_owned(),
-            transport: Arc::new(transport),
-        }
-    }
-
-    pub(crate) fn for_profile(
-        provider_profile_id: impl Into<String>,
-        protocol_adapter_id: impl Into<String>,
-        transport: HttpTransport,
-    ) -> Self {
-        Self {
-            provider_profile_id: provider_profile_id.into(),
-            protocol_adapter_id: protocol_adapter_id.into(),
             transport: Arc::new(transport),
         }
     }
 
     #[cfg(test)]
     fn with_transport(transport: Arc<dyn GeminiModelsTransport>) -> Self {
-        Self {
-            provider_profile_id: GEMINI_PROVIDER_PROFILE_ID.to_owned(),
-            protocol_adapter_id: GEMINI_ADAPTER_ID.to_owned(),
-            transport,
-        }
+        Self { transport }
     }
 }
 
@@ -113,11 +93,6 @@ impl ProviderDiscovery for GeminiDiscovery {
         &self,
         context: &DiscoveryContext<'_>,
     ) -> ProviderResult<ProviderDiscoverySnapshot> {
-        validate_gemini_context(
-            &self.provider_profile_id,
-            &self.protocol_adapter_id,
-            context,
-        )?;
         let mut models = BTreeMap::<String, DiscoveredModel>::new();
         let mut page_token = None;
         let mut seen_page_tokens = BTreeSet::new();
@@ -125,7 +100,7 @@ impl ProviderDiscovery for GeminiDiscovery {
         for _ in 0..MAX_DISCOVERY_PAGES {
             let mut request = HttpRequest::new(
                 Method::GET,
-                models_endpoint(&context.instance.base_url, page_token.as_deref())?,
+                models_endpoint(&context.base_url()?, page_token.as_deref())?,
             );
             context
                 .credential
@@ -178,31 +153,6 @@ impl ProviderDiscovery for GeminiDiscovery {
             "Gemini Models API exceeded the pagination limit".to_owned(),
         ))
     }
-}
-
-fn validate_gemini_context(
-    provider_profile_id: &str,
-    protocol_adapter_id: &str,
-    context: &DiscoveryContext<'_>,
-) -> ProviderResult<()> {
-    if context.profile.provider_profile_id != provider_profile_id
-        || context.profile.default_protocol_adapter_id != protocol_adapter_id
-        || context.instance.provider_profile_id != provider_profile_id
-        || context.instance.protocol_adapter_id != protocol_adapter_id
-    {
-        return Err(ProviderError::InvalidConfiguration(
-            "Gemini discovery requires the Gemini profile and Interactions adapter".to_owned(),
-        ));
-    }
-    if context.credential.audit().kind != CredentialKind::NamedHeader {
-        return Err(ProviderError::Credential(
-            "Gemini discovery requires a named-header credential".to_owned(),
-        ));
-    }
-    Url::parse(&context.instance.base_url).map_err(|_| {
-        ProviderError::InvalidConfiguration("Gemini base_url is invalid".to_owned())
-    })?;
-    Ok(())
 }
 
 fn models_endpoint(base_url: &str, page_token: Option<&str>) -> ProviderResult<String> {
@@ -276,15 +226,19 @@ impl ModelObject {
             model_id(&value)?;
         }
         Ok(DiscoveredModel {
+            match_id: None,
             provider_model_id,
             api_types: None,
             supported_features: None,
             unsupported_features: BTreeSet::new(),
+            identity: None,
+            variants: None,
             remote_methods: None,
             availability: ModelAvailability::Available,
             deprecated: false,
             pricing: None,
             video: None,
+            max_context_tokens: None,
         })
     }
 }
@@ -395,6 +349,7 @@ mod tests {
             provider_instance_name: "google-gemini-main".to_owned(),
             provider_profile_id: GEMINI_PROVIDER_PROFILE_ID.to_owned(),
             protocol_adapter_id: GEMINI_ADAPTER_ID.to_owned(),
+            protocol_clients: Vec::new(),
             base_url: known.base_url,
             operation_base_urls: BTreeMap::new(),
             credential: CredentialReference {
@@ -463,11 +418,11 @@ mod tests {
         );
         assert_eq!(
             rules.patterns[0].operations["embedding.multimodal"],
-            GEMINI_EMBED_CONTENT_OPERATION_ID
+            format!("gemini-generate-content/{GEMINI_EMBED_CONTENT_OPERATION_ID}")
         );
         assert_eq!(
             rules.patterns[0].operations["video.extend"],
-            GEMINI_PREDICT_LONG_RUNNING_OPERATION_ID
+            format!("gemini-generate-content/{GEMINI_PREDICT_LONG_RUNNING_OPERATION_ID}")
         );
     }
 
@@ -539,7 +494,7 @@ mod tests {
         assert!(requests[1]
             .url
             .ends_with("pageSize=1000&pageToken=next+token"));
-        assert_eq!(requests[0].headers[GEMINI_CREDENTIAL_HEADER], "secret");
+        assert_eq!(requests[0].headers["x-goog-api-key"], "secret");
         assert!(matches!(requests[0].body, HttpBody::Empty));
         assert!(!format!("{:?}", requests[0]).contains("secret"));
         assert!(snapshot.models[0].remote_methods.is_none());
@@ -616,15 +571,19 @@ mod tests {
                 models: ["gemini-3.8-flash", "gemini-4-argon"]
                     .into_iter()
                     .map(|model_id| DiscoveredModel {
+                        match_id: None,
                         provider_model_id: model_id.to_owned(),
                         api_types: None,
                         supported_features: None,
                         unsupported_features: BTreeSet::new(),
+                        identity: None,
+                        variants: None,
                         remote_methods: None,
                         availability: ModelAvailability::Available,
                         deprecated: false,
                         pricing: None,
                         video: None,
+                        max_context_tokens: None,
                     })
                     .collect(),
             },
@@ -638,7 +597,7 @@ mod tests {
             .iter()
             .find(|model| model.provider_model_id == "gemini-3.8-flash")
             .unwrap()
-            .operations;
+            .operation_ids();
         assert_eq!(operations["llm"], GEMINI_INTERACTIONS_OPERATION_ID);
         assert!(!operations.contains_key("embedding.text"));
         assert!(!operations.contains_key("video.txt2video"));
@@ -647,9 +606,12 @@ mod tests {
             .iter()
             .find(|model| model.provider_model_id == "gemini-4-argon")
             .unwrap();
-        assert_eq!(argon.operations["llm"], GEMINI_INTERACTIONS_OPERATION_ID);
         assert_eq!(
-            argon.operations["audio.asr"],
+            argon.operation_ids()["llm"],
+            GEMINI_INTERACTIONS_OPERATION_ID
+        );
+        assert_eq!(
+            argon.operation_ids()["audio.asr"],
             GEMINI_INTERACTIONS_OPERATION_ID
         );
         assert_eq!(argon.capabilities["max_output_tokens"], 65_536);
@@ -682,15 +644,19 @@ mod tests {
                     discovered_at_ms: 1,
                     health: ProviderHealthState::Healthy,
                     models: vec![DiscoveredModel {
+                        match_id: None,
                         provider_model_id: model_id.to_owned(),
                         api_types: None,
                         supported_features: None,
                         unsupported_features: BTreeSet::new(),
+                        identity: None,
+                        variants: None,
                         remote_methods: None,
                         availability: ModelAvailability::Available,
                         deprecated: false,
                         pricing: None,
                         video: None,
+                        max_context_tokens: None,
                     }],
                 },
                 &catalog,
@@ -727,11 +693,32 @@ mod tests {
 
         for (model_id, context, output, default_effort, efforts) in [
             (
+                "gemini-4-carbon",
+                1_048_576,
+                1_048_576,
+                Effort::Medium,
+                vec![Effort::Low, Effort::Medium, Effort::High],
+            ),
+            (
                 "gemini-4-argon",
                 1_048_576,
                 1_048_576,
                 Effort::Medium,
                 vec![Effort::Low, Effort::Medium, Effort::High],
+            ),
+            (
+                "gemini-4-neon",
+                1_048_576,
+                1_048_576,
+                Effort::High,
+                vec![Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh],
+            ),
+            (
+                "gemini-4-hydrogen",
+                1_048_576,
+                1_048_576,
+                Effort::High,
+                vec![Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh],
             ),
             (
                 "gemini-3.8-flash",
@@ -856,7 +843,8 @@ mod tests {
             ("gemini-3.8-flash-lite-tts", 8_192, Some(16_384)),
             ("gemini-2.5-flash-preview-tts", 8_192, Some(16_384)),
             ("gemini-2.5-pro-preview-tts", 8_192, Some(16_384)),
-            ("gemini-omni-1.1-flash", 1_048_576, None),
+            ("gemini-omni-1.2-flash", 131_072, Some(65_536)),
+            ("gemini-omni-1.1-flash", 131_072, Some(65_536)),
             ("lyria-3.5", 131_072, None),
             ("lyria-3-pro-preview", 131_072, None),
             ("lyria-3-clip-preview", 131_072, None),
@@ -911,15 +899,19 @@ mod tests {
                     discovered_at_ms: 1,
                     health: ProviderHealthState::Healthy,
                     models: vec![DiscoveredModel {
+                        match_id: None,
                         provider_model_id: model_id.to_owned(),
                         api_types: None,
                         supported_features: None,
                         unsupported_features: BTreeSet::new(),
+                        identity: None,
+                        variants: None,
                         remote_methods: None,
                         availability: ModelAvailability::Available,
                         deprecated: false,
                         pricing: None,
                         video: None,
+                        max_context_tokens: None,
                     }],
                 },
                 &catalog,
@@ -1015,15 +1007,19 @@ mod tests {
                     discovered_at_ms: 1,
                     health: ProviderHealthState::Healthy,
                     models: vec![DiscoveredModel {
+                        match_id: None,
                         provider_model_id: model_id.to_owned(),
                         api_types: None,
                         supported_features: None,
                         unsupported_features: BTreeSet::new(),
+                        identity: None,
+                        variants: None,
                         remote_methods: None,
                         availability: ModelAvailability::Available,
                         deprecated: false,
                         pricing: None,
                         video: None,
+                        max_context_tokens: None,
                     }],
                 },
                 &catalog,

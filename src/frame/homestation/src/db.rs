@@ -2,7 +2,7 @@
 //! in a zone) for every user's home and the zone feed list. Each station works on its own
 //! rows: [`Db::for_owner`] gives a handle whose [`Conn`] carries the owner (username) that
 //! every user-table statement filters and writes. Schema: `buckyos_api::HOMESTATION_RDB_SCHEMA_SQLITE`,
-//! doc/homestation/HomeStation Durable Data Schema.md. All access goes through `Db::call`, which
+//! design/homestation/HomeStation Durable Data Schema.md. All access goes through `Db::call`, which
 //! runs on the blocking pool.
 
 use crate::error::{HsError, HsResult};
@@ -72,21 +72,35 @@ impl Db {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| HsError::Internal(format!("create {}: {e}", parent.display())))?;
         }
-        let conn = Connection::open(path).map_err(HsError::from)?;
+        let mut conn = Connection::open(path).map_err(HsError::from)?;
+        {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let populated: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema)",
+                [],
+                |row| row.get(0),
+            )?;
+            let current = SCHEMA_VERSION.to_string();
+            if populated {
+                let version = get_meta(&tx, "schema_version")?;
+                if version != Some(current) {
+                    let found = version.unwrap_or_else(|| "no schema version".into());
+                    return Err(HsError::Internal(if found.parse::<u64>().is_ok_and(|v| v > SCHEMA_VERSION) {
+                        format!("HomeStation schema {found}; this build reads {SCHEMA_VERSION}")
+                    } else {
+                        buckyos_api::completed_install::pre_release_data("HomeStation database schema", found, SCHEMA_VERSION)
+                    }));
+                }
+            } else {
+                tx.execute_batch(buckyos_api::HOMESTATION_RDB_SCHEMA_SQLITE)?;
+                tx.execute("INSERT INTO meta(key, value) VALUES ('schema_version', ?1)", [current])?;
+            }
+            tx.commit()?;
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.execute_batch(buckyos_api::HOMESTATION_RDB_SCHEMA_SQLITE)?;
-        let version: Option<String> =
-            conn.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).optional()?;
-        match version {
-            None => {
-                conn.execute("INSERT INTO meta(key, value) VALUES ('schema_version', ?1)", [SCHEMA_VERSION.to_string()])?;
-            }
-            Some(v) if v == SCHEMA_VERSION.to_string() => {}
-            Some(v) => return Err(HsError::Internal(format!("unsupported schema version {v}"))),
-        }
         Ok(Self { conn: Arc::new(Mutex::new(conn)), owner: Arc::from("") })
     }
 
@@ -147,6 +161,23 @@ mod tests {
         assert_eq!(version, Some(SCHEMA_VERSION.to_string()));
         drop(db);
         Db::open(&path).unwrap();
+    }
+
+    #[test]
+    fn owner_schema_rejects_an_existing_database_without_its_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("homestation-main.db");
+        drop(Db::open(&path).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("DELETE FROM meta WHERE key='schema_version'", []).unwrap();
+        let error = Db::open(&path).err().unwrap().to_string();
+        assert!(error.contains(buckyos_api::completed_install::PRE_RELEASE_DATA_HINT), "{error}");
+        assert_eq!(get_meta(&conn, "schema_version").unwrap(), None);
+        for (version, pre_release) in [(SCHEMA_VERSION - 1, true), (SCHEMA_VERSION + 1, false)] {
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?1)", [version.to_string()]).unwrap();
+            let error = Db::open(&path).err().unwrap().to_string();
+            assert_eq!(error.contains(buckyos_api::completed_install::PRE_RELEASE_DATA_HINT), pre_release, "{error}");
+        }
     }
 
     #[test]

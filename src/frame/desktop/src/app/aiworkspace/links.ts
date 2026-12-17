@@ -1,7 +1,8 @@
 /* Addresses of the AI Workspace (内核架构改进 D21 / T4-8, notepads/aiworkspace-subdomain-todo.md).
  *
- * A Workspace is a site of its own: `https://aiws-<id>.<zonehost>` (the id without its `ws_` prefix — a DNS label
- * carries no `_`), served by the aiworkspace service from the Desktop build's `aiws.html` entry. Its pages are
+ * A Workspace is a site of its own: `https://aiws-<label>.<zonehost>`, the label being the id `ws_<YYMM><4 base36>`
+ * without its `ws_` prefix (`aiws-2611a0b3.<zone>`; a DNS label carries no `_`), served by the aiworkspace service
+ * from the Desktop build's `aiws.html` entry. Its pages are
  * `/<workspace slug>/<surface slug>?id=<surface id>[&block=<block id>]`: the slugs are for people and crawlers, the
  * `id` decides (the service sends a Surface named without its id to this canonical form). The origin comes from
  * the service (`ws.get_info.public_base`); a deployment without a host (standalone backend, e2e) has none and the
@@ -11,12 +12,14 @@
  * workspace's own origin — through the Control Panel's launch when the Desktop user is signed in (launch.ts), so
  * the new origin gets its own session (hybrid SSO: the host-only cookies `/sso_callback` sets there). */
 
+import { normalizeZoneHost, workspaceAppId, workspaceIdFromAppId } from '../../shared/workspaceApps'
+import { objectUrl } from 'buckyos'
 import type { LaunchTarget } from './ui/shell/WorkspaceShell'
 
 /** The signed-in user's workspace list on the Zone host. */
 export const WORKSPACE_ROUTE = '/workspace'
 
-const HOST_LABEL = /^aiws-([a-z0-9]+)\./
+const HOST_LABEL = /^aiws-[a-z0-9]+\./
 
 /** The service's `pub_name`: lower-cased, every run of non-ASCII-alphanumerics becomes one `-`, at most 64 characters. */
 export function pubName(text: string): string {
@@ -38,13 +41,31 @@ export function surfaceSlug(title: string): string {
 
 /** True on a Workspace's own origin. */
 export function onWorkspaceHost(host = window.location.host): boolean {
-  return HOST_LABEL.test(host)
+  return workspaceIdOfHost(host) !== null
+}
+
+/** The language for a navigation to another workspace origin. A public or copied link keeps its canonical URL. */
+export function workspaceLinkForLocale(url: string, locale: string): string {
+  const address = new URL(url, window.location.href)
+  if (address.origin === window.location.origin || !onWorkspaceHost(address.host)) return url
+  address.searchParams.set('lang', locale)
+  return address.href
+}
+
+/** Whether the Zone login can hand this address to its own AI Workspace service. */
+export function isZoneWorkspaceUrl(address: string): boolean {
+  try {
+    const url = new URL(address)
+    return !url.username && !url.password && url.protocol === window.location.protocol
+      && onWorkspaceHost(url.hostname) && url.host.replace(HOST_LABEL, '') === window.location.host.replace(/^sys\./, '')
+  } catch {
+    return false
+  }
 }
 
 /** The workspace id a Workspace host names, null elsewhere. */
 export function workspaceIdOfHost(host = window.location.host): string | null {
-  const m = HOST_LABEL.exec(host)
-  return m ? `ws_${m[1]}` : null
+  return host.includes('.') ? workspaceIdFromAppId(host.split('.')[0]) : null
 }
 
 /** The Zone host's origin: where the Desktop, `/login` and `/sso/entry` live — this origin, or the parent of a
@@ -54,30 +75,61 @@ export function zoneOrigin(): string {
   return `${protocol}//${host.replace(HOST_LABEL, '')}`
 }
 
+export function contactRecordHref(fieldId: string, value: unknown): string | null {
+  if (fieldId !== 'contact_ref' || typeof value !== 'string' || !value.startsWith('obj://msg-center/owners/')) return null
+  try {
+    const url = objectUrl.parseObjectUrl(value)
+    if (url.kind !== 'obj' || Object.keys(url.query).length > 0) return null
+    const [owners, owner, contacts, did, ...rest] = objectUrl.objectSegments(url)
+    if (owners !== 'owners' || contacts !== 'contacts' || !owner?.startsWith('did:') || !did?.startsWith('did:') || rest.length) return null
+    return `${objectUrl.objectEndpoint(url, zoneOrigin())}/props/record`
+  } catch {
+    return null
+  }
+}
+
 export interface PageSurface { id: string; title: string }
 
-/** A Workspace's page: `<public_base>/<workspace slug>[/<surface slug>?id=<surface id>[&block=]]`; null without a
- * public base (then there is no page to link to). */
-export function workspacePageUrl(publicBase: string | null | undefined, workspaceTitle: string, surface?: PageSurface | null, blockId?: string | null): string | null {
+/** What a link may point at inside a Block (控件机制 TODO G12): a record a data control shows (`record`), one occurrence
+ * of a repeating event (`occ`: its original start), and the control as a page of its own (`page=control`, G14). */
+export interface RecordTarget { annotation?: string | null; record?: string | null; occurrence?: string | null; page?: 'control' | null }
+
+/** A Workspace's page: `<public_base>/<workspace slug>[/<surface slug>?id=<surface id>[&block=][&record=][&occ=][&page=]]`;
+ * null without a public base (then there is no page to link to). */
+export function workspacePageUrl(publicBase: string | null | undefined, workspaceTitle: string, surface?: PageSurface | null, blockId?: string | null, inner?: RecordTarget): string | null {
   if (!publicBase) return null
   const base = publicBase.replace(/\/+$/, '')
   const ws = workspaceSlug(workspaceTitle)
   if (!surface) return `${base}/${ws}`
-  const query = new URLSearchParams({ id: surface.id })
+  return `${base}/${ws}/${surfaceSlug(surface.title)}?${targetQuery(surface.id, blockId, inner)}`
+}
+
+/** The query naming a Surface, a Block in it and what inside the Block. */
+export function targetQuery(surfaceId: string, blockId?: string | null, inner?: RecordTarget): URLSearchParams {
+  const query = new URLSearchParams({ id: surfaceId })
   if (blockId) query.set('block', blockId)
-  return `${base}/${ws}/${surfaceSlug(surface.title)}?${query}`
+  if (inner?.annotation) query.set('annotation', inner.annotation)
+  if (inner?.record) query.set('record', inner.record)
+  if (inner?.occurrence) query.set('occ', inner.occurrence)
+  if (inner?.page) query.set('page', inner.page)
+  return query
 }
 
 /** `https://aiws-<label>.<zoneHost>`: a Workspace's origin from a Zone host, when no service told it (Settings lists). */
 export function workspaceOriginOn(zoneHost: string, workspaceId: string): string {
-  return `https://aiws-${workspaceId.replace(/^ws_/, '')}.${zoneHost}`
+  const zone = normalizeZoneHost(zoneHost)
+  const host = zone && workspaceAppId(workspaceId, zone)
+  return host ? `https://${host}` : ''
 }
 
-/** What a page's address asks to open: `id` names the Surface, `block` the Block in it. */
+/** What a page's address asks to open: `id` names the Surface, `block` the Block in it, `record` / `occ` a record (an
+ * occurrence) the Block shows, `page=control` the Block as its own page. */
 export function targetOf(search: URLSearchParams): LaunchTarget | null {
   const surfaceId = search.get('id')
   const blockId = search.get('block')
-  return surfaceId || blockId ? { surfaceId, blockId } : null
+  const annotation = search.getAll('annotation')
+  if (annotation.length > 1 || (!surfaceId && !blockId && !annotation[0])) return null
+  return { surfaceId, blockId, ...(annotation[0] ? { annotation: annotation[0] } : {}), record: search.get('record'), occurrence: search.get('occ'), page: search.get('page') === 'control' ? 'control' : null }
 }
 
 /** The Desktop login on the Zone host, coming back to the current address afterwards (a guest who wants to sign in, a

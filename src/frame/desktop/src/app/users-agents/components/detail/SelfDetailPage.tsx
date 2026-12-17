@@ -8,6 +8,7 @@ import { SocialAccountsSection } from '../sections/SocialAccountsSection'
 import { InfoFieldsSection } from '../sections/InfoFieldsSection'
 import { DIDDocumentSection } from '../sections/DIDDocumentSection'
 import { SecuritySection } from '../sections/SecuritySection'
+import { AiMaterialsSection } from '../sections/AiMaterialsSection'
 import { SELF_EDITABLE_INFO_KEYS } from '../../datamodel/transforms'
 import { errorMessage } from '../../../agent-setup/model'
 import { ImagePicker } from '../../../../presentation/ImagePicker'
@@ -38,6 +39,8 @@ function AvatarDialog({
   const { t } = useI18n()
   const [draft, setDraft] = useState<string | null>(current)
   const [saving, setSaving] = useState(false)
+  // The system file picker is drawn in the window, under this page-level dialog: step aside while it is open.
+  const [picking, setPicking] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   const save = async () => {
@@ -54,7 +57,7 @@ function AvatarDialog({
   }
 
   return (
-    <Dialog open onClose={saving ? undefined : onClose} fullWidth maxWidth="xs" aria-labelledby="self-avatar-dialog-title">
+    <Dialog open={!picking} keepMounted onClose={saving ? undefined : onClose} fullWidth maxWidth="xs" aria-labelledby="self-avatar-dialog-title">
       <DialogTitle id="self-avatar-dialog-title">{t('usersAgents.self.avatarTitle', 'Profile picture')}</DialogTitle>
       <DialogContent>
         <div className="space-y-3 pt-1">
@@ -73,7 +76,8 @@ function AvatarDialog({
             }}
             onChange={setDraft}
             testId="self-avatar-picker"
-            inputTestId="self-avatar-input"
+            chooseTestId="self-avatar-choose"
+            onPickingChange={setPicking}
           />
           {error ? <Alert severity="error" data-testid="self-avatar-error">{error}</Alert> : null}
         </div>
@@ -125,14 +129,7 @@ export function SelfDetailPage() {
         previewUrl={`/profile/${encodeURIComponent(self.did ?? self.id)}`}
         onAvatarEdit={() => setAvatarOpen(true)}
         onSubtitleEdit={handleBioEdit}
-        badges={
-          <>
-            <Chip label={t(`usersAgents.role.${self.role}`)} size="small" color="primary" variant="outlined" />
-            {self.twoFactorEnabled && (
-              <Chip label="2FA" size="small" color="success" variant="outlined" />
-            )}
-          </>
-        }
+        badges={<Chip label={t(`usersAgents.role.${self.role}`)} size="small" color="primary" variant="outlined" />}
       />
 
       {saveState.kind !== 'idle' ? (
@@ -159,16 +156,15 @@ export function SelfDetailPage() {
         onFieldChange={(key, value) => void runSave(() => store.updateSelfInfo(key, value))}
       />
 
-      <SocialAccountsSection entityId={self.id} accounts={self.socialAccounts} ownProfile />
+      <SocialAccountsSection accounts={self.socialAccounts} ownProfile />
 
       <InfoFieldsSection title={t('usersAgents.section.settings')} fields={self.settings} />
 
-      <SecuritySection
-        twoFactorEnabled={self.twoFactorEnabled}
-        lastLogin={self.lastLogin}
-      />
+      <SecuritySection userId={self.id} role={self.role} canChangePassword={self.canChangePassword} />
 
       <DIDDocumentSection document={self.didDocument} />
+
+      <AiMaterialsSection />
 
       {avatarOpen ? (
         <AvatarDialog

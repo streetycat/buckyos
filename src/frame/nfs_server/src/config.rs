@@ -34,7 +34,7 @@ pub enum NamedStoreSource {
     Dir(PathBuf),
 }
 
-/// Share module settings (notepads/share-content-mgr-tech-design-todo.md).
+/// Share module settings (notepads/done/share-content-mgr-tech-design-todo.md).
 #[derive(Debug, Clone)]
 pub struct ShareConfig {
     /// Origin of share links, e.g. `https://share.<zone>`; links are `<base>/s/{token}`.
@@ -77,6 +77,27 @@ impl Default for NdmConfig {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct HostRealm {
+    pub export: ExportRoot,
+    pub label: String,
+}
+
+impl HostRealm {
+    pub fn new(root: PathBuf, label: String) -> Self {
+        HostRealm { export: ExportRoot { id: crate::acl::HOST_ROOT.to_string(), path: root }, label }
+    }
+
+    pub fn computer() -> Self {
+        let root = if cfg!(windows) { PathBuf::new() } else { PathBuf::from("/") };
+        HostRealm::new(root, host_label())
+    }
+}
+
+pub fn host_label() -> String {
+    sysinfo::System::host_name().filter(|n| !n.is_empty()).unwrap_or_else(|| "Computer".to_string())
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct AuthTestConfig {
     pub public_key: String,
@@ -89,6 +110,9 @@ pub struct ServerConfig {
     /// Directory holding filedb.sqlite and the upload staging area.
     pub data_dir: PathBuf,
     pub exports: Vec<ExportRoot>,
+    pub host: Option<HostRealm>,
+    /// Where SMB mounts are attached (`<mount_dir>/<mount id>`); in service mode outside `$BUCKYOS_ROOT`.
+    pub mount_dir: PathBuf,
     /// Reconciler scan interval; 0 disables the background loop.
     pub scan_interval_secs: u64,
     /// Enables `POST /nfs/v1/debug/{action}` (test/dev only).
@@ -110,14 +134,22 @@ pub struct ServerConfig {
     pub preview_cache_mib: u64,
     /// Where to look for ffmpeg/ffprobe instead of the standard search (tests).
     pub preview_tool_dirs: Option<Vec<PathBuf>>,
+    /// All anonymous `/ndn/` responses together; 0 turns the limit off.
+    pub ndn_anonymous_bytes_per_sec: u64,
+    /// What one app may keep in the `public-cache` bucket.
+    pub public_cache_app_bytes: u64,
+    /// Archive browsing limits (index, decode workers, disk budget).
+    pub archive: crate::archive::ArchiveConfig,
 }
 
 impl ServerConfig {
     pub fn new(data_dir: PathBuf, exports: Vec<ExportRoot>) -> Self {
         ServerConfig {
             listen: "127.0.0.1:3260".to_string(),
+            mount_dir: data_dir.join("mnt"),
             data_dir,
             exports,
+            host: None,
             scan_interval_secs: 0,
             debug_api: false,
             max_list: 1000,
@@ -133,10 +165,16 @@ impl ServerConfig {
             gc_evict: false,
             preview_cache_mib: buckyos_api::NfsServerSettings::default().preview_cache_mib,
             preview_tool_dirs: None,
+            ndn_anonymous_bytes_per_sec: buckyos_api::NfsServerSettings::default().ndn_anonymous_bytes_per_sec,
+            public_cache_app_bytes: buckyos_api::NfsServerSettings::default().public_cache_app_mib * 1024 * 1024,
+            archive: Default::default(),
         }
     }
 
     pub fn root(&self, id: &str) -> Option<&ExportRoot> {
+        if id == crate::acl::HOST_ROOT {
+            return self.host.as_ref().map(|h| &h.export);
+        }
         self.exports.iter().find(|r| r.id == id)
     }
 
@@ -155,7 +193,8 @@ impl ServerConfig {
 
 /// Builds the buckyos-mode config: the whole `cyfs:///` namespace is backed
 /// by `data_root` ($BUCKYOS_ROOT/data) — every visible first-level directory
-/// becomes an export root — and filedb + staging live in `data_root/.fsdb`
+/// becomes an export root, a symlinked one exported as its target directory —
+/// and filedb + staging live in `data_root/.fsdb`
 /// (dot-prefixed, so the db itself never shows up in the namespace).
 ///
 /// The export list is a startup snapshot: directories created directly under
@@ -169,16 +208,38 @@ pub fn config_from_data_root(data_root: &Path) -> std::io::Result<ServerConfig> 
             Ok(n) => n,
             Err(_) => continue, // non-UTF-8 name: cannot be addressed over the protocol
         };
-        if name.starts_with('.') {
+        if name.starts_with('.') || name.starts_with('@') {
             continue;
         }
-        if !entry.file_type()?.is_dir() {
+        let file_type = entry.file_type()?;
+        let path = if file_type.is_symlink() {
+            match link_target_dir(&entry.path()) {
+                Some(path) => path,
+                None => continue,
+            }
+        } else if file_type.is_dir() {
+            entry.path()
+        } else {
             continue;
-        }
-        exports.push(ExportRoot { id: name, path: entry.path() });
+        };
+        exports.push(ExportRoot { id: name, path });
     }
     exports.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(ServerConfig::new(data_root.join(".fsdb"), exports))
+}
+
+fn link_target_dir(link: &Path) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(link).ok().filter(|p| p.is_dir())?;
+    #[cfg(windows)]
+    if let Some(s) = real.to_str() {
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            return Some(PathBuf::from(format!(r"\\{}", unc)));
+        }
+        if let Some(local) = s.strip_prefix(r"\\?\").filter(|l| l.get(..2).is_some_and(crate::fsutil::is_drive_name)) {
+            return Some(PathBuf::from(local));
+        }
+    }
+    Some(real)
 }
 
 /// Parses `name=/abs/path` export specs from the CLI.
@@ -226,6 +287,40 @@ mod tests {
         let cfg = config_from_data_root(&fresh).unwrap();
         assert!(cfg.exports.is_empty());
         assert!(fresh.is_dir());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn data_root_follows_symlinked_dirs() {
+        let tmp = std::env::temp_dir().join(format!("nfs_cfg_link_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let data = tmp.join("data");
+        std::fs::create_dir_all(data.join("home")).unwrap();
+        std::fs::create_dir_all(tmp.join("photos")).unwrap();
+        std::fs::write(tmp.join("photos").join("a.jpg"), b"x").unwrap();
+        #[cfg(unix)]
+        let link = |target: &Path, at: &Path| std::os::unix::fs::symlink(target, at).unwrap();
+        #[cfg(windows)]
+        let link = |target: &Path, at: &Path| {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(at)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        link(&tmp.join("photos"), &data.join("Photo"));
+        link(&tmp.join("missing"), &data.join("Gone"));
+
+        let cfg = config_from_data_root(&data).unwrap();
+        let ids: Vec<&str> = cfg.exports.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["Photo", "home"]);
+        let photo = &cfg.exports[0].path;
+        assert!(!std::fs::symlink_metadata(photo).unwrap().file_type().is_symlink());
+        assert!(!photo.to_string_lossy().starts_with(r"\\?\"));
+        assert!(photo.join("a.jpg").is_file());
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

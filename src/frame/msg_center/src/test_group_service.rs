@@ -262,6 +262,23 @@ async fn create(c: &MessageCenter, config: Value) -> Value {
     .await
     .unwrap()
 }
+/// Exercise the group service's side of registered visitor admission before opening a ticket.
+async fn accept_visitor_share(c: &MessageCenter, visitor: &DID) {
+    let secret = "resource-scoped-test-credential";
+    let mut tx = c.groups.begin(&group()).await.unwrap();
+    tx.state.resource_shares.insert("visit".into(), GroupResourceShare {
+        creator: tx.state.owner.clone(),
+        request: json!({"audience":{"kind":"directed","did":visitor}}),
+        secret: secret.into(), url: None, admitted: Default::default(),
+    });
+    tx.commit().await.unwrap();
+    for operation in ["prepare","commit"] {
+        let args = json!({"resource_id":format!("{}~visit",group().to_string()),"callback_secret":secret,
+                          "operation":operation, "did":visitor,"auth_method":"password"});
+        assert_eq!(c.resource_share_callback(&args).await.unwrap()["ok"],true);
+    }
+}
+
 /// Invite `d` and accept explicitly: without a contact relationship the
 /// invitee is a stranger to the inviter, so nothing is accepted automatically.
 async fn join(c: &MessageCenter, d: &DID) -> Value {
@@ -282,10 +299,18 @@ async fn join(c: &MessageCenter, d: &DID) -> Value {
 /// `machine.data` payload of each `buckyos.group_invitation` message.
 async fn notices(c: &MessageCenter, d: &DID, from: &DID, kind: MailboxKind) -> Vec<Value> {
     let mailbox = MailboxAddress::new(d.clone(), Some(format!("dm:{}", from.to_string()))).unwrap();
+    notices_in(c, &mailbox, kind).await
+}
+/// What the group itself told `d`, in d's session of the group.
+async fn group_notices(c: &MessageCenter, d: &DID) -> Vec<Value> {
+    let mailbox = MailboxAddress::new(d.clone(), Some(session_key(&group(), None).unwrap())).unwrap();
+    notices_in(c, &mailbox, MailboxKind::Inbox).await
+}
+async fn notices_in(c: &MessageCenter, mailbox: &MailboxAddress, kind: MailboxKind) -> Vec<Value> {
     let mut out = vec![];
     for record in c
         .msg_box_db
-        .list_records(&mailbox, &kind, None, false)
+        .list_records(mailbox, &kind, None, false)
         .await
         .unwrap()
     {
@@ -457,7 +482,7 @@ async fn session_isolation_guests_and_explicit_members_survive_restart() {
 #[tokio::test]
 async fn from_join_history_has_gaps_and_old_session_exclusions_expire_with_epoch() {
     let (c, _tmp, _) = center().await;
-    create(&c, json!({})).await;
+    create(&c, json!({"default_session":{"history_before_join":0}})).await;
     let before = send(&c, &owner(), None, "before joining", 100).await;
     join(&c, &member()).await;
     let first = send(&c, &owner(), None, "first epoch", 200).await;
@@ -521,6 +546,104 @@ async fn from_join_history_has_gaps_and_old_session_exclusions_expire_with_epoch
         g.messages[&late.gen_obj_id().0.to_string()].accepted_at_ms
             >= g.messages[&first.gen_obj_id().0.to_string()].accepted_at_ms
     );
+}
+
+#[tokio::test]
+async fn new_participants_see_the_configured_number_of_earlier_messages() {
+    let (c, _tmp, _) = center().await;
+    let created = create(&c, json!({})).await;
+    let g = c.groups.load(&group()).await.unwrap().unwrap();
+    assert_eq!(g.rules(None).unwrap().history_before_join, DEFAULT_HISTORY_BEFORE_JOIN);
+    assert_eq!(DEFAULT_HISTORY_BEFORE_JOIN, 32);
+    let config = |revision: &Value, key: &str, keep: u32| {
+        json!({"expected_revision":revision,"idempotency_key":key,
+               "patch":{"default_session":{"history_before_join":keep}}})
+    };
+    let three = call(&c, &owner(), "group.apply_config", config(&created["revision"], "three", 3))
+        .await
+        .unwrap();
+    let readable = |d: DID, msg: MsgObject| {
+        let c = &c;
+        async move { c.authorize_group_message(&actor(d), &msg.gen_obj_id().0).await.is_ok() }
+    };
+    let mut earlier = vec![];
+    for i in 0..6 {
+        earlier.push(send(&c, &owner(), None, &format!("earlier {i}"), 100 + i).await);
+    }
+    // Only standard text messages take a slot: not a reaction, a retraction,
+    // the retracted message, a file (even with a caption), a card, a voice
+    // note or the group's own events. So the 3 reach back to the third message.
+    for (rel, target, text) in [
+        (MsgRelType::Reaction, &earlier[5], "+1"),
+        (MsgRelType::Redact, &earlier[3], "retract"),
+    ] {
+        let mut msg = message(&owner(), None, text, 200);
+        let mut relation = MsgRelation::new(rel.clone(), target.gen_obj_id().0);
+        relation.key = (rel == MsgRelType::Reaction).then(|| "👍".to_owned());
+        msg.relates_to = Some(relation);
+        assert!(c.accept_group_message(&actor(owner()), msg, None).await.unwrap().ok);
+    }
+    let file = ndn_lib::build_named_object_by_json("file", &json!({"name":"photo.jpg"})).0;
+    let attached = |text: &str, created: u64| {
+        let mut msg = message(&owner(), None, text, created);
+        msg.content.refs.push(ndn_lib::RefItem {
+            role: ndn_lib::RefRole::Output,
+            target: ndn_lib::RefTarget::DataObj { obj_id: file.clone(), uri_hint: None },
+            label: Some("photo.jpg".into()),
+        });
+        msg
+    };
+    let mut card = message(&owner(), None, "pick one", 210);
+    card.content.machine = Some(ndn_lib::MachineContent { intent: Some("poll".into()), ..Default::default() });
+    let mut voice = attached("[voice]", 220);
+    voice.meta.insert("voice".into(), json!({"duration_ms":1200}));
+    for msg in [attached("photo with a caption", 230), card, voice] {
+        assert!(c.accept_group_message(&actor(owner()), msg, None).await.unwrap().ok);
+    }
+    join(&c, &member()).await;
+    assert!(!readable(member(), earlier[1].clone()).await);
+    assert!(readable(member(), earlier[2].clone()).await);
+    assert!(readable(member(), earlier[5].clone()).await);
+
+    // Rejoining counts again from the new join, gap included.
+    call(&c, &member(), "group.leave", json!({})).await.unwrap();
+    let away = send(&c, &owner(), None, "away", 300).await;
+    join(&c, &member()).await;
+    assert!(readable(member(), away.clone()).await);
+
+    // A new setting applies to later joins only; a Session may set its own.
+    call(&c, &owner(), "group.create_session", json!({"session_id":"quiet","rule_overrides":{"history_before_join":0}}))
+        .await
+        .unwrap();
+    let quiet = send(&c, &owner(), Some("quiet"), "before guest", 400).await;
+    call(&c, &owner(), "group.apply_config", config(&three["revision"], "one", 1))
+        .await
+        .unwrap();
+    let last = send(&c, &owner(), None, "last before guest", 500).await;
+    join(&c, &guest()).await;
+    assert!(readable(guest(), last).await);
+    assert!(!readable(guest(), away).await);
+    assert!(!readable(guest(), quiet).await);
+    assert!(readable(member(), earlier[2].clone()).await);
+
+    // Metadata stored before the text check is not read.
+    let g = c.groups.load(&group()).await.unwrap().unwrap();
+    let mut stored = serde_json::to_value(&g.messages[&earlier[0].gen_obj_id().0.to_string()]).unwrap();
+    stored.as_object_mut().unwrap().remove("standard_text");
+    assert!(serde_json::from_value::<MessageMeta>(stored).is_err());
+
+    // A group record of another schema version is not read.
+    let mut state = serde_json::to_value(&g).unwrap();
+    assert!(serde_json::from_value::<GroupState>(state.clone()).is_ok());
+    for (version, pre_release) in [(0, true), (2, false)] {
+        state["schema_version"] = json!(version);
+        let error = serde_json::from_value::<GroupState>(state.clone()).unwrap_err().to_string();
+        assert_eq!(
+            error.contains(buckyos_api::completed_install::PRE_RELEASE_DATA_HINT),
+            pre_release,
+            "{error}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -840,7 +963,7 @@ async fn group_http_signed_delivery_and_joined_sync_preserve_identity_order_and_
         .unwrap();
     assert!(route.target.contains("/sessions/"));
     assert!(!route.target.contains("项目"));
-    let result = crate::cyfs_dispatch::send(&route, &msg, Some(&jwt), &msg.gen_obj_id().0)
+    let result = crate::cyfs_dispatch::send(None, &route, &msg, Some(&jwt), &msg.gen_obj_id().0)
         .await
         .unwrap();
     assert!(result.ok, "{result:?}");
@@ -851,7 +974,7 @@ async fn group_http_signed_delivery_and_joined_sync_preserve_identity_order_and_
         .unwrap()
         .unwrap();
     assert_eq!(saved.2.as_deref(), Some(jwt.as_str()));
-    let replay = crate::cyfs_dispatch::send(&route, &msg, Some(&jwt), &msg.gen_obj_id().0)
+    let replay = crate::cyfs_dispatch::send(None, &route, &msg, Some(&jwt), &msg.gen_obj_id().0)
         .await
         .unwrap();
     assert!(replay.ok);
@@ -926,6 +1049,10 @@ async fn joined_sync_erases_redacted_bodies_and_stops_after_removal_or_group_del
     create(&host, json!({})).await;
     join(&host, &member()).await;
     let original = send(&host, &owner(), None, "secret", 1).await;
+    // A pre-push host also kept the plaintext in a message change's action.
+    let mut legacy = host.groups.begin(&group()).await.unwrap();
+    legacy.state.changes.last_mut().unwrap().data["action"] = json!("secret");
+    legacy.commit().await.unwrap();
     let (url, server) = host_fixture(host.clone()).await;
     let member_route = joined_route(url.clone(), &member());
     let owner_route = joined_route(url, &owner());
@@ -944,6 +1071,10 @@ async fn joined_sync_erases_redacted_bodies_and_stops_after_removal_or_group_del
             .unwrap()
             .ok
     );
+    let page = host.group_changes(&actor(member()), &group(), None, 100).await.unwrap();
+    let original_change = page["items"].as_array().unwrap().iter()
+        .find(|c| c["message"]["obj_id"] == json!(original.gen_obj_id().0)).unwrap();
+    assert!(original_change["message"]["redacted"] == true && original_change["action"].is_null());
     local.sync_joined_group(&member_route).await.unwrap();
     assert!(local
         .groups
@@ -1024,6 +1155,7 @@ async fn joined_sync_erases_redacted_bodies_and_stops_after_removal_or_group_del
 async fn guest_requests_are_atomic_idempotent_and_do_not_leak_other_sessions() {
     let (c, _tmp, _) = center().await;
     create(&c, json!({"membership":{"guest_entry":{"session_template":"tickets","max_open_per_guest":1,"auth_methods":{"password":true}}},"session_templates":{"tickets":{"membership":{"roles":["owner","admin"]},"rules":{"allow_guests":true}}}})).await;
+    accept_visitor_share(&c, &guest()).await;
     let p = json!({"request_id":"request1"});
     let one = call(&c, &guest(), "group.submit_guest_request", p.clone())
         .await
@@ -1350,6 +1482,7 @@ async fn attachments_require_the_exact_message_context_and_remote_client_policy(
 async fn deleted_guest_sessions_keep_minimal_notifications_and_existing_local_copies() {
     let (host, _htmp, _) = center().await;
     create(&host, json!({"membership":{"guest_entry":{"session_template":"tickets","max_open_per_guest":1,"auth_methods":{"password":true}}},"session_templates":{"tickets":{"membership":{"roles":["owner"]},"rules":{"allow_guests":true}}}})).await;
+    accept_visitor_share(&host, &guest()).await;
     let session = call(
         &host,
         &guest(),
@@ -1531,7 +1664,6 @@ async fn shadow_members_require_registered_tunnel_consent_and_authenticated_tran
             "authorization",
             format!("Bearer {}", context(&shadow).token.unwrap()),
         )
-        .header(ndn_lib::CYFS_HEADER_ORIGINAL_USER, shadow.to_string())
         .body(http_body(""))
         .unwrap();
     assert_eq!(
@@ -1578,17 +1710,34 @@ async fn group_did_publication_is_atomic_retryable_and_survives_restart() {
     let (c, _tmp, path) = center().await;
     create(&c, json!({})).await;
     assert!(c.publish_group_documents_with(&client).await.is_err());
-    let base = format!("resolver/cache/{}/group", group().to_string());
+    assert!(attempts.lock().unwrap().is_empty(), "nothing is published unsigned");
+    let zone = &crate::test_cross_zone::ZONE_A;
+    c.zone_signer.set(zone.signer());
+    assert!(c.publish_group_documents_with(&client).await.is_err());
+    let base = format!("resolver/cache/{}/did", group().to_string());
     let first = attempts.lock().unwrap()[0].clone();
     let actions = &first["params"]["actions"];
     assert_eq!(actions[format!("{base}/state")]["action"], "update");
-    let published: Value =
-        serde_json::from_str(actions[format!("{base}/doc")]["value"].as_str().unwrap()).unwrap();
+    let state: Value =
+        serde_json::from_str(actions[format!("{base}/state")]["value"].as_str().unwrap()).unwrap();
+    assert_eq!(state["doc_type"], "group");
+    let jwt = actions[format!("{base}/doc")]["value"].as_str().unwrap();
+    let header = jsonwebtoken::decode_header(jwt).unwrap();
+    assert_eq!(header.kid, Some(format!("{}#main_key", zone.device().to_string())));
+    let published = name_lib::decode_json_from_jwt_with_pk(
+        jwt,
+        &jsonwebtoken::DecodingKey::from_ed_components(zone.x).unwrap(),
+    )
+    .unwrap();
     assert_eq!(published["entity_type"], "group");
     assert_eq!(published["controller"], json!(owner()));
-    assert!(published["iat"].as_u64().unwrap() > 0);
+    let iat = published["iat"].as_u64().unwrap();
+    assert!(iat > 0);
+    assert_eq!(state["document_version"], json!(iat));
+    assert!(published["exp"].as_u64().unwrap() > iat);
     drop(c);
     let c = opened(&path).await;
+    c.zone_signer.set(zone.signer());
     available.store(true, Ordering::SeqCst);
     c.publish_group_documents_with(&client).await.unwrap();
     c.publish_group_documents_with(&client).await.unwrap();
@@ -1621,25 +1770,14 @@ fn delegated_signatures_are_bound_to_the_author_document_and_authorized_key() {
     let signer = member();
     let kid = format!("{}#allowed", signer.to_string());
     let doc = json!({"id":author,"authentication":[kid]});
-    assert!(crate::cyfs_dispatch::authorizes_signer(
-        &doc, &author, &signer, &kid
-    ));
-    assert!(!crate::cyfs_dispatch::authorizes_signer(
+    assert!(buckyos_api::lists_signer(&doc, &signer, &kid));
+    assert!(!buckyos_api::lists_signer(
         &doc,
-        &author,
         &signer,
         &format!("{}#other", signer.to_string())
     ));
-    assert!(!crate::cyfs_dispatch::authorizes_signer(
-        &doc,
-        &group(),
-        &signer,
-        &kid
-    ));
     let embedded = json!({"id":author,"authentication":[{"id":kid}]});
-    assert!(crate::cyfs_dispatch::authorizes_signer(
-        &embedded, &author, &signer, &kid
-    ));
+    assert!(buckyos_api::lists_signer(&embedded, &signer, &kid));
     let msg = message(&author, None, "delegated", 1);
     let jwt = msg.to_jwt(&key(&signer), &kid).unwrap();
     let verified =
@@ -2018,8 +2156,9 @@ async fn member_issued_invitations_need_approval_and_owners_appoint_admins_direc
         c.groups.load(&group()).await.unwrap().unwrap().group_seq,
         pending_seq
     );
-    let pending = notices(&c, &owner(), &guest(), MailboxKind::RequestBox).await;
+    let pending = group_notices(&c, &owner()).await;
     assert!(pending.iter().any(|n| n["action"] == "pending_approval"
+        && n["by"] == json!(guest())
         && n["data"]["member_did"] == json!(guest())
         && n["data"]["invited_by"] == json!(member())));
     assert!(call(
@@ -2210,11 +2349,204 @@ async fn agents_with_group_chat_disabled_refuse_every_invitation() {
     );
 }
 
+fn owner_not_member(result: Result<Value>) -> bool {
+    matches!(result, Err(kRPC::RPCErrors::NoPermission(reason)) if reason == "agent_owner_not_member")
+}
+
+/// `member()` hosts an open group that `owner()` is not in yet.
+async fn create_by_member(c: &MessageCenter) {
+    call(
+        c,
+        &member(),
+        "group.create",
+        json!({"idempotency_key":"create","configuration":{"membership":{"join_policy":"open"}}}),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_agent_joins_only_a_group_its_owner_is_in() {
+    let (c, _tmp, _) = center().await;
+    c.set_token_verifier(verifier(true));
+    create_by_member(&c).await;
+    assert!(owner_not_member(
+        call(&c, &member(), "group.invite_member", json!({"member_did":agent()})).await
+    ));
+    assert!(owner_not_member(
+        call(&c, &agent(), "group.request_join", json!({})).await
+    ));
+    let state = c.groups.load(&group()).await.unwrap().unwrap();
+    assert!(!state.members.contains_key(&agent().to_string()));
+    assert!(notices(&c, &owner(), &member(), MailboxKind::RequestBox)
+        .await
+        .is_empty());
+
+    call(&c, &owner(), "group.request_join", json!({}))
+        .await
+        .unwrap();
+    let invited = call(
+        &c,
+        &member(),
+        "group.invite_member",
+        json!({"member_did":agent()}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(invited["state"], "invited");
+    assert!(notices(&c, &owner(), &member(), MailboxKind::RequestBox)
+        .await
+        .iter()
+        .any(|n| n["action"] == "invite" && n["data"]["member_did"] == json!(agent())));
+    let accepted = call(
+        &c,
+        &owner(),
+        "group.accept_invitation",
+        json!({"invitation_id":invited["invite_id"],"member_did":agent()}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepted["state"], "active");
+    let joined = call(&c, &private_agent(), "group.request_join", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(joined["state"], "active");
+}
+
+#[tokio::test]
+async fn an_agent_creates_a_group_only_with_its_owner_in_it() {
+    let (c, _tmp, _) = center().await;
+    assert!(owner_not_member(
+        call(&c, &agent(), "group.create", json!({"idempotency_key":"alone"})).await
+    ));
+    assert!(owner_not_member(
+        call(
+            &c,
+            &agent(),
+            "group.create",
+            json!({"idempotency_key":"others","invitations":[{"member_did":member()}]}),
+        )
+        .await
+    ));
+    assert!(c.groups.load(&group()).await.unwrap().is_none());
+
+    c.contact_mgr
+        .update_contact(
+            agent(),
+            ContactPatch {
+                access_level: Some(AccessGroupLevel::Allow),
+                ..Default::default()
+            },
+            Some(owner()),
+        )
+        .await
+        .unwrap();
+    call(
+        &c,
+        &agent(),
+        "group.create",
+        json!({"idempotency_key":"with-owner","invitations":[{"member_did":owner()}]}),
+    )
+    .await
+    .unwrap();
+    let state = c.groups.load(&group()).await.unwrap().unwrap();
+    assert_eq!(state.role(&agent()), Some(GroupRole::Owner));
+    assert_eq!(state.role(&owner()), Some(GroupRole::Member));
+}
+
+#[tokio::test]
+async fn agents_leave_a_group_with_their_owner() {
+    let (c, _tmp, _) = center().await;
+    c.set_token_verifier(verifier(true));
+    create_by_member(&c).await;
+    for d in [owner(), agent(), private_agent()] {
+        call(&c, &d, "group.request_join", json!({}))
+            .await
+            .unwrap();
+    }
+    call(&c, &owner(), "group.leave", json!({})).await.unwrap();
+    let state = c.groups.load(&group()).await.unwrap().unwrap();
+    for d in [agent(), private_agent()] {
+        assert_eq!(state.members[&d.to_string()].state, MemberStatus::Left);
+    }
+    let followed: Vec<_> = state
+        .changes
+        .iter()
+        .filter(|change| change.action() == Some("entity.member_left_with_owner"))
+        .collect();
+    assert_eq!(followed.len(), 2);
+    for change in followed {
+        let id = ndn_lib::ObjId::new(change.data["message"]["obj_id"].as_str().unwrap()).unwrap();
+        let event = c.load_message(&id).await.unwrap();
+        let data = serde_json::to_value(&event.content.machine.unwrap().data).unwrap();
+        assert_eq!(data["actor_did"], json!(owner()));
+        assert_eq!(data["subject_did"], json!(change.subject));
+    }
+
+    call(&c, &owner(), "group.request_join", json!({}))
+        .await
+        .unwrap();
+    call(&c, &agent(), "group.request_join", json!({}))
+        .await
+        .unwrap();
+    call(
+        &c,
+        &member(),
+        "group.remove_member",
+        json!({"member_did":owner()}),
+    )
+    .await
+    .unwrap();
+    let state = c.groups.load(&group()).await.unwrap().unwrap();
+    assert_eq!(state.members[&owner().to_string()].state, MemberStatus::Removed);
+    assert_eq!(state.members[&agent().to_string()].state, MemberStatus::Left);
+    assert_eq!(state.role(&member()), Some(GroupRole::Owner));
+    assert!(owner_not_member(
+        call(&c, &agent(), "group.request_join", json!({})).await
+    ));
+}
+
+/// What the group says comes from the group: a member who blocked the one who acted hears it,
+/// in the group's session, with no private conversation from that person. Only a block of the
+/// group itself stops it.
+#[tokio::test]
+async fn what_the_group_says_reaches_a_member_who_blocked_the_one_who_acted() {
+    let (c, _tmp, _) = center().await;
+    create(&c, json!({})).await;
+    join(&c, &member()).await;
+    join(&c, &guest()).await;
+    c.contact_mgr.block_contact(owner(), None, Some(member())).await.unwrap();
+    c.contact_mgr.block_contact(group(), None, Some(guest())).await.unwrap();
+
+    call(&c, &owner(), "group.transfer_owner", json!({"member_did":member()})).await.unwrap();
+    call(&c, &owner(), "group.cancel_owner_transfer", json!({})).await.unwrap();
+    call(&c, &owner(), "group.remove_member", json!({"member_did":member()})).await.unwrap();
+    call(&c, &owner(), "group.remove_member", json!({"member_did":guest()})).await.unwrap();
+
+    let said = group_notices(&c, &member()).await;
+    let actions: Vec<_> = said.iter().map(|n| n["action"].as_str().unwrap()).collect();
+    assert_eq!(actions, ["owner_transfer", "removed"]);
+    assert!(said.iter().all(|n| n["by"] == json!(owner()) && n["group_did"] == json!(group())));
+
+    let mailbox = MailboxAddress::new(member(), Some(session_key(&group(), None).unwrap())).unwrap();
+    let records = c.msg_box_db.list_records(&mailbox, &MailboxKind::Inbox, None, false).await.unwrap();
+    let removal = records.iter().find(|r| r.msg_kind == ndn_lib::MsgObjKind::Operation).unwrap();
+    assert_eq!(removal.from, group());
+    assert!(removal.tags.contains(&format!("group:{}", group().to_string())));
+
+    for kind in [MailboxKind::Inbox, MailboxKind::RequestBox] {
+        let private = notices(&c, &member(), &owner(), kind).await;
+        assert!(private.iter().all(|n| n["action"] == "invite"), "{private:?}");
+    }
+    assert!(group_notices(&c, &guest()).await.is_empty(), "blocking the group is another matter");
+}
+
 #[tokio::test]
 async fn owner_transfer_takes_effect_only_when_the_target_accepts() {
     let (c, _tmp, _) = center().await;
     create(&c, json!({})).await;
     join(&c, &member()).await;
+    c.register_local_recipients([member()]);
     assert!(call(
         &c,
         &member(),
@@ -2231,10 +2563,10 @@ async fn owner_transfer_takes_effect_only_when_the_target_accepts() {
     )
     .await
     .unwrap();
-    let offered = notices(&c, &member(), &owner(), MailboxKind::RequestBox).await;
-    assert!(offered.iter().any(
-        |n| n["action"] == "owner_transfer" && n["data"]["transfer_id"] == first["transfer_id"]
-    ));
+    let offered = group_notices(&c, &member()).await;
+    assert!(offered.iter().any(|n| n["action"] == "owner_transfer"
+        && n["by"] == json!(owner())
+        && n["data"]["transfer_id"] == first["transfer_id"]));
     call(&c, &owner(), "group.cancel_owner_transfer", json!({}))
         .await
         .unwrap();
@@ -2396,7 +2728,9 @@ async fn invitation_retries_follow_current_membership_instead_of_saved_operation
         .unwrap();
     assert_eq!(joined["state"], "active");
     assert_eq!(joined["epoch"], 3);
-    assert!(joined["invitation_id"].is_null());
+    // The rejoin carries the request's own id, never the earlier invitation's.
+    assert!(joined["invitation_id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert_ne!(joined["invitation_id"], second["invite_id"]);
     assert!(call(
         &c,
         &member(),
@@ -2560,7 +2894,6 @@ async fn http_join_accepts_the_pending_invitation_and_reads_need_no_proofs() {
                 "authorization",
                 format!("Bearer {}", context(&member()).token.unwrap()),
             )
-            .header(ndn_lib::CYFS_HEADER_ORIGINAL_USER, member().to_string())
             .body(http_body(body.to_string()))
             .unwrap()
     };
@@ -2899,6 +3232,11 @@ mod attachment_buckets {
     /// An nfs-server of its own (no auth: msg-center's calls act with full
     /// access) declaring the msg-center buckets, and its named store.
     async fn bucket_host(dir: &std::path::Path) -> Buckets {
+        bucket_host_state(dir).await.0
+    }
+
+    /// The bucket host and the nfs-server state behind it.
+    async fn bucket_host_state(dir: &std::path::Path) -> (Buckets, nfs_server::state::SharedState) {
         let mut config = nfs_server::ServerConfig::new(dir.join("nfs"), vec![]);
         config.named_store = nfs_server::config::NamedStoreSource::Dir(dir.join("store"));
         config.bucket_specs = serde_json::from_value(json!({"msg-center": {
@@ -2910,9 +3248,9 @@ mod attachment_buckets {
         let store = state.share.store(&state.config).await.unwrap().clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/kapi/nfs-server", listener.local_addr().unwrap());
-        let app = nfs_server::build_router(state);
+        let app = nfs_server::build_router(state.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        Buckets { client: Arc::new(buckyos_api::BucketClient::new(kRPC::kRPC::new(&url, None))), store }
+        (Buckets { client: Arc::new(buckyos_api::BucketClient::new(kRPC::kRPC::new(&url, None))), store }, state)
     }
 
     async fn bound_center() -> (MessageCenter, TempDir, Buckets) {
@@ -3018,16 +3356,17 @@ mod attachment_buckets {
         assert_eq!(bound(&b, &attachments(), &att_key(&dm, 0)).await, Some(shared.to_string()));
         assert_eq!(keys(&b).await, 2);
 
-        // Content this Zone does not have fails a local send; a remote
-        // member's attachment kept in its own Zone is skipped. Only files and
-        // directories are attachments; a message not accepted gives its keys up.
+        // Content this Zone does not have fails a local send; a remote member's
+        // attachment binds nothing whether or not the bytes happen to be here.
+        // Only files and directories are attachments; a message not accepted
+        // gives its keys up.
         let missing = absent("elsewhere.txt");
         assert!(c.post_send_internal(with_refs(direct(&owner(), &member(), "lost", 6), &[&missing]), None).await.is_err());
         let remote = GroupActor { did: member(), client: None, remote: true };
         let from_afar = with_refs(message(&member(), None, "from afar", 7), &[&missing, &inbound]);
         assert!(c.accept_group_message(&remote, from_afar.clone(), None).await.unwrap().ok);
         assert_eq!(bound(&b, &attachments(), &att_key(&from_afar, 0)).await, None);
-        assert_eq!(bound(&b, &attachments(), &att_key(&from_afar, 1)).await, Some(inbound.to_string()));
+        assert_eq!(bound(&b, &attachments(), &att_key(&from_afar, 1)).await, None);
         let quoted = with_refs(direct(&owner(), &member(), "a message ref", 8), &[&dm_id]);
         c.post_send_internal(quoted.clone(), None).await.unwrap();
         assert_eq!(bound(&b, &attachments(), &att_key(&quoted, 0)).await, None);
@@ -3055,6 +3394,117 @@ mod attachment_buckets {
         let response = crate::object_access::serve(c, &req).await.unwrap();
         let status = response.status();
         (status, response.into_body().collect().await.unwrap().to_bytes().to_vec())
+    }
+
+    /// D24: this route shares the Desktop origin; an attachment never runs on it.
+    #[tokio::test]
+    async fn attachment_content_never_runs_on_the_origin() {
+        let (c, _tmp, b) = bound_center().await;
+        for (name, expected, disposition) in [
+            ("page.html", "application/octet-stream", "attachment"),
+            ("logo.svg", "image/svg+xml", "inline"),
+            ("photo.png", "image/png", "inline"),
+        ] {
+            let id = file(&b.store, name, b"<script>alert(1)</script>").await;
+            let dm = with_refs(direct(&owner(), &member(), name, 1), &[&id]);
+            let msg_id = dm.gen_obj_id().0;
+            assert!(c.handle_dispatch(dm, None, None, context(&owner())).await.unwrap().ok);
+            let uri = format!("{}{}/content?context_path={}", crate::object_access::OBJECTS_PATH, id.to_string(), msg_id.to_string());
+            let req: Request<TestBody> = Request::builder()
+                .uri(uri)
+                .header("authorization", format!("Bearer {}", context(&member()).token.as_deref().unwrap()))
+                .body(http_body(""))
+                .unwrap();
+            let response = crate::object_access::serve(&c, &req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{name}");
+            let h = response.headers();
+            assert_eq!(h["content-type"], expected, "{name}");
+            assert!(h["content-disposition"].to_str().unwrap().starts_with(disposition), "{name}");
+            assert_eq!(h["x-content-type-options"], "nosniff");
+            assert_eq!(h["referrer-policy"], "no-referrer");
+            assert!(h["content-security-policy"].to_str().unwrap().starts_with("sandbox"), "{name}");
+        }
+    }
+
+    /// G2: a remote sender names an object that happens to be in this Zone. The
+    /// message is received; nothing it references becomes readable through it.
+    #[tokio::test]
+    async fn a_remote_message_cannot_open_a_local_object() {
+        let (c, _tmp, b) = bound_center().await;
+        create(&c, json!({})).await;
+        join(&c, &member()).await;
+        let secret = file(&b.store, "secret.txt", b"someone's private bytes").await;
+
+        // (1) An outside DID sends a Zone user a signed message referencing it.
+        c.register_local_recipients([member()]);
+        let incoming = with_refs(direct(&guest(), &member(), "read this", 1), &[&secret]);
+        let incoming_id = incoming.gen_obj_id().0;
+        let target = "https://local/inbox".to_string();
+        assert!(c.dispatch_to_receiver(incoming.clone(), None, member(), target).await.unwrap().ok);
+        assert_eq!(bound(&b, &attachments(), &att_key(&incoming, 0)).await, None);
+        assert_eq!(read(&c, &context(&member()), &secret, Some(&incoming_id.to_string())).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(read(&c, &context(&member()), &secret, None).await.0, StatusCode::NOT_FOUND);
+        let params = json!({"obj_id": secret.to_string(), "context_path": incoming_id.to_string()});
+        assert!(c.collect_attachment(params, &account(MEMBER_ACCOUNT)).await.is_err());
+
+        // (2) A remote member of a hosted group sends one and reads it back as an External.
+        let remote = GroupActor { did: member(), client: None, remote: true };
+        let post = with_refs(message(&member(), None, "see attached", 2), &[&secret]);
+        let post_id = post.gen_obj_id().0;
+        assert!(c.accept_group_message(&remote, post.clone(), None).await.unwrap().ok);
+        assert_eq!(bound(&b, &attachments(), &att_key(&post, 0)).await, None);
+        let session = session_key(&group(), None).unwrap();
+        let through = format!("{session}/{}", post_id.to_string());
+        assert_eq!(read(&c, &context(&member()), &secret, Some(&through)).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(read(&c, &context(&owner()), &secret, Some(&through)).await.0, StatusCode::NOT_FOUND);
+
+        // A local send of what the sender really holds is unchanged.
+        let dm = with_refs(direct(&owner(), &member(), "mine", 3), &[&secret]);
+        c.post_send_internal(dm.clone(), None).await.unwrap();
+        assert_eq!(bound(&b, &attachments(), &att_key(&dm, 0)).await, Some(secret.to_string()));
+    }
+
+    /// N1: being named by a message in one's mailbox or group is no grant. Only a message
+    /// whose binding holds the object lets a user send it on.
+    #[tokio::test]
+    async fn a_message_that_only_names_an_object_cannot_be_reissued() {
+        let (c, _tmp, b) = bound_center().await;
+        c.set_token_verifier(verifier(false));
+        create(&c, json!({})).await;
+        join(&c, &member()).await;
+        c.register_local_recipients([member()]);
+        let secret = file(&b.store, "secret.txt", b"someone's private bytes").await;
+
+        // A private message from outside names it; its recipient tries to reissue it.
+        let incoming = with_refs(direct(&guest(), &member(), "read this", 1), &[&secret]);
+        assert!(c.dispatch_to_receiver(incoming, None, member(), "https://local/inbox".to_string()).await.unwrap().ok);
+        let resend = with_refs(direct(&member(), &owner(), "as if it were mine", 2), &[&secret]);
+        assert!(c.handle_post_send(resend.clone(), None, context(&member())).await.is_err());
+        assert_eq!(bound(&b, &attachments(), &att_key(&resend, 0)).await, None);
+        assert_eq!(read(&c, &context(&member()), &secret, Some(&resend.gen_obj_id().0.to_string())).await.0, StatusCode::NOT_FOUND);
+
+        // A remote group member names it; another member tries the same.
+        let remote = GroupActor { did: guest(), client: None, remote: true };
+        call(&c, &owner(), "group.add_member", json!({"member_did": guest()})).await.ok();
+        let post = with_refs(message(&guest(), None, "see attached", 3), &[&secret]);
+        c.accept_group_message(&remote, post, None).await.unwrap();
+        let resend = with_refs(direct(&owner(), &member(), "from the group", 4), &[&secret]);
+        assert!(c.handle_post_send(resend.clone(), None, context(&owner())).await.is_err());
+        assert_eq!(bound(&b, &attachments(), &att_key(&resend, 0)).await, None);
+
+        // What the binding holds is sent on as before, from a message or a group.
+        let mine = file(&b.store, "mine.txt", b"really sent").await;
+        let dm = with_refs(direct(&owner(), &member(), "mine", 5), &[&mine]);
+        assert!(c.handle_dispatch(dm, None, None, context(&owner())).await.unwrap().ok);
+        let forward = with_refs(direct(&member(), &owner(), "forward", 6), &[&mine]);
+        c.handle_post_send(forward.clone(), None, context(&member())).await.expect("legitimate forward");
+        assert_eq!(bound(&b, &attachments(), &att_key(&forward, 0)).await, Some(mine.to_string()));
+        let shared = file(&b.store, "shared.txt", b"group file").await;
+        let post = with_refs(message(&owner(), None, "shared", 7), &[&shared]);
+        assert!(c.accept_group_message(&actor(owner()), post, None).await.unwrap().ok);
+        let onward = with_refs(direct(&member(), &owner(), "from the group", 8), &[&shared]);
+        c.handle_post_send(onward.clone(), None, context(&member())).await.expect("legitimate group forward");
+        assert_eq!(bound(&b, &attachments(), &att_key(&onward, 0)).await, Some(shared.to_string()));
     }
 
     #[tokio::test]
@@ -3211,6 +3661,54 @@ mod attachment_buckets {
     }
 
     #[tokio::test]
+    async fn a_saved_attachment_is_handed_to_its_reader_and_nothing_else() {
+        let (c, tmp, _) = center().await;
+        let (b, nfs) = bucket_host_state(tmp.path()).await;
+        c.set_bucket_host(BucketHost::Fixed(b.clone()));
+        create(&c, json!({})).await;
+        join(&c, &member()).await;
+        let report = file(&b.store, "report.pdf", b"%PDF").await;
+        let notes = file(&b.store, "notes.txt", b"inside the folder").await;
+        let mut trip = ndn_lib::DirObject::new(Some("trip".into()));
+        trip.object_map.body.insert("notes.txt".into(), ndn_lib::SimpleMapItem::ObjId(notes.clone()));
+        let (trip_id, trip_body) = trip.gen_obj_id().unwrap();
+        b.store.put_object(&trip_id, &trip_body).await.unwrap();
+        let shared = with_refs(message(&owner(), None, "files", 1), &[&report, &trip_id]);
+        let shared_id = shared.gen_obj_id().0;
+        assert!(c.accept_group_message(&actor(owner()), shared, None).await.unwrap().ok);
+        let context_path = format!("{}/{}", session_key(&group(), None).unwrap(), shared_id.to_string());
+
+        let reader = account(MEMBER_ACCOUNT);
+        let token = RPCSessionToken::from_string(reader.token.as_deref().unwrap()).unwrap();
+        let app = buckyos_api::validate_verify_hub_token_claims(&token, TokenUse::Session).unwrap().target.canonical_key();
+        let principal = nfs_server::ndm::Principal::new(MEMBER_ACCOUNT.into(), app.clone(), app, None);
+        let held = |id: &ObjId| nfs_server::ndm::holds(&nfs, &principal, &id.to_string());
+        let save = |params: Value| c.prepare_save_attachment(params, &reader);
+
+        // A file, a folder, and a file inside the folder, each handed over exactly.
+        assert!(!held(&report));
+        let saved = save(json!({"obj_id": report, "context_path": context_path})).await.unwrap();
+        assert_eq!(saved, json!({"obj_id": report.to_string(), "kind": "file"}));
+        assert!(held(&report));
+        let saved = save(json!({"obj_id": trip_id, "context_path": context_path})).await.unwrap();
+        assert_eq!(saved, json!({"obj_id": trip_id.to_string(), "kind": "dir"}));
+        assert!(held(&trip_id) && !held(&notes));
+        let saved = save(json!({"obj_id": trip_id, "context_path": context_path, "inner_path": "notes.txt"})).await.unwrap();
+        assert_eq!(saved, json!({"obj_id": notes.to_string(), "kind": "file"}));
+        assert!(held(&notes));
+
+        // Nothing outside what the caller reads through this message.
+        for bad in ["../notes.txt", "missing.txt"] {
+            assert!(save(json!({"obj_id": trip_id, "context_path": context_path, "inner_path": bad})).await.is_err(), "{bad}");
+        }
+        let other = file(&b.store, "other.bin", b"not in the message").await;
+        assert!(save(json!({"obj_id": other, "context_path": context_path})).await.is_err());
+        assert!(!held(&other));
+        let params = json!({"obj_id": report, "context_path": context_path});
+        assert!(c.prepare_save_attachment(params, &account(GUEST_ACCOUNT)).await.is_err());
+    }
+
+    #[tokio::test]
     async fn outgoing_attachments_require_a_caller_grant_before_anything_is_bound() {
         let (c, _tmp, b) = bound_center().await;
         let verifier = verifier(false);
@@ -3353,4 +3851,354 @@ async fn panel_declarations_display_and_hook_secrets_follow_the_extension_contra
     assert_ne!(rotated["secret"], updated["hook_secrets"][0]["secret"]);
     let sessions = c.group_sessions(&actor(owner()), &group()).await.unwrap();
     assert!(!sessions.to_string().contains(rotated["secret"].as_str().unwrap()));
+}
+
+fn denied_reason(result: Result<Value>) -> String {
+    match result {
+        Err(kRPC::RPCErrors::NoPermission(reason)) | Err(kRPC::RPCErrors::ParseRequestError(reason)) => reason,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+fn member_state(g: &GroupState, d: &DID) -> Option<MemberStatus> {
+    g.members.get(&d.to_string()).map(|m| m.state)
+}
+
+/// Every file of the test database, as bytes: nothing of it may hold a passphrase.
+fn database_bytes(dir: &std::path::Path) -> Vec<u8> {
+    let mut out = vec![];
+    for entry in std::fs::read_dir(dir).unwrap() {
+        out.extend(std::fs::read(entry.unwrap().path()).unwrap_or_default());
+    }
+    out
+}
+
+#[tokio::test]
+async fn a_default_group_admits_only_whom_its_admins_invite() {
+    let (c, _tmp, _) = center().await;
+    create(&c, json!({})).await;
+    join(&c, &member()).await;
+    assert_eq!(
+        denied_reason(
+            call(&c, &member(), "group.invite_member", json!({"member_did":guest()})).await
+        ),
+        "capability-denied"
+    );
+    assert_eq!(
+        denied_reason(call(&c, &member(), "group.create_invite_link", json!({})).await),
+        "capability-denied"
+    );
+    assert!(member_state(&c.groups.load(&group()).await.unwrap().unwrap(), &guest()).is_none());
+    assert_eq!(
+        denied_reason(call(&c, &guest(), "group.request_join", json!({})).await),
+        "invite-required"
+    );
+    assert_eq!(
+        denied_reason(
+            call(&c, &guest(), "group.request_join", json!({"passphrase":"anything"})).await
+        ),
+        "invite-required"
+    );
+    assert!(member_state(&c.groups.load(&group()).await.unwrap().unwrap(), &guest()).is_none());
+}
+
+#[tokio::test]
+async fn a_passphrase_group_admits_only_the_right_unexpired_passphrase() {
+    let (c, tmp, _) = center().await;
+    let secret = "reading club 7f3a";
+    call(
+        &c,
+        &owner(),
+        "group.create",
+        json!({"idempotency_key":"create","configuration":{"membership":{"join_policy":"passphrase"}},
+               "join_passphrase":{"passphrase":secret}}),
+    )
+    .await
+    .unwrap();
+    // A replay of the create with the same key answers the same, passphrase or not.
+    call(
+        &c,
+        &owner(),
+        "group.create",
+        json!({"idempotency_key":"create","configuration":{"membership":{"join_policy":"passphrase"}},
+               "join_passphrase":{"passphrase":secret}}),
+    )
+    .await
+    .unwrap();
+    let doc = call(&c, &guest(), "group.get_doc", json!({})).await.unwrap();
+    assert_eq!(doc["doc"]["join_policy"], "passphrase");
+    let g = c.groups.load(&group()).await.unwrap().unwrap();
+    let stored = g.join_passphrase.clone().expect("the digest is kept");
+    assert_eq!(stored.expires_at_ms, None);
+    for public in [
+        doc.to_string(),
+        call(&c, &owner(), "group.get_config", json!({})).await.unwrap().to_string(),
+    ] {
+        assert!(!public.contains(secret));
+        assert!(!public.contains(&stored.digest));
+    }
+
+    for (given, reason) in [
+        (json!({}), "passphrase-required"),
+        (json!({"passphrase":"   "}), "passphrase-required"),
+        (json!({"passphrase":"reading club"}), "passphrase-mismatch"),
+    ] {
+        assert_eq!(denied_reason(call(&c, &guest(), "group.request_join", given).await), reason);
+    }
+    let set_expiry = |at: Option<u64>| {
+        let c = &c;
+        async move {
+            let mut tx = c.groups.begin(&group()).await.unwrap();
+            tx.state.join_passphrase.as_mut().unwrap().expires_at_ms = at;
+            tx.commit().await.unwrap();
+        }
+    };
+    set_expiry(Some(MessageCenter::now_ms() - 1)).await;
+    assert_eq!(
+        denied_reason(call(&c, &guest(), "group.request_join", json!({"passphrase":secret})).await),
+        "passphrase-expired"
+    );
+    assert!(member_state(&c.groups.load(&group()).await.unwrap().unwrap(), &guest()).is_none());
+
+    set_expiry(Some(MessageCenter::now_ms() + 60_000)).await;
+    let joined = call(
+        &c,
+        &guest(),
+        "group.request_join",
+        json!({"passphrase":secret,"idempotency_key":"join-1"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(joined["state"], "active");
+    // The same request again answers from the saved outcome.
+    let again = call(
+        &c,
+        &guest(),
+        "group.request_join",
+        json!({"passphrase":secret,"idempotency_key":"join-1"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again, joined);
+    // Expiry closes the door to newcomers only.
+    set_expiry(Some(MessageCenter::now_ms() - 1)).await;
+    let g = c.groups.load(&group()).await.unwrap().unwrap();
+    assert_eq!(member_state(&g, &guest()), Some(MemberStatus::Active));
+    assert!(g.operations.values().all(|op| !op.request.to_string().contains(secret)));
+    drop(g);
+    // Nothing of the database holds the passphrase itself.
+    let bytes = database_bytes(tmp.path());
+    assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
+}
+
+#[tokio::test]
+async fn the_passphrase_policy_needs_a_passphrase_that_is_still_valid() {
+    let (c, _tmp, _) = center().await;
+    let create_with = |config: Value, passphrase: Option<Value>, key: &'static str| {
+        let c = &c;
+        async move {
+            let mut p = json!({"idempotency_key":key,"configuration":config});
+            if let Some(passphrase) = passphrase {
+                p["join_passphrase"] = passphrase;
+            }
+            call(c, &owner(), "group.create", p).await
+        }
+    };
+    let policy = json!({"membership":{"join_policy":"passphrase"}});
+    assert_eq!(denied_reason(create_with(policy.clone(), None, "a").await), "passphrase-required");
+    assert_eq!(
+        denied_reason(create_with(policy.clone(), Some(json!({"passphrase":""})), "b").await),
+        "passphrase-required"
+    );
+    assert_eq!(
+        denied_reason(
+            create_with(
+                policy.clone(),
+                Some(json!({"passphrase":"x","expires_at_ms":MessageCenter::now_ms() - 1})),
+                "c"
+            )
+            .await
+        ),
+        "passphrase-already-expired"
+    );
+    assert_eq!(
+        denied_reason(create_with(json!({}), Some(json!({"passphrase":"x"})), "d").await),
+        "passphrase-requires-passphrase-policy"
+    );
+    assert!(c.groups.load(&group()).await.unwrap().is_none());
+    let until = MessageCenter::now_ms() + 3_600_000;
+    create_with(policy, Some(json!({"passphrase":"x","expires_at_ms":until})), "e")
+        .await
+        .unwrap();
+    let g = c.groups.load(&group()).await.unwrap().unwrap();
+    assert_eq!(g.join_passphrase.unwrap().expires_at_ms, Some(until));
+
+    // Switching an existing group to the policy without a passphrase is refused.
+    let (c, _tmp2, _) = center().await;
+    create(&c, json!({})).await;
+    let revision = call(&c, &owner(), "group.get_config", json!({})).await.unwrap()["revision"].clone();
+    assert_eq!(
+        denied_reason(
+            call(
+                &c,
+                &owner(),
+                "group.apply_config",
+                json!({"expected_revision":revision,"idempotency_key":"p",
+                       "patch":{"membership":{"join_policy":"passphrase"}}}),
+            )
+            .await
+        ),
+        "passphrase-required"
+    );
+}
+
+#[tokio::test]
+async fn a_chosen_short_id_names_the_group_and_is_checked_before_creation() {
+    let (c, _tmp, _) = center().await;
+    let check = |id: &'static str| {
+        let c = &c;
+        async move {
+            c.group_rpc("group.check_id", json!({"group_id":id}), context(&owner()))
+                .await
+        }
+    };
+    let books = check("books").await.unwrap();
+    assert_eq!(books["group_did"], json!(DID::new("web", "books.test.example")));
+    assert_eq!(books["available"], true);
+    for bad in ["Books", "-books", "读书会", ""] {
+        assert!(matches!(
+            c.group_rpc("group.check_id", json!({"group_id":bad}), context(&owner())).await,
+            Err(kRPC::RPCErrors::ParseRequestError(reason)) if reason == "invalid-group-id"
+        ));
+    }
+    let created = c
+        .group_rpc(
+            "group.create",
+            json!({"idempotency_key":"k1","group_id":"books","profile":{"name":"reading-club"}}),
+            context(&owner()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created["group_did"], books["group_did"]);
+    assert_eq!(check("books").await.unwrap()["available"], false);
+    assert!(matches!(
+        c.group_rpc(
+            "group.create",
+            json!({"idempotency_key":"k2","group_id":"books","profile":{"name":"other"}}),
+            context(&owner()),
+        )
+        .await,
+        Err(kRPC::RPCErrors::ParseRequestError(reason)) if reason == "group-did-already-used"
+    ));
+    assert!(matches!(
+        c.group_rpc(
+            "group.create",
+            json!({"idempotency_key":"k3","group_id":"Bad Id"}),
+            context(&owner()),
+        )
+        .await,
+        Err(kRPC::RPCErrors::ParseRequestError(reason)) if reason == "invalid-group-id"
+    ));
+    // Renaming keeps the DID: the document and a lookup by DID still find it.
+    let did: DID = serde_json::from_value(created["group_did"].clone()).unwrap();
+    let revision = c
+        .group_rpc("group.get_config", json!({"group_did":did}), context(&owner()))
+        .await
+        .unwrap()["revision"]
+        .clone();
+    c.group_rpc(
+        "group.apply_config",
+        json!({"group_did":did,"expected_revision":revision,"idempotency_key":"rename",
+               "patch":{"profile":{"name":"周末读书会"}}}),
+        context(&owner()),
+    )
+    .await
+    .unwrap();
+    let doc = c
+        .group_rpc("group.get_doc", json!({"group_did":did}), context(&guest()))
+        .await
+        .unwrap();
+    assert_eq!(doc["doc"]["id"], json!(did));
+    assert_eq!(doc["doc"]["profile"]["name"], "周末读书会");
+    let found = c
+        .contact_lookup(
+            &guest(),
+            buckyos_api::ContactLookupReq {
+                input: did.to_string(),
+                kinds: None,
+                limit: None,
+                contact_mgr_owner: Some(guest()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(found.candidates[0].did, did);
+    assert_eq!(found.candidates[0].name.as_deref(), Some("周末读书会"));
+}
+
+#[tokio::test]
+async fn joinable_groups_of_this_zone_are_found_by_part_of_their_name() {
+    let (c, _tmp, _) = center().await;
+    for (id, name, config, extra) in [
+        ("reading-club", "Reading Club", json!({"membership":{"join_policy":"open"}}), json!(null)),
+        ("reading-circle", "Reading Circle", json!({"membership":{"join_policy":"passphrase"}}), json!({"passphrase":"p"})),
+        ("reading-room", "Reading Room", json!({}), json!(null)),
+    ] {
+        let mut p = json!({"idempotency_key":id,"group_id":id,"profile":{"name":name},"configuration":config});
+        if !extra.is_null() {
+            p["join_passphrase"] = extra;
+        }
+        c.group_rpc("group.create", p, context(&owner())).await.unwrap();
+    }
+    let lookup = |input: &'static str, kinds: Option<Vec<buckyos_api::LookupKind>>| {
+        let c = &c;
+        async move {
+            c.contact_lookup(
+                &guest(),
+                buckyos_api::ContactLookupReq {
+                    input: input.into(),
+                    kinds,
+                    limit: None,
+                    contact_mgr_owner: Some(guest()),
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let found = lookup("readi", Some(vec![buckyos_api::LookupKind::Group])).await;
+    let dids: Vec<String> = found.candidates.iter().map(|c| c.did.to_string()).collect();
+    // The invite-only room stays out of a stranger's search.
+    assert_eq!(dids.len(), 2, "{dids:?}");
+    assert!(dids.contains(&"did:web:reading-club.test.example".to_string()));
+    assert!(dids.contains(&"did:web:reading-circle.test.example".to_string()));
+    let circle = found
+        .candidates
+        .iter()
+        .find(|c| c.name.as_deref() == Some("Reading Circle"))
+        .unwrap();
+    assert_eq!(
+        circle.group.as_ref().unwrap().join_policy.as_deref(),
+        Some("passphrase")
+    );
+    assert!(lookup("Circle", None).await.candidates.iter().any(|c| c.did == circle.did));
+    // Once in, the group is the owner's relation, not a Zone suggestion.
+    c.group_rpc(
+        "group.request_join",
+        json!({"group_did":"did:web:reading-club.test.example"}),
+        context(&guest()),
+    )
+    .await
+    .unwrap();
+    let again = lookup("reading", Some(vec![buckyos_api::LookupKind::Group])).await;
+    let club = again
+        .candidates
+        .iter()
+        .find(|c| c.did.to_string() == "did:web:reading-club.test.example")
+        .unwrap();
+    assert_eq!(club.section, buckyos_api::LookupSection::Relation);
+    assert!(lookup("zzz qq", Some(vec![buckyos_api::LookupKind::Group]))
+        .await
+        .candidates
+        .is_empty());
 }
